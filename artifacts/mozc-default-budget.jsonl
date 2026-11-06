@@ -1,0 +1,2 @@
+{"mozc_revision":"c4ed4683fb400b240e81d0a3895d024e3e21325e","revision":1,"segment_index":0,"phase":"base","detail":"reranking_pending","candidate_order":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],"selected_text":"上","base_us":105,"total_us":105}
+{"mozc_revision":"c4ed4683fb400b240e81d0a3895d024e3e21325e","revision":1,"segment_index":0,"phase":"base","detail":"deadline_fallback","candidate_order":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],"selected_text":"上","base_us":105,"total_us":30599}

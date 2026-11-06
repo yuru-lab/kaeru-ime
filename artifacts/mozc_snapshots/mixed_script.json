@@ -1,0 +1,68 @@
+{
+  "format_version": 1,
+  "backend": "mozc_converter",
+  "mozc_revision": "c4ed4683fb400b240e81d0a3895d024e3e21325e",
+  "reading": "にほんごAI",
+  "timings": {
+    "initialization_us": 8067,
+    "conversion_us": 417
+  },
+  "segments": [
+    {
+      "index": 0,
+      "reading": "にほんご",
+      "total_candidates": 5,
+      "candidates": [
+        {
+          "index": 0,
+          "text": "日本語",
+          "cost": 6211,
+          "content_reading": "にほんご",
+          "content_text": "日本語"
+        },
+        {
+          "index": 1,
+          "text": "ニホンゴ",
+          "cost": 10287,
+          "content_reading": "にほんご",
+          "content_text": "ニホンゴ"
+        },
+        {
+          "index": 2,
+          "text": "日本語",
+          "cost": 17468,
+          "content_reading": "にほんご",
+          "content_text": "日本語"
+        },
+        {
+          "index": 3,
+          "text": "にほんご",
+          "cost": 17469,
+          "content_reading": "にほんご",
+          "content_text": "にほんご"
+        },
+        {
+          "index": 4,
+          "text": "ニホンゴ",
+          "cost": 17470,
+          "content_reading": "にほんご",
+          "content_text": "ニホンゴ"
+        }
+      ]
+    },
+    {
+      "index": 1,
+      "reading": "AI",
+      "total_candidates": 1,
+      "candidates": [
+        {
+          "index": 0,
+          "text": "AI",
+          "cost": 18035,
+          "content_reading": "AI",
+          "content_text": "AI"
+        }
+      ]
+    }
+  ]
+}

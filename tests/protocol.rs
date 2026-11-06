@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -17,7 +17,41 @@ fn exchange(port: u16, request: String) -> String {
         .unwrap();
     socket.write_all(request.as_bytes()).unwrap();
     let mut bytes = Vec::new();
-    socket.read_to_end(&mut bytes).unwrap();
+    // HTTP response completeness is Content-Length, not a subsequent TCP EOF.
+    // Still fail on every reset/truncation before the complete declared body.
+    loop {
+        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            let header = std::str::from_utf8(&bytes[..end]).unwrap();
+            let length = header
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: "))
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            if bytes.len() >= end + 4 + length {
+                break;
+            }
+        }
+        let mut chunk = [0u8; 1024];
+        let count = socket.read(&mut chunk).unwrap_or_else(|error| {
+            panic!(
+                "HTTP response failed before complete Content-Length for {} after {} bytes: {error}",
+                request.lines().next().unwrap_or("unknown request"),
+                bytes.len()
+            )
+        });
+        assert!(
+            count > 0,
+            "HTTP response truncated before Content-Length for {} after {} bytes",
+            request.lines().next().unwrap_or("unknown request"),
+            bytes.len()
+        );
+        bytes.extend_from_slice(&chunk[..count]);
+        assert!(
+            bytes.len() < 1024 * 1024,
+            "unexpected oversized test response"
+        );
+    }
     String::from_utf8(bytes).unwrap()
 }
 fn get(port: u16, path: &str) -> String {
@@ -38,23 +72,45 @@ fn http_privacy_and_protocol() {
     let socket = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = socket.local_addr().unwrap().port();
     drop(socket);
-    let _server = Server(
+    let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_kaeru-ime"))
             .args(["serve", "--port", &port.to_string()])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
-    let mut ready = false;
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            ready = true;
-            break;
+    // A successful TCP connection is not proof that our child owns this port:
+    // another concurrently spawned child can temporarily inherit the reservation
+    // listener until exec closes it. Wait for our server's post-bind startup line.
+    // Keep draining stderr, and never retry a failed/truncated protocol response.
+    let stderr = server.0.stderr.take().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let expected = format!(
+        "Local prototype: http://127.0.0.1:{port} (single session, no OS IME registration)"
+    );
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            match line {
+                Ok(line) => {
+                    eprintln!("{line}");
+                    if line == expected {
+                        let _ = ready_tx.send(());
+                    }
+                }
+                Err(error) => {
+                    eprintln!("reading server stderr failed: {error}");
+                    break;
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(5));
+    });
+    if let Err(error) = ready_rx.recv_timeout(Duration::from_secs(10)) {
+        panic!(
+            "server did not confirm successful startup: {error}; child status: {:?}",
+            server.0.try_wait()
+        );
     }
-    assert!(ready);
     let home = get(port, "/");
     assert!(home.starts_with("HTTP/1.1 200"));
     assert!(home.contains("Content-Security-Policy:"));

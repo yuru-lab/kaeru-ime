@@ -1,0 +1,131 @@
+{
+  "format_version": 1,
+  "backend": "mozc_converter",
+  "mozc_revision": "c4ed4683fb400b240e81d0a3895d024e3e21325e",
+  "reading": "きしゃ",
+  "timings": {
+    "initialization_us": 12584,
+    "conversion_us": 559
+  },
+  "segments": [
+    {
+      "index": 0,
+      "reading": "きしゃ",
+      "total_candidates": 24,
+      "candidates": [
+        {
+          "index": 0,
+          "text": "記者",
+          "cost": 5672,
+          "content_reading": "きしゃ",
+          "content_text": "記者"
+        },
+        {
+          "index": 1,
+          "text": "貴社",
+          "cost": 6362,
+          "content_reading": "きしゃ",
+          "content_text": "貴社"
+        },
+        {
+          "index": 2,
+          "text": "汽車",
+          "cost": 6975,
+          "content_reading": "きしゃ",
+          "content_text": "汽車"
+        },
+        {
+          "index": 3,
+          "text": "帰社",
+          "cost": 7796,
+          "content_reading": "きしゃ",
+          "content_text": "帰社"
+        },
+        {
+          "index": 4,
+          "text": "記者",
+          "cost": 7245,
+          "content_reading": "きしゃ",
+          "content_text": "記者"
+        },
+        {
+          "index": 5,
+          "text": "騎射",
+          "cost": 8442,
+          "content_reading": "きしゃ",
+          "content_text": "騎射"
+        },
+        {
+          "index": 6,
+          "text": "🚂",
+          "cost": 5672,
+          "content_reading": "きしゃ",
+          "content_text": "🚂"
+        },
+        {
+          "index": 7,
+          "text": "喜捨",
+          "cost": 8453,
+          "content_reading": "きしゃ",
+          "content_text": "喜捨"
+        },
+        {
+          "index": 8,
+          "text": "キシャ",
+          "cost": 8881,
+          "content_reading": "きしゃ",
+          "content_text": "キシャ"
+        },
+        {
+          "index": 9,
+          "text": "生車",
+          "cost": 10112,
+          "content_reading": "きしゃ",
+          "content_text": "生車"
+        },
+        {
+          "index": 10,
+          "text": "既車",
+          "cost": 10949,
+          "content_reading": "きしゃ",
+          "content_text": "既車"
+        },
+        {
+          "index": 11,
+          "text": "期社",
+          "cost": 11366,
+          "content_reading": "きしゃ",
+          "content_text": "期社"
+        },
+        {
+          "index": 12,
+          "text": "帰しゃ",
+          "cost": 11511,
+          "content_reading": "きしゃ",
+          "content_text": "帰しゃ"
+        },
+        {
+          "index": 13,
+          "text": "期車",
+          "cost": 11569,
+          "content_reading": "きしゃ",
+          "content_text": "期車"
+        },
+        {
+          "index": 14,
+          "text": "機社",
+          "cost": 12049,
+          "content_reading": "きしゃ",
+          "content_text": "機社"
+        },
+        {
+          "index": 15,
+          "text": "基社",
+          "cost": 12122,
+          "content_reading": "きしゃ",
+          "content_text": "基社"
+        }
+      ]
+    }
+  ]
+}

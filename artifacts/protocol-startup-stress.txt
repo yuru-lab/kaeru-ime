@@ -1,0 +1,19 @@
+Protocol startup stress verification
+
+Change under test: tests/protocol.rs waits for its own server child's exact post-bind startup banner instead of accepting a successful TCP connection as readiness. HTTP responses still require complete Content-Length; failed or truncated responses are not retried.
+
+Measured results:
+- Executed the protocol test binary 200 consecutive times with --test-threads=2.
+- Both tests passed in every run: 400 test executions, zero failures.
+- The loop stopped on any failure; it completed and printed:
+  PASS: 200 parallel runs, 400 tests
+- Immediately afterward, cargo test --all-targets --quiet passed:
+  49 library tests, 6 native protocol tests, 2 protocol tests = 57 passed.
+  The binary unit-test target contained 0 tests.
+
+Stress command:
+for i in $(seq 1 200); do target/debug/deps/protocol-506c6c1bbc81b9fd --test-threads=2 > /tmp/kaeru-http-recheck.out 2>&1 || { echo "FAILED RUN $i"; cat /tmp/kaeru-http-recheck.out; exit 1; }; done
+
+Raw output: /tmp/kaeru-http-recheck.out contains only the final iteration because each run overwrote it. No per-iteration raw log was retained. The execution-tool result records completion of all 200 runs and the subsequent full test pass.
+
+Diagnosis: a likely race is that a concurrently spawned child briefly inherits the test's port-reservation listener before exec closes it. Connect-only readiness can then succeed before the real server binds, followed by a connection reset when the inherited listener closes. This matches the reported parallel-only failures before the startup banner. It is a hypothesis, not a syscall-confirmed finding. An attempted strace invocation could not run because ptrace was denied. No production server source was changed.

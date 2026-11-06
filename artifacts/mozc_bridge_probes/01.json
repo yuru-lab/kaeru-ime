@@ -1,0 +1,250 @@
+{
+  "format_version": 1,
+  "backend": "mozc_converter",
+  "mozc_revision": "c4ed4683fb400b240e81d0a3895d024e3e21325e",
+  "reading": "はしをわたる",
+  "timings": {
+    "initialization_us": 13260,
+    "conversion_us": 871
+  },
+  "segments": [
+    {
+      "index": 0,
+      "reading": "はしを",
+      "total_candidates": 33,
+      "candidates": [
+        {
+          "index": 0,
+          "text": "橋を",
+          "cost": 8018,
+          "content_reading": "はし",
+          "content_text": "橋"
+        },
+        {
+          "index": 1,
+          "text": "箸を",
+          "cost": 8606,
+          "content_reading": "はし",
+          "content_text": "箸"
+        },
+        {
+          "index": 2,
+          "text": "はしを",
+          "cost": 8924,
+          "content_reading": "はし",
+          "content_text": "はし"
+        },
+        {
+          "index": 3,
+          "text": "端を",
+          "cost": 8933,
+          "content_reading": "はし",
+          "content_text": "端"
+        },
+        {
+          "index": 4,
+          "text": "ハシを",
+          "cost": 10208,
+          "content_reading": "はし",
+          "content_text": "ハシ"
+        },
+        {
+          "index": 5,
+          "text": "橋を",
+          "cost": 11828,
+          "content_reading": "はし",
+          "content_text": "橋"
+        },
+        {
+          "index": 6,
+          "text": "土師を",
+          "cost": 12809,
+          "content_reading": "はし",
+          "content_text": "土師"
+        },
+        {
+          "index": 7,
+          "text": "巴志を",
+          "cost": 12926,
+          "content_reading": "はし",
+          "content_text": "巴志"
+        },
+        {
+          "index": 8,
+          "text": "波子を",
+          "cost": 13015,
+          "content_reading": "はし",
+          "content_text": "波子"
+        },
+        {
+          "index": 9,
+          "text": "端を",
+          "cost": 13117,
+          "content_reading": "はし",
+          "content_text": "端"
+        },
+        {
+          "index": 10,
+          "text": "觜を",
+          "cost": 13285,
+          "content_reading": "はし",
+          "content_text": "觜"
+        },
+        {
+          "index": 11,
+          "text": "派しを",
+          "cost": 13582,
+          "content_reading": "はし",
+          "content_text": "派し"
+        },
+        {
+          "index": 12,
+          "text": "箸を",
+          "cost": 14077,
+          "content_reading": "はし",
+          "content_text": "箸"
+        },
+        {
+          "index": 13,
+          "text": "はしを",
+          "cost": 14360,
+          "content_reading": "はし",
+          "content_text": "はし"
+        },
+        {
+          "index": 14,
+          "text": "枦を",
+          "cost": 14387,
+          "content_reading": "はし",
+          "content_text": "枦"
+        },
+        {
+          "index": 15,
+          "text": "波師を",
+          "cost": 14813,
+          "content_reading": "はしを",
+          "content_text": "波師を"
+        }
+      ]
+    },
+    {
+      "index": 1,
+      "reading": "わたる",
+      "total_candidates": 36,
+      "candidates": [
+        {
+          "index": 0,
+          "text": "わたる",
+          "cost": 4428,
+          "content_reading": "わたる",
+          "content_text": "わたる"
+        },
+        {
+          "index": 1,
+          "text": "渡る",
+          "cost": 4559,
+          "content_reading": "わたる",
+          "content_text": "渡る"
+        },
+        {
+          "index": 2,
+          "text": "亘る",
+          "cost": 6268,
+          "content_reading": "わたる",
+          "content_text": "亘る"
+        },
+        {
+          "index": 3,
+          "text": "渉る",
+          "cost": 7427,
+          "content_reading": "わたる",
+          "content_text": "渉る"
+        },
+        {
+          "index": 4,
+          "text": "亙る",
+          "cost": 7766,
+          "content_reading": "わたる",
+          "content_text": "亙る"
+        },
+        {
+          "index": 5,
+          "text": "渡",
+          "cost": 8278,
+          "content_reading": "わたる",
+          "content_text": "渡"
+        },
+        {
+          "index": 6,
+          "text": "亂る",
+          "cost": 8321,
+          "content_reading": "わたる",
+          "content_text": "亂る"
+        },
+        {
+          "index": 7,
+          "text": "航る",
+          "cost": 8325,
+          "content_reading": "わたる",
+          "content_text": "航る"
+        },
+        {
+          "index": 8,
+          "text": "弥",
+          "cost": 8768,
+          "content_reading": "わたる",
+          "content_text": "弥"
+        },
+        {
+          "index": 9,
+          "text": "亘",
+          "cost": 9250,
+          "content_reading": "わたる",
+          "content_text": "亘"
+        },
+        {
+          "index": 10,
+          "text": "済",
+          "cost": 9302,
+          "content_reading": "わたる",
+          "content_text": "済"
+        },
+        {
+          "index": 11,
+          "text": "済る",
+          "cost": 9306,
+          "content_reading": "わたる",
+          "content_text": "済る"
+        },
+        {
+          "index": 12,
+          "text": "渉",
+          "cost": 9337,
+          "content_reading": "わたる",
+          "content_text": "渉"
+        },
+        {
+          "index": 13,
+          "text": "航",
+          "cost": 9543,
+          "content_reading": "わたる",
+          "content_text": "航"
+        },
+        {
+          "index": 14,
+          "text": "径",
+          "cost": 9597,
+          "content_reading": "わたる",
+          "content_text": "径"
+        },
+        {
+          "index": 15,
+          "text": "わたる",
+          "cost": 9667,
+          "content_reading": "わたる",
+          "content_text": "わたる"
+        }
+      ]
+    }
+  ]
+}

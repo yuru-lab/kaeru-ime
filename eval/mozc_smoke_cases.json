@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "purpose": "synthetic smoke cases fixed before observing Mozc results; not a representative quality benchmark",
+  "cases": [
+    {"id":"bridge","reading":"はし","context":"川を渡るために","preferred_text":"橋"},
+    {"id":"chopsticks","reading":"はし","context":"食卓で料理を食べるときに使う","preferred_text":"箸"},
+    {"id":"hair","reading":"かみ","context":"美容院で切る","preferred_text":"髪"},
+    {"id":"paper","reading":"かみ","context":"書類を印刷する白い","preferred_text":"紙"},
+    {"id":"deity","reading":"かみ","context":"神社で祈る","preferred_text":"神"},
+    {"id":"doctor","reading":"いし","context":"病院で診察する","preferred_text":"医師"},
+    {"id":"stone","reading":"いし","context":"道に落ちている硬い","preferred_text":"石"},
+    {"id":"rain","reading":"あめ","context":"天気予報によると明日は","preferred_text":"雨"},
+    {"id":"candy","reading":"あめ","context":"甘いお菓子の","preferred_text":"飴"},
+    {"id":"reporter","reading":"きしゃ","context":"新聞の記事を書く","preferred_text":"記者"},
+    {"id":"steam_train","reading":"きしゃ","context":"蒸気機関車の古い","preferred_text":"汽車"},
+    {"id":"park","reading":"こうえん","context":"近所の遊具がある","preferred_text":"公園"},
+    {"id":"lecture","reading":"こうえん","context":"登壇者が話す","preferred_text":"講演"},
+    {"id":"performance","reading":"こうえん","context":"劇団が舞台で行う","preferred_text":"公演"},
+    {"id":"exam_answer","reading":"かいとう","context":"試験問題の","preferred_text":"解答"},
+    {"id":"reply","reading":"かいとう","context":"問い合わせへの","preferred_text":"回答"},
+    {"id":"defrost","reading":"かいとう","context":"冷凍食品を","preferred_text":"解凍"},
+    {"id":"simple_sentence","reading":"きょうははれ","context":"","preferred_text":null},
+    {"id":"long_sentence","reading":"あしたのかいぎのしりょうをさくせいする","context":"","preferred_text":null},
+    {"id":"mixed_script","reading":"にほんごAI","context":"","preferred_text":null}
+  ]
+}
