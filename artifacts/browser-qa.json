@@ -1,0 +1,11 @@
+{
+  "status": "blocked",
+  "passed": false,
+  "checks_completed": [],
+  "reason": "Chromium could not start: process_singleton_posix socket() Operation not permitted. Authorized escalation retry had same runtime restriction.",
+  "attempts": 2,
+  "visual_review_completed": false,
+  "html_and_js_exist": true,
+  "http_integration_tests": "passed; see rust-tests.txt",
+  "next_step": "Run python3 tests/browser_qa.py in a browser-capable environment; inspect desktop/mobile screenshots."
+}

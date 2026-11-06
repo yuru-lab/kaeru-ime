@@ -1,0 +1,10 @@
+/target/
+/.toolchain/
+/artifacts/*.pid
+/artifacts/server.log
+/history.json
+/models/
+*.gguf
+/.experiments/
+*.zip
+*.tar.gz

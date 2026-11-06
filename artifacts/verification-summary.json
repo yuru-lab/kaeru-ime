@@ -1,0 +1,13 @@
+{
+  "cargo_test_all_targets": "passed: 34 unit + 2 integration",
+  "cargo_fmt_all_check": "passed",
+  "cargo_clippy_all_targets_D_warnings": "passed",
+  "cargo_build_release": "passed",
+  "node_check_web_app_js": "passed",
+  "real_model_via_rust": "passed experimentally with explicit tokenizer override; kana->candidate acceptance and timeout fallback observed",
+  "visual_browser_qa": "blocked; no screenshots or visual completion claim",
+  "mozc_integration": "not implemented",
+  "os_registration": "not performed",
+  "real_model_latency_goal": "not achieved/validated",
+  "production_memory_goal": "not validated"
+}

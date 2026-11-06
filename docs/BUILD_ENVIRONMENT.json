@@ -1,0 +1,17 @@
+{
+  "date_utc": "2026-11-06T22:52:36Z",
+  "os": "Linux-6.18.57-x86_64-with-glibc2.41",
+  "architecture": "x86_64",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+  "runtime": "Linux x86_64, dynamically linked glibc + libgcc_s; other OS not tested",
+  "core_language": "Rust",
+  "ui": "HTML/CSS/JavaScript",
+  "python": "optional QA and benchmark tooling only",
+  "unit_tests": 34,
+  "integration_tests": 2,
+  "ui_visual_qa": "blocked by Chromium local socket policy; not completed",
+  "fmt": "passed",
+  "clippy": "passed (-D warnings)",
+  "release_build": "passed"
+}

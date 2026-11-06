@@ -1,0 +1,97 @@
+{
+  "status": "experimental_inference_succeeded_with_explicit_tokenizer_metadata_override; stock_load_incompatible",
+  "model": {
+    "repository": "https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf",
+    "revision": "4f5423f0fad41a73b1242eb96fe5c12ae4fdca83",
+    "license_declared": "Apache-2.0 (repository metadata only; model card content empty)",
+    "path": "models/zenz-v3.2-xsmall-Q5_K_M.gguf",
+    "bytes": 20970304,
+    "sha256": "00c64b3d318045a708d0cad5434faccab10f5481a49e6362864551fd0995fa58"
+  },
+  "runtime": {
+    "source": "https://github.com/ggml-org/llama.cpp/archive/refs/tags/v0.9.0.tar.gz",
+    "license": "MIT",
+    "source_sha256": "5d0f1aaf55fd8629c29a55e81b7cb63b80239f83c33a580963071204896836a8",
+    "binary": ".experiments/llama-build/bin/llama-completion",
+    "server": ".experiments/llama-build/bin/llama-server",
+    "unmodified_source": true,
+    "gpu_layers": 0,
+    "threads": 2,
+    "context_tokens": 256,
+    "max_generated_tokens": 64,
+    "warmup": false
+  },
+  "hardware": "Container on INTEL XEON PLATINUM 8573C, CPU only, AVX2 build; not user hardware",
+  "stock_load_error": "unknown pre-tokenizer type: 'gpt2-small-japanese-char'",
+  "required_override": [
+    "--override-kv",
+    "tokenizer.ggml.pre=str:gpt-2"
+  ],
+  "process_cold_cached_files": {
+    "n": 10,
+    "min_ms": 49.90412799998012,
+    "median_ms": 98.7652680003066,
+    "max_ms": 480.13191800009736
+  },
+  "process_maxrss_kib_cumulative": 44300,
+  "server_resident_requests": {
+    "n": 15,
+    "min_ms": 13.637404999826686,
+    "median_ms": 18.01551400012613,
+    "max_ms": 70.67539499985287
+  },
+  "server_startup_to_health_ms": 57.73994599985599,
+  "server_memory": [
+    "VmHWM:\t   51720 kB",
+    "VmRSS:\t   51720 kB"
+  ],
+  "sample_outputs": [
+    {
+      "reading": "キョウハイイテンキデス",
+      "context": "",
+      "output": "今日はいい天気です"
+    },
+    {
+      "reading": "ハシ",
+      "context": "川を渡るために",
+      "output": "橋"
+    },
+    {
+      "reading": "ハシ",
+      "context": "ご飯を食べるために",
+      "output": "はし"
+    },
+    {
+      "reading": "スシヲタベル",
+      "context": "",
+      "output": "寿司を食べる"
+    },
+    {
+      "reading": "セイリスル",
+      "context": "仕事の資料を",
+      "output": "整理する"
+    }
+  ],
+  "limitations": [
+    "Five synthetic smoke-test cases, not quality or target-latency benchmark.",
+    "Process-cold means new process/model loading each run; filesystem cache was not flushed. Resident timings include local HTTP overhead and lack prompt cache.",
+    "No user data transmitted. Downloads fetched public artifacts; inference remained CPU-local, server bound 127.0.0.1 and terminated after each run.",
+    "Tokenizer override is justified by matching regex branches in inspected official azooKey fork source, but full fork/runtime equivalence is NOT validated.",
+    "Private markers tokenize to 3 byte tokens each. ASCII probe abc 123!? lost the space in token pieces; mixed-script fidelity unvalidated.",
+    "Chopsticks context produced はし, not 箸. Output not guaranteed to match an existing Mozc candidate.",
+    "Stock v0.9.0 llama-cli rejects -no-cnv; use llama-completion. Output includes a terminal [end of text] trailer, unlike server content.",
+    "Prototype integration and native IME user-flow not tested here. No production correctness, speed, or quality target claimed."
+  ],
+  "sources": [
+    "https://github.com/azooKey/AzooKeyKanaKanjiConverter/blob/main/Docs/zenzai.md",
+    "https://raw.githubusercontent.com/azooKey/llama.cpp/master/src/llama-vocab.cpp"
+  ],
+  "artifacts": [
+    "artifacts/zenz-cli-measurements.json",
+    "artifacts/zenz-server-measurements.json",
+    "artifacts/zenz-unmodified-load-results.json",
+    ".experiments/unmodified.stderr",
+    ".experiments/gguf-metadata.json",
+    ".experiments/azookey-llama-vocab.cpp"
+  ]
+}

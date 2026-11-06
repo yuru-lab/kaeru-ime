@@ -1,0 +1,667 @@
+{
+  "tokenization_probes": [
+    {
+      "text": "ハシ",
+      "result": {
+        "tokens": [
+          {
+            "id": 623,
+            "piece": "ハ"
+          },
+          {
+            "id": 330,
+            "piece": "シ"
+          }
+        ]
+      }
+    },
+    {
+      "text": "箸、橋。",
+      "result": {
+        "tokens": [
+          {
+            "id": 2993,
+            "piece": "箸"
+          },
+          {
+            "id": 241,
+            "piece": "、"
+          },
+          {
+            "id": 1332,
+            "piece": "橋"
+          },
+          {
+            "id": 248,
+            "piece": "。"
+          }
+        ]
+      }
+    },
+    {
+      "text": "キョウハイイテンキデス",
+      "result": {
+        "tokens": [
+          {
+            "id": 436,
+            "piece": "キ"
+          },
+          {
+            "id": 504,
+            "piece": "ョ"
+          },
+          {
+            "id": 400,
+            "piece": "ウ"
+          },
+          {
+            "id": 623,
+            "piece": "ハ"
+          },
+          {
+            "id": 280,
+            "piece": "イ"
+          },
+          {
+            "id": 280,
+            "piece": "イ"
+          },
+          {
+            "id": 367,
+            "piece": "テ"
+          },
+          {
+            "id": 259,
+            "piece": "ン"
+          },
+          {
+            "id": 436,
+            "piece": "キ"
+          },
+          {
+            "id": 406,
+            "piece": "デ"
+          },
+          {
+            "id": 271,
+            "piece": "ス"
+          }
+        ]
+      }
+    },
+    {
+      "text": "川を渡るためにハシ",
+      "result": {
+        "tokens": [
+          {
+            "id": 172,
+            "piece": [
+              238
+            ]
+          },
+          {
+            "id": 120,
+            "piece": [
+              184
+            ]
+          },
+          {
+            "id": 204,
+            "piece": [
+              130
+            ]
+          },
+          {
+            "id": 774,
+            "piece": "川"
+          },
+          {
+            "id": 251,
+            "piece": "を"
+          },
+          {
+            "id": 1315,
+            "piece": "渡"
+          },
+          {
+            "id": 250,
+            "piece": "る"
+          },
+          {
+            "id": 249,
+            "piece": "た"
+          },
+          {
+            "id": 316,
+            "piece": "め"
+          },
+          {
+            "id": 243,
+            "piece": "に"
+          },
+          {
+            "id": 172,
+            "piece": [
+              238
+            ]
+          },
+          {
+            "id": 120,
+            "piece": [
+              184
+            ]
+          },
+          {
+            "id": 202,
+            "piece": [
+              128
+            ]
+          },
+          {
+            "id": 623,
+            "piece": "ハ"
+          },
+          {
+            "id": 330,
+            "piece": "シ"
+          },
+          {
+            "id": 172,
+            "piece": [
+              238
+            ]
+          },
+          {
+            "id": 120,
+            "piece": [
+              184
+            ]
+          },
+          {
+            "id": 203,
+            "piece": [
+              129
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "text": "です。ハシ",
+      "result": {
+        "tokens": [
+          {
+            "id": 172,
+            "piece": [
+              238
+            ]
+          },
+          {
+            "id": 120,
+            "piece": [
+              184
+            ]
+          },
+          {
+            "id": 209,
+            "piece": [
+              135
+            ]
+          },
+          {
+            "id": 246,
+            "piece": "で"
+          },
+          {
+            "id": 255,
+            "piece": "す"
+          },
+          {
+            "id": 248,
+            "piece": "。"
+          },
+          {
+            "id": 172,
+            "piece": [
+              238
+            ]
+          },
+          {
+            "id": 120,
+            "piece": [
+              184
+            ]
+          },
+          {
+            "id": 202,
+            "piece": [
+              128
+            ]
+          },
+          {
+            "id": 623,
+            "piece": "ハ"
+          },
+          {
+            "id": 330,
+            "piece": "シ"
+          },
+          {
+            "id": 172,
+            "piece": [
+              238
+            ]
+          },
+          {
+            "id": 120,
+            "piece": [
+              184
+            ]
+          },
+          {
+            "id": 203,
+            "piece": [
+              129
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "text": "abc 123!?",
+      "result": {
+        "tokens": [
+          {
+            "id": 68,
+            "piece": "a"
+          },
+          {
+            "id": 69,
+            "piece": "b"
+          },
+          {
+            "id": 70,
+            "piece": "c"
+          },
+          {
+            "id": 20,
+            "piece": "1"
+          },
+          {
+            "id": 21,
+            "piece": "2"
+          },
+          {
+            "id": 22,
+            "piece": "3"
+          },
+          {
+            "id": 4,
+            "piece": "!"
+          },
+          {
+            "id": 34,
+            "piece": "?"
+          }
+        ]
+      }
+    }
+  ],
+  "argv": [
+    "/workspace/scratch/0d6d908e9ef7/japanese_ime_v01/.experiments/llama-build/bin/llama-server",
+    "-m",
+    "/workspace/scratch/0d6d908e9ef7/japanese_ime_v01/models/zenz-v3.2-xsmall-Q5_K_M.gguf",
+    "-c",
+    "256",
+    "-t",
+    "2",
+    "-ngl",
+    "0",
+    "--no-warmup",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18765",
+    "--parallel",
+    "1",
+    "--override-kv",
+    "tokenizer.ggml.pre=str:gpt-2"
+  ],
+  "startup_to_health_ms": 57.73994599985599,
+  "server_status_memory": [
+    "VmHWM:\t   51720 kB",
+    "VmRSS:\t   51720 kB"
+  ],
+  "runs": [
+    {
+      "cycle": 0,
+      "case": "basic",
+      "context": "",
+      "reading": "キョウハイイテンキデス",
+      "wall_ms": 70.67539499985287,
+      "content": "今日はいい天気です",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 17,
+        "prompt_ms": 22.275,
+        "prompt_per_token_ms": 1.3102941176470588,
+        "prompt_per_second": 763.1874298540965,
+        "predicted_n": 10,
+        "predicted_ms": 42.991,
+        "predicted_per_token_ms": 4.776777777777777,
+        "predicted_per_second": 209.34614221581262
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 0,
+      "case": "bridge",
+      "context": "川を渡るために",
+      "reading": "ハシ",
+      "wall_ms": 23.037209999984043,
+      "content": "橋",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 18,
+        "prompt_ms": 16.637,
+        "prompt_per_token_ms": 0.9242777777777778,
+        "prompt_per_second": 1081.9258279737933,
+        "predicted_n": 2,
+        "predicted_ms": 1.503,
+        "predicted_per_token_ms": 1.503,
+        "predicted_per_second": 665.3359946773121
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 0,
+      "case": "chopsticks",
+      "context": "ご飯を食べるために",
+      "reading": "ハシ",
+      "wall_ms": 15.377876999991713,
+      "content": "はし",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 20,
+        "prompt_ms": 10.13,
+        "prompt_per_token_ms": 0.5065000000000001,
+        "prompt_per_second": 1974.3336623889436,
+        "predicted_n": 3,
+        "predicted_ms": 3.346,
+        "predicted_per_token_ms": 1.673,
+        "predicted_per_second": 597.7286312014345
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 0,
+      "case": "sushi",
+      "context": "",
+      "reading": "スシヲタベル",
+      "wall_ms": 23.781000999861135,
+      "content": "寿司を食べる",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 12,
+        "prompt_ms": 8.394,
+        "prompt_per_token_ms": 0.6995,
+        "prompt_per_second": 1429.5925661186561,
+        "predicted_n": 7,
+        "predicted_ms": 13.751,
+        "predicted_per_token_ms": 2.2918333333333334,
+        "predicted_per_second": 436.3319031343175
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 0,
+      "case": "work",
+      "context": "仕事の資料を",
+      "reading": "セイリスル",
+      "wall_ms": 25.473851999777253,
+      "content": "整理する",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 20,
+        "prompt_ms": 12.767,
+        "prompt_per_token_ms": 0.63835,
+        "prompt_per_second": 1566.5387326701652,
+        "predicted_n": 5,
+        "predicted_ms": 10.491,
+        "predicted_per_token_ms": 2.62275,
+        "predicted_per_second": 381.27919168811366
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 1,
+      "case": "basic",
+      "context": "",
+      "reading": "キョウハイイテンキデス",
+      "wall_ms": 32.810748999963835,
+      "content": "今日はいい天気です",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 17,
+        "prompt_ms": 14.753,
+        "prompt_per_token_ms": 0.8678235294117647,
+        "prompt_per_second": 1152.3080051514946,
+        "predicted_n": 10,
+        "predicted_ms": 14.69,
+        "predicted_per_token_ms": 1.6322222222222222,
+        "predicted_per_second": 612.6616746085773
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 1,
+      "case": "bridge",
+      "context": "川を渡るために",
+      "reading": "ハシ",
+      "wall_ms": 14.151220999792713,
+      "content": "橋",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 18,
+        "prompt_ms": 10.848,
+        "prompt_per_token_ms": 0.6026666666666667,
+        "prompt_per_second": 1659.29203539823,
+        "predicted_n": 2,
+        "predicted_ms": 1.585,
+        "predicted_per_token_ms": 1.585,
+        "predicted_per_second": 630.9148264984227
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 1,
+      "case": "chopsticks",
+      "context": "ご飯を食べるために",
+      "reading": "ハシ",
+      "wall_ms": 16.718743999717844,
+      "content": "はし",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 20,
+        "prompt_ms": 12.032,
+        "prompt_per_token_ms": 0.6016,
+        "prompt_per_second": 1662.2340425531913,
+        "predicted_n": 3,
+        "predicted_ms": 2.99,
+        "predicted_per_token_ms": 1.495,
+        "predicted_per_second": 668.8963210702341
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 1,
+      "case": "sushi",
+      "context": "",
+      "reading": "スシヲタベル",
+      "wall_ms": 17.3762459999125,
+      "content": "寿司を食べる",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 12,
+        "prompt_ms": 6.694,
+        "prompt_per_token_ms": 0.5578333333333333,
+        "prompt_per_second": 1792.6501344487601,
+        "predicted_n": 7,
+        "predicted_ms": 9.216,
+        "predicted_per_token_ms": 1.5359999999999998,
+        "predicted_per_second": 651.0416666666667
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 1,
+      "case": "work",
+      "context": "仕事の資料を",
+      "reading": "セイリスル",
+      "wall_ms": 16.83618100014428,
+      "content": "整理する",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 20,
+        "prompt_ms": 9.235,
+        "prompt_per_token_ms": 0.46175,
+        "prompt_per_second": 2165.674066053059,
+        "predicted_n": 5,
+        "predicted_ms": 5.907,
+        "predicted_per_token_ms": 1.47675,
+        "predicted_per_second": 677.1626883358726
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 2,
+      "case": "basic",
+      "context": "",
+      "reading": "キョウハイイテンキデス",
+      "wall_ms": 26.646918000096775,
+      "content": "今日はいい天気です",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 17,
+        "prompt_ms": 9.738,
+        "prompt_per_token_ms": 0.5728235294117647,
+        "prompt_per_second": 1745.7383446292874,
+        "predicted_n": 10,
+        "predicted_ms": 15.409,
+        "predicted_per_token_ms": 1.7121111111111111,
+        "predicted_per_second": 584.0742423259134
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 2,
+      "case": "bridge",
+      "context": "川を渡るために",
+      "reading": "ハシ",
+      "wall_ms": 13.637404999826686,
+      "content": "橋",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 18,
+        "prompt_ms": 10.054,
+        "prompt_per_token_ms": 0.5585555555555556,
+        "prompt_per_second": 1790.3322060871294,
+        "predicted_n": 2,
+        "predicted_ms": 1.863,
+        "predicted_per_token_ms": 1.863,
+        "predicted_per_second": 536.7686527106817
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 2,
+      "case": "chopsticks",
+      "context": "ご飯を食べるために",
+      "reading": "ハシ",
+      "wall_ms": 17.667470000105823,
+      "content": "はし",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 20,
+        "prompt_ms": 11.246,
+        "prompt_per_token_ms": 0.5623,
+        "prompt_per_second": 1778.4101013693758,
+        "predicted_n": 3,
+        "predicted_ms": 3.239,
+        "predicted_per_token_ms": 1.6195,
+        "predicted_per_second": 617.4745291756715
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 2,
+      "case": "sushi",
+      "context": "",
+      "reading": "スシヲタベル",
+      "wall_ms": 20.007971999802976,
+      "content": "寿司を食べる",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 12,
+        "prompt_ms": 6.911,
+        "prompt_per_token_ms": 0.5759166666666666,
+        "prompt_per_second": 1736.362320937636,
+        "predicted_n": 7,
+        "predicted_ms": 11.057,
+        "predicted_per_token_ms": 1.8428333333333333,
+        "predicted_per_second": 542.6426698019354
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    },
+    {
+      "cycle": 2,
+      "case": "work",
+      "context": "仕事の資料を",
+      "reading": "セイリスル",
+      "wall_ms": 18.01551400012613,
+      "content": "整理する",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 20,
+        "prompt_ms": 9.883,
+        "prompt_per_token_ms": 0.49415,
+        "prompt_per_second": 2023.6770211474252,
+        "predicted_n": 5,
+        "predicted_ms": 6.496,
+        "predicted_per_token_ms": 1.624,
+        "predicted_per_second": 615.7635467980296
+      },
+      "stop": true,
+      "stopped_eos": null,
+      "stopped_limit": null
+    }
+  ]
+}

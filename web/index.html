@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>日本語入力ラボ • v0.1</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><main>
+<header><a class="brand" href="/" aria-label="日本語入力ラボ ホーム"><span class="mark">あ</span><span>日本語入力ラボ<small>RUST PROTOTYPE · v0.1</small></span></a><span class="local"><i></i> ローカル実行</span></header>
+<section class="intro"><p class="eyebrow">速さを守って、文脈をつなぐ。</p><h1>書きたい言葉を、<br>気持ちよく。</h1><p class="lead">まず辞書で応答。そのあと、文脈で候補を見直す。</p></section>
+<div class="layout"><section class="editor card" aria-label="変換を試す">
+<div class="card-top"><h2>変換を試す</h2><span class="tag">ひらがな入力</span></div>
+<label for="context">直前の文脈 <span>任意</span></label><textarea id="context" rows="2" maxlength="256" placeholder="例：ご飯を食べるときに使う">ご飯を食べるときに使う</textarea>
+<label for="reading">読み</label><div class="input-wrap"><input id="reading" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="はし" value="はし"><button id="convert" class="primary">変換 <span>↵</span></button></div>
+<div class="presets" aria-label="入力例"><button data-reading="はし" data-context="ご飯を食べるときに使う">はし</button><button data-reading="あめ" data-context="甘いお菓子">あめ</button><button data-reading="きしゃ" data-context="鉄道の旅">きしゃ</button><button data-reading="きょうははれ" data-context="">短い文</button></div>
+<div class="candidate-header"><span>変換候補</span><span id="phase" class="phase">待機中</span></div><div id="candidates" class="candidates" aria-live="polite"></div>
+<div id="empty" class="empty" hidden>機密欄では変換・文脈処理・履歴を停止します。</div>
+<div class="result"><label for="result">確定したテキスト</label><textarea id="result" rows="2" readonly placeholder="候補を選ぶと、ここに表示されます。"></textarea></div>
+<p id="error" class="error" role="alert" hidden></p>
+</section><aside>
+<section class="card status"><div class="card-top"><h2>いまの処理</h2><span class="pulse"></span></div><ol class="pipeline"><li><b>01</b><div><strong>辞書で候補を表示</strong><span>小さな試作用辞書</span></div><em id="base-time">—</em></li><li><b>02</b><div><strong id="model-title">補助処理を確認中</strong><span id="model-description">—</span></div></li><li><b>03</b><div><strong>間に合わなければ辞書のまま</strong><span>古い結果は反映しません</span></div></li></ol></section>
+<section class="card privacy"><h2>入力は、この端末の中で。</h2><label class="switch-row" for="private"><span>プライベートモード<small>以後の補助処理・履歴を停止</small></span><input type="checkbox" id="private"></label><label class="switch-row" for="history"><span>このセッションで学習<small>初期状態はオフ。終了時に消去</small></span><input type="checkbox" id="history"></label><button id="clear-history" class="quiet">履歴を消去</button><label class="switch-row" for="sensitive"><span>機密欄の動作を試す<small>本物のパスワードは入力しないでください</small></span><input type="checkbox" id="sensitive"></label></section>
+</aside></div>
+<footer><span>実験用プロトタイプ</span><p id="scope-note">Mozc・OS 入力欄・学習済み AI は未接続。速度は試作用辞書の参考値です。</p></footer>
+</main></body></html>
