@@ -3,6 +3,7 @@ pub mod dictionary;
 pub mod engine;
 pub mod history;
 pub mod model;
+pub mod native;
 pub mod server;
 
 use serde::{Deserialize, Serialize};

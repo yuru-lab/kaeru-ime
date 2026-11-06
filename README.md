@@ -2,13 +2,15 @@
 
 Rust で作った、完全ローカルの日本語入力パイプライン試作です。
 
-**インストール済みの IME を置き換える完成品ではありません。Mozc のコードを fork／接続した実装でもありません。** 今回は、従来の候補をすぐ返し、別処理の結果が間に合った場合だけ候補順を更新する、実行可能な基礎部分を作りました。
+**インストール済みの IME を置き換える完成品ではありません。** 固定版の実 Mozc converter と OSS 辞書をビルドし、実候補を Rust に渡して、別処理のモデル結果が間に合った場合だけ候補順を更新する最小接続まで進みました。OS 入力欄や候補の確定処理への接続はまだです。Web の確認画面は引き続きサンプル辞書の独立デモです。
+
+新規の制御・非同期処理は Rust、Mozc C++ API と接する小さな bridge だけ C++、Python は評価・テスト用です。
 
 ## 実装したもの
 
 - Rust のライブラリ、CLI、ループバック限定の確認用 HTTP サーバー。
 - サンプル辞書による候補生成、ひらがな／カタカナへの退避、簡易的な連結変換。
-- 実 IME が生成した候補をそのまま受け取る `Engine::submit_external`。候補の捏造を防ぐため最大 8 件・重複禁止・文字数制限。
+- 実 Mozc の文節・候補・元 index・同表記の別候補を保存する Rust importer。モデル用には上位8種類の表記を使い、元の候補 identity と対象外の末尾は保持します。
 - 非同期の候補再順位付け。入力側は待たず、期限切れ／処理中／エラー時は辞書候補を維持。
 - リビジョンによる古い結果の破棄、確定後の上書き防止、確定の冪等性。
 - 明示した機密入力スコープの除外、プライベートモード、初期状態オフのメモリー内履歴。
@@ -42,6 +44,25 @@ cargo run --release -- bench
 
 `run.sh` は、作業フォルダ内のツールチェーンがあればそれを使い、なければ通常の cargo を呼びます。
 
+## 実 Mozc の候補を使う
+
+```sh
+# 初回は公式ソース・依存の取得とビルドが必要です。OS設定は変更しません。
+native/mozc_bridge/build.sh
+native/mozc_bridge/run.sh 'かみ' 16 > /tmp/mozc-snapshot.json
+cargo run --release -- mozc-import /tmp/mozc-snapshot.json
+```
+
+実モデルを使う場合は、上記の `mozc-import` に後述の `--llama-cli`、`--model`、`--zenz`、`--zenz-tokenizer-compat` と `--context 美容院で切る --budget-ms 500` を追加します。冷間起動の実験なので既定30msの達成を示しません。
+
+20個の人工例を固定して実行しました。一文節17例の期待表記は baseline 6例、補助あり14例で一致し、8例改善・未改善3例でした。ただし baseline は文脈と学習履歴のない単体 Mozc、AI には人工の左文脈を与えています。通常利用中の Mozc に対する実用精度の比較ではありません。3つの複数文節／混在文字例は全ての文節の構造を検査しています。
+
+```sh
+python3 eval/run_mozc_smoke.py --with-model --budget-ms 500
+```
+
+詳しい実結果・失敗例・制限は `docs/MOZC_STAGE_RESULTS.md`、形式は `docs/MOZC_SNAPSHOT_PROTOCOL.md`。現在の bridge は読みを argv に渡すため、人工入力での検証に限定してください。
+
 ## 本物の学習済みモデルの実験
 
 モデルは `Miwa-Keita/zenz-v3.2-xsmall-gguf` の Q5_K_M（20,970,304 bytes）です。モデル取得・公式 llama.cpp の CPU ビルド・入出力の確認を行いました。モデルの自動ダウンロード、外部推論 API 呼び出しは実装していません。
@@ -65,11 +86,11 @@ Rust の CLI 経由でも、`美容院で切る` + `かみ` が辞書の「紙�
 
 ## 確認範囲と未完了
 
-- Rust のテストは `artifacts/rust-tests.txt` に記録。
+- Rust 57テスト、評価用 Python 8テストに加え、実 Mozc の構造／引数プローブを実行。記録は `artifacts/rust-tests-mozc-stage.txt`、`artifacts/evaluation-tests.txt`、`native/mozc_bridge/RESULTS.md`。
 - `benchmarks/baseline.json` は release build、10,000 回、サンプル辞書のみの in-process 参考値。OS 入力、Mozc、本番辞書、実モデル、HTTP、描画を含みません。
 - UI 用の HTML/CSS/JavaScript は存在し、配信・CSRF・Host/Origin 保護などは HTTP 統合テスト済みです。
 - **実画面の目視確認と Playwright 操作テストは未完了。** Chromium の起動が環境のローカルソケット権限制限で停止し、許可付き再試行でも同じ結果でした。`tests/browser_qa.py` を実行可能なローカル環境で再実行する必要があります。画面を確認済みとは扱いません。
-- Mozc fork、IBus/Fcitx5 への登録、実際の入力欄の機密判定、Windows TSF、macOS InputMethodKit は未実装。
+- Mozc の単体 converter→Rust のスナップショット接続は実証済み。Mozc session への反映、IBus/Fcitx5 登録、実際の入力欄の機密判定、Windows TSF、macOS InputMethodKit は未実装。
 - Mozc の学習履歴・設定を移植したわけではありません。既存データを保つ構造については `docs/MOZC_INTEGRATION.md` を参照。
 - 誤変換率、文脈精度、P95 10ms／AI 30ms／全体 200MB は、製品として未検証です。
 
@@ -78,7 +99,7 @@ Rust の CLI 経由でも、`美容院で切る` + `かみ` が辞書の「紙�
 - 入力と文脈は外部送信しません。OS の入力監視権限も取得しません。
 - 履歴は初期状態オフ。オンにしても読み・確定候補・回数だけをメモリーに保存します。文脈は履歴に保存しません。
 - 履歴オフでメモリー内履歴を消去します。プロセス終了でも消えます。永続履歴や暗号化保存は未実装。
-- 機密フラグの入力は候補生成・モデル・履歴に渡しません。実 OS 入力欄から信頼できるフラグを受け取る接続は今後必要です。
+- Rust の機密フラグは候補生成・モデル・履歴を抑止します。ただし既に作られた Mozc スナップショットの変換は取り消しません。実 OS 入力欄から信頼できるフラグを受け取り、Mozc と Rust の手前で遮断する接続が今後必要です。
 - モード切替前に開始済みのモデル処理は、その期限まで以前の文脈を保持し得ます。新しい機密入力は渡さず、古い結果も反映しません。即時ゼロ化や既存処理の即時キャンセルは保証しません。
 - 現 UI は一人・一タブの検証用途。複数ウィンドウ／入力先ごとの分離は本番 IME 接続時に必要です。
 - ローカル管理者、OS スワップ、クラッシュダンプ、他プロセスの侵入まで防ぐ仕組みではありません。

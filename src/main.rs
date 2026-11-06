@@ -3,11 +3,20 @@ use kaeru_ime::engine::Engine;
 use kaeru_ime::model::{DemoReranker, LlamaCppReranker, Reranker};
 use kaeru_ime::{InputKind, Request};
 use serde_json::json;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+fn emit_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
+    let mut output = std::io::stdout().lock();
+    serde_json::to_writer(&mut output, value).map_err(|e| e.to_string())?;
+    writeln!(output)
+        .and_then(|_| output.flush())
+        .map_err(|e| e.to_string())
+}
+
 fn help() {
-    println!("kaeru-ime 0.1.0 • Rust local pipeline prototype (NOT an installed IME)\n\n  kaeru-ime serve [--port 8876] [--demo-rules] [--dictionary file.tsv]\n  kaeru-ime convert はし [--context ご飯を食べる] [--demo-rules]\n  kaeru-ime jsonl [--dictionary file.tsv]\n  kaeru-ime bench\n\nOptional, unvalidated local CPU model adapter:\n  --llama-cli /absolute/path/to/llama-cli --model /absolute/path/model.gguf\n  --zenz (use native zenz v3.2 prompt; requires llama-completion)\n  --zenz-tokenizer-compat (EXPERIMENTAL explicit gpt-2 metadata override)\n  --budget-ms 30 (default; model cold-start will usually time out)\n\nHistory is off by default, session-memory only. No network inference. No OS settings changed.");
+    println!("kaeru-ime 0.1.0 • Rust local pipeline prototype (NOT an installed IME)\n\n  kaeru-ime serve [--port 8876] [--demo-rules] [--dictionary file.tsv]\n  kaeru-ime convert はし [--context ご飯を食べる] [--demo-rules]\n  kaeru-ime jsonl [--dictionary file.tsv]\n  kaeru-ime bench\n  kaeru-ime mozc-import snapshot.json [--segment 0] [--context text]\n\nOptional, unvalidated local CPU model adapter:\n  --llama-cli /absolute/path/to/llama-cli --model /absolute/path/model.gguf\n  --zenz (use native zenz v3.2 prompt; requires llama-completion)\n  --zenz-tokenizer-compat (EXPERIMENTAL explicit gpt-2 metadata override)\n  --budget-ms 30 (default; model cold-start will usually time out)\n\nHistory is off by default, session-memory only. No network inference. No OS settings changed.");
 }
 fn val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.iter()
@@ -136,13 +145,55 @@ fn run() -> Result<(), String> {
                 kind: InputKind::Normal,
                 private: false,
             })?;
-            println!("{}", serde_json::to_string(&base).unwrap());
+            emit_json(&base)?;
             if engine.model_name != "disabled" {
                 for _ in 0..10001 {
                     std::thread::sleep(Duration::from_millis(1));
                     let s = engine.poll(base.revision).unwrap();
                     if s.detail != "reranking_pending" {
-                        println!("{}", serde_json::to_string(&s).unwrap());
+                        emit_json(&s)?;
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }
+        Some("mozc-import") => {
+            use kaeru_ime::native::NativeConversion;
+            let path = args
+                .get(1)
+                .filter(|s| !s.starts_with("--"))
+                .ok_or("native JSON snapshot path required")?;
+            let conversion = NativeConversion::from_path(Path::new(path))?;
+            let segment = val(&args, "--segment")
+                .unwrap_or("0")
+                .parse::<usize>()
+                .map_err(|_| "invalid segment index")?;
+            let kind = if args.iter().any(|s| s == "--sensitive") {
+                InputKind::Sensitive
+            } else {
+                InputKind::Normal
+            };
+            let request = conversion.request(
+                segment,
+                val(&args, "--context").unwrap_or("").into(),
+                kind.clone(),
+                args.iter().any(|s| s == "--private"),
+            )?;
+            let candidates = if kind == InputKind::Normal {
+                conversion.model_candidates(segment)?
+            } else {
+                Vec::new()
+            };
+            let mut engine = make_engine(&args)?;
+            let base = engine.submit_external(request, candidates)?;
+            emit_json(&conversion.project(segment, &base)?)?;
+            if base.detail == "reranking_pending" {
+                for _ in 0..10001 {
+                    std::thread::sleep(Duration::from_millis(1));
+                    let update = engine.poll(base.revision).ok_or("lost revision")?;
+                    if update.detail != "reranking_pending" {
+                        emit_json(&conversion.project(segment, &update)?)?;
                         break;
                     }
                 }
@@ -171,13 +222,10 @@ fn run() -> Result<(), String> {
                 let response = serde_json::from_slice::<Request>(&bytes)
                     .map_err(|_| "invalid request".to_string())
                     .and_then(|r| engine.submit(r));
-                println!(
-                    "{}",
-                    match response {
-                        Ok(s) => json!(s),
-                        Err(e) => json!({"error":e}),
-                    }
-                );
+                emit_json(&match response {
+                    Ok(s) => json!(s),
+                    Err(e) => json!({"error":e}),
+                })?;
             }
             Ok(())
         }

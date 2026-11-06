@@ -1,0 +1,45 @@
+{"id": "bridge", "status": "observed", "baseline_text": "橋", "assisted_text": "橋", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "chopsticks", "status": "observed", "baseline_text": "橋", "assisted_text": "箸", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "hair", "status": "observed", "baseline_text": "上", "assisted_text": "髪", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "paper", "status": "observed", "baseline_text": "上", "assisted_text": "紙", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "deity", "status": "observed", "baseline_text": "上", "assisted_text": "神", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "doctor", "status": "observed", "baseline_text": "医師", "assisted_text": "医師", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "stone", "status": "observed", "baseline_text": "医師", "assisted_text": "石", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "rain", "status": "observed", "baseline_text": "雨", "assisted_text": "雨", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "candy", "status": "observed", "baseline_text": "雨", "assisted_text": "雨", "model_detail": "model_error_fallback"}
+{"id": "reporter", "status": "observed", "baseline_text": "記者", "assisted_text": "記者", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "steam_train", "status": "observed", "baseline_text": "記者", "assisted_text": "記者", "model_detail": "model_error_fallback"}
+{"id": "park", "status": "observed", "baseline_text": "公園", "assisted_text": "公園", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "lecture", "status": "observed", "baseline_text": "公園", "assisted_text": "講演", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "performance", "status": "observed", "baseline_text": "公園", "assisted_text": "公園", "model_detail": "model_error_fallback"}
+{"id": "exam_answer", "status": "observed", "baseline_text": "回答", "assisted_text": "解答", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "reply", "status": "observed", "baseline_text": "回答", "assisted_text": "回答", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{"id": "defrost", "status": "observed", "baseline_text": "回答", "assisted_text": "解凍", "model_detail": "zenz_cpu_tokenizer_compat_experiment"}
+{
+  "cases_total": 20,
+  "predeclared_preference_cases": 17,
+  "native_snapshots_saved": 20,
+  "native_eligible_single_segment_preference_cases": 17,
+  "assisted_observed_cases": 17,
+  "assisted_missing_cases": [],
+  "baseline_matches_all_eligible": 6,
+  "assisted_matches_observed": 14,
+  "improved_cases": [
+    "chopsticks",
+    "hair",
+    "paper",
+    "deity",
+    "stone",
+    "lecture",
+    "exam_answer",
+    "defrost"
+  ],
+  "worsened_cases": [],
+  "preferred_surface_missing_top8": [],
+  "multisegment_quality_exclusions": [
+    "simple_sentence",
+    "long_sentence",
+    "mixed_script"
+  ],
+  "errors": []
+}

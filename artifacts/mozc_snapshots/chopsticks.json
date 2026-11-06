@@ -1,0 +1,131 @@
+{
+  "format_version": 1,
+  "backend": "mozc_converter",
+  "mozc_revision": "c4ed4683fb400b240e81d0a3895d024e3e21325e",
+  "reading": "はし",
+  "timings": {
+    "initialization_us": 7736,
+    "conversion_us": 612
+  },
+  "segments": [
+    {
+      "index": 0,
+      "reading": "はし",
+      "total_candidates": 47,
+      "candidates": [
+        {
+          "index": 0,
+          "text": "橋",
+          "cost": 5821,
+          "content_reading": "はし",
+          "content_text": "橋"
+        },
+        {
+          "index": 1,
+          "text": "箸",
+          "cost": 6409,
+          "content_reading": "はし",
+          "content_text": "箸"
+        },
+        {
+          "index": 2,
+          "text": "はし",
+          "cost": 6727,
+          "content_reading": "はし",
+          "content_text": "はし"
+        },
+        {
+          "index": 3,
+          "text": "端",
+          "cost": 6736,
+          "content_reading": "はし",
+          "content_text": "端"
+        },
+        {
+          "index": 4,
+          "text": "ハシ",
+          "cost": 6935,
+          "content_reading": "はし",
+          "content_text": "ハシ"
+        },
+        {
+          "index": 5,
+          "text": "はし",
+          "cost": 7810,
+          "content_reading": "はし",
+          "content_text": "はし"
+        },
+        {
+          "index": 6,
+          "text": "🌉",
+          "cost": 5821,
+          "content_reading": "はし",
+          "content_text": "🌉"
+        },
+        {
+          "index": 7,
+          "text": "🍜",
+          "cost": 5821,
+          "content_reading": "はし",
+          "content_text": "🍜"
+        },
+        {
+          "index": 8,
+          "text": "🥡",
+          "cost": 5821,
+          "content_reading": "はし",
+          "content_text": "🥡"
+        },
+        {
+          "index": 9,
+          "text": "🥢",
+          "cost": 5821,
+          "content_reading": "はし",
+          "content_text": "🥢"
+        },
+        {
+          "index": 10,
+          "text": "橋",
+          "cost": 8475,
+          "content_reading": "はし",
+          "content_text": "橋"
+        },
+        {
+          "index": 11,
+          "text": "土師",
+          "cost": 9456,
+          "content_reading": "はし",
+          "content_text": "土師"
+        },
+        {
+          "index": 12,
+          "text": "はし",
+          "cost": 9758,
+          "content_reading": "はし",
+          "content_text": "はし"
+        },
+        {
+          "index": 13,
+          "text": "端",
+          "cost": 9764,
+          "content_reading": "はし",
+          "content_text": "端"
+        },
+        {
+          "index": 14,
+          "text": "波子",
+          "cost": 9847,
+          "content_reading": "はし",
+          "content_text": "波子"
+        },
+        {
+          "index": 15,
+          "text": "葉し",
+          "cost": 9855,
+          "content_reading": "はし",
+          "content_text": "葉し"
+        }
+      ]
+    }
+  ]
+}

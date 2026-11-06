@@ -2,7 +2,9 @@
 
 ## 現状
 
-Rust 側の非同期パイプラインは動作します。Mozc の fork／ビルド／IPC 接続はまだ行っていません。`Dictionary::demo()` は独自の小さな試作辞書であり、Mozc の代用品として精度評価してはいけません。
+Rust 側の非同期パイプラインに加え、固定 commit の実 Mozc converter／OSS 辞書をビルドし、JSON スナップショットで実候補を Rust に渡す最小接続を実証しました。結果は `MOZC_STAGE_RESULTS.md`、形式は `MOZC_SNAPSHOT_PROTOCOL.md` に記録しています。Mozc session／OS 入力への接続、常駐 IPC はまだです。
+
+`Dictionary::demo()` は独自の小さな試作辞書で、Web デモなどに残しています。Mozc の代用品として精度評価してはいけません。
 
 ## 採る構造
 

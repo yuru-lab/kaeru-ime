@@ -163,7 +163,7 @@ impl Reranker for LlamaCppReranker {
                     }
                     let text = String::from_utf8(bytes).map_err(|_| "model output is not UTF-8")?;
                     return if self.zenz {
-                        match_zenz_output(&text, c)
+                        match_zenz_output(&text, c, &r.reading)
                     } else {
                         parse_order(&text, c.len())
                     };
@@ -207,7 +207,11 @@ pub fn zenz_prompt(r: &Request) -> String {
         format!("\u{ee02}{}\u{ee00}{reading}\u{ee01}", r.context)
     }
 }
-pub fn match_zenz_output(text: &str, candidates: &[Candidate]) -> Result<Vec<usize>, String> {
+pub fn match_zenz_output(
+    text: &str,
+    candidates: &[Candidate],
+    reading: &str,
+) -> Result<Vec<usize>, String> {
     let raw = text.trim();
     // llama-completion emits this presentation-only suffix on normal EOS. Only
     // strip a terminal exact marker; never search/extract arbitrary model text.
@@ -216,7 +220,9 @@ pub fn match_zenz_output(text: &str, candidates: &[Candidate]) -> Result<Vec<usi
         .iter()
         .position(|c| c.text == generated)
         .ok_or("zenz output did not match an existing candidate")?;
-    if candidates[chosen].source == "literal" {
+    if candidates[chosen].source == "literal"
+        || crate::dictionary::normalize(generated) == crate::dictionary::normalize(reading)
+    {
         return Err("zenz returned an unconverted literal; retain baseline".into());
     }
     let mut order: Vec<usize> = (0..candidates.len()).collect();
@@ -297,11 +303,30 @@ mod tests {
                 source: "test".into(),
             },
         ];
-        assert_eq!(match_zenz_output("箸\n", &c).unwrap(), vec![1, 0]);
+        assert_eq!(match_zenz_output("箸\n", &c, "はし").unwrap(), vec![1, 0]);
         assert_eq!(
-            match_zenz_output("箸 [end of text]\n\n", &c).unwrap(),
+            match_zenz_output("箸 [end of text]\n\n", &c, "はし").unwrap(),
             vec![1, 0]
         );
-        assert!(match_zenz_output("箸を使う", &c).is_err());
+        assert!(match_zenz_output("箸を使う", &c, "はし").is_err());
+    }
+    #[test]
+    fn zenz_does_not_promote_external_reading_literal() {
+        let candidates = vec![
+            Candidate {
+                text: "橋".into(),
+                source: "external_ime".into(),
+            },
+            Candidate {
+                text: "はし".into(),
+                source: "external_ime".into(),
+            },
+            Candidate {
+                text: "ハシ".into(),
+                source: "external_ime".into(),
+            },
+        ];
+        assert!(match_zenz_output("はし", &candidates, "はし").is_err());
+        assert!(match_zenz_output("ハシ", &candidates, "はし").is_err());
     }
 }

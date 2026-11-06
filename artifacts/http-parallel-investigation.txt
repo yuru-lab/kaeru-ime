@@ -1,0 +1,97 @@
+RUN 1
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/protocol.rs (target/debug/deps/protocol-506c6c1bbc81b9fd)
+
+running 2 tests
+Local prototype: http://127.0.0.1:33603 (single session, no OS IME registration)
+test jsonl_rejects_oversized_line ... ok
+test http_privacy_and_protocol ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+RUN 2
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/protocol.rs (target/debug/deps/protocol-506c6c1bbc81b9fd)
+
+running 2 tests
+test jsonl_rejects_oversized_line ... ok
+Local prototype: http://127.0.0.1:46519 (single session, no OS IME registration)
+test http_privacy_and_protocol ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+RUN 3
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running tests/protocol.rs (target/debug/deps/protocol-506c6c1bbc81b9fd)
+
+running 2 tests
+Local prototype: http://127.0.0.1:39277 (single session, no OS IME registration)
+test jsonl_rejects_oversized_line ... ok
+test http_privacy_and_protocol ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+RUN 4
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/protocol.rs (target/debug/deps/protocol-506c6c1bbc81b9fd)
+
+running 2 tests
+test jsonl_rejects_oversized_line ... ok
+Local prototype: http://127.0.0.1:34149 (single session, no OS IME registration)
+test http_privacy_and_protocol ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+RUN 5
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running tests/protocol.rs (target/debug/deps/protocol-506c6c1bbc81b9fd)
+
+running 2 tests
+Local prototype: http://127.0.0.1:34835 (single session, no OS IME registration)
+test jsonl_rejects_oversized_line ... ok
+test http_privacy_and_protocol ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+RUN 6
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/protocol.rs (target/debug/deps/protocol-506c6c1bbc81b9fd)
+
+running 2 tests
+Local prototype: http://127.0.0.1:33477 (single session, no OS IME registration)
+test jsonl_rejects_oversized_line ... ok
+test http_privacy_and_protocol ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+RUN 7
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/protocol.rs (target/debug/deps/protocol-506c6c1bbc81b9fd)
+
+running 2 tests
+Local prototype: http://127.0.0.1:35727 (single session, no OS IME registration)
+test jsonl_rejects_oversized_line ... ok
+test http_privacy_and_protocol ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+RUN 8
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running tests/protocol.rs (target/debug/deps/protocol-506c6c1bbc81b9fd)
+
+running 2 tests
+
+thread 'http_privacy_and_protocol' (284) panicked at tests/protocol.rs:38:14:
+HTTP response failed before complete Content-Length: Os { code: 104, kind: ConnectionReset, message: "Connection reset by peer" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test http_privacy_and_protocol ... FAILED
+test jsonl_rejects_oversized_line ... ok
+
+failures:
+
+failures:
+    http_privacy_and_protocol
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test protocol`

@@ -1,0 +1,250 @@
+{
+  "format_version": 1,
+  "backend": "mozc_converter",
+  "mozc_revision": "c4ed4683fb400b240e81d0a3895d024e3e21325e",
+  "reading": "きょうははれ",
+  "timings": {
+    "initialization_us": 12138,
+    "conversion_us": 710
+  },
+  "segments": [
+    {
+      "index": 0,
+      "reading": "きょうは",
+      "total_candidates": 50,
+      "candidates": [
+        {
+          "index": 0,
+          "text": "今日は",
+          "cost": 5737,
+          "content_reading": "きょう",
+          "content_text": "今日"
+        },
+        {
+          "index": 1,
+          "text": "きょうは",
+          "cost": 7876,
+          "content_reading": "きょう",
+          "content_text": "きょう"
+        },
+        {
+          "index": 2,
+          "text": "教は",
+          "cost": 8354,
+          "content_reading": "きょう",
+          "content_text": "教"
+        },
+        {
+          "index": 3,
+          "text": "強は",
+          "cost": 8611,
+          "content_reading": "きょう",
+          "content_text": "強"
+        },
+        {
+          "index": 4,
+          "text": "凶は",
+          "cost": 8614,
+          "content_reading": "きょう",
+          "content_text": "凶"
+        },
+        {
+          "index": 5,
+          "text": "経は",
+          "cost": 8694,
+          "content_reading": "きょう",
+          "content_text": "経"
+        },
+        {
+          "index": 6,
+          "text": "教派",
+          "cost": 8793,
+          "content_reading": "きょうは",
+          "content_text": "教派"
+        },
+        {
+          "index": 7,
+          "text": "卿は",
+          "cost": 8843,
+          "content_reading": "きょう",
+          "content_text": "卿"
+        },
+        {
+          "index": 8,
+          "text": "興は",
+          "cost": 9055,
+          "content_reading": "きょう",
+          "content_text": "興"
+        },
+        {
+          "index": 9,
+          "text": "境は",
+          "cost": 9059,
+          "content_reading": "きょう",
+          "content_text": "境"
+        },
+        {
+          "index": 10,
+          "text": "供は",
+          "cost": 9134,
+          "content_reading": "きょう",
+          "content_text": "供"
+        },
+        {
+          "index": 11,
+          "text": "強は",
+          "cost": 9253,
+          "content_reading": "きょうは",
+          "content_text": "強は"
+        },
+        {
+          "index": 12,
+          "text": "狂は",
+          "cost": 9282,
+          "content_reading": "きょう",
+          "content_text": "狂"
+        },
+        {
+          "index": 13,
+          "text": "鏡は",
+          "cost": 9323,
+          "content_reading": "きょうは",
+          "content_text": "鏡は"
+        },
+        {
+          "index": 14,
+          "text": "京は",
+          "cost": 9348,
+          "content_reading": "きょう",
+          "content_text": "京"
+        },
+        {
+          "index": 15,
+          "text": "橋は",
+          "cost": 9571,
+          "content_reading": "きょうは",
+          "content_text": "橋は"
+        }
+      ]
+    },
+    {
+      "index": 1,
+      "reading": "はれ",
+      "total_candidates": 32,
+      "candidates": [
+        {
+          "index": 0,
+          "text": "晴れ",
+          "cost": 6337,
+          "content_reading": "はれ",
+          "content_text": "晴れ"
+        },
+        {
+          "index": 1,
+          "text": "腫れ",
+          "cost": 6606,
+          "content_reading": "はれ",
+          "content_text": "腫れ"
+        },
+        {
+          "index": 2,
+          "text": "晴",
+          "cost": 6674,
+          "content_reading": "はれ",
+          "content_text": "晴"
+        },
+        {
+          "index": 3,
+          "text": "☀",
+          "cost": 6337,
+          "content_reading": "はれ",
+          "content_text": "☀"
+        },
+        {
+          "index": 4,
+          "text": "☼",
+          "cost": 6337,
+          "content_reading": "はれ",
+          "content_text": "☼"
+        },
+        {
+          "index": 5,
+          "text": "晴れ",
+          "cost": 6869,
+          "content_reading": "はれ",
+          "content_text": "晴れ"
+        },
+        {
+          "index": 6,
+          "text": "腫れ",
+          "cost": 7186,
+          "content_reading": "はれ",
+          "content_text": "腫れ"
+        },
+        {
+          "index": 7,
+          "text": "はれ",
+          "cost": 7339,
+          "content_reading": "はれ",
+          "content_text": "はれ"
+        },
+        {
+          "index": 8,
+          "text": "☀️",
+          "cost": 6337,
+          "content_reading": "はれ",
+          "content_text": "☀️"
+        },
+        {
+          "index": 9,
+          "text": "🌤️",
+          "cost": 6337,
+          "content_reading": "はれ",
+          "content_text": "🌤️"
+        },
+        {
+          "index": 10,
+          "text": "ハレ",
+          "cost": 7472,
+          "content_reading": "はれ",
+          "content_text": "ハレ"
+        },
+        {
+          "index": 11,
+          "text": "晴",
+          "cost": 7506,
+          "content_reading": "はれ",
+          "content_text": "晴"
+        },
+        {
+          "index": 12,
+          "text": "はれ",
+          "cost": 7744,
+          "content_reading": "はれ",
+          "content_text": "はれ"
+        },
+        {
+          "index": 13,
+          "text": "貼れ",
+          "cost": 8232,
+          "content_reading": "はれ",
+          "content_text": "貼れ"
+        },
+        {
+          "index": 14,
+          "text": "貼れ",
+          "cost": 8421,
+          "content_reading": "はれ",
+          "content_text": "貼れ"
+        },
+        {
+          "index": 15,
+          "text": "張れ",
+          "cost": 8763,
+          "content_reading": "はれ",
+          "content_text": "張れ"
+        }
+      ]
+    }
+  ]
+}
