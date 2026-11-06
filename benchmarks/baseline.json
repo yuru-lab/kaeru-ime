@@ -1,0 +1,21 @@
+{
+  "build": "use cargo run --release -- bench for release results",
+  "engine": "handcrafted_sample_dictionary_not_mozc",
+  "goals": {
+    "ai_p95_ms": 30,
+    "base_p95_ms": 10,
+    "status": "NOT validated by this toy-corpus benchmark",
+    "total_memory_mb": 200
+  },
+  "logical_cpus": 9,
+  "max_us": 104.088,
+  "measurement": "in-process Engine::submit, excludes HTTP, OS input, renderer, real model, and production dictionary",
+  "model": "disabled",
+  "p50_us": 1.158,
+  "p95_us": 2.413,
+  "p99_us": 2.618,
+  "process_rss": "VmRSS:\t    1676 kB",
+  "samples": 10000,
+  "version": "0.1.0",
+  "warmups": 100
+}
