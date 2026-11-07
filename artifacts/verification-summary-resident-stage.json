@@ -1,0 +1,208 @@
+{
+  "stage": "Resident real Mozc + local CPU zenz through private inherited pipes, Rust control",
+  "verified_at_utc": "2026-11-06T23:55:16.530275+00:00",
+  "private_repository_base_commit": "a7163b33c866247b2a61e3afb3f2d3183bb47668",
+  "mozc_revision": "c4ed4683fb400b240e81d0a3895d024e3e21325e",
+  "runtime": "official llama.cpp v0.9.0, experimental explicit GPT-2 tokenizer override; no equivalence certification",
+  "rust_tests": {
+    "default_passed": 83,
+    "unit": 58,
+    "ipc_faults": 10,
+    "native_cli": 13,
+    "http_jsonl": 2,
+    "ignored_by_default": 6,
+    "real_native_explicit_passed": 6
+  },
+  "evaluation_python_tests_passed": 41,
+  "fmt": "passed",
+  "clippy": "passed (--all-targets -D warnings)",
+  "release_build": "passed",
+  "native_protocol": "18 Mozc checks passed; model raw worker smoke passed, including default fail-closed load, requests, deadlines/cancel/reuse/busy/invalid/oversize/truncation",
+  "quality": {
+    "cases_total": 20,
+    "structure_verified": 20,
+    "predeclared_preference_cases": 17,
+    "paired_observed_cases": 17,
+    "missing_preference_cases": [],
+    "baseline_matches": 6,
+    "assisted_matches": 14,
+    "improved_cases": [
+      "chopsticks",
+      "hair",
+      "paper",
+      "deity",
+      "stone",
+      "lecture",
+      "exam_answer",
+      "defrost"
+    ],
+    "worsened_cases": [],
+    "preferred_surface_missing_top8": [],
+    "terminal_details": {
+      "resident_zenz_cpu_tokenizer_compat_experiment": 16,
+      "model_error_fallback": 4
+    },
+    "fallbacks": 4,
+    "deadline_fallbacks": 0,
+    "baseline_wall_ms": {
+      "n": 20,
+      "p50": 1.9614709999586921,
+      "p95": 4.507194999860076,
+      "p99": 64.00863399994705,
+      "max": 64.00863399994705
+    },
+    "terminal_wall_ms": {
+      "n": 20,
+      "p50": 14.935095999135228,
+      "p95": 109.1755950001243,
+      "p99": 130.92301699998643,
+      "max": 130.92301699998643
+    },
+    "native_conversion_us": {
+      "n": 20,
+      "p50": 399,
+      "p95": 636,
+      "p99": 62104,
+      "max": 62104
+    },
+    "native_inclusive_terminal_us": {
+      "n": 20,
+      "p50": 14480,
+      "p95": 108591,
+      "p99": 130333,
+      "max": 130333
+    },
+    "engine_terminal_us": {
+      "n": 20,
+      "p50": 13304,
+      "p95": 67689,
+      "p99": 107867,
+      "max": 107867
+    },
+    "errors": []
+  },
+  "default_30ms_budgets": {
+    "samples": 100,
+    "baseline_ms": {
+      "n": 100,
+      "p50": 1.3425649995042477,
+      "p95": 3.3724439999787137,
+      "p99": 4.733828000098583,
+      "max": 7.976066999617615
+    },
+    "terminal_ms": {
+      "n": 100,
+      "p50": 16.752403000282357,
+      "p95": 32.680989999789745,
+      "p99": 33.23122399979184,
+      "max": 34.117371999855095
+    },
+    "fallbacks": 22,
+    "actual_model_timeouts": 11,
+    "native_errors": 0,
+    "worker_restarts": 0,
+    "startup_wall_ms": 53.86247000024014
+  },
+  "memory_snapshot": [
+    {
+      "phase": "after_ready",
+      "per_pid": {
+        "7": {
+          "Rss_kib": 1920,
+          "Pss_kib": 1198,
+          "Shared_Clean_kib": 736,
+          "Shared_Dirty_kib": 0,
+          "Private_Clean_kib": 948,
+          "Private_Dirty_kib": 236
+        },
+        "8": {
+          "Rss_kib": 14832,
+          "Pss_kib": 13270,
+          "Shared_Clean_kib": 1628,
+          "Shared_Dirty_kib": 0,
+          "Private_Clean_kib": 9980,
+          "Private_Dirty_kib": 3224
+        },
+        "11": {
+          "Rss_kib": 56788,
+          "Pss_kib": 55136,
+          "Shared_Clean_kib": 1724,
+          "Shared_Dirty_kib": 0,
+          "Private_Clean_kib": 24536,
+          "Private_Dirty_kib": 30528
+        }
+      },
+      "aggregate_rss_kib": 73540,
+      "aggregate_pss_kib": 69604
+    },
+    {
+      "phase": "after_20_conversions",
+      "per_pid": {
+        "7": {
+          "Rss_kib": 1980,
+          "Pss_kib": 1258,
+          "Shared_Clean_kib": 736,
+          "Shared_Dirty_kib": 0,
+          "Private_Clean_kib": 948,
+          "Private_Dirty_kib": 296
+        },
+        "8": {
+          "Rss_kib": 19948,
+          "Pss_kib": 18363,
+          "Shared_Clean_kib": 1656,
+          "Shared_Dirty_kib": 0,
+          "Private_Clean_kib": 14920,
+          "Private_Dirty_kib": 3372
+        },
+        "11": {
+          "Rss_kib": 60680,
+          "Pss_kib": 59011,
+          "Shared_Clean_kib": 1744,
+          "Shared_Dirty_kib": 0,
+          "Private_Clean_kib": 25268,
+          "Private_Dirty_kib": 33668
+        }
+      },
+      "aggregate_rss_kib": 82608,
+      "aggregate_pss_kib": 78632
+    }
+  ],
+  "privacy": "Sensitive kinds blocked before either worker, private native-only, own-child argv canary absent, context not logged; no OS input scope detection or secure erasure",
+  "cancellation": "New revision/cancel cannot change old/native identity; model cooperative cancellation plus host watchdog; 1 ms model fallback and same-process recovery tested",
+  "actual_native_timeout": "Owned Mozc child SIGSTOP fault injection: unavailable response at 31.14 ms, child discarded, next request restart and valid conversion, model PID unchanged",
+  "measurement_limits": [
+    "Public synthetic fixed cases only; AI has preceding context, baseline standalone Mozc does not",
+    "Single selected segment, not full-sentence N-best",
+    "No intentionally competing build during final measurement; shared cloud CPU, scheduling/file cache variation remains",
+    "Quality20 baseline max64.01 ms and terminal max130.92 ms retained",
+    "Initial potentially build-contended run raw JSON overwritten before retention fix; exact observed aggregate only retained",
+    "RSS sampled sums and PSS snapshots of three owned processes, not production peak",
+    "No OS keystroke-to-display latency measurement"
+  ],
+  "remaining": [
+    "Live Mozc composition/selection/commit and IBus/Fcitx5 integration",
+    "Trusted input scope/window/composition identity",
+    "Existing personal dictionary/history migration",
+    "Full tokenizer compatibility and model/distribution compliance review",
+    "Production responsiveness/power/memory/accuracy tests",
+    "UI visual QA (prior Chromium socket permission blocker; no UI change here)",
+    "Hard-deadline/client-backpressure and abnormal-exit profile cleanup; no secure memory erase"
+  ],
+  "goals": {
+    "baseline_p95_10ms": "not established for product; default100 local harness p95 3.37 ms",
+    "ai_p95_30ms": "not met in default100 terminal end-to-end p95 32.68 ms",
+    "total_200mb": "not established for product"
+  },
+  "artifacts": [
+    "docs/RESIDENT_STAGE_RESULTS.md",
+    "docs/RESIDENT_IPC.md",
+    "docs/RESIDENT_REPRODUCE.md",
+    "artifacts/resident-smoke-summary.md",
+    "artifacts/resident-smoke-evaluation.json",
+    "artifacts/resident-both-30ms.json",
+    "artifacts/resident-memory-check.json",
+    "artifacts/resident-native-timeout.json",
+    "artifacts/resident-privacy-30ms.json",
+    "artifacts/resident-build-sha256.txt"
+  ]
+}

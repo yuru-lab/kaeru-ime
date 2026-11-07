@@ -1,0 +1,86 @@
+{
+  "default_load": {
+    "id": 0,
+    "status": 5,
+    "elapsed_us": 0,
+    "text": "model load failed; unsupported tokenizer requires explicit experimental option",
+    "startup_ms": 11.72
+  },
+  "experimental_startup": {
+    "id": 0,
+    "status": 0,
+    "elapsed_us": 0,
+    "text": "ready",
+    "startup_ms": 27.96
+  },
+  "multiple_requests": [
+    {
+      "id": 1,
+      "status": 0,
+      "elapsed_us": 28161,
+      "text": "今日はいい天気です",
+      "synthetic_reading": "キョウハイイテンキデス"
+    },
+    {
+      "id": 2,
+      "status": 0,
+      "elapsed_us": 17103,
+      "text": "東京に行きます",
+      "synthetic_reading": "トウキョウニイキマス"
+    },
+    {
+      "id": 3,
+      "status": 0,
+      "elapsed_us": 15588,
+      "text": "明日の会議",
+      "synthetic_reading": "アシタノカイギ"
+    }
+  ],
+  "deadline": {
+    "id": 4,
+    "status": 4,
+    "elapsed_us": 1898,
+    "text": "deadline exceeded"
+  },
+  "cancel": {
+    "id": 5,
+    "status": 3,
+    "elapsed_us": 5314,
+    "text": "cancelled",
+    "cancel_roundtrip_ms": 0.71
+  },
+  "after_interruptions": {
+    "id": 6,
+    "status": 0,
+    "elapsed_us": 29964,
+    "text": "今日はいい天気です"
+  },
+  "invalid_deadline": {
+    "id": 7,
+    "status": 1,
+    "elapsed_us": 0,
+    "text": "invalid inference parameters"
+  },
+  "busy": [
+    {
+      "id": 9,
+      "status": 2,
+      "elapsed_us": 0,
+      "text": "busy"
+    },
+    {
+      "id": 8,
+      "status": 3,
+      "elapsed_us": 1851,
+      "text": "cancelled"
+    }
+  ],
+  "pid_retained_for_all_inference": 1839,
+  "oversize_frame": {
+    "id": 0,
+    "status": 1,
+    "elapsed_us": 0,
+    "text": "invalid frame length"
+  },
+  "truncated_frame_exit": 0
+}

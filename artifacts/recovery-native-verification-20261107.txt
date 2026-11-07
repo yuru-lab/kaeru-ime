@@ -1,0 +1,35 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running tests/resident_real.rs (target/debug/deps/resident_real-39632b6018de238c)
+
+running 6 tests
+test engine_native_privacy_supersede_and_cancel ... ok
+test model_actual_timeout_recovers_for_next_request ... ok
+test model_direct_privacy_and_validation_gate_before_native_request ... ok
+test model_reuses_process_and_matches_fresh_results ... ok
+test mozc_reuses_process_ids_and_matches_fresh_results ... ok
+test mozc_sensitive_gate_precedes_native_request ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+{
+  "checks": [
+    "actual Mozc candidates, resident zenz rerank, commit, idempotent duplicate commit",
+    "cancel invalidates active native candidates and pending model result",
+    "private mode retains Mozc but skips AI/history; forged commit rejected",
+    "sensitive and empty inputs are excluded before native IPC",
+    "multi-segment complete text commit preserves original Mozc candidate indices"
+  ],
+  "visual_qa": "not run",
+  "passed": true
+}
+{
+  "kind": "real HTTP + mocked DOM; not browser QA",
+  "checks": [
+    "served JS roman input kami, actual Mozc + actual zenz selects 髪, Enter commits",
+    "second native conversion, keyboard alternative selection, scratchpad append",
+    "Escape preserves reading and clears native candidates",
+    "sensitive mode clears scratchpad and suppresses actual backend"
+  ],
+  "external_requests": [],
+  "passed": true
+}

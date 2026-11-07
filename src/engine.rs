@@ -1,9 +1,9 @@
 use crate::dictionary::Dictionary;
 use crate::history::History;
-use crate::model::{validate_order, Reranker};
+use crate::model::{validate_order, CancellationToken, Reranker};
 use crate::{validate_request, Candidate, InputKind, Request, Snapshot};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 struct Job {
@@ -17,6 +17,12 @@ struct ResultMessage {
     result: Result<Vec<usize>, String>,
     start: Instant,
 }
+struct Pending {
+    job: Mutex<Option<Job>>,
+    wake: Condvar,
+    closed: std::sync::atomic::AtomicBool,
+}
+
 struct Current {
     request: Request,
     snapshot: Snapshot,
@@ -29,8 +35,9 @@ pub struct Engine {
     dictionary: Dictionary,
     history: History,
     sequence: Arc<AtomicU64>,
-    tx: Option<mpsc::SyncSender<Job>>,
-    rx: Option<mpsc::Receiver<ResultMessage>>,
+    pending: Option<Arc<Pending>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    rx: Option<Arc<Mutex<Option<ResultMessage>>>>,
     current: Option<Current>,
     budget: Duration,
     pub model_name: String,
@@ -46,7 +53,8 @@ impl Engine {
             dictionary,
             history: History::default(),
             sequence: sequence.clone(),
-            tx: None,
+            pending: None,
+            worker: None,
             rx: None,
             current: None,
             budget,
@@ -54,32 +62,50 @@ impl Engine {
         };
         if let Some(mut model) = reranker {
             engine.model_name = model.name().into();
-            let (tx, jobs) = mpsc::sync_channel::<Job>(1);
-            let (results, rx) = mpsc::sync_channel::<ResultMessage>(1);
-            std::thread::spawn(move || {
-                while let Ok(job) = jobs.recv() {
-                    if sequence.load(Ordering::Acquire) != job.revision
-                        || job.start.elapsed() >= budget
-                    {
-                        continue;
-                    }
-                    let remaining = budget.saturating_sub(job.start.elapsed());
-                    let result = model
-                        .rank(&job.request, &job.candidates, remaining)
-                        .and_then(|order| {
-                            validate_order(&order, job.candidates.len())?;
-                            Ok(order)
-                        });
-                    if sequence.load(Ordering::Acquire) == job.revision {
-                        let _ = results.try_send(ResultMessage {
-                            revision: job.revision,
-                            result,
-                            start: job.start,
-                        });
-                    }
+            let pending = Arc::new(Pending {
+                job: Mutex::new(None),
+                wake: Condvar::new(),
+                closed: std::sync::atomic::AtomicBool::new(false),
+            });
+            let work = pending.clone();
+            let rx = Arc::new(Mutex::new(None));
+            let results = rx.clone();
+            let worker = std::thread::spawn(move || loop {
+                let mut queued = work.job.lock().unwrap();
+                while queued.is_none() && !work.closed.load(Ordering::Acquire) {
+                    queued = work.wake.wait(queued).unwrap();
+                }
+                if work.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                let job = queued.take().unwrap();
+                drop(queued);
+                if sequence.load(Ordering::Acquire) != job.revision || job.start.elapsed() >= budget
+                {
+                    continue;
+                }
+                let remaining = budget.saturating_sub(job.start.elapsed());
+                let result = model
+                    .rank_cancelable(
+                        &job.request,
+                        &job.candidates,
+                        remaining,
+                        &CancellationToken::new(sequence.clone(), job.revision),
+                    )
+                    .and_then(|order| {
+                        validate_order(&order, job.candidates.len())?;
+                        Ok(order)
+                    });
+                if sequence.load(Ordering::Acquire) == job.revision {
+                    *results.lock().unwrap() = Some(ResultMessage {
+                        revision: job.revision,
+                        result,
+                        start: job.start,
+                    });
                 }
             });
-            engine.tx = Some(tx);
+            engine.pending = Some(pending);
+            engine.worker = Some(worker);
             engine.rx = Some(rx);
         }
         engine
@@ -128,7 +154,7 @@ impl Engine {
         let revision = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
         // Purge already-arrived old results. No typed text is logged or persisted.
         if let Some(rx) = &self.rx {
-            while rx.try_recv().is_ok() {}
+            *rx.lock().unwrap() = None;
         }
         let sensitive = request.kind != InputKind::Normal;
         let mut candidates = if sensitive {
@@ -144,7 +170,7 @@ impl Engine {
             phase: if sensitive { "suppressed" } else { "base" }.into(),
             detail: if sensitive {
                 "sensitive_input_excluded"
-            } else if self.tx.is_none() {
+            } else if self.pending.is_none() {
                 "model_disabled"
             } else {
                 "local_dictionary"
@@ -155,21 +181,16 @@ impl Engine {
         };
         let mut waiting = false;
         if !sensitive && !request.private && !candidates.is_empty() {
-            if let Some(tx) = &self.tx {
-                match tx.try_send(Job {
+            if let Some(pending) = &self.pending {
+                *pending.job.lock().map_err(|_| "worker queue unavailable")? = Some(Job {
                     revision,
                     request: request.clone(),
                     candidates,
                     start,
-                }) {
-                    Ok(()) => {
-                        waiting = true;
-                        snapshot.detail = "reranking_pending".into();
-                    }
-                    Err(_) => {
-                        snapshot.detail = "worker_busy_fallback".into();
-                    }
-                }
+                });
+                pending.wake.notify_one();
+                waiting = true;
+                snapshot.detail = "reranking_pending".into();
             }
         } else if request.private && !sensitive {
             snapshot.detail = "private_mode_model_and_history_disabled".into();
@@ -198,28 +219,27 @@ impl Engine {
             return None;
         }
         if let Some(rx) = &self.rx {
-            while let Ok(message) = rx.try_recv() {
-                if message.revision != revision || !current.waiting {
-                    continue;
-                }
-                current.waiting = false;
-                if message.start.elapsed() > self.budget {
-                    current.snapshot.detail = "deadline_fallback".into();
-                } else {
-                    match message.result {
-                        Ok(order) => {
-                            let old = current.snapshot.candidates.clone();
-                            current.snapshot.candidates =
-                                order.into_iter().map(|i| old[i].clone()).collect();
-                            current.snapshot.phase = "reranked".into();
-                            current.snapshot.detail = self.model_name.clone();
-                        }
-                        Err(_) => {
-                            current.snapshot.detail = "model_error_fallback".into();
+            if let Some(message) = rx.lock().unwrap().take() {
+                if message.revision == revision && current.waiting {
+                    current.waiting = false;
+                    if message.start.elapsed() > self.budget {
+                        current.snapshot.detail = "deadline_fallback".into();
+                    } else {
+                        match message.result {
+                            Ok(order) => {
+                                let old = current.snapshot.candidates.clone();
+                                current.snapshot.candidates =
+                                    order.into_iter().map(|i| old[i].clone()).collect();
+                                current.snapshot.phase = "reranked".into();
+                                current.snapshot.detail = self.model_name.clone();
+                            }
+                            Err(_) => {
+                                current.snapshot.detail = "model_error_fallback".into();
+                            }
                         }
                     }
+                    current.snapshot.total_us = current.start.elapsed().as_micros() as u64;
                 }
-                current.snapshot.total_us = current.start.elapsed().as_micros() as u64;
             }
         }
         if current.waiting && current.start.elapsed() > self.budget {
@@ -270,6 +290,15 @@ impl Engine {
             .ok_or("candidate is not in this conversion")?;
         self.commit(revision, index)
     }
+    pub fn cancel_current(&mut self) {
+        self.sequence.fetch_add(1, Ordering::AcqRel);
+        if let Some(pending) = &self.pending {
+            if let Ok(mut job) = pending.job.lock() {
+                job.take();
+            }
+        }
+        self.current = None;
+    }
     pub fn set_history(&mut self, enabled: bool) {
         self.history.set_enabled(enabled);
     }
@@ -281,6 +310,23 @@ impl Engine {
     }
     pub fn clear_history(&mut self) {
         self.history.clear();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.cancel_current();
+        if let Some(pending) = &self.pending {
+            // Predicate changes and wakeups share the waiter's mutex. Otherwise
+            // an idle worker could miss the close notification before wait().
+            let mut queued = pending.job.lock().unwrap();
+            queued.take();
+            pending.closed.store(true, Ordering::Release);
+            pending.wake.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -304,6 +350,12 @@ mod tests {
             })),
             Duration::from_millis(budget),
         )
+    }
+    #[test]
+    fn repeatedly_drop_idle_worker_without_losing_wakeup() {
+        for _ in 0..500 {
+            drop(engine(0, 30));
+        }
     }
     #[test]
     fn immediate_base() {
