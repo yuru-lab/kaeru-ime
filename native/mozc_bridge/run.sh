@@ -2,5 +2,10 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 WORK="$ROOT/.experiments/mozc"
-mkdir -p "$WORK/profile"
-exec "$WORK/bin/mozc_candidate_bridge" "$WORK/bin/mozc.data" "$WORK/profile" "$@"
+if (( $# )); then
+  echo 'usage: run.sh < framed-requests > framed-responses (no readings in arguments)' >&2
+  exit 2
+fi
+PROFILE=$(mktemp -d "$WORK/stdio-profile.XXXXXXXX")
+trap 'rm -rf -- "$PROFILE"' EXIT
+"$WORK/bin/mozc_candidate_bridge" --stdio "$WORK/bin/mozc.data" "$PROFILE"

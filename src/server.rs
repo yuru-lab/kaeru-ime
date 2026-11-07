@@ -1,5 +1,5 @@
 //! Loopback-only development UI. Never exposed on 0.0.0.0 and never logs bodies.
-use crate::engine::Engine;
+use crate::interaction::Session;
 use crate::Request;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -132,8 +132,11 @@ struct HistorySetting {
 struct Poll {
     revision: u64,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
 
-fn handle(mut stream: TcpStream, engine: Arc<Mutex<Engine>>, token: &str, port: u16) {
+fn handle(mut stream: TcpStream, engine: Arc<Mutex<Session>>, token: &str, port: u16) {
     let req = match read_request(&mut stream) {
         Ok(r) => r,
         Err(_) => {
@@ -178,11 +181,11 @@ fn handle(mut stream: TcpStream, engine: Arc<Mutex<Engine>>, token: &str, port: 
                 include_bytes!("../web/style.css"),
             ),
             "/api/status" => match engine.lock() {
-                Ok(e) => send_json(
-                    &mut stream,
-                    200,
-                    json!({"csrf":token,"model":e.model_name,"history_enabled":e.history_enabled(),"history_entries":e.history_len(),"scope":"single-session prototype; no OS input integration"}),
-                ),
+                Ok(e) => send_json(&mut stream, 200, {
+                    let mut status = e.status();
+                    status["csrf"] = json!(token);
+                    status
+                }),
                 Err(_) => send_json(&mut stream, 503, json!({"error":"engine unavailable"})),
             },
             _ => send_json(&mut stream, 404, json!({"error":"not found"})),
@@ -207,29 +210,27 @@ fn handle(mut stream: TcpStream, engine: Arc<Mutex<Engine>>, token: &str, port: 
     let result: Result<Value, String> = match req.path.as_str() {
         "/api/convert" => serde_json::from_slice::<Request>(&req.body)
             .map_err(|_| "invalid conversion request".into())
-            .and_then(|r| e.submit(r))
-            .map(|s| json!(s)),
+            .and_then(|r| e.submit(r)),
         "/api/poll" => serde_json::from_slice::<Poll>(&req.body)
             .map_err(|_| "invalid poll".into())
-            .and_then(|p| {
-                e.poll(p.revision)
-                    .map(|s| json!(s))
-                    .ok_or("stale revision".into())
-            }),
+            .and_then(|p| e.poll(p.revision)),
         "/api/commit" => serde_json::from_slice::<Commit>(&req.body)
             .map_err(|_| "invalid commit".into())
-            .and_then(|c| {
-                e.commit_text(c.revision, &c.text)
-                    .map(|text| json!({"text":text}))
-            }),
+            .and_then(|c| e.commit(c.revision, &c.text)),
         "/api/history" => serde_json::from_slice::<HistorySetting>(&req.body)
             .map_err(|_| "invalid history setting".into())
             .map(|s| {
-                e.set_history(s.enabled);
-                json!({"enabled":e.history_enabled(),"entries":e.history_len()})
+                e.engine.set_history(s.enabled);
+                json!({"enabled":e.engine.history_enabled(),"entries":e.engine.history_len()})
+            }),
+        "/api/cancel" => serde_json::from_slice::<Empty>(&req.body)
+            .map_err(|_| "invalid cancel request".into())
+            .map(|_| {
+                e.cancel();
+                json!({"cancelled":true})
             }),
         "/api/history/clear" => {
-            e.clear_history();
+            e.engine.clear_history();
             Ok(json!({"entries":0}))
         }
         _ => Err("unknown endpoint".into()),
@@ -240,7 +241,7 @@ fn handle(mut stream: TcpStream, engine: Arc<Mutex<Engine>>, token: &str, port: 
     }
 }
 
-pub fn serve(engine: Engine, port: u16) -> Result<(), String> {
+pub fn serve(engine: Session, port: u16) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     let token = Arc::new(token()?);
     let engine = Arc::new(Mutex::new(engine));

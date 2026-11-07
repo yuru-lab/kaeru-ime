@@ -1,8 +1,37 @@
-use crate::{Candidate, Request};
+use crate::{validate_request, Candidate, InputKind, Request};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+pub struct CancellationToken {
+    sequence: Arc<AtomicU64>,
+    revision: u64,
+}
+impl CancellationToken {
+    pub(crate) fn new(sequence: Arc<AtomicU64>, revision: u64) -> Self {
+        Self { sequence, revision }
+    }
+    pub fn never() -> Self {
+        Self::new(Arc::new(AtomicU64::new(0)), 0)
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.sequence.load(Ordering::Acquire) != self.revision
+    }
+}
+
+pub(crate) fn validate_model_scope(request: &Request) -> Result<(), String> {
+    validate_request(request).map_err(str::to_owned)?;
+    if request.kind != InputKind::Normal || request.private {
+        return Err("input scope excludes model inference".into());
+    }
+    Ok(())
+}
 
 pub trait Reranker: Send + 'static {
     fn name(&self) -> &'static str;
@@ -12,6 +41,23 @@ pub trait Reranker: Send + 'static {
         candidates: &[Candidate],
         budget: Duration,
     ) -> Result<Vec<usize>, String>;
+    fn rank_cancelable(
+        &mut self,
+        request: &Request,
+        candidates: &[Candidate],
+        budget: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<usize>, String> {
+        if cancellation.is_cancelled() {
+            return Err("superseded request".into());
+        }
+        let result = self.rank(request, candidates, budget);
+        if cancellation.is_cancelled() {
+            Err("superseded request".into())
+        } else {
+            result
+        }
+    }
 }
 
 /// A deterministic test double. It is intentionally labeled as NOT AI in the UI.
@@ -23,6 +69,7 @@ impl Reranker for DemoReranker {
         "context_rule_test_double_not_ai"
     }
     fn rank(&mut self, r: &Request, c: &[Candidate], _: Duration) -> Result<Vec<usize>, String> {
+        validate_model_scope(r)?;
         std::thread::sleep(self.delay);
         let rules = [
             ("食", "箸"),
@@ -98,6 +145,13 @@ impl Reranker for LlamaCppReranker {
         c: &[Candidate],
         budget: Duration,
     ) -> Result<Vec<usize>, String> {
+        validate_model_scope(r)?;
+        if c.len() > 8
+            || c.iter()
+                .any(|c| c.text.chars().count() > 128 || c.text.chars().any(char::is_control))
+        {
+            return Err("invalid model candidates".into());
+        }
         let prompt = if self.zenz {
             zenz_prompt(r)
         } else {
@@ -253,6 +307,42 @@ pub fn validate_order(order: &[usize], n: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_legacy_adapters_exclude_private_and_sensitive_input() {
+        let mut legacy = LlamaCppReranker {
+            executable: PathBuf::from("/absent"),
+            model: PathBuf::from("/absent"),
+            zenz: true,
+            tokenizer_compat: false,
+        };
+        let mut demo = DemoReranker {
+            delay: Duration::ZERO,
+        };
+        for kind in [
+            InputKind::Normal,
+            InputKind::Password,
+            InputKind::Pin,
+            InputKind::Sensitive,
+        ] {
+            let request = Request {
+                reading: "synthetic".into(),
+                context: String::new(),
+                private: kind == InputKind::Normal,
+                kind,
+            };
+            for adapter in [
+                &mut legacy as &mut dyn Reranker,
+                &mut demo as &mut dyn Reranker,
+            ] {
+                assert_eq!(
+                    adapter
+                        .rank(&request, &[], Duration::from_millis(10))
+                        .unwrap_err(),
+                    "input scope excludes model inference"
+                );
+            }
+        }
+    }
     #[test]
     fn valid() {
         assert_eq!(parse_order("[1,0]", 2).unwrap(), vec![1, 0]);

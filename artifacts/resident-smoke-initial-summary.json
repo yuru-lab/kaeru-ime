@@ -1,0 +1,75 @@
+{
+  "artifact_scope": "Exact observed aggregate summary/counters preserved from first-run tool output. Original full per-request JSON was overwritten by the final uncontended rerun and is not available. No per-request observations are reconstructed.",
+  "contention_note": "This first run may overlap the last release build, so it is retained as an uncontrolled measurement rather than the final uncontended measurement. The 133.39 ms warm terminal outlier is retained.",
+  "quality": {
+    "cases_total": 20,
+    "structure_verified": 20,
+    "preference_cases": 17,
+    "baseline_matches": 6,
+    "assisted_matches": 14,
+    "reranked": 16,
+    "model_error_fallbacks": 4,
+    "deadline_fallbacks": 0,
+    "baseline_wall_ms": {
+      "p50": 2.4575179995736107,
+      "p95": 8.4506559996953,
+      "p99": 8.678774999680172,
+      "max": 8.678774999680172
+    },
+    "terminal_wall_ms": {
+      "p50": 38.90659599983337,
+      "p95": 228.18451799957984,
+      "p99": 276.0959320003167,
+      "max": 276.0959320003167
+    },
+    "startup_wall_ms": 100.14538100040227,
+    "peak_aggregate_rss_kib": 82368,
+    "model_requests": 20,
+    "model_completed": 20,
+    "model_timed_out": 0,
+    "model_restarts": 0,
+    "mozc_restarts": 0
+  },
+  "warm": {
+    "cases_total": 100,
+    "structure_verified": 100,
+    "preference_observations": 85,
+    "baseline_matches": 30,
+    "assisted_matches": 62,
+    "reranked": 59,
+    "fallbacks": 41,
+    "deadline_fallbacks": 34,
+    "model_error_fallbacks": 7,
+    "baseline_wall_ms": {
+      "p50": 1.6401850007241592,
+      "p95": 5.378689000281156,
+      "p99": 7.454749000316951,
+      "max": 11.785490999500325
+    },
+    "terminal_wall_ms": {
+      "p50": 22.6334319995658,
+      "p95": 34.12895400015259,
+      "p99": 38.37684799964336,
+      "max": 133.3929269994769
+    },
+    "startup_wall_ms": 65.48994600052538,
+    "peak_aggregate_rss_kib": 82200,
+    "model_requests": 100,
+    "model_completed": 65,
+    "model_timed_out": 35,
+    "model_restarts": 0,
+    "mozc_restarts": 0
+  },
+  "privacy": {
+    "passed": true,
+    "model_restarts": 0,
+    "mozc_restarts": 0
+  },
+  "one_ms": {
+    "passed": true,
+    "model_requests": 3,
+    "model_timed_out": 3,
+    "model_restarts": 0,
+    "mozc_restarts": 0
+  }
+}

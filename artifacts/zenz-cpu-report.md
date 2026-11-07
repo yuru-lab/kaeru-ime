@@ -1,5 +1,7 @@
 # Zenz v3.2 xsmall CPU compatibility experiment
 
+Historical stage-1 experiment record. Its original synthetic argv examples are retained as evidence, not the current recommended interface. Use `docs/RESIDENT_REPRODUCE.md` and stdin-only workflows for current reproduction.
+
 ## Result and scope
 
 Real pretrained inference succeeded, but **stock llama.cpp cannot load this model without an explicit tokenizer-metadata override**. This is a compatibility experiment, not a production-validated IME integration or a benchmark proving any latency/quality target.

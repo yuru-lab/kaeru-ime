@@ -41,7 +41,8 @@
 ## Rust 側の出力
 
 ```sh
-native/mozc_bridge/run.sh 'はし' 16 > /tmp/mozc-snapshot.json
+# スナップショットの作成例は README.md の「実 Mozc の候補を使う」を参照。
+# native/mozc_bridge/run.sh はバイナリのフレーム化 stdin/stdout 専用です。
 cargo run --release -- mozc-import /tmp/mozc-snapshot.json
 ```
 
@@ -62,6 +63,6 @@ cargo run --release -- mozc-import /tmp/mozc-snapshot.json
 
 今回の bridge は独立したテスト profile と incognito 設定を使い、変換を確定せず、学習を要求しません。実ユーザーのプロファイルは読みません。評価は公開可能な人工入力のみです。
 
-現 bridge の reading 引数はプロセス引数に現れます。実利用の前に、長さ制限付き stdin／private IPC へ変える必要があります。今回の人工例の検証を、製品としてのプライバシー検証完了とは扱いません。
+現在の bridge は長さ制限付きの private stdin/stdout フレームを使い、reading 引数は拒否します。`mozc-import` の追加文脈は `--context-stdin` で標準入力から受け取り、最大1024 bytes／256文字を検査します。`--context` 引数は拒否します。常駐 IPC の形式は `native/mozc_bridge/README.md` を参照してください。人工例の検証を、製品としてのプライバシー検証完了とは扱いません。
 
 機密抑止の範囲: `mozc-import --sensitive` は Rust 側のモデル・履歴・出力を止めますが、既に作られた Mozc スナップショットの変換は取り消しません。実入力では、信頼できるフロントエンドが機密欄を判定し、Mozc と Rust に渡す前に遮断する必要があります。その OS 接続は未実装です。

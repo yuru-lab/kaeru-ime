@@ -28,4 +28,4 @@
 - 同一ウィンドウ・composition の信頼できる識別。
 - 既存のユーザー辞書／学習履歴への接続。
 - UI の目視確認。
-- 常駐 Mozc＋常駐モデルの一体化と製品 end-to-end 性能測定。
+- 製品 end-to-end 性能測定。常駐 Mozc＋常駐モデルの専用パイプ接続は次段階で実証し、`RESIDENT_STAGE_RESULTS.md` に記録済み。

@@ -2,7 +2,7 @@
 
 ## 現状
 
-Rust 側の非同期パイプラインに加え、固定 commit の実 Mozc converter／OSS 辞書をビルドし、JSON スナップショットで実候補を Rust に渡す最小接続を実証しました。結果は `MOZC_STAGE_RESULTS.md`、形式は `MOZC_SNAPSHOT_PROTOCOL.md` に記録しています。Mozc session／OS 入力への接続、常駐 IPC はまだです。
+Rust 側の非同期パイプラインに加え、固定 commit の実 Mozc converter／OSS 辞書をビルドし、JSON スナップショットで実候補を Rust に渡す最小接続を実証しました。結果は `MOZC_STAGE_RESULTS.md`、形式は `MOZC_SNAPSHOT_PROTOCOL.md` に記録しています。その後、Mozc とモデルを常駐化し、入力を引数へ出さない専用パイプと Rust 制御につなぎました。現在の契約は `RESIDENT_IPC.md`、実測は `RESIDENT_STAGE_RESULTS.md` を参照してください。Mozc session／OS 入力への接続はまだです。
 
 `Dictionary::demo()` は独自の小さな試作辞書で、Web デモなどに残しています。Mozc の代用品として精度評価してはいけません。
 
@@ -24,8 +24,8 @@ Mozc は C++ です。新規の推論・制御・学習管理は Rust とし、M
 - 返ってきた `Segments` や候補のポインターを、入力スレッドのライフタイムを超えて保持しません。
 - `src/converter/segments.h`、`src/rewriter/rewriter_interface.h`、`src/session/` の既存制御を、対象 commit に固定した上で確認します。
 - 現 Rust の revision は単一セッション用です。本番では入力ウィンドウ ID、composition ID、revision の組を扱います。
-- sidecar の要求／応答は長さ制限付き。現在の `jsonl` コマンドは baseline 確認用の同期プロトコルであり、完成済みの Mozc IPC ではありません。
-- Mozc 既存 IPC は protobuf と Unix domain socket を用い、接続先の探索、同一ユーザー検査、プロトコル版本判定、セッション復旧も扱います。安定した汎用変換 API と仮定せず、まず独自機能専用の小さなブリッジを設けます。Rust sidecar の socket も同一ユーザーに限定し、入力内容をログに残しません。
+- sidecar の要求／応答は長さ制限付き。`jsonl` コマンドはサンプル辞書 baseline 確認用です。実 Mozc の常駐 private-pipe 接続は `pipeline` コマンドに分離しています。どちらも本番の Mozc session IPC ではありません。
+- Mozc 既存 IPC は protobuf と Unix domain socket を用い、接続先の探索、同一ユーザー検査、プロトコル版本判定、セッション復旧も扱います。安定した汎用変換 API と仮定せず、まず独自機能専用の小さなブリッジを設けます。現在は親から継承した匿名パイプを用い、独立した socket は公開しません。将来 socket を用いる場合も同一ユーザーに限定し、入力内容をログに残しません。
 
 ## 辞書と履歴
 

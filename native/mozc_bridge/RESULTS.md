@@ -2,7 +2,17 @@
 
 Validated 2026-11-06 UTC in the project executor. Source revision c4ed4683fb400b240e81d0a3895d024e3e21325e; Bazel 9.0.2; release C++20 build.
 
-## Passed
+## Persistent stdio update (2026-11-06)
+
+The current bridge removes the old argv-reading API. It keeps one engine resident and uses the version-1 private-pipe protocol documented in README.md. `verify_stdio.py` passes 18 check groups: full-u64 request IDs, unchanged conversion schema, sequential isolation, reused initialization timing, pipelined ordering, recovery after a bounded maximum-size malformed frame, invalid version/reserved/kind/limit/scope/UTF-8/character count, empty frames, private scope, 128-character boundary, mixed Japanese/Latin/katakana/punctuation, strict UTF-8 and C0/C1 control rejection, shutdown, unchanged profile hashes, truncated prefix/body, oversized frame and clean EOF. `verify.py` also passes all six existing snapshots through stdio.
+
+The executable was rebuilt from official cached dependency outputs with glue-only compiler/link actions; no dictionary generator was rerun. Runtime stderr was empty for tests. The two isolated profile database files created during engine initialization retained their initial hashes through conversion and shutdown. Requests are serialized; no native cancellation or hard deadline is claimed. Response payload size is capped before emission, not during JSON stream construction.
+
+Current executable SHA-256: `171ac403c788259714517a383155aba67a0c2bc3f37c1a2f3bfbd888bc9a7a90`. Dictionary unchanged: `7a47a2b3958baeb0796345aec2c3f380b1d783d6fa399c8a0c358a197bee6046`.
+
+The remaining sections record the earlier one-shot baseline; argv tests and executable hashes below are historical, not the current invocation contract.
+
+## Earlier baseline: passed
 
 - Official dictionary-backed bridge and OSS dictionary built successfully: 1702 initial actions, 794.445 seconds. Final source incremental build: 4 actions, 14.623 seconds.
 - Six actual conversions passed JSON parsing, segment reading reconstruction, contiguous original indices, candidate count bounds and integer-cost checks. Repeated successfully.

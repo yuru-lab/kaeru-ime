@@ -8,17 +8,64 @@ import argparse
 import hashlib
 import json
 import subprocess
+import struct
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-def run_json(command, timeout=30):
+def run_json(command, timeout=30, stdin_text=None):
     started = time.perf_counter()
-    completed = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    completed = subprocess.run(command, input=stdin_text, capture_output=True, text=True, timeout=timeout)
     elapsed = (time.perf_counter()-started)*1000
     lines = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
     return completed, lines, elapsed
+
+
+def native_packet(kind, request_id, payload=b''):
+    body = struct.pack('<BBHQ', 1, kind, 0, request_id) + payload
+    if len(body) > 4096:
+        raise ValueError('Native request frame exceeds limit')
+    return struct.pack('<I', len(body)) + body
+
+
+def native_responses(data):
+    responses = []
+    offset = 0
+    while offset < len(data):
+        if len(data) - offset < 4:
+            raise ValueError('Truncated native response prefix')
+        size, = struct.unpack_from('<I', data, offset)
+        offset += 4
+        if not 24 <= size <= 512 * 1024 or size > len(data) - offset:
+            raise ValueError('Invalid native response frame length')
+        version, kind, reserved, request_id, status, elapsed_us = struct.unpack_from('<BBHQIQ', data, offset)
+        if (version, kind, reserved) != (1, 0x80, 0):
+            raise ValueError('Invalid native response header')
+        body = data[offset + 24:offset + size].decode('utf-8')
+        responses.append((request_id, status, elapsed_us, body))
+        offset += size
+    return responses
+
+
+def run_native(reading, timeout=30):
+    # Deliberately retain the original cold-per-case methodology. The persistent
+    # executable is started and reaped anew here, not shared between cases.
+    payload = struct.pack('<II', 16, 0) + reading.encode('utf-8')
+    request = native_packet(1, 1, payload) + native_packet(3, 2)
+    started = time.perf_counter()
+    completed = subprocess.run([str(ROOT/'native/mozc_bridge/run.sh')], input=request,
+                               capture_output=True, timeout=timeout)
+    elapsed = (time.perf_counter() - started) * 1000
+    completed.stderr = completed.stderr.decode('utf-8', errors='replace')
+    if completed.returncode:
+        return completed, [], elapsed
+    responses = native_responses(completed.stdout)
+    if (len(responses) != 3 or responses[0][0:2] != (0, 0) or responses[0][3] != 'ready'
+            or responses[1][0:2] != (1, 0) or responses[2][0:2] != (2, 0)
+            or responses[2][3] != 'shutdown'):
+        raise ValueError('Native readiness, conversion, or shutdown response invalid')
+    return completed, [json.loads(responses[1][3])], elapsed
 
 
 def verify_native_baseline(segment, update):
@@ -86,11 +133,11 @@ def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--with-model',action='store_true',help='Explicit zenz tokenizer-override experiment')
     parser.add_argument('--budget-ms',type=int,default=500)
-    parser.add_argument('--output',default='artifacts/mozc-smoke-evaluation.json')
+    parser.add_argument('--output',default='artifacts/mozc-smoke-evaluation-stdio.json')
     args=parser.parse_args()
     data_path=ROOT/'eval/mozc_smoke_cases.json'
     data=json.loads(data_path.read_text())
-    snapshot_dir=ROOT/'artifacts/mozc_snapshots';snapshot_dir.mkdir(exist_ok=True)
+    snapshot_dir=ROOT/'artifacts/mozc_snapshots_stdio';snapshot_dir.mkdir(exist_ok=True)
     executable=ROOT/'target/release/kaeru-ime'
     runtime=ROOT/'.experiments/llama-build/bin/llama-completion'
     model=ROOT/'models/zenz-v3.2-xsmall-Q5_K_M.gguf'
@@ -103,7 +150,7 @@ def main():
     for case in data['cases']:
         item={**case,'status':'pending'}
         try:
-            native,outputs,native_ms=run_json([str(ROOT/'native/mozc_bridge/run.sh'),case['reading'],'16'])
+            native,outputs,native_ms=run_native(case['reading'])
             item['native_process_ms']=native_ms
             item['native_exit']=native.returncode
             if native.returncode or len(outputs)!=1:
@@ -145,7 +192,7 @@ def main():
             item['baseline_matches_preference']=item['baseline_text']==target if target else None
             item['assisted_matches_preference']=None
             if args.with_model:
-                ai,updates,ai_ms=run_json([str(executable),'mozc-import',str(snapshot_path),'--context',case['context'],*model_args])
+                ai,updates,ai_ms=run_json([str(executable),'mozc-import',str(snapshot_path),'--context-stdin',*model_args], stdin_text=case['context'])
                 item['rust_model_process_ms']=ai_ms
                 item['model_updates']=updates
                 if ai.returncode or not updates:
@@ -168,7 +215,7 @@ def main():
         'baseline_context_scope':'reading-only standalone converter with isolated incognito profile; no prior-session context/history',
         'assisted_context_scope':'same exported candidates plus synthetic left context supplied only to zenz',
         'model_enabled':args.with_model,'model_mode':'explicit tokenizer override compatibility experiment' if args.with_model else 'disabled',
-        'budget_ms':args.budget_ms,'timing_scope':'per-process cold native conversion and separate Rust/model process; not resident OS input latency',
+        'budget_ms':args.budget_ms,'timing_scope':'per-case cold native process with framed stdin conversion/shutdown and separate Rust/model process; not resident OS input latency',
         'not_claimed':['representative quality accuracy','P95 30ms target','production Mozc OS integration','full-sentence N-best rescoring','full ordinary-Mozc session comparison with equivalent context/history'],
         'summary':summary,'observations':observations}
     output=ROOT/args.output;output.parent.mkdir(exist_ok=True);output.write_text(json.dumps(report,ensure_ascii=False,indent=2))

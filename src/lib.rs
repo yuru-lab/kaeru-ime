@@ -1,9 +1,13 @@
-//! A runnable experimental pipeline. This is not Mozc and is not an OS IME.
+//! Experimental Rust host with sample and real-Mozc paths, not an installed OS IME.
 pub mod dictionary;
 pub mod engine;
 pub mod history;
+pub mod interaction;
+pub mod ipc;
 pub mod model;
 pub mod native;
+pub mod pipeline;
+pub mod resident;
 pub mod server;
 
 use serde::{Deserialize, Serialize};
