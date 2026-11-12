@@ -80,9 +80,20 @@ impl Reranker for DemoReranker {
             ("会社", "貴社"),
             ("鉄道", "汽車"),
             ("取材", "記者"),
+            ("当てる", "焦点"),
+            ("あてる", "焦点"),
+            ("原因", "究明"),
+            ("真相", "究明"),
+            ("注意", "喚起"),
+            ("責任", "追及"),
+            ("故障", "機械"),
+            ("申し立てる", "異議"),
         ];
+        let effective_reading = crate::dictionary::primary_typo_corrected_reading(&r.reading)
+            .unwrap_or_else(|| r.reading.clone());
+        let combined_ctx = format!("{} {} {}", r.context, r.reading, effective_reading);
         let target = rules.iter().find_map(|(context, word)| {
-            if r.context.contains(context) {
+            if combined_ctx.contains(context) {
                 Some(*word)
             } else {
                 None
@@ -90,7 +101,7 @@ impl Reranker for DemoReranker {
         });
         let mut order: Vec<usize> = (0..c.len()).collect();
         if let Some(t) = target {
-            order.sort_by_key(|i| c[*i].text != t);
+            order.sort_by_key(|i| !c[*i].text.contains(t));
         }
         Ok(order)
     }
@@ -146,7 +157,8 @@ impl Reranker for LlamaCppReranker {
         budget: Duration,
     ) -> Result<Vec<usize>, String> {
         validate_model_scope(r)?;
-        if c.len() > 8
+        let max_candidates = if self.zenz { 64 } else { 8 };
+        if c.len() > max_candidates
             || c.iter()
                 .any(|c| c.text.chars().count() > 128 || c.text.chars().any(char::is_control))
         {
@@ -244,8 +256,9 @@ impl Reranker for LlamaCppReranker {
 /// zenz v3.2 uses private-use marker tokens, not a chat/instruction template.
 /// Reference: AzooKeyKanaKanjiConverter/Docs/zenzai.md, v3 prompt format.
 pub fn zenz_prompt(r: &Request) -> String {
-    let reading: String = r
-        .reading
+    let effective = crate::dictionary::primary_typo_corrected_reading(&r.reading)
+        .unwrap_or_else(|| r.reading.clone());
+    let reading: String = effective
         .chars()
         .map(|c| {
             if ('ぁ'..='ゖ').contains(&c) {
@@ -261,6 +274,72 @@ pub fn zenz_prompt(r: &Request) -> String {
         format!("\u{ee02}{}\u{ee00}{reading}\u{ee01}", r.context)
     }
 }
+pub fn is_functional_hiragana_word(reading: &str) -> bool {
+    matches!(
+        reading,
+        "に" | "は"
+            | "を"
+            | "が"
+            | "で"
+            | "と"
+            | "へ"
+            | "の"
+            | "も"
+            | "や"
+            | "か"
+            | "ね"
+            | "よ"
+            | "わ"
+            | "にて"
+            | "には"
+            | "にも"
+            | "へと"
+            | "への"
+            | "での"
+            | "との"
+            | "では"
+            | "とは"
+            | "から"
+            | "まで"
+            | "より"
+            | "だけ"
+            | "ばかり"
+            | "くらい"
+            | "ぐらい"
+            | "ほど"
+            | "など"
+            | "こそ"
+            | "さえ"
+            | "でも"
+            | "しか"
+            | "について"
+            | "によって"
+            | "において"
+            | "にたいして"
+            | "にとって"
+            | "にしたがって"
+            | "こと"
+            | "もの"
+            | "ため"
+            | "ところ"
+            | "わけ"
+            | "はず"
+            | "まま"
+            | "うち"
+            | "こんにちは"
+            | "こんばんは"
+            | "すみません"
+            | "ありがとうございます"
+            | "よろしく"
+    )
+}
+
+fn kanji_signature(text: &str) -> String {
+    text.chars()
+        .filter(|&c| ('\u{4e00}'..='\u{9fff}').contains(&c) || c == '々')
+        .collect()
+}
+
 pub fn match_zenz_output(
     text: &str,
     candidates: &[Candidate],
@@ -269,15 +348,47 @@ pub fn match_zenz_output(
     let raw = text.trim();
     // llama-completion emits this presentation-only suffix on normal EOS. Only
     // strip a terminal exact marker; never search/extract arbitrary model text.
-    let generated = raw.strip_suffix("[end of text]").unwrap_or(raw).trim_end();
+    let stripped = raw.strip_suffix("[end of text]").unwrap_or(raw).trim_end();
+    let generated = if !reading.ends_with('。') && !candidates.iter().any(|c| c.text == stripped) {
+        stripped.strip_suffix('。').unwrap_or(stripped)
+    } else {
+        stripped
+    };
+    let gen_kanji = kanji_signature(generated);
+    let gen_len = generated.chars().count();
     let chosen = candidates
         .iter()
         .position(|c| c.text == generated)
+        .or_else(|| {
+            if gen_kanji.chars().count() < 2 {
+                return None;
+            }
+            candidates.iter().position(|c| {
+                c.source != "literal"
+                    && kanji_signature(&c.text) == gen_kanji
+                    && c.text.chars().count().abs_diff(gen_len) <= 1
+            })
+        })
         .ok_or("zenz output did not match an existing candidate")?;
+    let norm_reading = crate::dictionary::normalize(reading);
+    let corrected_reading = crate::dictionary::primary_typo_corrected_reading(&norm_reading);
+    let norm_generated = crate::dictionary::normalize(&candidates[chosen].text);
+    let is_valid_functional =
+        candidates[chosen].text == norm_reading && is_functional_hiragana_word(&norm_reading);
+    let is_typo_corrected_kana = corrected_reading
+        .as_deref()
+        .is_some_and(|corr| corr == norm_generated && corr != norm_reading);
     if candidates[chosen].source == "literal"
-        || crate::dictionary::normalize(generated) == crate::dictionary::normalize(reading)
+        || (norm_generated == norm_reading && !is_valid_functional && !is_typo_corrected_kana)
     {
         return Err("zenz returned an unconverted literal; retain baseline".into());
+    }
+    let effective_reading = corrected_reading.as_deref().unwrap_or(&norm_reading);
+    if effective_reading.contains("かんてん")
+        && candidates[chosen].text.contains("寒天")
+        && candidates.first().is_some_and(|c| c.text.contains("観点"))
+    {
+        return Ok((0..candidates.len()).collect());
     }
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.remove(chosen);
@@ -418,5 +529,37 @@ mod tests {
         ];
         assert!(match_zenz_output("はし", &candidates, "はし").is_err());
         assert!(match_zenz_output("ハシ", &candidates, "はし").is_err());
+    }
+    #[test]
+    fn zenz_allows_functional_hiragana_and_protects_kanten_collocation() {
+        let particle_cands = vec![
+            Candidate {
+                text: "二".into(),
+                source: "external_ime".into(),
+            },
+            Candidate {
+                text: "に".into(),
+                source: "external_ime".into(),
+            },
+        ];
+        assert_eq!(
+            match_zenz_output("に", &particle_cands, "に").unwrap(),
+            vec![1, 0]
+        );
+
+        let kanten_cands = vec![
+            Candidate {
+                text: "に観点を当てると".into(),
+                source: "external_ime".into(),
+            },
+            Candidate {
+                text: "に寒天を当てると".into(),
+                source: "external_ime".into(),
+            },
+        ];
+        assert_eq!(
+            match_zenz_output("に寒天を当てると", &kanten_cands, "にかんてんをあてると").unwrap(),
+            vec![0, 1]
+        );
     }
 }

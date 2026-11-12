@@ -15,9 +15,20 @@ const fetch=async(path,options)=>{
  if(path==='/api/status'){if(delayStatus)await new Promise(resolve=>statuses.push(resolve));if(failStatus)throw Error('status network failure');return {ok:true,json:async()=>({csrf:'test',history_enabled:historyEnabled,model:'disabled',engine:'mozc'})};}
  if(path==='/api/history'){if(failHistory)throw Error('history rejected or outcome uncertain');historyEnabled=body.enabled;}
  if(path==='/api/convert'){
-  const data={revision:++revision,candidates:body.kind==='sensitive'?[]:[{text:body.reading==='かみ'?'紙':'橋'},{text:'神'}],phase:body.kind==='sensitive'?'suppressed':'base',detail:rerank?'reranking_pending':'ready',base_us:12};
+  const many=body.reading==='おおい';
+  const multi=body.reading==='きょうははれ';
+  const cands=body.kind==='sensitive'?[]:many?Array.from({length:12},(_,i)=>({text:`候補${i+1}`})):multi?[{text:'今日は晴れ'},{text:'きょうは晴れ'},{text:'今日は晴'}]:[{text:body.reading==='かみ'?'紙':'橋'},{text:'神'}];
+  const segments=multi?[{index:0,reading:'きょうは',selected_index:0,selected_text:'今日は',total_candidates:2,candidates:[{text:'今日は'},{text:'きょうは'}]},{index:1,reading:'はれ',selected_index:0,selected_text:'晴れ',total_candidates:2,candidates:[{text:'晴れ'},{text:'晴'}]}]:[{index:0,reading:body.reading,selected_index:0,selected_text:cands[0]?.text||'',total_candidates:cands.length,candidates:cands}];
+  const data={revision:++revision,candidates:cands,segments,focused_segment:0,selected_index:0,phase:body.kind==='sensitive'?'suppressed':'base',detail:rerank?'reranking_pending':'ready',base_us:12};
   if(delayConvert)await new Promise(resolve=>deferred.push(resolve));
   return {ok:true,json:async()=>data};
+ }
+ if(path==='/api/segment'){
+  const seg1=[{text:'今日は晴れ'},{text:'今日は晴'}];
+  return {ok:true,json:async()=>({revision:++revision,candidates:seg1,segments:[{index:0,reading:'きょうは',selected_index:0,selected_text:'今日は',total_candidates:2,candidates:[{text:'今日は'},{text:'きょうは'}]},{index:1,reading:'はれ',selected_index:0,selected_text:'晴れ',total_candidates:2,candidates:[{text:'晴れ'},{text:'晴'}]}],focused_segment:body.segment,selected_index:0,phase:'base',detail:'segment_editing',base_us:12})};
+ }
+ if(path==='/api/resize'){
+  return {ok:true,json:async()=>({revision:++revision,candidates:[{text:'今日母れ'}],segments:[{index:0,reading:'きょう',selected_index:0,selected_text:'今日',total_candidates:1,candidates:[{text:'今日'}]},{index:1,reading:'ははれ',selected_index:0,selected_text:'母れ',total_candidates:1,candidates:[{text:'母れ'}]}],focused_segment:body.segment,selected_index:0,phase:'base',detail:'segment_editing',base_us:12})};
  }
  if(path==='/api/poll'){await new Promise(resolve=>polls.push(resolve));return {ok:true,json:async()=>({revision:body.revision,candidates:[{text:'神'},{text:'紙'}],phase:'reranked',detail:'ready',base_us:12})};}
  if(path==='/api/commit'&&delayCommit)await new Promise(resolve=>commits.push(resolve));
@@ -79,5 +90,26 @@ function key(key){elements.reading.emit('keydown',{key})}
  key(' ');key('Enter');await tick();assert.equal(requests.filter(x=>['/api/convert','/api/commit'].includes(x.path)).length,beforeUncertain,'unknown learning state must block keyboard actions');assert.match(elements.error.textContent,/停止/);
  // Retrying is allowed and unblocks only after a confirmed successful write.
  failHistory=false;failStatus=false;elements.history.checked=false;elements.history.emit('change');await tick();assert.equal(historyEnabled,false);assert.equal(elements.history.checked,false);assert.equal(elements.history.indeterminate,false);assert.equal(elements.convert.disabled,false);
- assert.ok(requests.some(x=>x.path==='/api/cancel'));console.log('Frontend interaction, Unicode bounds, delayed AI/commit, history failure reconciliation and sensitive startup tests passed');
+ // Pagination (>8 candidates) and multi-segment / boundary resize controls.
+ replaceReading('おおい');key(' ');await tick();
+ assert.equal(elements.candidates.children.length,8,'first page renders 8 candidates');
+ assert.equal(elements.pager.hidden,false,'pager visible when >8 candidates');
+ assert.match(elements['page-info'].textContent,/1 \/ 2 ページ（全 12 件）/);
+ key('PageDown');assert.equal(elements.candidates.children.length,4,'second page renders remaining 4 candidates');
+ assert.equal(elements.candidates.children[0].children[0].textContent,'候補9');
+ key('PageUp');assert.equal(elements.candidates.children.length,8);
+ key('Escape');
+ replaceReading('きょうははれ');key(' ');await tick();
+ assert.equal(elements['segment-bar'].hidden,false,'segment bar visible for multi-segment conversion');
+ assert.equal(elements.segments.children.length,2);
+ key('ArrowRight');await tick();
+ assert.equal(requests.at(-1).path,'/api/segment');
+ assert.equal(requests.at(-1).body.segment,1);
+ assert.equal(elements.phase.textContent,'文節調整中');
+ elements.reading.emit('keydown',{key:'ArrowLeft',shiftKey:true});await tick();
+ assert.equal(requests.at(-1).path,'/api/resize');
+ assert.equal(requests.at(-1).body.delta,-1);
+ assert.equal(elements.segments.children[0].children[1].textContent,'きょう');
+ key('Escape');
+ assert.ok(requests.some(x=>x.path==='/api/cancel'));console.log('Frontend interaction, pagination, segment editing, Unicode bounds, delayed AI/commit, history failure reconciliation and sensitive startup tests passed');
 })().catch(e=>{console.error(e);process.exitCode=1});

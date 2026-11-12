@@ -17,7 +17,7 @@ fn emit_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 }
 
 fn help() {
-    println!("kaeru-ime 0.1.0 • Rust local pipeline prototype (NOT an installed IME)\n\n  kaeru-ime serve [--port 8876] [--mozc-worker PATH --mozc-data PATH] [model options]\n  kaeru-ime convert [--demo-rules] < request.json\n  kaeru-ime jsonl [--dictionary file.tsv] < requests.jsonl\n  kaeru-ime bench\n  kaeru-ime pipeline --mozc-worker PATH --mozc-data PATH [--resident-worker PATH --model PATH]\n  kaeru-ime mozc-import snapshot.json [--segment 0] [--context-stdin]\n\nconvert accepts one Request JSON object on stdin (maximum 16 KiB).\nmozc-import --context-stdin accepts UTF-8 context on stdin (maximum 1024 bytes / 256 characters).\nTyped reading/context arguments are rejected; send them through stdin.\n\nOptional, unvalidated local CPU model adapters:\n  --resident-worker /absolute/path/resident-zenz --model /absolute/path/model.gguf\n  --llama-cli /absolute/path/to/llama-cli --model /absolute/path/model.gguf\n  --zenz (use native zenz v3.2 prompt with llama-completion)\n  --zenz-tokenizer-compat (EXPERIMENTAL explicit gpt-2 metadata override)\n  --budget-ms 30 (default; cold-start CLI model will usually time out)\n\nHistory is off by default, session-memory only. No network inference. No OS settings changed.");
+    println!("kaeru-ime 0.1.0 • Rust local pipeline prototype (NOT an installed IME)\n\n  kaeru-ime serve [--port 8876] [--mozc-worker PATH --mozc-data PATH] [model options]\n  kaeru-ime ibus [--mozc-worker PATH --mozc-data PATH] [model options]\n  kaeru-ime ibus-stdio [--mozc-worker PATH --mozc-data PATH] [model options]\n  kaeru-ime ibus-xml [--exec COMMAND]\n  kaeru-ime convert [--demo-rules] < request.json\n  kaeru-ime jsonl [--dictionary file.tsv] < requests.jsonl\n  kaeru-ime bench\n  kaeru-ime pipeline --mozc-worker PATH --mozc-data PATH [--resident-worker PATH --model PATH]\n  kaeru-ime mozc-import snapshot.json [--segment 0] [--context-stdin]\n\nconvert accepts one Request JSON object on stdin (maximum 16 KiB).\nmozc-import --context-stdin accepts UTF-8 context on stdin (maximum 1024 bytes / 256 characters).\nTyped reading/context arguments are rejected; send them through stdin.\n\nOptional, unvalidated local CPU model adapters:\n  --resident-worker /absolute/path/resident-zenz --model /absolute/path/model.gguf\n  --llama-cli /absolute/path/to/llama-cli --model /absolute/path/model.gguf\n  --zenz (use native zenz v3.2 prompt with llama-completion)\n  --zenz-tokenizer-compat (EXPERIMENTAL explicit gpt-2 metadata override)\n  --budget-ms 30 (default; cold-start CLI model will usually time out)\n\nHistory is off by default, session-memory only. No network inference. No OS settings changed.");
 }
 
 const ENGINE_VALUES: &[&str] = &[
@@ -278,18 +278,11 @@ fn run() -> Result<(), String> {
                 .parse::<u16>()
                 .map_err(|_| "invalid port")?;
             let native = match (val(&args, "--mozc-worker"), val(&args, "--mozc-data")) {
-                (Some(worker), Some(data)) => {
-                    if val(&args, "--dictionary").is_some() {
-                        return Err("--dictionary is sample-engine only; native Mozc dictionary import is not implemented".into());
-                    }
-                    Some(kaeru_ime::resident::MozcWorker::new(
-                        Path::new(worker),
-                        Path::new(data),
-                        Path::new(
-                            val(&args, "--profile-root").unwrap_or(".experiments/web-profiles"),
-                        ),
-                    )?)
-                }
+                (Some(worker), Some(data)) => Some(kaeru_ime::resident::MozcWorker::new(
+                    Path::new(worker),
+                    Path::new(data),
+                    Path::new(val(&args, "--profile-root").unwrap_or(".experiments/web-profiles")),
+                )?),
                 (None, None)
                     if val(&args, "--profile-root").is_none()
                         && val(&args, "--mozc-budget-ms").is_none() =>
@@ -304,6 +297,49 @@ fn run() -> Result<(), String> {
                 budget(&args, "--mozc-budget-ms")?,
             );
             kaeru_ime::server::serve(session, port)
+        }
+        Some(cmd @ ("ibus" | "ibus-stdio")) => {
+            validate_engine_options(
+                &args,
+                1,
+                &[
+                    "--mozc-worker",
+                    "--mozc-data",
+                    "--profile-root",
+                    "--mozc-budget-ms",
+                ],
+                &[],
+            )?;
+            let native = match (val(&args, "--mozc-worker"), val(&args, "--mozc-data")) {
+                (Some(worker), Some(data)) => Some(kaeru_ime::resident::MozcWorker::new(
+                    Path::new(worker),
+                    Path::new(data),
+                    Path::new(val(&args, "--profile-root").unwrap_or(".experiments/ibus-profiles")),
+                )?),
+                (None, None)
+                    if val(&args, "--profile-root").is_none()
+                        && val(&args, "--mozc-budget-ms").is_none() =>
+                {
+                    None
+                }
+                _ => return Err("--mozc-worker and --mozc-data must be configured together".into()),
+            };
+            let session = kaeru_ime::interaction::Session::new(
+                make_engine(&args)?,
+                native,
+                budget(&args, "--mozc-budget-ms")?,
+            );
+            if cmd == "ibus-stdio" {
+                kaeru_ime::ibus::run_stdio(session)
+            } else {
+                kaeru_ime::ibus::run_ibus_daemon_component(session)
+            }
+        }
+        Some("ibus-xml") => {
+            validate_options(&args, 1, &["--exec"], &[])?;
+            let exec_cmd = val(&args, "--exec").unwrap_or("kaeru-ime ibus");
+            print!("{}", kaeru_ime::ibus::component_xml(exec_cmd));
+            Ok(())
         }
         Some("convert") => {
             validate_engine_options(&args, 1, &[], &[])?;

@@ -134,6 +134,23 @@ struct Poll {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SegmentSelect {
+    revision: u64,
+    segment: usize,
+    #[serde(default)]
+    candidate_index: Option<usize>,
+    #[serde(default)]
+    select_current: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SegmentResize {
+    revision: u64,
+    segment: usize,
+    delta: isize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Empty {}
 
 fn handle(mut stream: TcpStream, engine: Arc<Mutex<Session>>, token: &str, port: u16) {
@@ -217,6 +234,14 @@ fn handle(mut stream: TcpStream, engine: Arc<Mutex<Session>>, token: &str, port:
         "/api/commit" => serde_json::from_slice::<Commit>(&req.body)
             .map_err(|_| "invalid commit".into())
             .and_then(|c| e.commit(c.revision, &c.text)),
+        "/api/segment" => serde_json::from_slice::<SegmentSelect>(&req.body)
+            .map_err(|_| "invalid segment selection".into())
+            .and_then(|s| {
+                e.select_segment(s.revision, s.segment, s.candidate_index, s.select_current)
+            }),
+        "/api/resize" => serde_json::from_slice::<SegmentResize>(&req.body)
+            .map_err(|_| "invalid segment resize".into())
+            .and_then(|r| e.resize_segment(r.revision, r.segment, r.delta)),
         "/api/history" => serde_json::from_slice::<HistorySetting>(&req.body)
             .map_err(|_| "invalid history setting".into())
             .map(|s| {
