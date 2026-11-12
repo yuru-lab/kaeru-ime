@@ -15,7 +15,7 @@ struct Job {
 struct ResultMessage {
     revision: u64,
     result: Result<Vec<usize>, String>,
-    start: Instant,
+    elapsed: Duration,
 }
 struct Pending {
     job: Mutex<Option<Job>>,
@@ -100,7 +100,7 @@ impl Engine {
                     *results.lock().unwrap() = Some(ResultMessage {
                         revision: job.revision,
                         result,
-                        start: job.start,
+                        elapsed: job.start.elapsed(),
                     });
                 }
             });
@@ -121,8 +121,8 @@ impl Engine {
         texts: Vec<String>,
     ) -> Result<Snapshot, String> {
         if request.kind == InputKind::Normal {
-            if texts.len() > 8 {
-                return Err("at most 8 external candidates are supported".into());
+            if texts.len() > 64 {
+                return Err("at most 64 external candidates are supported".into());
             }
             let mut seen = std::collections::HashSet::new();
             for text in &texts {
@@ -182,10 +182,19 @@ impl Engine {
         let mut waiting = false;
         if !sensitive && !request.private && !candidates.is_empty() {
             if let Some(pending) = &self.pending {
+                let limit = if self.model_name.contains("zenz")
+                    || self.model_name.contains("context_rule")
+                {
+                    64
+                } else {
+                    8
+                };
+                let model_candidates: Vec<Candidate> =
+                    candidates.iter().take(limit).cloned().collect();
                 *pending.job.lock().map_err(|_| "worker queue unavailable")? = Some(Job {
                     revision,
                     request: request.clone(),
-                    candidates,
+                    candidates: model_candidates,
                     start,
                 });
                 pending.wake.notify_one();
@@ -222,14 +231,17 @@ impl Engine {
             if let Some(message) = rx.lock().unwrap().take() {
                 if message.revision == revision && current.waiting {
                     current.waiting = false;
-                    if message.start.elapsed() > self.budget {
+                    if message.elapsed > self.budget {
                         current.snapshot.detail = "deadline_fallback".into();
                     } else {
                         match message.result {
                             Ok(order) => {
                                 let old = current.snapshot.candidates.clone();
-                                current.snapshot.candidates =
+                                let scored = order.len();
+                                let mut reordered: Vec<Candidate> =
                                     order.into_iter().map(|i| old[i].clone()).collect();
+                                reordered.extend_from_slice(&old[scored..]);
+                                current.snapshot.candidates = reordered;
                                 current.snapshot.phase = "reranked".into();
                                 current.snapshot.detail = self.model_name.clone();
                             }
@@ -238,7 +250,7 @@ impl Engine {
                             }
                         }
                     }
-                    current.snapshot.total_us = current.start.elapsed().as_micros() as u64;
+                    current.snapshot.total_us = message.elapsed.as_micros() as u64;
                 }
             }
         }
@@ -311,6 +323,15 @@ impl Engine {
     pub fn clear_history(&mut self) {
         self.history.clear();
     }
+    pub fn dictionary(&self) -> &Dictionary {
+        &self.dictionary
+    }
+    pub fn apply_history(&self, request: &Request, candidates: &mut [Candidate]) {
+        self.history.apply(request, candidates);
+    }
+    pub fn record_segment_history(&mut self, request: &Request, text: &str) {
+        self.history.commit(request, text);
+    }
 }
 
 impl Drop for Engine {
@@ -371,6 +392,15 @@ mod tests {
         let mut e = engine(1, 100);
         let s = e.submit(r("はし")).unwrap();
         std::thread::sleep(Duration::from_millis(10));
+        let s = e.poll(s.revision).unwrap();
+        assert_eq!(s.phase, "reranked");
+        assert_eq!(s.candidates[0].text, "箸");
+    }
+    #[test]
+    fn delayed_client_poll_preserves_in_budget_rerank() {
+        let mut e = engine(2, 30);
+        let s = e.submit(r("はし")).unwrap();
+        std::thread::sleep(Duration::from_millis(40));
         let s = e.poll(s.revision).unwrap();
         assert_eq!(s.phase, "reranked");
         assert_eq!(s.candidates[0].text, "箸");

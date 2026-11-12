@@ -36,6 +36,14 @@ function key(key){elements.reading.emit('keydown',{key})}
  report.checks.push('second native conversion, keyboard alternative selection, scratchpad append');
  type('hashi');key(' ');await until(()=>elements.candidates.children.length>0);key('Escape');assert.equal(elements.reading.value,'はし');assert.equal(elements.candidates.children.length,0);
  report.checks.push('Escape preserves reading and clears native candidates');
+ elements.reading.value='';elements.reading.emit('input',{inputType:'deleteContentBackward'});
+ type('kyouhahare');assert.equal(elements.reading.value,'きょうははれ');key(' ');
+ await until(()=>elements.segments?.children.length>=2&&elements.pager?.hidden===false);
+ key('PageDown');assert.ok(elements.candidates.children.length>0);
+ key('ArrowRight');await until(()=>elements.phase.textContent==='文節調整中');
+ key('ArrowDown');const combined=elements.candidates.children[1].children[0].textContent;
+ key('Enter');await until(()=>elements.result.value.endsWith(combined));
+ report.checks.push('live multi-segment navigation, candidate pagination (>8), and combined sentence commit');
  elements.sensitive.checked=true;elements.sensitive.emit('change');await until(()=>elements.phase.textContent==='処理を停止');assert.equal(elements.result.value,'');assert.equal(elements.reading.value,'');assert.equal(elements.candidates.children.length,0);
  report.checks.push('sensitive mode clears scratchpad and suppresses actual backend');
  report.passed=true;

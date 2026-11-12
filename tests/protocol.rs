@@ -189,6 +189,55 @@ fn http_privacy_and_protocol() {
     assert_eq!(body(&secret)["phase"], "suppressed");
     post(port, "/api/history", csrf, json!({"enabled":false}));
     assert_eq!(body(&get(port, "/api/status"))["history_entries"], 0);
+
+    // Multi-segment /api/segment and /api/resize protocol tests
+    let multi = body(&post(
+        port,
+        "/api/convert",
+        csrf,
+        json!({"reading":"きしゃのきしゃ"}),
+    ));
+    let m_rev = multi["revision"].as_u64().unwrap();
+    assert_eq!(multi["segments"].as_array().unwrap().len(), 2);
+    // Reject unknown fields and stale revisions on /api/segment and /api/resize
+    assert!(post(
+        port,
+        "/api/segment",
+        csrf,
+        json!({"revision":m_rev,"segment":0,"extra":1})
+    )
+    .starts_with("HTTP/1.1 400"));
+    assert!(post(
+        port,
+        "/api/segment",
+        csrf,
+        json!({"revision":m_rev + 99,"segment":0})
+    )
+    .starts_with("HTTP/1.1 400"));
+    assert!(post(
+        port,
+        "/api/resize",
+        csrf,
+        json!({"revision":m_rev,"segment":0,"delta":0})
+    )
+    .starts_with("HTTP/1.1 400"));
+    let seg_step = body(&post(
+        port,
+        "/api/segment",
+        csrf,
+        json!({"revision":m_rev,"segment":1,"candidate_index":3,"select_current":2}),
+    ));
+    assert_eq!(seg_step["detail"], "segment_editing");
+    assert_eq!(seg_step["focused_segment"], 1);
+    assert_eq!(seg_step["segments"][0]["selected_text"], "貴社の");
+    assert_eq!(seg_step["segments"][1]["selected_text"], "帰社");
+    let resized = body(&post(
+        port,
+        "/api/resize",
+        csrf,
+        json!({"revision":seg_step["revision"],"segment":0,"delta":-1}),
+    ));
+    assert_eq!(resized["segments"][0]["reading"], "きしゃ");
 }
 #[test]
 fn jsonl_rejects_oversized_line() {
@@ -208,4 +257,72 @@ fn jsonl_rejects_oversized_line() {
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8(out.stderr).unwrap().contains("16 KiB"));
+}
+#[test]
+fn ibus_stdio_and_xml_protocol() {
+    let xml_out = Command::new(env!("CARGO_BIN_EXE_kaeru-ime"))
+        .args(["ibus-xml", "--exec", "/opt/kaeru/bin/kaeru-ime ibus"])
+        .output()
+        .unwrap();
+    assert!(xml_out.status.success());
+    let xml = String::from_utf8(xml_out.stdout).unwrap();
+    assert!(xml.contains("<name>org.freedesktop.IBus.KaeruIme</name>"));
+    assert!(xml.contains("<name>kaeru-ime</name>"));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kaeru-ime"))
+        .args(["ibus-stdio", "--demo-rules"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["protocol"], "kaeru-ibus-stdio-v1");
+
+    for b in b"hashi" {
+        line.clear();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"type":"key_event","context_id":"win-a","keyval":*b as u32})
+        )
+        .unwrap();
+        reader.read_line(&mut line).unwrap();
+    }
+    let pre: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(pre["preedit"]["text"], "はし");
+
+    line.clear();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"key_event","context_id":"win-a","keyval":0x0020})
+    )
+    .unwrap();
+    reader.read_line(&mut line).unwrap();
+    let conv: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(conv["lookup"]["visible"], true);
+
+    line.clear();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"key_event","context_id":"win-a","keyval":0xff0d})
+    )
+    .unwrap();
+    reader.read_line(&mut line).unwrap();
+    let committed: Value = serde_json::from_str(&line).unwrap();
+    assert!(committed["commit_text"].as_str().is_some());
+
+    line.clear();
+    writeln!(stdin, "{}", json!({"type":"shutdown"})).unwrap();
+    reader.read_line(&mut line).unwrap();
+    let shut: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(shut["type"], "shutdown");
+    assert!(child.wait().unwrap().success());
 }

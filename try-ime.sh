@@ -4,17 +4,22 @@ cd "$(dirname "$0")"
 ai=false
 sample=false
 port=8876
+dict=""
 while (($#)); do
   case "$1" in
     --ai) ai=true; shift ;;
     --sample) sample=true; shift ;;
     --port) [[ $# -ge 2 ]] || { echo '--port requires a value' >&2; exit 2; }; port=$2; shift 2 ;;
-    --help) echo 'Usage: ./try-ime.sh [--ai | --sample] [--port 8876]'; echo 'Default: actual Mozc. --ai: explicit experimental zenz tokenizer compatibility, 500 ms budget. --sample: sample dictionary without AI.'; exit 0 ;;
+    --dictionary) [[ $# -ge 2 ]] || { echo '--dictionary requires a path' >&2; exit 2; }; dict=$2; shift 2 ;;
+    --help) echo 'Usage: ./try-ime.sh [--ai | --sample] [--port 8876] [--dictionary PATH]'; echo 'Default: actual Mozc. --ai: explicit experimental zenz tokenizer compatibility, 500 ms budget. --sample: sample dictionary without AI. --dictionary: optional TSV user dictionary.'; exit 0 ;;
     *) echo 'Unknown option. Use --help.' >&2; exit 2 ;;
   esac
 done
 [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 1 && port <= 65535)) || { echo 'Port must be 1..65535' >&2; exit 2; }
 args=(serve --port "$port")
+if [[ -n "$dict" ]]; then
+  args+=(--dictionary "$dict")
+fi
 if $sample; then
   ! $ai || { echo '--sample and --ai cannot be combined' >&2; exit 2; }
 else

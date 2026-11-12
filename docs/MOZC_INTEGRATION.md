@@ -2,7 +2,7 @@
 
 ## 現状
 
-Rust 側の非同期パイプラインに加え、固定 commit の実 Mozc converter／OSS 辞書をビルドし、JSON スナップショットで実候補を Rust に渡す最小接続を実証しました。結果は `MOZC_STAGE_RESULTS.md`、形式は `MOZC_SNAPSHOT_PROTOCOL.md` に記録しています。その後、Mozc とモデルを常駐化し、入力を引数へ出さない専用パイプと Rust 制御につなぎました。現在の契約は `RESIDENT_IPC.md`、実測は `RESIDENT_STAGE_RESULTS.md` を参照してください。Mozc session／OS 入力への接続はまだです。
+Rust 側の非同期パイプラインに加え、固定 commit の実 Mozc converter／OSS 辞書をビルドし、JSON スナップショットで実候補を Rust に渡す最小接続を実証しました。結果は `MOZC_STAGE_RESULTS.md`、形式は `MOZC_SNAPSHOT_PROTOCOL.md` に記録しています。その後、Mozc とモデルを常駐化し、入力を引数へ出さない専用パイプと Rust 制御につなぎました。現在の契約は `RESIDENT_IPC.md`、実測は `RESIDENT_STAGE_RESULTS.md` を参照してください。さらに Linux IBus フレームワーク向けの最小ブリッジ（`src/ibus.rs`: `kaeru-ime ibus` および `kaeru-ime ibus-stdio`）を実装し、隔離された `ibus-daemon` セッション上で実 Mozc＋常駐 zenz を使ったプリエディット表示・候補ウィンドウ・非同期 AI 再順位付け・複数コンテキスト分離・パスワード欄遮断の E2E 検証（`tests/ibus_e2e.py`）まで完了しました。
 
 `Dictionary::demo()` は独自の小さな試作辞書で、Web デモなどに残しています。Mozc の代用品として精度評価してはいけません。
 

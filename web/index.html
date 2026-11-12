@@ -8,9 +8,12 @@
 <label for="context">直前の文脈 <span>任意</span></label><textarea id="context" rows="2" maxlength="256" placeholder="例：ご飯を食べるときに使う"></textarea>
 <label for="reading">読み</label><div class="input-wrap"><input id="reading" type="text" maxlength="128" autocomplete="off" spellcheck="false" placeholder="例：kami → かみ" role="combobox" aria-controls="candidates" aria-autocomplete="list"><button id="convert" class="primary" disabled>変換 <span>Space</span></button></div>
 <div class="presets" aria-label="入力例"><button data-reading="はし" data-context="ご飯を食べるときに使う">はし</button><button data-reading="あめ" data-context="甘いお菓子">あめ</button><button data-reading="きしゃ" data-context="鉄道の旅">きしゃ</button><button data-reading="きょうははれ" data-context="">短い文</button></div>
-<div class="candidate-header"><span>変換候補</span><span id="phase" class="phase">待機中</span></div><div id="candidates" class="candidates" role="listbox" aria-label="変換候補" aria-live="polite"></div>
+<div class="candidate-header"><span>変換候補</span><span id="phase" class="phase">待機中</span></div>
+<div id="segment-bar" class="segment-bar" hidden><div id="segments" class="segments" role="tablist" aria-label="文節"></div><div class="segment-actions"><button id="shrink-segment" type="button" class="seg-btn" title="Shift+← で文節を短く">◀ 短く</button><button id="grow-segment" type="button" class="seg-btn" title="Shift+→ で文節を長く">長く ▶</button></div></div>
+<div id="candidates" class="candidates" role="listbox" aria-label="変換候補" aria-live="polite"></div>
+<div id="pager" class="pager" hidden><button id="prev-page" type="button" class="page-btn">◀ 前へ</button><span id="page-info" class="page-info"></span><button id="next-page" type="button" class="page-btn">次へ ▶</button></div>
 <div id="empty" class="empty" hidden>機密欄では変換・文脈処理・履歴を停止します。</div>
-<p class="key-help">Space / ↑↓ 候補選択　Enter 確定　Esc 戻す</p><div class="result"><label for="result">確定したテキスト</label><textarea id="result" rows="3" placeholder="確定した言葉が続きます。ここで直接編集もできます。"></textarea></div>
+<p class="key-help">Space / ↑↓ 候補選択　←/→ 文節移動　Shift+←/→ 文節境界　PageUp/Down ページ切替　Enter 確定　Esc 戻す</p><div class="result"><label for="result">確定したテキスト</label><textarea id="result" rows="3" placeholder="確定した言葉が続きます。ここで直接編集もできます。"></textarea></div>
 <p id="error" class="error" role="alert" hidden></p>
 </section><aside>
 <section class="card status"><div class="card-top"><h2>いまの処理</h2><span class="pulse"></span></div><ol class="pipeline"><li><b>01</b><div><strong>辞書で候補を表示</strong><span id="engine-description">確認中</span></div><em id="base-time">—</em></li><li><b>02</b><div><strong id="model-title">補助処理を確認中</strong><span id="model-description">—</span></div></li><li><b>03</b><div><strong>間に合わなければ辞書のまま</strong><span>古い結果は反映しません</span></div></li></ol></section>

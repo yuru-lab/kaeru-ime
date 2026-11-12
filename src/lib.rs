@@ -2,6 +2,7 @@
 pub mod dictionary;
 pub mod engine;
 pub mod history;
+pub mod ibus;
 pub mod interaction;
 pub mod ipc;
 pub mod model;
