@@ -51,7 +51,7 @@ function paintSegments(next){
     pill.setAttribute('role','tab');
     pill.setAttribute('aria-selected',String(segIndex===focusedSeg));
     const surface=document.createElement('span');
-    const preview=segIndex===focusedSeg&&next.detail==='segment_editing'&&seg.candidates?.[selected]?.text?seg.candidates[selected].text:seg.selected_text;
+    const preview=segIndex===focusedSeg&&next.detail==='segment_editing'&&seg.candidates?.[selected]?.text?seg.candidates[selected].text:(next.candidate_segment_texts?.[selected]?.[segIndex]||seg.selected_text);
     surface.textContent=preview;
     const reading=document.createElement('small');
     reading.textContent=seg.reading;

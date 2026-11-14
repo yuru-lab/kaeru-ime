@@ -66,8 +66,8 @@ def test_ibus_stdio():
         assert next_char["commit_text"] in ("橋", "箸")
         assert next_char["preedit"]["text"] == "あ"
 
-        # Password purpose on ctx-2 must never intercept keys
-        send({"type": "set_content_type", "context_id": "ctx-2", "purpose": 2, "hints": 0})
+        # Password purpose (IBus.InputPurpose.PASSWORD == 8) on ctx-2 must never intercept keys
+        send({"type": "set_content_type", "context_id": "ctx-2", "purpose": 8, "hints": 0})
         pw = send({"type": "key_event", "context_id": "ctx-2", "keyval": ord("s")})
         assert pw["handled"] is False
         assert pw["preedit"]["visible"] is False
@@ -312,13 +312,13 @@ def test_real_ibus_daemon_native():
                 assert send_key(ctx_a, 0xFF0D) is True
                 assert state_a["commits"][-1] == "原因を究明する"
 
-            # 4. Window B: password field exclusion (IBus.InputPurpose.PASSWORD = 2)
+            # 4. Window B: password field exclusion (IBus.InputPurpose.PASSWORD = 8)
             ctx_a.focus_out()
             ctx_b.focus_in()
             pump(20)
             bus.set_global_engine("kaeru-ime")
             pump(20)
-            ctx_b.set_content_type(2, 0)
+            ctx_b.set_content_type(int(IBus.InputPurpose.PASSWORD), 0)
             pump(20)
             assert send_key(ctx_b, ord("p")) is False
             assert state_b["preedit_vis"] is False

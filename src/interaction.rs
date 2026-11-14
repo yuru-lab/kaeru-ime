@@ -1440,14 +1440,32 @@ impl Session {
             return Err("invalid segment index".into());
         }
         if let Some(current_choice) = select_current {
-            let cur_seg = active.focused_segment;
-            if let Some(chosen_text) = active.segments[cur_seg]
-                .candidates
-                .get(current_choice)
-                .map(|c| c.text.clone())
-            {
-                active.segments[cur_seg].selected_index = current_choice;
-                active.segments[cur_seg].selected_text = chosen_text;
+            if active.segment_editing {
+                let cur_seg = active.focused_segment;
+                if let Some(chosen_text) = active.segments[cur_seg]
+                    .candidates
+                    .get(current_choice)
+                    .map(|c| c.text.clone())
+                {
+                    active.segments[cur_seg].selected_index = current_choice;
+                    active.segments[cur_seg].selected_text = chosen_text;
+                }
+            } else if let Some(choice) = active.candidates.get(current_choice) {
+                let seg_texts = choice.segment_texts.clone();
+                for (i, seg) in active.segments.iter_mut().enumerate() {
+                    if let Some(seg_text) = seg_texts.get(i) {
+                        seg.selected_text = seg_text.clone();
+                        if let Some(pos) = seg.candidates.iter().position(|c| &c.text == seg_text) {
+                            if i == segment && candidate_index.is_none() && pos > 0 {
+                                let cand = seg.candidates.remove(pos);
+                                seg.candidates.insert(0, cand);
+                                seg.selected_index = 0;
+                            } else {
+                                seg.selected_index = pos;
+                            }
+                        }
+                    }
+                }
             }
         }
         active.focused_segment = segment;
@@ -1587,18 +1605,18 @@ impl Session {
         let revision = snapshot.revision;
         let mut result = json!(snapshot);
         if let Some(active) = self.active.as_mut().filter(|a| a.revision == revision) {
-            if !active.segment_editing && snapshot.phase == "reranked" {
-                let order_texts: Vec<String> =
-                    snapshot.candidates.iter().map(|c| c.text.clone()).collect();
-                let mut reordered_choices = Vec::with_capacity(active.candidates.len());
-                for text in &order_texts {
-                    if let Some(pos) = active.candidates.iter().position(|c| &c.text == text) {
-                        reordered_choices.push(active.candidates.remove(pos));
-                    }
+            let order_texts: Vec<String> =
+                snapshot.candidates.iter().map(|c| c.text.clone()).collect();
+            let mut reordered_choices = Vec::with_capacity(active.candidates.len());
+            for text in &order_texts {
+                if let Some(pos) = active.candidates.iter().position(|c| &c.text == text) {
+                    reordered_choices.push(active.candidates.remove(pos));
                 }
-                reordered_choices.append(&mut active.candidates);
-                active.candidates = reordered_choices;
+            }
+            reordered_choices.append(&mut active.candidates);
+            active.candidates = reordered_choices;
 
+            if !active.segment_editing && snapshot.phase == "reranked" {
                 if active.segments.len() == 1 {
                     let seg = &mut active.segments[0];
                     let mut reordered_seg = Vec::with_capacity(seg.candidates.len());
@@ -1626,6 +1644,12 @@ impl Session {
                     }
                 }
             }
+            let candidate_segment_texts: Vec<Vec<String>> = active
+                .candidates
+                .iter()
+                .map(|c| c.segment_texts.clone())
+                .collect();
+            result["candidate_segment_texts"] = json!(candidate_segment_texts);
             result["segments"] = json!(active.segments);
             result["focused_segment"] = json!(active.focused_segment);
             result["selected_index"] =
@@ -1776,11 +1800,41 @@ mod tests {
         assert_eq!(initial["segments"][0]["reading"], "きしゃの");
         assert_eq!(initial["segments"][1]["reading"], "きしゃ");
 
-        // Select "貴社の" (index 2) for segment 0, and switch focus to segment 1
-        let step2 = session.select_segment(rev1, 1, None, Some(2)).unwrap();
+        // Sentence index 2 is "記者の汽車", sentence index 3 is "貴社の記者".
+        assert_eq!(initial["candidates"][2]["text"], "記者の汽車");
+        assert_eq!(initial["candidates"][3]["text"], "貴社の記者");
+
+        // Verify selecting sentence index 2 ("記者の汽車") preserves both segments ("記者の" + "汽車")
+        let mut session_check = Session::new(
+            Engine::new(
+                crate::dictionary::Dictionary::demo(),
+                None,
+                Duration::from_millis(30),
+            ),
+            None,
+            Duration::from_millis(30),
+        );
+        let init_check = session_check
+            .submit(Request {
+                reading: "きしゃのきしゃ".into(),
+                context: String::new(),
+                kind: InputKind::Normal,
+                private: false,
+            })
+            .unwrap();
+        let step_check = session_check
+            .select_segment(init_check["revision"].as_u64().unwrap(), 1, None, Some(2))
+            .unwrap();
+        assert_eq!(step_check["segments"][0]["selected_text"], "記者の");
+        assert_eq!(step_check["segments"][1]["selected_text"], "汽車");
+        assert_eq!(step_check["candidates"][0]["text"], "記者の汽車");
+
+        // Select sentence index 3 ("貴社の記者") and switch focus to segment 1
+        let step2 = session.select_segment(rev1, 1, None, Some(3)).unwrap();
         let rev2 = step2["revision"].as_u64().unwrap();
         assert_eq!(step2["focused_segment"], 1);
         assert_eq!(step2["segments"][0]["selected_text"], "貴社の");
+        assert_eq!(step2["segments"][1]["selected_text"], "記者");
         // Select "帰社" (index 3) for segment 1
         let step3 = session.select_segment(rev2, 1, Some(3), None).unwrap();
         let rev3 = step3["revision"].as_u64().unwrap();
