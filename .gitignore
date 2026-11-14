@@ -2,6 +2,9 @@
 /.toolchain/
 /artifacts/*.pid
 /artifacts/server.log
+/artifacts/*.png
+/artifacts/browser-interaction-qa.json
+/artifacts/ibus-e2e-verification.json
 /history.json
 /models/
 *.gguf

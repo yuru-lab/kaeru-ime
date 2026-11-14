@@ -67,7 +67,22 @@ def main():
                 snapshot = post("/api/poll", {"revision": snapshot["revision"]})
             return snapshot
 
-        for reading, context, expected in [("かみ", "美容院で切る", "髪"), ("いし", "病院で診察する", "医師")]:
+        for reading, context, expected in [
+            ("かみ", "美容院で切る", "髪"),
+            ("いし", "病院で診察する", "医師"),
+            ("にかんてんをあてると", "今日", "に観点を当てると"),
+            ("にしょうてんをあてると", "今日", "に焦点を当てると"),
+            ("きょうにしょうてんをあてると", "", "今日に焦点を当てると"),
+            ("がかんてんをあてると", "これ", "が観点を当てると"),
+            ("げんいんをきゅうめいする", "", "原因を究明する"),
+            ("ちゅういをかんきする", "", "注意を喚起する"),
+            ("かんてんおあてると", "", "観点を当てると"),
+            ("きようはいいてんき", "", "今日はいい天気"),
+            ("おねがいしまし", "", "お願いします"),
+            ("げにんをきゅうめいする", "", "原因を究明する"),
+            ("こんにちわ", "", "こんにちは"),
+            ("かいきにさんかする", "", "会議に参加する"),
+        ]:
             initial = post("/api/convert", {"reading": reading, "context": context})
             final = finish(initial)
             assert final["candidates"][0]["text"] == expected, final
@@ -105,10 +120,72 @@ def main():
         assert sentence["candidates"][0]["text"] == "今日は晴れ", sentence
         assert all(len(o["native_indices"]) == len(sentence["native"]["segment_readings"]) for o in origins)
         assert {o["text"] for o in origins} == {c["text"] for c in sentence["candidates"]}
-        assert post("/api/commit", {"revision": sentence["revision"], "text": "今日は晴れ"})["text"] == "今日は晴れ"
+        assert len(sentence["candidates"]) > 8, "retains more than 8 candidates for paging"
+        # Per-segment selection & free combination across multiple segments on native Mozc
+        seg0_alt = sentence["segments"][0]["candidates"][1]["text"]
+        seg1_alt = sentence["segments"][1]["candidates"][1]["text"]
+        step_seg1 = post("/api/segment", {
+            "revision": sentence["revision"],
+            "segment": 1,
+            "candidate_index": 1,
+            "select_current": 1,
+        })
+        assert step_seg1["detail"] == "segment_editing"
+        assert step_seg1["segments"][0]["selected_text"] == seg0_alt
+        assert step_seg1["segments"][1]["selected_text"] == seg1_alt
+        combined_target = seg0_alt + seg1_alt
+        assert any(c["text"] == combined_target for c in step_seg1["candidates"])
+        # Segment boundary resize on native Mozc
+        resized = post("/api/resize", {
+            "revision": step_seg1["revision"],
+            "segment": 0,
+            "delta": -1,
+        })
+        assert resized["segments"][0]["reading"] == "きょう"
+        grown = post("/api/resize", {
+            "revision": resized["revision"],
+            "segment": 0,
+            "delta": 1,
+        })
+        assert grown["segments"][0]["reading"] == "きょうは"
+        assert post("/api/commit", {"revision": grown["revision"], "text": grown["candidates"][0]["text"]})["text"] == grown["candidates"][0]["text"]
         REPORT["examples"].append({"reading": "きょうははれ", "snapshot": sentence})
-        REPORT["checks"].append("multi-segment complete text commit preserves original Mozc candidate indices")
+        REPORT["checks"].append("multi-segment free combination, boundary resize, >8 candidate retention, and native commit")
         post("/api/history", {"enabled": False})
+
+        # Verify --dictionary user dictionary TSV works alongside native Mozc
+        dict_path = ROOT / ".experiments/test-user-dict.tsv"
+        dict_path.parent.mkdir(parents=True, exist_ok=True)
+        dict_path.write_text("かえるぷろと\t蛙プロトタイプ\t名詞\nきょうは\t蛙今日は\t名詞\n", encoding="utf-8")
+        with socket.socket() as sock2:
+            sock2.bind(("127.0.0.1", 0))
+            port2 = sock2.getsockname()[1]
+        cmd2 = command[:3] + [str(port2), "--dictionary", str(dict_path)] + command[4:]
+        srv2 = subprocess.Popen(cmd2, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            while True:
+                line2 = srv2.stderr.readline()
+                if not line2:
+                    raise AssertionError("dict server exited before readiness")
+                if b"Local prototype:" in line2:
+                    break
+            with urllib.request.urlopen(f"http://127.0.0.1:{port2}/api/status", timeout=3) as resp2:
+                st2 = json.load(resp2)
+            assert st2["engine"] == "mozc" and st2["user_dictionary_entries"] >= 2
+            req2 = urllib.request.Request(
+                f"http://127.0.0.1:{port2}/api/convert",
+                json.dumps({"reading": "かえるぷろと", "private": True}).encode(),
+                headers={"Content-Type": "application/json", "X-CSRF-Token": st2["csrf"]},
+            )
+            with urllib.request.urlopen(req2, timeout=4) as resp2:
+                conv2 = json.load(resp2)
+            assert conv2["candidates"][0]["text"] == "蛙プロトタイプ"
+            assert conv2["candidates"][0]["source"] == "user_dictionary"
+            REPORT["checks"].append("native Mozc merges --dictionary user dictionary TSV entries at top priority")
+        finally:
+            srv2.terminate()
+            srv2.wait(timeout=5)
+            dict_path.unlink(missing_ok=True)
         REPORT["passed"] = True
     finally:
         server.terminate()

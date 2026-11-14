@@ -149,13 +149,24 @@ impl LocalProcess {
         if !executable.is_file() {
             return Err("local worker executable missing".into());
         }
-        let mut child = Command::new(executable)
-            .args(args)
+        let begin = Instant::now();
+        let mut cmd = Command::new(executable);
+        cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "local worker launch failed")?;
+            .stderr(Stdio::null());
+        let mut child = loop {
+            match cmd.spawn() {
+                Ok(child) => break child,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && begin.elapsed() < startup =>
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return Err("local worker launch failed".into()),
+            }
+        };
         let input = child.stdin.take().ok_or("worker stdin unavailable")?;
         if let Err(e) = nonblocking(&input) {
             let _ = child.kill();
