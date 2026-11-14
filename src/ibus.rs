@@ -32,9 +32,9 @@ pub const IBUS_KEY_KP_UP: u32 = 0xff97;
 pub const IBUS_KEY_KP_DOWN: u32 = 0xff99;
 pub const IBUS_KEY_SPACE: u32 = 0x0020;
 
-pub const IBUS_INPUT_PURPOSE_PASSWORD: u32 = 2;
-pub const IBUS_INPUT_PURPOSE_PIN: u32 = 3;
-pub const IBUS_INPUT_HINT_PRIVATE: u32 = 1 << 6;
+pub const IBUS_INPUT_PURPOSE_PASSWORD: u32 = 8;
+pub const IBUS_INPUT_PURPOSE_PIN: u32 = 9;
+pub const IBUS_INPUT_HINT_PRIVATE: u32 = 1 << 11;
 
 const PAGE_SIZE: usize = 8;
 
@@ -277,6 +277,9 @@ impl PreeditBuffer {
             return false;
         }
         self.roman_tail.push(ch);
+        if self.roman_tail.eq_ignore_ascii_case("nn") {
+            return true;
+        }
         let converted = roman_to_kana(&self.roman_tail, false);
         let split_byte = converted
             .char_indices()
@@ -289,7 +292,10 @@ impl PreeditBuffer {
     }
 
     pub fn backspace(&mut self) -> bool {
-        if !self.roman_tail.is_empty() {
+        if self.roman_tail.eq_ignore_ascii_case("nn") {
+            self.roman_tail.clear();
+            true
+        } else if !self.roman_tail.is_empty() {
             self.roman_tail.pop();
             true
         } else if !self.kana_prefix.is_empty() {
@@ -306,7 +312,7 @@ impl PreeditBuffer {
 
     pub fn display_text(&self) -> String {
         let mut s = self.kana_prefix.clone();
-        s.push_str(&self.roman_tail);
+        s.push_str(&roman_to_kana(&self.roman_tail, false));
         s
     }
 
@@ -491,6 +497,10 @@ impl IbusBridge {
         let mut spans = Vec::new();
         let mut cursor_chars = 0u32;
         if let Some(seg_arr) = segs.filter(|a| a.len() > 1 || detail == "segment_editing") {
+            let selected_seg_texts = conv.snapshot["candidate_segment_texts"]
+                .as_array()
+                .and_then(|arr| arr.get(selected))
+                .and_then(|v| v.as_array());
             let mut cursor_set = false;
             for (i, seg) in seg_arr.iter().enumerate() {
                 let text = if i == focused_seg && detail == "segment_editing" {
@@ -498,6 +508,13 @@ impl IbusBridge {
                         .as_array()
                         .and_then(|c| c.get(selected))
                         .and_then(|c| c["text"].as_str())
+                        .or_else(|| seg["selected_text"].as_str())
+                        .unwrap_or("")
+                        .to_string()
+                } else if detail != "segment_editing" {
+                    selected_seg_texts
+                        .and_then(|arr| arr.get(i))
+                        .and_then(|v| v.as_str())
                         .or_else(|| seg["selected_text"].as_str())
                         .unwrap_or("")
                         .to_string()
@@ -513,6 +530,19 @@ impl IbusBridge {
                     text,
                     focused: i == focused_seg,
                 });
+            }
+            if detail != "segment_editing" {
+                if let Some(target_sentence) = candidates.get(selected) {
+                    let current_concat: String = spans.iter().map(|s| s.text.as_str()).collect();
+                    if &current_concat != target_sentence {
+                        spans.clear();
+                        cursor_chars = target_sentence.chars().count() as u32;
+                        spans.push(PreeditSpan {
+                            text: target_sentence.clone(),
+                            focused: true,
+                        });
+                    }
+                }
             }
         } else {
             let surface = candidates
@@ -1786,6 +1816,21 @@ mod tests {
         assert_eq!(roman_to_kana("kan", true), "かん");
         assert_eq!(roman_to_kana("kan'i", false), "かんい");
         assert_eq!(roman_to_kana("kanna", false), "かんな");
+
+        // Incremental key-by-key typing through PreeditBuffer must preserve pending 'n' across "nn"
+        for (input, expected) in [
+            ("konnichiha", "こんにちは"),
+            ("kanna", "かんな"),
+            ("annai", "あんない"),
+            ("sannka", "さんか"),
+            ("tann", "たん"),
+        ] {
+            let mut buf = PreeditBuffer::default();
+            for ch in input.chars() {
+                assert!(buf.push_char(ch));
+            }
+            assert_eq!(buf.finish(), expected, "incremental failure for {input}");
+        }
     }
 
     #[test]
@@ -1798,6 +1843,25 @@ mod tests {
                 .unwrap()
                 .handled
         );
+
+        // Type "kishanokisha" -> "きしゃのきしゃ" and verify multi-segment preedit updates during sentence navigation
+        let pre_kisha = type_ascii(&mut bridge, "win-1", "kishanokisha");
+        assert_eq!(pre_kisha.preedit.text, "きしゃのきしゃ");
+        let conv_kisha = bridge
+            .process_key_event("win-1", IBUS_KEY_SPACE, 0, 0)
+            .unwrap();
+        assert_eq!(conv_kisha.preedit.text, "記者の記者");
+        let down1 = bridge
+            .process_key_event("win-1", IBUS_KEY_DOWN, 0, 0)
+            .unwrap();
+        assert_eq!(down1.preedit.text, "汽車の記者");
+        let down2 = bridge
+            .process_key_event("win-1", IBUS_KEY_DOWN, 0, 0)
+            .unwrap();
+        assert_eq!(down2.preedit.text, "記者の汽車");
+        let _ = bridge
+            .process_key_event("win-1", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
 
         // Type "kyouhahare" -> "きょうははれ"
         let pre = type_ascii(&mut bridge, "win-1", "kyouhahare");
@@ -1866,7 +1930,15 @@ mod tests {
         let stale_poll = bridge.poll("win-1").unwrap();
         assert!(!stale_poll.handled);
 
-        // Mark "win-2" as PASSWORD input purpose
+        // Mark "win-2" as PASSWORD input purpose (8) and PIN (9); DIGITS (2) remains normal
+        assert_eq!(IBUS_INPUT_PURPOSE_PASSWORD, 8);
+        assert_eq!(IBUS_INPUT_PURPOSE_PIN, 9);
+        assert_eq!(IBUS_INPUT_HINT_PRIVATE, 1 << 11);
+        let _ = bridge.set_content_type("win-2", 2, IBUS_INPUT_HINT_PRIVATE);
+        let priv_key = bridge
+            .process_key_event("win-2", b'a' as u32, 0, 0)
+            .unwrap();
+        assert!(priv_key.handled);
         let _ = bridge.set_content_type("win-2", IBUS_INPUT_PURPOSE_PASSWORD, 0);
         let secret = bridge
             .process_key_event("win-2", b'a' as u32, 0, 0)

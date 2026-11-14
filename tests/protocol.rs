@@ -225,7 +225,7 @@ fn http_privacy_and_protocol() {
         port,
         "/api/segment",
         csrf,
-        json!({"revision":m_rev,"segment":1,"candidate_index":3,"select_current":2}),
+        json!({"revision":m_rev,"segment":1,"candidate_index":3,"select_current":3}),
     ));
     assert_eq!(seg_step["detail"], "segment_editing");
     assert_eq!(seg_step["focused_segment"], 1);
