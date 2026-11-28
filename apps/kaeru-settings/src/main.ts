@@ -82,6 +82,7 @@ interface UserConfig {
   ai_rerank_enabled: boolean;
   active_model: string;
   live_conversion_enabled: boolean;
+  show_candidates_on_second_space?: boolean;
   gpu_offload: boolean;
   v2_threads: number;
   toggle_ascii_key: boolean;
@@ -251,6 +252,13 @@ function renderTabContent(s: AppState): string {
           <select id="active_model" style="min-width: 220px;">
             <option value="kaeru_v2" ${c.active_model !== "none" ? "selected" : ""}>${modelDescription("kaeru_v2")}</option>
             <option value="none" ${c.active_model === "none" ? "selected" : ""}>${modelDescription("none")}</option>
+          </select>
+        </div>
+        <div class="toggle-row">
+          <div class="t">候補ウィンドウ表示</div>
+          <select id="selCandPopupMode" style="min-width: 220px;">
+            <option value="second" ${c.show_candidates_on_second_space !== false ? "selected" : ""}>2回目の変換で表示（標準）</option>
+            <option value="first" ${c.show_candidates_on_second_space === false ? "selected" : ""}>1回目の変換ですぐ表示</option>
           </select>
         </div>
         <div class="toggle-row">
@@ -866,6 +874,15 @@ function render() {
   });
   bindSlider("sl_histlimit", "val_histlimit", (n) => `${n.toLocaleString()} 件`, (n) => {
     if (state) state.config.history_limit = n;
+  });
+
+  document.getElementById("selCandPopupMode")?.addEventListener("change", (ev) => {
+    if (!state) return;
+    const second = (ev.target as HTMLSelectElement).value !== "first";
+    state.config.show_candidates_on_second_space = second;
+    void saveConfig(
+      second ? "2回目の変換で候補を表示します" : "1回目の変換で候補を表示します"
+    );
   });
 
   document.getElementById("active_model")?.addEventListener("change", async (ev) => {

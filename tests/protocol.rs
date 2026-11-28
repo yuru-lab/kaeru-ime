@@ -72,8 +72,23 @@ fn ibus_stdio_and_xml_protocol() {
     .unwrap();
     reader.read_line(&mut line).unwrap();
     let conv: Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(conv["lookup"]["visible"], true);
+    assert_eq!(conv["lookup"]["visible"], false);
     assert_eq!(conv["state"]["mode"]["kind"], "converting");
+    assert_ne!(conv["preedit"]["text"], "はし");
+
+    // 2nd Space opens the candidate popup and advances to candidate #2
+    line.clear();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"type":"key_event","context_id":"win-a","keyval":0x0020})
+    )
+    .unwrap();
+    reader.read_line(&mut line).unwrap();
+    let conv2: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(conv2["lookup"]["visible"], true);
+    assert_eq!(conv2["lookup"]["cursor_pos"], 1);
+    assert_eq!(conv2["state"]["mode"]["kind"], "converting");
 
     line.clear();
     writeln!(

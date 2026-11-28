@@ -67,6 +67,9 @@ pub struct UserConfig {
     pub active_model: String,
     /// Enable Kaeru v2 live conversion (convert automatically while typing after a short pause).
     pub live_conversion_enabled: bool,
+    /// Show the candidate popup window on the 2nd Space/Convert press (MS-IME / Mozc style)
+    /// instead of opening it immediately on the 1st Space press.
+    pub show_candidates_on_second_space: bool,
     /// Enable optional GPU layer offloading for Kaeru v2 (`llama.cpp` CUDA/Vulkan backend when installed).
     pub gpu_offload: bool,
     /// CPU thread count for Kaeru v2 inference (1 = power-saving single-core, 2 = balanced, 4 = fastest).
@@ -117,6 +120,7 @@ impl Default for UserConfig {
             ai_rerank_enabled: true,
             active_model: "kaeru_v2".to_string(),
             live_conversion_enabled: false,
+            show_candidates_on_second_space: true,
             gpu_offload: false,
             v2_threads: 4,
             toggle_ascii_key: true,

@@ -133,6 +133,7 @@ struct ConvertingState {
     snapshot: Value,
     selected: usize,
     navigating: bool,
+    lookup_visible: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -820,7 +821,7 @@ impl IbusBridge {
                 spans,
             },
             lookup: LookupView {
-                visible: !candidates.is_empty(),
+                visible: conv.lookup_visible && !candidates.is_empty(),
                 page_size: PAGE_SIZE as u32,
                 cursor_pos: selected as u32,
                 cursor_visible: true,
@@ -1275,6 +1276,7 @@ impl IbusBridge {
             return self.empty_action(context_id, false, None);
         }
         conv.navigating = true;
+        conv.lookup_visible = true;
         let total_pages = total.div_ceil(PAGE_SIZE).max(1) as isize;
         let cur_page = (conv.selected / PAGE_SIZE) as isize;
         let next_page = (cur_page + page_delta).rem_euclid(total_pages) as usize;
@@ -1298,8 +1300,58 @@ impl IbusBridge {
             return self.empty_action(context_id, false, None);
         }
         conv.navigating = true;
+        conv.lookup_visible = true;
         conv.selected = (conv.selected as isize + delta).rem_euclid(total as isize) as usize;
         Self::build_converting_action(context_id, comp_id, conv, None)
+    }
+
+    fn converting_commit_and_start(
+        &mut self,
+        context_id: &str,
+        ch: char,
+        debounce_ms: u32,
+    ) -> Result<IbusAction, String> {
+        let ContextMode::Converting(conv) =
+            self.contexts.get(context_id).unwrap().mode.clone()
+        else {
+            return Ok(self.empty_action(context_id, false, None));
+        };
+        let selected_text = conv.snapshot["candidates"]
+            .as_array()
+            .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
+            .and_then(|c| c["text"].as_str())
+            .unwrap_or(&conv.reading)
+            .to_string();
+        let committed = match self.session.commit(conv.revision, &selected_text) {
+            Ok(val) => val["text"]
+                .as_str()
+                .unwrap_or(&selected_text)
+                .to_string(),
+            Err(_) => {
+                self.session.cancel();
+                selected_text.clone()
+            }
+        };
+        let comp_id = {
+            let ctx = self.contexts.get_mut(context_id).unwrap();
+            ctx.append_context(&committed);
+            ctx.composition_id = ctx.composition_id.wrapping_add(1);
+            ctx.composition_id
+        };
+        self.record_commit_side_effects(context_id, None, &committed, false);
+        self.maybe_record_compound_suggestion(context_id, &conv.reading, &committed);
+        let mut comp = ComposingState::default();
+        comp.buf.push_char(ch);
+        self.refresh_predictions(context_id, &mut comp);
+        let action = Self::build_composing_action(
+            context_id,
+            comp_id,
+            &comp,
+            Some(committed),
+            debounce_ms,
+        );
+        self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+        Ok(action)
     }
 
     pub fn is_direct_mode(&self, context_id: &str) -> bool {
@@ -1698,6 +1750,7 @@ impl IbusBridge {
                         comp.selected_pred.unwrap_or(0)
                     },
                     navigating: false,
+                    lookup_visible: !cfg.show_candidates_on_second_space || key == ImeKey::Down,
                 };
                 let action = Self::build_converting_action(context_id, comp_id, &conv, None);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);
@@ -1784,7 +1837,16 @@ impl IbusBridge {
             InputCommand::ConvertingCursorStep(delta) => Ok(self.cursor_step(context_id, delta)),
             InputCommand::ConvertingPageStep(delta) => Ok(self.page_step(context_id, delta)),
             InputCommand::ConvertingSelectNumber(page_idx) => {
-                self.candidate_clicked(context_id, page_idx)
+                let lookup_vis = matches!(
+                    self.contexts.get(context_id).map(|c| &c.mode),
+                    Some(ContextMode::Converting(conv)) if conv.lookup_visible
+                );
+                if lookup_vis {
+                    self.candidate_clicked(context_id, page_idx)
+                } else {
+                    let ch = char::from_digit((page_idx + 1) as u32, 10).unwrap_or('1');
+                    self.converting_commit_and_start(context_id, ch, debounce_ms)
+                }
             }
             InputCommand::ConvertingTransform(tf) => {
                 let ContextMode::Converting(conv) =
@@ -1833,6 +1895,7 @@ impl IbusBridge {
                     snapshot: next_snap,
                     selected,
                     navigating: true,
+                    lookup_visible: conv.lookup_visible,
                 };
                 let action = Self::build_converting_action(context_id, comp_id, &new_conv, None);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(new_conv);
@@ -1871,6 +1934,7 @@ impl IbusBridge {
                     snapshot: next_snap,
                     selected,
                     navigating: true,
+                    lookup_visible: conv.lookup_visible,
                 };
                 let action = Self::build_converting_action(context_id, comp_id, &new_conv, None);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(new_conv);
@@ -1927,47 +1991,7 @@ impl IbusBridge {
                 Ok(self.empty_action(context_id, true, Some(committed)))
             }
             InputCommand::ConvertingCommitAndStart(ch) => {
-                let ContextMode::Converting(conv) =
-                    self.contexts.get(context_id).unwrap().mode.clone()
-                else {
-                    return Ok(self.empty_action(context_id, false, None));
-                };
-                let selected_text = conv.snapshot["candidates"]
-                    .as_array()
-                    .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
-                    .and_then(|c| c["text"].as_str())
-                    .unwrap_or(&conv.reading)
-                    .to_string();
-                let committed = match self.session.commit(conv.revision, &selected_text) {
-                    Ok(val) => val["text"]
-                        .as_str()
-                        .unwrap_or(&selected_text)
-                        .to_string(),
-                    Err(_) => {
-                        self.session.cancel();
-                        selected_text.clone()
-                    }
-                };
-                let comp_id = {
-                    let ctx = self.contexts.get_mut(context_id).unwrap();
-                    ctx.append_context(&committed);
-                    ctx.composition_id = ctx.composition_id.wrapping_add(1);
-                    ctx.composition_id
-                };
-                self.record_commit_side_effects(context_id, None, &committed, false);
-                self.maybe_record_compound_suggestion(context_id, &conv.reading, &committed);
-                let mut comp = ComposingState::default();
-                comp.buf.push_char(ch);
-                self.refresh_predictions(context_id, &mut comp);
-                let action = Self::build_composing_action(
-                    context_id,
-                    comp_id,
-                    &comp,
-                    Some(committed),
-                    debounce_ms,
-                );
-                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
-                Ok(action)
+                self.converting_commit_and_start(context_id, ch, debounce_ms)
             }
             InputCommand::ConvertingKeep => {
                 let ContextMode::Converting(conv) =
@@ -3424,34 +3448,37 @@ mod tests {
         assert_eq!(pre.preedit.text, "きょうははれ");
         assert!(!pre.lookup.visible);
 
-        // Press Space to convert
+        // Press Space (1st) to convert to 1st candidate inline (default: popup stays hidden until 2nd Space/Down)
         let conv = bridge
             .process_key_event("win-1", IBUS_KEY_SPACE, 0, 0)
             .unwrap();
-        assert!(conv.lookup.visible);
+        assert!(!conv.lookup.visible);
         assert_eq!(conv.preedit.text, "今日は晴れ");
         assert_eq!(conv.preedit.spans.len(), 2);
         assert!(conv.preedit.spans[0].focused);
 
-        // Press Right to focus segment 1 ("はれ"), then Down to pick 2nd candidate ("晴")
+        // Press Right to focus segment 1 ("はれ"), then Down to open lookup & pick 2nd candidate ("はれ")
         let seg1 = bridge
             .process_key_event("win-1", IBUS_KEY_RIGHT, 0, 0)
             .unwrap();
+        assert!(!seg1.lookup.visible);
         assert!(!seg1.preedit.spans[0].focused);
         assert!(seg1.preedit.spans[1].focused);
 
         let alt = bridge
             .process_key_event("win-1", IBUS_KEY_DOWN, 0, 0)
             .unwrap();
+        assert!(alt.lookup.visible);
         assert_eq!(alt.preedit.text, "今日ははれ");
 
-        // Press Shift+Left on segment 0 after moving back to segment 0
+        // Press Shift+Left on segment 0 after moving back to segment 0 (lookup stays visible once opened)
         let _seg0 = bridge
             .process_key_event("win-1", IBUS_KEY_LEFT, 0, 0)
             .unwrap();
         let resized = bridge
             .process_key_event("win-1", IBUS_KEY_LEFT, 0, IBUS_SHIFT_MASK)
             .unwrap();
+        assert!(resized.lookup.visible);
         assert!(resized.preedit.text.starts_with("今日"));
 
         // Commit with Return
@@ -3461,6 +3488,73 @@ mod tests {
         assert!(committed.commit_text.is_some());
         assert!(!committed.preedit.visible);
         assert!(!committed.lookup.visible);
+    }
+
+    #[test]
+    fn second_space_popup_mode_default_and_immediate_mode_switch() {
+        // 1. Default mode (`show_candidates_on_second_space == true`):
+        //    - 1st Space converts inline to candidate #1 with `lookup.visible == false`
+        //    - 2nd Space opens candidate popup (`lookup.visible == true`) and selects candidate #2
+        let mut bridge = make_bridge(false);
+        assert!(bridge.config.get().show_candidates_on_second_space);
+
+        let _ = type_ascii(&mut bridge, "win-2s", "hashi");
+        let first_space = bridge
+            .process_key_event("win-2s", IBUS_KEY_SPACE, 0, 0)
+            .unwrap();
+        assert!(!first_space.lookup.visible);
+        assert_eq!(first_space.lookup.cursor_pos, 0);
+        assert_eq!(first_space.preedit.text, first_space.lookup.candidates[0]);
+
+        let second_space = bridge
+            .process_key_event("win-2s", IBUS_KEY_SPACE, 0, 0)
+            .unwrap();
+        assert!(second_space.lookup.visible);
+        assert_eq!(second_space.lookup.cursor_pos, 1);
+        assert_eq!(second_space.preedit.text, second_space.lookup.candidates[1]);
+
+        // With lookup visible, pressing '1' selects candidate #1 and commits
+        let picked_1 = bridge
+            .process_key_event("win-2s", b'1' as u32, 0, 0)
+            .unwrap();
+        assert_eq!(
+            picked_1.commit_text.as_deref(),
+            Some(second_space.lookup.candidates[0].as_str())
+        );
+        assert!(!picked_1.preedit.visible);
+
+        // With lookup hidden (after 1st Space), pressing '3' commits candidate #1 and starts composing '３'
+        let _ = type_ascii(&mut bridge, "win-2s", "hashi");
+        let first_only = bridge
+            .process_key_event("win-2s", IBUS_KEY_SPACE, 0, 0)
+            .unwrap();
+        assert!(!first_only.lookup.visible);
+        let typed_digit = bridge
+            .process_key_event("win-2s", b'3' as u32, 0, 0)
+            .unwrap();
+        assert_eq!(
+            typed_digit.commit_text.as_deref(),
+            Some(first_only.preedit.text.as_str())
+        );
+        assert_eq!(typed_digit.preedit.text, "３");
+        let _ = bridge
+            .process_key_event("win-2s", IBUS_KEY_ESCAPE, 0, 0)
+            .unwrap();
+
+        // 2. Immediate popup mode (`show_candidates_on_second_space == false`):
+        //    - 1st Space immediately opens candidate popup (`lookup.visible == true`, `cursor_pos == 0`)
+        let imm_cfg = crate::config::UserConfig {
+            show_candidates_on_second_space: false,
+            prediction_enabled: false,
+            ..crate::config::UserConfig::default()
+        };
+        bridge.config = crate::config::UserConfigHandle::in_memory(imm_cfg);
+        let _ = type_ascii(&mut bridge, "win-2s", "hashi");
+        let imm_space = bridge
+            .process_key_event("win-2s", IBUS_KEY_SPACE, 0, 0)
+            .unwrap();
+        assert!(imm_space.lookup.visible);
+        assert_eq!(imm_space.lookup.cursor_pos, 0);
     }
 
     #[test]

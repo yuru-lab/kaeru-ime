@@ -72,6 +72,7 @@ def run_v2_e2e():
             "learning_history_enabled": True,
             "ai_rerank_enabled": True,
             "active_model": "kaeru_v2_std",
+            "show_candidates_on_second_space": True,
             "toggle_ascii_key": True,
             "theme": "system",
             "suggest_compounds": False,
@@ -186,6 +187,29 @@ def run_v2_e2e():
             assert len(kpids) >= 1, f"expected running kaeru-ime process, found {kpids}"
             assert len(mpids) == 0, f"Kaeru v2 must be 100% Mozc-free, found mozc pids: {mpids}"
             passed.append(f"1. 100% Mozc-free process verified (kaeru pid={kpids[0]}, mozc=0)")
+
+            # 1b. Default 2nd-Space candidate popup mode: 1st Space converts inline (lookup hidden), 2nd Space shows popup!
+            type_str("sennyou")
+            pump(40)
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            assert state["preedit"] == "専用", f"1st Space did not convert sennyou -> 専用: {state}"
+            assert not state["lookup_vis"], f"1st Space must keep lookup hidden by default: {state}"
+            first_surface = state["preedit"]
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(80)
+            assert state["lookup_vis"] and len(state["candidates"]) >= 2, (
+                f"2nd Space did not open candidate popup: {state}"
+            )
+            assert state["preedit"] != first_surface, (
+                f"2nd Space did not advance to 2nd candidate: {state}"
+            )
+            clear_esc()
+            passed.append(f"1b. Default 2nd-Space popup verified (1st={first_surface}, 2nd={state['candidates'][:2]})")
+
+            # Switch to immediate popup mode for the single-Space candidate-inspection assertions below
+            cfg["show_candidates_on_second_space"] = False
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
             # 2. Live prediction (`yoroshi` -> よろしくお願いします / よろしく)
             type_str("yoroshi")
