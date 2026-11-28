@@ -24,6 +24,9 @@ pub const IBUS_KEY_ESCAPE: u32 = 0xff1b;
 pub const IBUS_KEY_KANJI: u32 = 0xff21;
 pub const IBUS_KEY_MUHENKAN: u32 = 0xff22;
 pub const IBUS_KEY_HENKAN: u32 = 0xff23;
+pub const IBUS_KEY_ROMAJI: u32 = 0xff24;
+pub const IBUS_KEY_HIRAGANA: u32 = 0xff25;
+pub const IBUS_KEY_KATAKANA: u32 = 0xff26;
 pub const IBUS_KEY_HIRAGANA_KATAKANA: u32 = 0xff27;
 pub const IBUS_KEY_HANKAKU: u32 = 0xff28;
 pub const IBUS_KEY_ZENKAKU: u32 = 0xff29;
@@ -233,7 +236,10 @@ fn ibus_event_to_ime_key(keyval: u32, state: u32) -> (ImeKey, ImeModifiers) {
         | IBUS_KEY_EISU_SHIFT => ImeKey::ToggleDirectMode,
         IBUS_KEY_MUHENKAN => ImeKey::SwitchDirectMode,
         IBUS_KEY_HENKAN => ImeKey::Convert,
-        IBUS_KEY_HIRAGANA_KATAKANA => ImeKey::SwitchKanaMode,
+        IBUS_KEY_HIRAGANA_KATAKANA
+        | IBUS_KEY_HIRAGANA
+        | IBUS_KEY_KATAKANA
+        | IBUS_KEY_ROMAJI => ImeKey::SwitchKanaMode,
         0x0031..=0x0038 => {
             let idx = (keyval - 0x0031) as usize;
             let ch = char::from_u32(keyval).unwrap_or('1');
@@ -2222,8 +2228,38 @@ pub fn run_stdio(session: Session) -> Result<(), String> {
     }
 }
 
+/// Detects whether the Linux host uses a Japanese (JIS 106/109) keyboard layout
+/// by inspecting `/etc/default/keyboard` (`XKBLAYOUT`). Returns `"jp"` on JIS hosts
+/// so GNOME Wayland preserves the JIS keymap (and the `半角/全角` key as `Zenkaku_Hankaku`
+/// instead of falling back to US `grave`), and `"default"` on non-JIS hosts.
+pub fn detect_system_xkb_layout() -> &'static str {
+    #[cfg(unix)]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/etc/default/keyboard") {
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("XKBLAYOUT=") {
+                    let val = rest.trim().trim_matches('"').trim_matches('\'');
+                    if val.split(',').any(|part| part.trim() == "jp") {
+                        return "jp";
+                    }
+                }
+            }
+        }
+    }
+    "default"
+}
+
 pub fn component_xml(exec_command: &str) -> String {
+    component_xml_with_layout(exec_command, detect_system_xkb_layout())
+}
+
+pub fn component_xml_with_layout(exec_command: &str, layout: &str) -> String {
     let escaped = exec_command
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let escaped_layout = layout
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
@@ -2245,7 +2281,10 @@ pub fn component_xml(exec_command: &str) -> String {
       <license>BSD-3-Clause</license>
       <author>Kaeru IME</author>
       <icon>kaeru-settings</icon>
-      <layout>default</layout>
+      <icon_prop_key>InputMode</icon_prop_key>
+      <symbol>あ</symbol>
+      <setup>/usr/bin/kaeru-settings</setup>
+      <layout>{escaped_layout}</layout>
       <longname>Kaeru IME</longname>
       <description>Local-first Japanese AI IME</description>
       <rank>0</rank>
@@ -2334,6 +2373,7 @@ mod native_ibus {
         ) -> *mut c_void,
         ibus_property_set_symbol: unsafe extern "C" fn(*mut c_void, *mut c_void),
         ibus_engine_register_properties: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_update_property: unsafe extern "C" fn(*mut c_void, *mut c_void),
         g_signal_connect_data: unsafe extern "C" fn(
             *mut c_void,
             *const c_char,
@@ -2416,6 +2456,7 @@ mod native_ibus {
             ibus_property_new: load_sym(ibus, "ibus_property_new")?,
             ibus_property_set_symbol: load_sym(ibus, "ibus_property_set_symbol")?,
             ibus_engine_register_properties: load_sym(ibus, "ibus_engine_register_properties")?,
+            ibus_engine_update_property: load_sym(ibus, "ibus_engine_update_property")?,
             g_signal_connect_data: load_sym(gobj, "g_signal_connect_data")?,
             g_signal_stop_emission_by_name: load_sym(gobj, "g_signal_stop_emission_by_name")?,
             g_timeout_add: load_sym(glib, "g_timeout_add")?,
@@ -2587,6 +2628,7 @@ mod native_ibus {
         );
         (ffi.ibus_prop_list_append)(props, cfg_prop);
         (ffi.ibus_engine_register_properties)(engine, props);
+        (ffi.ibus_engine_update_property)(engine, mode_prop);
     }
 
     unsafe extern "C" fn on_property_activate(
@@ -3074,6 +3116,11 @@ mod native_ibus {
                 c"kaeru-ime".as_ptr(),
                 c"kaeru-ime".as_ptr(),
             );
+            let runtime_layout = if detect_system_xkb_layout() == "jp" {
+                c"jp"
+            } else {
+                c"default"
+            };
             let desc = desc_new(
                 c"kaeru-ime".as_ptr(),
                 c"Kaeru IME".as_ptr(),
@@ -3082,7 +3129,7 @@ mod native_ibus {
                 c"BSD-3-Clause".as_ptr(),
                 c"Kaeru IME".as_ptr(),
                 c"kaeru-settings".as_ptr(),
-                c"default".as_ptr(),
+                runtime_layout.as_ptr(),
             );
             comp_add_engine(comp, desc);
             if register_comp(bus, comp) == 0 {

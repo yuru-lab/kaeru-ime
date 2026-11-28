@@ -111,6 +111,10 @@ if [ "$1" = "configure" ]; then
     /usr/lib/kaeru-ime/download-model.sh "$MODEL" || \
       echo "Note: Offline install detected; model will download on first use."
   fi
+  if [ -x /usr/lib/kaeru-ime/kaeru-ime ]; then
+    /usr/lib/kaeru-ime/kaeru-ime ibus-xml --exec "/usr/lib/kaeru-ime/kaeru-ibus.sh --ibus" \
+      > /usr/share/ibus/component/kaeru-ime.xml || true
+  fi
   command -v ibus >/dev/null 2>&1 && ibus write-cache || true
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
