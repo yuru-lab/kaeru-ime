@@ -1,3 +1,0 @@
-    Finished `release` profile [optimized] target(s) in 0.01s
-     Running `target/release/kaeru-ime convert 'はし' --context '川を渡るために' --llama-cli /workspace/scratch/0d6d908e9ef7/japanese_ime_v01/.experiments/llama-build/bin/llama-completion --model /workspace/scratch/0d6d908e9ef7/japanese_ime_v01/models/zenz-v3.2-xsmall-Q5_K_M.gguf --zenz --zenz-tokenizer-compat --budget-ms 500`
-EXPERIMENT: overriding GGUF pre-tokenizer to gpt-2. Tokenizer equivalence is not fully certified.

@@ -1,0 +1,175 @@
+﻿# Self-contained Zero-to-Ready Installer for Kaeru IME on Windows 11 (TSF)
+# Run directly (Administrator PowerShell) or double-click Install-KaeruIME.bat.
+param(
+    [string]$LexiconZip = "",
+    [switch]$SkipModelDownload
+)
+$ErrorActionPreference = "Stop"
+
+$Here = $PSScriptRoot
+$InstallDir = "C:\ProgramData\KaeruIME"
+$DataHome = Join-Path $env:LOCALAPPDATA "KaeruIME"
+$LexDst = Join-Path $DataHome "lexicon"
+$ModelDir = Join-Path $DataHome "models"
+$ModelDst = Join-Path $ModelDir "ggml-model-Q5_K_M.gguf"
+
+# Detect packaged Release ZIP layout vs source repository layout
+$IsReleasePack = Test-Path (Join-Path $Here "kaeru_tsf.dll")
+if ($IsReleasePack) {
+    $BinDir = $Here
+    $DllSrc = Join-Path $Here "kaeru_tsf.dll"
+    $DataSrc = Join-Path $Here "data"
+    $LicSrc = Join-Path $Here "licenses"
+    $ScriptDir = $Here
+    $DownloadScript = Join-Path $Here "download-model.ps1"
+    $RepoLexSrc = ""
+} else {
+    $RepoRoot = (Resolve-Path (Join-Path $Here "..\..\..")).Path
+    $BinDir = Join-Path $RepoRoot "target\release"
+    $DllSrc = Join-Path $RepoRoot "platforms\windows\kaeru-tsf\target\release\kaeru_tsf.dll"
+    $DataSrc = Join-Path $RepoRoot "data"
+    $LicSrc = Join-Path $RepoRoot "licenses"
+    $ScriptDir = $Here
+    $DownloadScript = Join-Path $RepoRoot "scripts\release\download-model.ps1"
+    $RepoLexSrc = Join-Path $RepoRoot ".experiments\v2-assets\lexicon"
+}
+
+if (-not (Test-Path $DllSrc)) {
+    throw "kaeru_tsf.dll not found at $DllSrc"
+}
+
+Write-Host "[1/6] Stopping any running Kaeru IME processes..."
+Get-Process -Name "kaeru-ime" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "kaeru-settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+
+Write-Host "[2/6] Installing binaries & runtime libraries to $InstallDir..."
+New-Item -ItemType Directory -Force -Path $InstallDir, (Join-Path $InstallDir "data"), (Join-Path $InstallDir "licenses") | Out-Null
+
+# Hot-swap rename locked kaeru_tsf.dll if an older app still holds a handle
+$DllDst = Join-Path $InstallDir "kaeru_tsf.dll"
+Get-ChildItem $InstallDir -Filter "kaeru_tsf.dll.old*" -ErrorAction SilentlyContinue | ForEach-Object {
+    Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
+}
+if (Test-Path $DllDst) {
+    $Stamp = Get-Date -Format "yyyyMMddHHmmss"
+    try { Move-Item -Force $DllDst "$DllDst.old.$Stamp" } catch {}
+}
+Copy-Item -Force $DllSrc $DllDst
+
+foreach ($exe in @("kaeru-ime.exe", "kaeru-settings.exe")) {
+    $src = Join-Path $BinDir $exe
+    if (Test-Path $src) { Copy-Item -Force $src $InstallDir }
+}
+
+# Copy llama.dll + ggml*.dll
+$LlamaSearchDirs = @($BinDir)
+if (-not $IsReleasePack) {
+    $LlamaSearchDirs += (Join-Path $RepoRoot ".experiments\llama-build-v2\bin\Release")
+}
+foreach ($ldir in $LlamaSearchDirs) {
+    if (Test-Path (Join-Path $ldir "llama.dll")) {
+        Copy-Item -Force (Join-Path $ldir "llama.dll") $InstallDir
+        Copy-Item -Force (Join-Path $ldir "ggml*.dll") $InstallDir
+        break
+    }
+}
+
+# Copy BSD-3-Clause runtime TSV tables & licenses & helper scripts
+foreach ($tsv in @("symbols.tsv", "itaiji_variants.tsv", "modern_extra_dict.tsv")) {
+    $src = Join-Path $DataSrc $tsv
+    if (Test-Path $src) { Copy-Item -Force $src (Join-Path $InstallDir "data") }
+}
+if (Test-Path $LicSrc) {
+    Copy-Item -Force (Join-Path $LicSrc "*") (Join-Path $InstallDir "licenses") -ErrorAction SilentlyContinue
+}
+foreach ($sc in @("start-kaeru-server.ps1", "uninstall-tsf.ps1", "Uninstall-KaeruIME.bat")) {
+    $src = Join-Path $ScriptDir $sc
+    if (Test-Path $src) { Copy-Item -Force $src $InstallDir }
+}
+if (Test-Path $DownloadScript) {
+    Copy-Item -Force $DownloadScript $InstallDir
+}
+
+# Grant Read+Execute to ALL APPLICATION PACKAGES (S-1-15-2-1) so Win11 Notepad/Edge/Settings load kaeru_tsf.dll
+icacls $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
+
+Write-Host "[3/6] Setting up lexicon & Micro-GraphRAG assets in $LexDst..."
+New-Item -ItemType Directory -Force -Path $LexDst, $ModelDir | Out-Null
+if (-not (Test-Path (Join-Path $LexDst "vocab_trie.klex"))) {
+    # Locate kaeru-lexicon-v2.zip beside installer or parent folder
+    $ZipCandidates = @()
+    if (-not [string]::IsNullOrEmpty($LexiconZip)) { $ZipCandidates += $LexiconZip }
+    $ZipCandidates += (Join-Path $Here "kaeru-lexicon-v2.zip")
+    $ZipCandidates += (Join-Path (Split-Path -Parent $Here) "kaeru-lexicon-v2.zip")
+
+    $FoundZip = $ZipCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($FoundZip) {
+        Write-Host "  Extracting lexicon pack: $FoundZip"
+        $TmpExt = Join-Path $env:TEMP ("kaeru_lex_" + [Guid]::NewGuid().ToString("N"))
+        Expand-Archive -Path $FoundZip -DestinationPath $TmpExt -Force
+        $Inner = Join-Path $TmpExt "kaeru-lexicon-v2"
+        $CopyFrom = if (Test-Path $Inner) { $Inner } else { $TmpExt }
+        Copy-Item -Recurse -Force (Join-Path $CopyFrom "*") $LexDst
+        Remove-Item -Recurse -Force $TmpExt
+    } elseif ($RepoLexSrc -and (Test-Path (Join-Path $RepoLexSrc "vocab_trie.klex"))) {
+        Write-Host "  Copying lexicon assets from repository..."
+        Copy-Item -Force (Join-Path $RepoLexSrc "*") $LexDst
+    } elseif (Test-Path (Join-Path $Here "lexicon\vocab_trie.klex")) {
+        Copy-Item -Force (Join-Path $Here "lexicon\*") $LexDst
+    } else {
+        Write-Warning "Lexicon pack (kaeru-lexicon-v2.zip) not found beside installer. Extract it into $LexDst before starting the server."
+    }
+}
+
+Write-Host "[4/6] Checking neural conversion model (zenz-v3.2-small, CC-BY-SA 4.0)..."
+if (-not (Test-Path $ModelDst)) {
+    if (-not $SkipModelDownload -and (Test-Path (Join-Path $InstallDir "download-model.ps1"))) {
+        & (Join-Path $InstallDir "download-model.ps1") -Dest $ModelDst
+    } elseif (-not $IsReleasePack) {
+        $RepoModel = Join-Path $RepoRoot ".experiments\v2-assets\models\zenz-v3.2-small-gguf\ggml-model-Q5_K_M.gguf"
+        if (Test-Path $RepoModel) { Copy-Item -Force $RepoModel $ModelDst }
+    }
+}
+
+Write-Host "[5/6] Registering Windows 11 TSF IME & Start Menu / Startup shortcuts..."
+& regsvr32.exe /s $DllDst
+if ($LASTEXITCODE -ne 0) {
+    throw "regsvr32 failed with exit code $LASTEXITCODE"
+}
+
+$TipId = "0411:{7E4A1B82-9D3C-4F61-B2A5-3C8E7F1029A1}{8F5B2C93-AE4D-4072-C3B6-4D9F80213AB2}"
+$langs = Get-WinUserLanguageList
+$ja = $langs | Where-Object { $_.LanguageTag -like "ja*" } | Select-Object -First 1
+if ($ja -and -not ($ja.InputMethodTips -contains $TipId)) {
+    $ja.InputMethodTips.Add($TipId)
+    Set-WinUserLanguageList $langs -Force
+}
+
+$ws = New-Object -ComObject WScript.Shell
+$SettingsExe = Join-Path $InstallDir "kaeru-settings.exe"
+if (Test-Path $SettingsExe) {
+    $StartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Kaeru IME Settings.lnk"
+    $sc = $ws.CreateShortcut($StartMenu)
+    $sc.TargetPath = $SettingsExe
+    $sc.WorkingDirectory = $InstallDir
+    $sc.Description = "Kaeru IME Settings"
+    $sc.Save()
+}
+
+$StartupLink = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\Kaeru IME Server.lnk"
+$sc2 = $ws.CreateShortcut($StartupLink)
+$sc2.TargetPath = "powershell.exe"
+$sc2.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$InstallDir\start-kaeru-server.ps1`""
+$sc2.WorkingDirectory = $InstallDir
+$sc2.Description = "Kaeru IME Background Engine"
+$sc2.Save()
+
+Write-Host "[6/6] Starting Kaeru IME resident engine..."
+if ((Test-Path (Join-Path $LexDst "vocab_trie.klex")) -and (Test-Path $ModelDst)) {
+    & (Join-Path $InstallDir "start-kaeru-server.ps1")
+}
+
+Write-Host "[OK] Kaeru IME installed cleanly at $InstallDir!"
+Write-Host "     - Press Win+Space to select 'Kaeru IME'"
+Write-Host "     - Right-click the taskbar IME icon ('あ'/'A') -> 'Kaeru IME 設定...' to open Settings"

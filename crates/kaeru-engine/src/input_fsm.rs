@@ -1,0 +1,838 @@
+//! OS-agnostic Input Session Finite State Machine (`InputKeyFsm`), `PreeditBuffer`,
+//! sticky live-conversion preview composer, and Japanese kana/width transforms.
+//!
+//! Shared across Linux (IBus), Windows (TSF / local server), and macOS (IMK) so every OS
+//! frontend only needs a thin ~20-line OS-key-to-`ImeKey` mapper while inheriting identical
+//! romaji provenance tracking, keybindings, and state transitions.
+use crate::romaji::roman_to_kana;
+use crate::typo::{normalize_hiragana, to_katakana};
+use serde::{Deserialize, Serialize};
+
+/// Kana / ASCII width transformation triggered by `Ctrl+U/I/O/P/T` (or `F6..=F10`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KanaTransform {
+    /// Hiragana (`Ctrl+U` / `F6`)
+    Hiragana,
+    /// Full-width Katakana (`Ctrl+I` / `F7`)
+    Katakana,
+    /// Half-width Katakana (`Ctrl+O` / `F8`)
+    HalfwidthKatakana,
+    /// Full-width ASCII (`Ctrl+P` / `F9`)
+    FullwidthAscii,
+    /// Half-width ASCII (`Ctrl+T` / `F10`)
+    HalfwidthAscii,
+}
+
+/// Converts ASCII printable characters (`0x20..=0x7E`) to full-width Unicode equivalents.
+pub fn to_fullwidth_ascii(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ' ' => '\u{3000}',
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// Converts Hiragana/Katakana text to JIS X 0201 half-width Katakana (`ｱｲｳ...`).
+pub fn to_halfwidth_katakana(s: &str) -> String {
+    let kata = to_katakana(&normalize_hiragana(s));
+    let mut out = String::new();
+    for ch in kata.chars() {
+        let mapped = match ch {
+            'ァ' => "ｧ",
+            'ィ' => "ｨ",
+            'ゥ' => "ｩ",
+            'ェ' => "ｪ",
+            'ォ' => "ｫ",
+            'ャ' => "ｬ",
+            'ュ' => "ｭ",
+            'ョ' => "ｮ",
+            'ッ' => "ｯ",
+            'ー' => "ｰ",
+            'ア' => "ｱ",
+            'イ' => "ｲ",
+            'ウ' => "ｳ",
+            'エ' => "ｴ",
+            'オ' => "ｵ",
+            'カ' => "ｶ",
+            'キ' => "ｷ",
+            'ク' => "ｸ",
+            'ケ' => "ｹ",
+            'コ' => "ｺ",
+            'サ' => "ｻ",
+            'シ' => "ｼ",
+            'ス' => "ｽ",
+            'セ' => "ｾ",
+            'ソ' => "ｿ",
+            'タ' => "ﾀ",
+            'チ' => "ﾁ",
+            'ツ' => "ﾂ",
+            'テ' => "ﾃ",
+            'ト' => "ﾄ",
+            'ナ' => "ﾅ",
+            'ニ' => "ﾆ",
+            'ヌ' => "ﾇ",
+            'ネ' => "ﾈ",
+            'ノ' => "ﾉ",
+            'ハ' => "ﾊ",
+            'ヒ' => "ﾋ",
+            'フ' => "ﾌ",
+            'ヘ' => "ﾍ",
+            'ホ' => "ﾎ",
+            'マ' => "ﾏ",
+            'ミ' => "ﾐ",
+            'ム' => "ﾑ",
+            'メ' => "ﾒ",
+            'モ' => "ﾓ",
+            'ヤ' => "ﾔ",
+            'ユ' => "ﾕ",
+            'ヨ' => "ﾖ",
+            'ラ' => "ﾗ",
+            'リ' => "ﾘ",
+            'ル' => "ﾙ",
+            'レ' => "ﾚ",
+            'ロ' => "ﾛ",
+            'ワ' => "ﾜ",
+            'ヲ' => "ｦ",
+            'ン' => "ﾝ",
+            'ガ' => "ｶﾞ",
+            'ギ' => "ｷﾞ",
+            'グ' => "ｸﾞ",
+            'ゲ' => "ｹﾞ",
+            'ゴ' => "ｺﾞ",
+            'ザ' => "ｻﾞ",
+            'ジ' => "ｼﾞ",
+            'ズ' => "ｽﾞ",
+            'ゼ' => "ｾﾞ",
+            'ゾ' => "ｿﾞ",
+            'ダ' => "ﾀﾞ",
+            'ヂ' => "ﾁﾞ",
+            'ヅ' => "ﾂﾞ",
+            'デ' => "ﾃﾞ",
+            'ド' => "ﾄﾞ",
+            'バ' => "ﾊﾞ",
+            'ビ' => "ﾋﾞ",
+            'ブ' => "ﾌﾞ",
+            'ベ' => "ﾍﾞ",
+            'ボ' => "ﾎﾞ",
+            'パ' => "ﾊﾟ",
+            'ピ' => "ﾋﾟ",
+            'プ' => "ﾌﾟ",
+            'ペ' => "ﾍﾟ",
+            'ポ' => "ﾎﾟ",
+            'ヴ' => "ｳﾞ",
+            '、' => "､",
+            '。' => "｡",
+            '「' => "｢",
+            '」' => "｣",
+            '・' => "･",
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        out.push_str(mapped);
+    }
+    out
+}
+
+/// Applies `KanaTransform` to `(reading, raw_ascii)`.
+pub fn apply_kana_transform(tf: KanaTransform, reading: &str, raw_ascii: &str) -> String {
+    let hira = normalize_hiragana(reading);
+    let ascii = if raw_ascii.is_empty() {
+        reading
+    } else {
+        raw_ascii
+    };
+    match tf {
+        KanaTransform::Hiragana => hira,
+        KanaTransform::Katakana => to_katakana(&hira),
+        KanaTransform::HalfwidthKatakana => to_halfwidth_katakana(&hira),
+        KanaTransform::FullwidthAscii => to_fullwidth_ascii(ascii),
+        KanaTransform::HalfwidthAscii => ascii.to_string(),
+    }
+}
+
+/// Romaji-to-kana preedit buffer with strict `raw_ascii` provenance tracking.
+///
+/// Guarantees that editing with BackSpace (`koreha` -> BS -> `ha`) sets `raw_ascii_broken = true`
+/// so stale/partial raw ASCII can NEVER disagree with `kana_prefix` and corrupt conversion!
+#[derive(Clone, Debug, Default)]
+pub struct PreeditBuffer {
+    kana_prefix: String,
+    roman_tail: String,
+    raw_ascii: String,
+    raw_ascii_broken: bool,
+}
+
+impl PreeditBuffer {
+    pub fn from_kana(kana: String) -> Self {
+        Self {
+            kana_prefix: kana,
+            roman_tail: String::new(),
+            raw_ascii: String::new(),
+            raw_ascii_broken: true,
+        }
+    }
+
+    pub fn raw_ascii(&self) -> &str {
+        if self.raw_ascii_broken {
+            ""
+        } else {
+            &self.raw_ascii
+        }
+    }
+
+    pub fn push_char(&mut self, ch: char) -> bool {
+        if self.display_text().chars().count() >= 256 {
+            return false;
+        }
+        if self.is_empty() {
+            self.raw_ascii.clear();
+            self.raw_ascii_broken = false;
+        }
+        if !self.raw_ascii_broken {
+            self.raw_ascii.push(ch);
+        }
+        self.roman_tail.push(ch);
+        let converted = roman_to_kana(&self.roman_tail, false);
+        let split_byte = converted
+            .char_indices()
+            .find(|&(_, c)| c.is_ascii())
+            .map(|(i, _)| i)
+            .unwrap_or(converted.len());
+        self.kana_prefix.push_str(&converted[..split_byte]);
+        self.roman_tail = converted[split_byte..].to_string();
+        true
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        if !self.roman_tail.is_empty() {
+            let popped = self.roman_tail.pop();
+            if popped.is_some_and(|c| c.is_ascii()) && !self.raw_ascii_broken {
+                self.raw_ascii.pop();
+            } else {
+                self.raw_ascii.clear();
+                self.raw_ascii_broken = true;
+            }
+            if self.is_empty() {
+                self.raw_ascii.clear();
+                self.raw_ascii_broken = false;
+            }
+            true
+        } else if !self.kana_prefix.is_empty() {
+            self.kana_prefix.pop();
+            self.raw_ascii.clear();
+            self.raw_ascii_broken = !self.is_empty();
+            true
+        } else {
+            self.raw_ascii.clear();
+            self.raw_ascii_broken = false;
+            false
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.kana_prefix.is_empty() && self.roman_tail.is_empty()
+    }
+
+    pub fn kana_prefix(&self) -> &str {
+        &self.kana_prefix
+    }
+
+    /// Returns all committed + display-resolved kana (including `"nn"` -> `"ん"`, and optionally
+    /// trailing single `"n"` -> `"ん"` when `finish_trailing_n` is true) without mutating `roman_tail`.
+    pub fn kana_for_lookup(&self, finish_trailing_n: bool) -> String {
+        let mut s = self.kana_prefix.clone();
+        if !self.roman_tail.is_empty() {
+            let tail = roman_to_kana(&self.roman_tail, finish_trailing_n);
+            let split_byte = tail
+                .char_indices()
+                .find(|&(_, c)| c.is_ascii())
+                .map(|(i, _)| i)
+                .unwrap_or(tail.len());
+            s.push_str(&tail[..split_byte]);
+        }
+        s
+    }
+
+    /// Returns any unconverted trailing ASCII letters (e.g. `"k"` in `kyouhak`) so live conversion
+    /// preedit never hides unfinished romaji keystrokes, without duplicating interior ASCII+kana (`tyぽ`).
+    pub fn pending_ascii_tail(&self, finish_trailing_n: bool) -> String {
+        if self.roman_tail.is_empty() {
+            return String::new();
+        }
+        let tail = roman_to_kana(&self.roman_tail, finish_trailing_n);
+        let trailing_start = tail
+            .char_indices()
+            .rev()
+            .take_while(|&(_, c)| c.is_ascii())
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(tail.len());
+        tail[trailing_start..].to_string()
+    }
+
+    /// Returns true if the preedit contains unconverted ASCII letters before a kana character
+    /// (e.g. `typo` -> `tyぽ`, `cpu` -> `cぷ`, `github` -> `ぎtふb`), indicating an English/ASCII word.
+    pub fn has_interior_ascii(&self) -> bool {
+        let disp = self.display_text();
+        let mut saw_ascii_alpha = false;
+        for ch in disp.chars() {
+            if ch.is_ascii_alphabetic() {
+                saw_ascii_alpha = true;
+            } else if saw_ascii_alpha && !ch.is_ascii() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn display_text(&self) -> String {
+        let mut s = self.kana_prefix.clone();
+        s.push_str(&roman_to_kana(&self.roman_tail, false));
+        s
+    }
+
+    pub fn finish(&mut self) -> String {
+        if !self.roman_tail.is_empty() {
+            let tail = roman_to_kana(&self.roman_tail, true);
+            self.kana_prefix.push_str(&tail);
+            self.roman_tail.clear();
+        }
+        self.kana_prefix.clone()
+    }
+}
+
+/// Pure flicker-free live-conversion preview composer (macOS Live Conversion style).
+///
+/// Retains the previously converted prefix (`converted_surface`) while the user keeps typing
+/// beyond `converted_reading`, appending only the unconverted kana suffix and pending romaji tail.
+/// Returns `None` as soon as the user backspaces before `converted_reading`.
+pub fn compose_sticky_live_preview(
+    converted_reading: &str,
+    converted_surface: &str,
+    current_kana: &str,
+    pred_reading: &str,
+    pending_ascii_tail: &str,
+) -> Option<String> {
+    if converted_reading.is_empty() || converted_surface.is_empty() {
+        return None;
+    }
+    let suffix = current_kana
+        .strip_prefix(converted_reading)
+        .or_else(|| pred_reading.strip_prefix(converted_reading))?;
+    let mut out =
+        String::with_capacity(converted_surface.len() + suffix.len() + pending_ascii_tail.len());
+    out.push_str(converted_surface);
+    out.push_str(suffix);
+    out.push_str(pending_ascii_tail);
+    Some(out)
+}
+
+/// OS-agnostic modifier flags normalized from IBus / Win32 TSF / macOS IMK.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImeModifiers {
+    #[serde(default)]
+    pub shift: bool,
+    #[serde(default)]
+    pub ctrl: bool,
+    #[serde(default)]
+    pub alt: bool,
+    #[serde(default)]
+    pub super_or_meta: bool,
+    #[serde(default)]
+    pub is_release: bool,
+}
+
+/// OS-agnostic logical key normalized from IBus keysyms, Win32 VK codes, or macOS key events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum ImeKey {
+    Char(char),
+    /// Top-row digit `'1'..='8'` eligible for candidate selection in `Converting` mode.
+    DigitSelect(usize, char),
+    Space,
+    Enter,
+    Backspace,
+    Escape,
+    Tab,
+    BackTab,
+    Left,
+    Right,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    FnKana(KanaTransform),
+    ToggleDirectMode,
+    SwitchDirectMode,
+    SwitchKanaMode,
+    Convert,
+    Other,
+}
+
+/// Current input session mode passed into `InputKeyFsm::decide` and synced from core to OS frontends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputModeKind {
+    #[default]
+    Idle,
+    Composing { has_predictions: bool },
+    Converting,
+}
+
+/// Authoritative input state snapshot emitted by the shared IME core in every action
+/// so Linux (IBus), Windows (TSF), and macOS (IMK) frontends never guess or drift from server state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputStateSync {
+    pub mode: InputModeKind,
+    pub direct_mode: bool,
+}
+
+/// Pure semantic command produced by `InputKeyFsm::decide`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputCommand {
+    /// Do not consume key; pass through to host application (optionally clearing stale Idle context).
+    PassThrough { clear_idle_context: bool },
+    /// Toggle Direct ASCII <-> Kana input mode.
+    ToggleDirectMode,
+    /// Explicitly set Direct ASCII (`true`) or Kana (`false`) mode.
+    SetDirectMode(bool),
+    /// Trigger one-key post-commit retroactive context fix (`Alt+Z` or `Ctrl+Shift+R`) if pending.
+    ApplyRetroFix,
+    /// `Idle -> Composing`: start a new composition with `ch`.
+    StartComposing(char),
+    /// `Composing`: cancel prediction selection or cancel entire composition (`Idle`).
+    ComposingEscape,
+    /// `Composing`: clear prediction selection or backspace preedit (returning to `Idle` if empty).
+    ComposingBackspace,
+    /// `Composing -> Idle`: commit selected prediction / live conversion / raw reading.
+    ComposingEnter,
+    /// `Composing`: cycle inline predictions (`Tab` / `Shift+Tab`).
+    ComposingCyclePred { reverse: bool },
+    /// `Composing`: step prediction cursor up (`Up`).
+    ComposingStepPredUp,
+    /// `Composing`: step prediction cursor down (`Down` when predictions exist).
+    ComposingStepPredDown,
+    /// `Composing`: apply kana/ASCII width transform (`Ctrl+U/I/O/P/T`).
+    ComposingTransform(KanaTransform),
+    /// `Composing -> Converting`: open conversion candidate menu (`Space` / `Henkan`).
+    ComposingStartConvert,
+    /// `Composing`: append printable ASCII char (committing selected prediction first if any).
+    ComposingAppendChar(char),
+    /// `Composing`: swallow navigation keys (`Left/Right/Home/End/PgUp/PgDn`) without passing through.
+    ComposingKeep,
+    /// `Converting -> Composing`: revert conversion back to editable kana preedit.
+    ConvertingCancelToComposing,
+    /// `Converting`: move candidate selection cursor by `delta`.
+    ConvertingCursorStep(isize),
+    /// `Converting`: move candidate menu page by `page_delta`.
+    ConvertingPageStep(isize),
+    /// `Converting`: focus adjacent bunsetsu segment (`Left` / `Right`).
+    ConvertingSegmentFocus(isize),
+    /// `Converting`: resize focused bunsetsu boundary (`Shift+Left` / `Shift+Right`).
+    ConvertingSegmentResize(isize),
+    /// `Converting`: select and commit 0-based candidate index on current page (`1`..`8`).
+    ConvertingSelectNumber(usize),
+    /// `Converting -> Composing`: transform reading (`Ctrl+U/I/O/P/T`).
+    ConvertingTransform(KanaTransform),
+    /// `Converting -> Idle`: commit selected candidate.
+    ConvertingCommit,
+    /// `Converting -> Composing`: commit selected candidate and immediately start new composition with `ch`.
+    ConvertingCommitAndStart(char),
+    /// `Converting`: absorb unrecognized keys without closing candidate window.
+    ConvertingKeep,
+}
+
+/// Stateless, pure, OS-agnostic Japanese IME key-transition Finite State Machine.
+pub struct InputKeyFsm;
+
+impl InputKeyFsm {
+    /// Deterministically maps `(mode, key, mods, direct_mode, purpose_sensitive, toggle_ascii_key)`
+    /// to a single semantic `InputCommand`.
+    pub fn decide(
+        mode: InputModeKind,
+        key: ImeKey,
+        mods: ImeModifiers,
+        direct_mode: bool,
+        purpose_sensitive: bool,
+        toggle_ascii_key: bool,
+    ) -> InputCommand {
+        if mods.is_release || mods.super_or_meta || purpose_sensitive {
+            return InputCommand::PassThrough {
+                clear_idle_context: false,
+            };
+        }
+
+        // 1. Mode switching (Zenkaku/Hankaku, Eisu, Alt+`, Muhenkan, Henkan/Hiragana_Katakana)
+        if toggle_ascii_key {
+            let is_toggle = (!mods.ctrl && key == ImeKey::ToggleDirectMode)
+                || (mods.alt && !mods.ctrl && key == ImeKey::Char('`'));
+            if is_toggle {
+                return InputCommand::ToggleDirectMode;
+            }
+            if !mods.ctrl
+                && !mods.alt
+                && key == ImeKey::SwitchDirectMode
+                && mode == InputModeKind::Idle
+            {
+                return InputCommand::SetDirectMode(true);
+            }
+            if !mods.ctrl
+                && !mods.alt
+                && matches!(key, ImeKey::Convert | ImeKey::SwitchKanaMode)
+                && direct_mode
+            {
+                return InputCommand::SetDirectMode(false);
+            }
+        }
+
+        // 2. Alt shortcuts (only Alt+Z retroactive fix while Idle; everything else passes through)
+        if mods.alt {
+            if !mods.ctrl
+                && matches!(key, ImeKey::Char('z' | 'Z'))
+                && mode == InputModeKind::Idle
+            {
+                return InputCommand::ApplyRetroFix;
+            }
+            return InputCommand::PassThrough {
+                clear_idle_context: false,
+            };
+        }
+
+        // 3. Direct ASCII mode passes all remaining keys straight through
+        if direct_mode {
+            return InputCommand::PassThrough {
+                clear_idle_context: false,
+            };
+        }
+
+        // 4. Ctrl shortcuts (Idle: only Ctrl+Shift+R retro fix; Active: classic Japanese IME Ctrl keys)
+        let effective_key = if mods.ctrl {
+            if mode == InputModeKind::Idle {
+                if mods.shift && matches!(key, ImeKey::Char('r' | 'R')) {
+                    return InputCommand::ApplyRetroFix;
+                }
+                return InputCommand::PassThrough {
+                    clear_idle_context: false,
+                };
+            }
+            match key {
+                ImeKey::Char('h' | 'H') => ImeKey::Backspace,
+                ImeKey::Char('m' | 'M' | 'j' | 'J') => ImeKey::Enter,
+                ImeKey::Char('g' | 'G') => ImeKey::Escape,
+                ImeKey::Char('u' | 'U') => ImeKey::FnKana(KanaTransform::Hiragana),
+                ImeKey::Char('i' | 'I') => ImeKey::FnKana(KanaTransform::Katakana),
+                ImeKey::Char('o' | 'O') => ImeKey::FnKana(KanaTransform::HalfwidthKatakana),
+                ImeKey::Char('p' | 'P') => ImeKey::FnKana(KanaTransform::FullwidthAscii),
+                ImeKey::Char('t' | 'T') => ImeKey::FnKana(KanaTransform::HalfwidthAscii),
+                _ => {
+                    return InputCommand::PassThrough {
+                        clear_idle_context: false,
+                    };
+                }
+            }
+        } else {
+            // Bare F6-F10 keys pass straight through to host apps (only Ctrl+U/I/O/P/T transform kana)
+            if matches!(key, ImeKey::FnKana(_)) {
+                return InputCommand::PassThrough {
+                    clear_idle_context: false,
+                };
+            }
+            key
+        };
+
+        // 5. State-specific transition table (`Idle` / `Composing` / `Converting`)
+        match mode {
+            InputModeKind::Idle => match effective_key {
+                ImeKey::Char(ch) | ImeKey::DigitSelect(_, ch) if ch.is_ascii_graphic() => {
+                    InputCommand::StartComposing(ch)
+                }
+                ImeKey::Enter
+                | ImeKey::Backspace
+                | ImeKey::Escape
+                | ImeKey::Left
+                | ImeKey::Right
+                | ImeKey::Up
+                | ImeKey::Down
+                | ImeKey::Home
+                | ImeKey::End => InputCommand::PassThrough {
+                    clear_idle_context: true,
+                },
+                _ => InputCommand::PassThrough {
+                    clear_idle_context: false,
+                },
+            },
+            InputModeKind::Composing { has_predictions } => match effective_key {
+                ImeKey::Escape => InputCommand::ComposingEscape,
+                ImeKey::Backspace => InputCommand::ComposingBackspace,
+                ImeKey::Enter => InputCommand::ComposingEnter,
+                ImeKey::Tab => InputCommand::ComposingCyclePred {
+                    reverse: mods.shift,
+                },
+                ImeKey::BackTab => InputCommand::ComposingCyclePred { reverse: true },
+                ImeKey::FnKana(tf) => InputCommand::ComposingTransform(tf),
+                ImeKey::Up => InputCommand::ComposingStepPredUp,
+                ImeKey::Down if has_predictions => InputCommand::ComposingStepPredDown,
+                ImeKey::Space | ImeKey::Convert | ImeKey::Down => {
+                    InputCommand::ComposingStartConvert
+                }
+                ImeKey::Char(ch) | ImeKey::DigitSelect(_, ch) if ch.is_ascii_graphic() => {
+                    InputCommand::ComposingAppendChar(ch)
+                }
+                ImeKey::Left
+                | ImeKey::Right
+                | ImeKey::Home
+                | ImeKey::End
+                | ImeKey::PageUp
+                | ImeKey::PageDown => InputCommand::ComposingKeep,
+                _ => InputCommand::PassThrough {
+                    clear_idle_context: false,
+                },
+            },
+            InputModeKind::Converting => match effective_key {
+                ImeKey::Escape | ImeKey::Backspace => InputCommand::ConvertingCancelToComposing,
+                ImeKey::Space | ImeKey::Down => InputCommand::ConvertingCursorStep(1),
+                ImeKey::Tab => InputCommand::ConvertingCursorStep(if mods.shift { -1 } else { 1 }),
+                ImeKey::BackTab | ImeKey::Up => InputCommand::ConvertingCursorStep(-1),
+                ImeKey::FnKana(tf) => InputCommand::ConvertingTransform(tf),
+                ImeKey::PageDown => InputCommand::ConvertingPageStep(1),
+                ImeKey::PageUp => InputCommand::ConvertingPageStep(-1),
+                ImeKey::Left => {
+                    if mods.shift {
+                        InputCommand::ConvertingSegmentResize(-1)
+                    } else {
+                        InputCommand::ConvertingSegmentFocus(-1)
+                    }
+                }
+                ImeKey::Right => {
+                    if mods.shift {
+                        InputCommand::ConvertingSegmentResize(1)
+                    } else {
+                        InputCommand::ConvertingSegmentFocus(1)
+                    }
+                }
+                ImeKey::DigitSelect(idx, _) => InputCommand::ConvertingSelectNumber(idx),
+                ImeKey::Enter => InputCommand::ConvertingCommit,
+                ImeKey::Char(ch) if ch.is_ascii_graphic() => {
+                    InputCommand::ConvertingCommitAndStart(ch)
+                }
+                _ => InputCommand::ConvertingKeep,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preedit_buffer_tracks_raw_ascii_provenance_across_backspace() {
+        let mut buf = PreeditBuffer::default();
+        for c in "koreha".chars() {
+            buf.push_char(c);
+        }
+        assert_eq!(buf.display_text(), "これは");
+        assert_eq!(buf.raw_ascii(), "koreha");
+
+        // Deleting an already-committed kana (`は`) breaks raw_ascii provenance
+        assert!(buf.backspace());
+        assert_eq!(buf.display_text(), "これ");
+        assert_eq!(buf.raw_ascii(), "");
+
+        // Re-typing `ha` MUST keep raw_ascii empty (never `"ha"` on `"これは"`!)
+        buf.push_char('h');
+        buf.push_char('a');
+        assert_eq!(buf.display_text(), "これは");
+        assert_eq!(buf.raw_ascii(), "");
+
+        // Deleting all the way to empty restores clean provenance for the next word
+        while buf.backspace() {}
+        assert!(buf.is_empty());
+        for c in "typo".chars() {
+            buf.push_char(c);
+        }
+        assert_eq!(buf.raw_ascii(), "typo");
+        assert!(buf.has_interior_ascii());
+    }
+
+    #[test]
+    fn input_key_fsm_transitions_are_complete_and_deterministic() {
+        let none = ImeModifiers::default();
+        let ctrl = ImeModifiers {
+            ctrl: true,
+            ..none
+        };
+        let shift = ImeModifiers {
+            shift: true,
+            ..none
+        };
+        let alt = ImeModifiers { alt: true, ..none };
+
+        // Idle -> Composing
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Idle, ImeKey::Char('k'), none, false, false, true),
+            InputCommand::StartComposing('k')
+        );
+        // Idle Enter clears stale context
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Idle, ImeKey::Enter, none, false, false, true),
+            InputCommand::PassThrough {
+                clear_idle_context: true
+            }
+        );
+        // Alt+Z / Ctrl+Shift+R retroactive fix only while Idle
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Idle, ImeKey::Char('z'), alt, false, false, true),
+            InputCommand::ApplyRetroFix
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Idle,
+                ImeKey::Char('R'),
+                ImeModifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..none
+                },
+                false,
+                false,
+                true
+            ),
+            InputCommand::ApplyRetroFix
+        );
+        // Bare F7 passes through; Ctrl+I transforms to Katakana while Composing
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Composing {
+                    has_predictions: false
+                },
+                ImeKey::FnKana(KanaTransform::Katakana),
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::PassThrough {
+                clear_idle_context: false
+            }
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Composing {
+                    has_predictions: false
+                },
+                ImeKey::Char('i'),
+                ctrl,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ComposingTransform(KanaTransform::Katakana)
+        );
+        // Converting: Shift+Right resizes segment; Right focuses next segment; DigitSelect picks candidate
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Converting, ImeKey::Right, shift, false, false, true),
+            InputCommand::ConvertingSegmentResize(1)
+        );
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Converting, ImeKey::Right, none, false, false, true),
+            InputCommand::ConvertingSegmentFocus(1)
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Converting,
+                ImeKey::DigitSelect(2, '3'),
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ConvertingSelectNumber(2)
+        );
+    }
+
+    #[test]
+    fn kana_transforms_cover_all_five_modes() {
+        assert_eq!(
+            apply_kana_transform(KanaTransform::Hiragana, "きょう", "kyou"),
+            "きょう"
+        );
+        assert_eq!(
+            apply_kana_transform(KanaTransform::Katakana, "きょう", "kyou"),
+            "キョウ"
+        );
+        assert_eq!(
+            apply_kana_transform(KanaTransform::HalfwidthKatakana, "がっこう", "gakkou"),
+            "ｶﾞｯｺｳ"
+        );
+        assert_eq!(
+            apply_kana_transform(KanaTransform::FullwidthAscii, "てすと", "test"),
+            "ｔｅｓｔ"
+        );
+        assert_eq!(
+            apply_kana_transform(KanaTransform::HalfwidthAscii, "てすと", "test"),
+            "test"
+        );
+    }
+
+    #[test]
+    fn ime_key_and_modifiers_serde_roundtrip() {
+        let keys = [
+            ImeKey::Char('k'),
+            ImeKey::DigitSelect(2, '3'),
+            ImeKey::Space,
+            ImeKey::Enter,
+            ImeKey::FnKana(KanaTransform::Katakana),
+            ImeKey::ToggleDirectMode,
+            ImeKey::Other,
+        ];
+        for key in keys {
+            let json = serde_json::to_string(&key).expect("serialize ImeKey");
+            let back: ImeKey = serde_json::from_str(&json).expect("deserialize ImeKey");
+            assert_eq!(back, key);
+        }
+        let mods = ImeModifiers {
+            shift: true,
+            ctrl: false,
+            alt: true,
+            super_or_meta: false,
+            is_release: false,
+        };
+        let json = serde_json::to_string(&mods).expect("serialize ImeModifiers");
+        let back: ImeModifiers = serde_json::from_str(&json).expect("deserialize ImeModifiers");
+        assert_eq!(back, mods);
+        // Omitted fields default to false
+        let minimal: ImeModifiers = serde_json::from_str("{}").expect("empty mods");
+        assert_eq!(minimal, ImeModifiers::default());
+    }
+
+    #[test]
+    fn preedit_buffer_standard_japanese_ime_nn_rules() {
+        for (romaji, expected) in [
+            ("sennyou", "せんよう"),
+            ("sennnyou", "せんにょう"),
+            ("rennai", "れんあい"),
+            ("gennin", "げんいん"),
+            ("honnyaku", "ほんやく"),
+            ("shinnyou", "しんよう"),
+            ("kanni", "かんい"),
+            ("konnnichiha", "こんにちは"),
+            ("kon'nichiha", "こんにちは"),
+            ("annnai", "あんない"),
+            ("xn", "ん"),
+        ] {
+            let mut buf = PreeditBuffer::default();
+            for ch in romaji.chars() {
+                assert!(buf.push_char(ch));
+            }
+            assert_eq!(buf.finish(), expected, "failed for {romaji}");
+        }
+    }
+}

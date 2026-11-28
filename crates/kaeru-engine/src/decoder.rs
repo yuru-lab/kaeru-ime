@@ -1,0 +1,3260 @@
+//! Unified Kaeru v2 Conversion & Prediction Engine supporting all 3 experimental strategies
+//! (`ReadingCursorBeam`, `NeuralLattice`, `HybridAlignBeam`) + `RawGreedy` baseline.
+use crate::candidate_fsm::{
+    is_noisy_lexicon_surface as fsm_is_noisy_lexicon_surface, CandidateEvent, CandidateMenuFsm,
+};
+use crate::candidate_pool::{CandidateLayer, CandidatePool};
+use crate::conversion_fsm::{ConversionPipelineFsm, ConversionTrace, ConvertIntent};
+use crate::english::EnglishAssist;
+use crate::graph::KnowledgeGraph;
+use crate::lattice::LatticeBuilder;
+use crate::lexicon::{KanjiReadingsTable, LexiconProvider};
+use crate::llama_ffi::{top_k_log_probs, LlamaConfig, LlamaRuntime};
+use crate::personal::PersonalIndex;
+use crate::reading_cursor::{CursorState, ReadingAligner};
+use crate::tankanji::TankanjiIndex;
+use crate::typo::{expand_typo_variants, normalize_hiragana, to_katakana, EditKind};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoderMode {
+    /// Unconstrained raw greedy generation (baseline to measure LLM hallucination rate).
+    RawGreedy,
+    /// Strategy B: Reading-Cursor Synchronized Speculative Beam Decoding + Lattice complement.
+    #[default]
+    ReadingCursorBeam,
+    /// Strategy A: Pure-Rust Apache-2.0 SudachiDict+Typo Lattice N-best + Causal LM scoring.
+    NeuralLattice,
+    /// Strategy H: Fast Beam Generation + Typo-Tolerant Reading Aligner + Lattice fallback.
+    HybridAlignBeam,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptFormat {
+    /// `zenz-v3.2` PUA format: `\u{ee02}{left}\u{ee00}{KATAKANA}\u{ee01}`
+    #[default]
+    ZenzV3,
+    /// Kaeru-Core native 1-model format (`llm-jp-3` Unigram): `{left}\n読:{hira}\n→`
+    KaeruCoreV1,
+    /// Kaeru-Core v3 Asymmetric format: Character-Atomic Reading Prefill × Subword Kanji Decode!
+    KaeruCoreV2,
+    /// Kaeru-Core v7 Bilingual + Micro-GraphRAG format:
+    /// `[left]\n[辞: GraphRAG hints]\n読:{char-atomic reading}\n→` (plus English `英:` support!)
+    KaeruCoreV3,
+    /// General-purpose Japanese Causal LM (zero-shot likelihood `P(surface | left)` for Strategy A,
+    /// or few-shot/instruction format for generation).
+    PlainJapaneseLm,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConvertRequest {
+    pub reading: String,
+    pub left_context: String,
+    /// Optional raw ASCII keystrokes captured before romaji-to-kana conversion (e.g. `"typo"`, `"ime"`),
+    /// enabling seamless bilingual English / acronym recovery in Hiragana mode without switching IME mode.
+    pub raw_ascii: String,
+    pub private: bool,
+    pub max_candidates: usize,
+    pub budget_ms: u32,
+    pub allow_typos: bool,
+}
+
+impl Default for ConvertRequest {
+    fn default() -> Self {
+        Self {
+            reading: String::new(),
+            left_context: String::new(),
+            raw_ascii: String::new(),
+            private: false,
+            max_candidates: 10,
+            budget_ms: 250,
+            allow_typos: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PredictRequest {
+    pub prefix_reading: String,
+    pub left_context: String,
+    pub private: bool,
+    pub limit: usize,
+    pub budget_ms: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CandidateItem {
+    pub text: String,
+    pub source: String,
+    pub score: f32,
+    pub edit_kind: EditKind,
+    pub reading_verified: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ConvertResult {
+    pub candidates: Vec<CandidateItem>,
+    pub elapsed_us: u64,
+    pub mode: DecoderMode,
+    pub hallucination_blocked: usize,
+    pub trace: ConversionTrace,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PredictResult {
+    pub candidates: Vec<CandidateItem>,
+    pub elapsed_us: u64,
+}
+
+/// Result of post-commit retroactive context verification (`before + candidate + right_context`).
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct RetroactiveFix {
+    pub reading: String,
+    pub old_surface: String,
+    pub new_surface: String,
+    pub margin_nats: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub mode: DecoderMode,
+    pub prompt_format: PromptFormat,
+    pub beam_width: usize,
+    pub top_k_per_step: usize,
+    pub lattice_nbest: usize,
+    pub max_typo_edits: u8,
+    pub lattice_cost_weight: f32,
+    /// Optional 2nd-stage Pro rescorer weight (`final = zenz_score + rescore_alpha * lm_score`).
+    pub rescore_alpha: f32,
+    /// Skip 2nd-stage rescorer when top1 - top2 beam margin already exceeds this threshold (nats).
+    pub rescore_skip_margin: f32,
+    /// Single-model self-rescore (`DELEGATE:DEEP_RETHINK`) weight for unified `KaeruCore` models
+    /// when no external 2nd rescorer is loaded (+0 MiB extra RAM). Set > 0.0 to enable.
+    pub self_rescore_alpha: f32,
+    /// Dynamic beam pruning margin (nats): drop active beams more than this far behind best beam.
+    pub beam_prune_margin: f32,
+    /// Per-plugin ON/OFF flags for deterministic rewriters (date/weekday, calc, symbols, epoch, uuid, base).
+    pub rewriters: crate::rewriters::RewriterConfig,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            mode: DecoderMode::ReadingCursorBeam,
+            prompt_format: PromptFormat::ZenzV3,
+            beam_width: 4,
+            top_k_per_step: 32,
+            lattice_nbest: 24,
+            max_typo_edits: 0,
+            lattice_cost_weight: 0.00018,
+            rescore_alpha: 0.75,
+            rescore_skip_margin: 3.5,
+            self_rescore_alpha: 0.0,
+            beam_prune_margin: 3.0,
+            rewriters: crate::rewriters::RewriterConfig::default(),
+        }
+    }
+}
+
+pub struct ConversionEngine<L: LexiconProvider> {
+    pub llama: LlamaRuntime,
+    pub rescorer: Option<LlamaRuntime>,
+    rescorer_spec: Option<(PathBuf, PathBuf, LlamaConfig)>,
+    last_rescore_used: Instant,
+    pub kanji: KanjiReadingsTable,
+    pub tankanji: TankanjiIndex,
+    pub lexicon: L,
+    pub graph: Option<KnowledgeGraph>,
+    pub english: Option<EnglishAssist>,
+    pub personal: PersonalIndex,
+    pub config: EngineConfig,
+}
+
+impl<L: LexiconProvider> ConversionEngine<L> {
+    pub fn new(
+        llama: LlamaRuntime,
+        kanji: KanjiReadingsTable,
+        lexicon: L,
+        personal: PersonalIndex,
+        config: EngineConfig,
+    ) -> Self {
+        let tankanji = TankanjiIndex::from_kanji_table(&kanji);
+        Self {
+            llama,
+            rescorer: None,
+            rescorer_spec: None,
+            last_rescore_used: Instant::now(),
+            kanji,
+            tankanji,
+            lexicon,
+            graph: None,
+            english: None,
+            personal,
+            config,
+        }
+    }
+
+    /// Initializes a clean staged `CandidateMenuFsm` (`TopAi -> WithLexicon -> Exhaustive`)
+    /// for a reading/segment with its initial AI candidates.
+    pub fn open_candidate_fsm(
+        &self,
+        reading: &str,
+        top_ai: Vec<CandidateItem>,
+    ) -> CandidateMenuFsm {
+        let mut fsm = CandidateMenuFsm::new();
+        fsm.apply(
+            CandidateEvent::Begin {
+                reading: reading.to_string(),
+                top_ai,
+            },
+            &self.lexicon,
+            &self.tankanji,
+        );
+        fsm
+    }
+
+    /// Expands a reading through all FSM stages (`TopAi -> WithLexicon -> Exhaustive`) so EVERY
+    /// matching symbol, dictionary homophone, single kanji (JIS1..4 / itaiji / kyujitai), and
+    /// kana literal is returned in deterministic deduplicated order.
+    pub fn expand_exhaustive_candidates(
+        &self,
+        reading: &str,
+        top_ai: Vec<CandidateItem>,
+    ) -> Vec<CandidateItem> {
+        let mut fsm = self.open_candidate_fsm(reading, top_ai);
+        fsm.apply(CandidateEvent::ExpandAll, &self.lexicon, &self.tankanji);
+        fsm.candidates().to_vec()
+    }
+
+    /// Attaches a zero-copy mmap `KnowledgeGraph` (`KRUGPH01`) for sub-millisecond
+    /// Micro-GraphRAG hint injection (`PromptFormat::KaeruCoreV3`, `RssAnon = 0 MiB`).
+    pub fn with_graph(mut self, graph: KnowledgeGraph) -> Self {
+        self.graph = Some(graph);
+        self
+    }
+
+    pub fn with_english(mut self, english: EnglishAssist) -> Self {
+        self.english = Some(english);
+        self
+    }
+
+    pub fn with_rescorer(mut self, rescorer: LlamaRuntime) -> Self {
+        self.rescorer = Some(rescorer);
+        self.last_rescore_used = Instant::now();
+        self
+    }
+
+    /// Registers a Stage-2 rescorer along with its reload spec so it can be automatically
+    /// unloaded after idle timeout to save ~150-180 MiB RAM and reloaded transparently on demand.
+    pub fn with_rescorer_spec(
+        mut self,
+        rescorer: LlamaRuntime,
+        dylib_path: PathBuf,
+        model_path: PathBuf,
+        cfg: LlamaConfig,
+    ) -> Self {
+        self.rescorer = Some(rescorer);
+        self.rescorer_spec = Some((dylib_path, model_path, cfg));
+        self.last_rescore_used = Instant::now();
+        self
+    }
+
+    pub fn has_rescorer(&self) -> bool {
+        self.rescorer.is_some() || self.rescorer_spec.is_some()
+    }
+
+    fn ensure_rescorer_loaded(&mut self) -> bool {
+        if self.rescorer.is_some() {
+            self.last_rescore_used = Instant::now();
+            return true;
+        }
+        let Some((dylib, model, cfg)) = self.rescorer_spec.clone() else {
+            return false;
+        };
+        match LlamaRuntime::load(&dylib, &model, cfg) {
+            Ok(rt) => {
+                self.rescorer = Some(rt);
+                self.last_rescore_used = Instant::now();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Unloads the optional Stage-2 rescorer model after `idle_secs` of inactivity to slash
+    /// background resident RAM (~150-180 MiB saved); it reloads transparently on next use.
+    pub fn maybe_unload_idle_rescorer(&mut self, idle_secs: u64) -> bool {
+        if self.rescorer.is_some()
+            && self.rescorer_spec.is_some()
+            && self.last_rescore_used.elapsed() >= Duration::from_secs(idle_secs)
+        {
+            self.rescorer = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn format_prompt(&self, left_context: &str, reading_hira: &str) -> String {
+        let left_tail: String = left_context
+            .chars()
+            .rev()
+            .take(64)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        match self.config.prompt_format {
+            PromptFormat::ZenzV3 => {
+                // Convert fullwidth digits `０-９` -> `0-9` inside the prompt so zenz handles
+                // mixed numeric dates/times (`８がつ１にち` -> `8月1日`, `３じ` -> `3時`) cleanly.
+                let kata: String = to_katakana(reading_hira)
+                    .chars()
+                    .map(|c| {
+                        let o = c as u32;
+                        if (0xFF10..=0xFF19).contains(&o) {
+                            char::from_u32(o - 0xFEE0).unwrap_or(c)
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                let mut p = String::new();
+                if !left_tail.is_empty() {
+                    p.push('\u{ee02}');
+                    p.push_str(&left_tail);
+                }
+                p.push('\u{ee00}');
+                p.push_str(&kata);
+                p.push('\u{ee01}');
+                p
+            }
+            PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 => {
+                if left_tail.is_empty() {
+                    format!("読:{reading_hira}\n→")
+                } else {
+                    format!("{left_tail}\n読:{reading_hira}\n→")
+                }
+            }
+            PromptFormat::KaeruCoreV3 => {
+                // Micro-GraphRAG (<0.3ms, RssAnon 0 MiB): inject top-5 contextually voted entities
+                // into the `辞:` hint line when KnowledgeGraph is loaded and finds clean support.
+                let hint_line = if let Some(ref g) = self.graph {
+                    let hints = g.retrieve_hints_with_lexicon(&left_tail, reading_hira, &self.lexicon, 5);
+                    if hints.is_empty() {
+                        String::new()
+                    } else {
+                        let joined = hints
+                            .into_iter()
+                            .map(|h| h.surface)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("辞:{joined}")
+                    }
+                } else {
+                    String::new()
+                };
+                match (left_tail.is_empty(), hint_line.is_empty()) {
+                    (true, true) => format!("読:{reading_hira}\n→"),
+                    (false, true) => format!("{left_tail}\n読:{reading_hira}\n→"),
+                    (true, false) => format!("{hint_line}\n読:{reading_hira}\n→"),
+                    (false, false) => format!("{left_tail}\n{hint_line}\n読:{reading_hira}\n→"),
+                }
+            }
+            PromptFormat::PlainJapaneseLm => {
+                // Direct Japanese context continuation prompt for zero-shot LM likelihood scoring
+                if left_tail.is_empty() {
+                    "日本語の自然な文章：".to_string()
+                } else {
+                    left_tail
+                }
+            }
+        }
+    }
+
+    /// Tokenizes prompt cleanly, matching HF SentencePiece Unigram exact `<0x0A>` newline and
+    /// leading `▁` space semantics for `KaeruCoreV1` and character-atomic reading prefill for `KaeruCoreV2/V3`.
+    fn tokenize_prompt(&self, prompt: &str) -> Result<Vec<i32>, String> {
+        if !matches!(
+            self.config.prompt_format,
+            PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 | PromptFormat::KaeruCoreV3
+        ) {
+            return self.llama.tokenize(prompt, true, true);
+        }
+        let nl_tok = self
+            .llama
+            .tokenize("<0x0A>", false, true)
+            .ok()
+            .and_then(|v| if v.len() == 1 { Some(v[0]) } else { None })
+            .unwrap_or(18);
+        // Anchor bare pieces after `:` so SentencePiece UGM (`t5`) NEVER injects a bogus leading `▁`
+        // (add_space_prefix) onto every single character of `読:...` or onto `→` / `読:` after `<0x0A>`!
+        let colon_pfx = self.llama.tokenize(":", false, false)?;
+        let tokenize_bare = |s: &str| -> Result<Vec<i32>, String> {
+            let mut buf = String::with_capacity(s.len() + 1);
+            buf.push(':');
+            buf.push_str(s);
+            let full = self.llama.tokenize(&buf, false, false)?;
+            if !colon_pfx.is_empty() && full.starts_with(&colon_pfx) && full.len() > colon_pfx.len()
+            {
+                Ok(full[colon_pfx.len()..].to_vec())
+            } else {
+                self.llama.tokenize(s, false, false)
+            }
+        };
+        let char_atomic_reading = matches!(
+            self.config.prompt_format,
+            PromptFormat::KaeruCoreV2 | PromptFormat::KaeruCoreV3
+        );
+        let mut ids: Vec<i32> = Vec::new();
+        for (i, line) in prompt.split('\n').enumerate() {
+            if i == 0 {
+                if char_atomic_reading && line.starts_with("読:") {
+                    // `[BOS, ▁読, :]` + 1 bare token per reading character!
+                    ids.extend(self.llama.tokenize(" 読:", true, false)?);
+                    for ch in line["読:".len()..].chars() {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        ids.extend(tokenize_bare(s)?);
+                    }
+                } else {
+                    let with_sp = format!(" {line}");
+                    ids.extend(self.llama.tokenize(&with_sp, true, false)?);
+                }
+            } else {
+                ids.push(nl_tok);
+                if char_atomic_reading && line.starts_with("読:") {
+                    ids.extend(tokenize_bare("読:")?);
+                    for ch in line["読:".len()..].chars() {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        ids.extend(tokenize_bare(s)?);
+                    }
+                } else if !line.is_empty() {
+                    ids.extend(tokenize_bare(line)?);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Bilingual English spell-correction & phrase completion.
+    /// Uses Pure-Rust `EnglishAssist` (`< 0.2ms`) when loaded (always active for `ZenzV3`!),
+    /// falling back to neural `英:{input}\n→` generation for `KaeruCoreV3`.
+    pub fn assist_english(
+        &mut self,
+        left_context: &str,
+        input: &str,
+        max_tokens: usize,
+        budget_ms: u32,
+    ) -> Result<String, String> {
+        if let Some(ref eng) = self.english {
+            let trimmed = input.trim();
+            if !trimmed.contains(' ') && max_tokens <= 8 {
+                if let Some(pred) = eng.predict_words(left_context, trimmed, 1).into_iter().next() {
+                    return Ok(pred);
+                }
+            }
+            return Ok(eng.correct_text(left_context, trimmed));
+        }
+        let left_tail: String = left_context
+            .chars()
+            .rev()
+            .take(96)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let prompt = if left_tail.is_empty() {
+            format!("英:{input}\n→")
+        } else {
+            format!("{left_tail}\n英:{input}\n→")
+        };
+        self.llama
+            .set_deadline(Duration::from_millis(budget_ms.max(20) as u64), None);
+        let res = (|| -> Result<String, String> {
+            let prefix = self.tokenize_prompt(&prompt)?;
+            let mut idx = self.llama.eval_prefix_cached(&prefix)?;
+            let mut out = String::new();
+            for pos in (prefix.len() as i32..).take(max_tokens.clamp(1, 48)) {
+                if self.llama.is_aborted() {
+                    break;
+                }
+                let top = top_k_log_probs(self.llama.logits_slice(idx)?, 1);
+                let Some(&(tok, _)) = top.first() else {
+                    break;
+                };
+                if self.llama.is_stop_token(tok) {
+                    break;
+                }
+                let piece = self.llama.token_piece(tok);
+                if piece.contains('\n') {
+                    break;
+                }
+                out.push_str(piece);
+                idx = self.llama.decode_step_multi(&[(0, tok, pos)])?[0];
+            }
+            Ok(out.trim().to_string())
+        })();
+        self.llama.clear_deadline();
+        res
+    }
+
+    pub(crate) fn build_ascii_case_candidates(raw: &str, prefer_upper: bool) -> Vec<String> {
+        let mut out = Vec::with_capacity(3);
+        let mut push_uniq = |s: String| {
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        };
+        let lower = raw.to_ascii_lowercase();
+        let upper = raw.to_ascii_uppercase();
+        let mut title = String::with_capacity(lower.len());
+        let mut chs = lower.chars();
+        if let Some(first) = chs.next() {
+            title.push(first.to_ascii_uppercase());
+            title.push_str(chs.as_str());
+        }
+        let user_cased = raw.bytes().any(|b| b.is_ascii_uppercase());
+        if user_cased {
+            push_uniq(raw.to_string());
+            push_uniq(lower);
+            if raw.len() <= 6 {
+                push_uniq(upper);
+            }
+        } else if prefer_upper {
+            push_uniq(upper);
+            push_uniq(lower);
+            if raw.len() >= 3 {
+                push_uniq(title);
+            }
+        } else {
+            push_uniq(lower);
+            push_uniq(title);
+            if raw.len() <= 6 {
+                push_uniq(upper);
+            }
+        }
+        out
+    }
+
+    /// Full conversion entry point (Space / commit): delegates to `ConversionPipelineFsm` with `ConvertIntent::FullConvert`.
+    pub fn convert(&mut self, req: &ConvertRequest) -> Result<ConvertResult, String> {
+        ConversionPipelineFsm::run(self, req, ConvertIntent::FullConvert)
+    }
+
+    /// Fast live-conversion entry point (typing preview): delegates to `ConversionPipelineFsm`
+    /// with `ConvertIntent::LivePreview` (skips Rank-#2+ typo evaluation & heavy 48-kanji expansion).
+    pub fn convert_live(&mut self, req: &ConvertRequest) -> Result<ConvertResult, String> {
+        ConversionPipelineFsm::run(self, req, ConvertIntent::LivePreview)
+    }
+
+    /// Explicit intent-parameterized entry point into `ConversionPipelineFsm`.
+    pub fn convert_with_intent(
+        &mut self,
+        req: &ConvertRequest,
+        intent: ConvertIntent,
+    ) -> Result<ConvertResult, String> {
+        ConversionPipelineFsm::run(self, req, intent)
+    }
+
+    /// Non-recursive pure-Japanese sub-segment decoder used by `ConversionPipelineFsm::ComposeMixedSegments`.
+    /// When `after_ascii` is true and `kana` starts with a single case particle (e.g. `で` in
+    /// `FSMでモデル化すべきですね`, `を` in `typoをチェック`), compares direct decoding against
+    /// particle-split fresh-clause decoding (`p + decode_exact("", rest)`) with zero recursion!
+    pub(crate) fn decode_pure_japanese_segment(
+        &mut self,
+        left_context: &str,
+        kana: &str,
+        req: &ConvertRequest,
+        after_ascii: bool,
+        _intent: ConvertIntent,
+    ) -> Result<(Vec<String>, usize), String> {
+        let norm = normalize_hiragana(kana);
+        if norm.is_empty() {
+            return Ok((vec![String::new()], 0));
+        }
+        let mut total_blocked = 0usize;
+        let budget = Duration::from_millis(req.budget_ms.max(120) as u64);
+
+        let direct_req = ConvertRequest {
+            reading: norm.clone(),
+            left_context: left_context.to_string(),
+            raw_ascii: String::new(),
+            private: req.private,
+            max_candidates: 3,
+            budget_ms: req.budget_ms.max(160),
+            allow_typos: false,
+        };
+        self.llama.set_deadline(budget, None);
+        let (mut direct_beams, blk, _) = self.decode_exact_beams(&norm, &direct_req)?;
+        self.llama.clear_deadline();
+        total_blocked += blk;
+
+        if direct_beams.is_empty() {
+            direct_beams = self.fallback_lattice_candidates(&norm, false, 3, -10.0);
+        }
+
+        // Particle-split comparison right after an ASCII span (`FSM` + `で` + `もでるかすべきですね`)
+        let mut split_top: Option<(f32, String)> = None;
+        if after_ascii {
+            let mut chs = norm.chars();
+            if let Some(first_p) = chs.next() {
+                let rest = chs.as_str();
+                if matches!(first_p, 'で' | 'を' | 'は' | 'が' | 'に' | 'の' | 'と' | 'も' | 'へ')
+                    && rest.chars().count() >= 3
+                {
+                    let rest_req = ConvertRequest {
+                        reading: rest.to_string(),
+                        left_context: String::new(),
+                        raw_ascii: String::new(),
+                        private: req.private,
+                        max_candidates: 2,
+                        budget_ms: (req.budget_ms / 2).max(120),
+                        allow_typos: false,
+                    };
+                    let half_budget = Duration::from_millis(rest_req.budget_ms as u64);
+                    self.llama.set_deadline(half_budget, None);
+                    let rest_decoded = self.decode_exact_beams(rest, &rest_req);
+                    self.llama.clear_deadline();
+                    if let Ok((rest_beams, rblk, _)) = rest_decoded {
+                        total_blocked += rblk;
+                        if let Some(best_rest) = rest_beams.into_iter().next() {
+                            split_top =
+                                Some((best_rest.score, format!("{first_p}{}", best_rest.text)));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<String> = Vec::with_capacity(4);
+        let direct_first = direct_beams.first().cloned();
+        if let Some((split_score, split_text)) = split_top {
+            let direct_beats_split = direct_first.as_ref().is_some_and(|d| {
+                if d.text == split_text {
+                    return true;
+                }
+                d.score > split_score + 0.15
+            });
+            if direct_beats_split {
+                for c in direct_beams {
+                    if !out.contains(&c.text) {
+                        out.push(c.text);
+                    }
+                }
+                if !out.contains(&split_text) {
+                    out.insert(out.len().min(1), split_text);
+                }
+            } else {
+                out.push(split_text);
+                for c in direct_beams {
+                    if !out.contains(&c.text) {
+                        out.push(c.text);
+                    }
+                }
+            }
+        } else {
+            for c in direct_beams {
+                if !out.contains(&c.text) {
+                    out.push(c.text);
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(norm);
+        }
+        Ok((out, total_blocked))
+    }
+
+    /// Pure decoding primitive returning exact candidates + blocked count + `is_chunked` flag.
+    pub(crate) fn decode_exact_beams(
+        &mut self,
+        norm: &str,
+        req: &ConvertRequest,
+    ) -> Result<(Vec<CandidateItem>, usize, bool), String> {
+        match self.config.mode {
+            DecoderMode::RawGreedy => {
+                let (cands, blk) = self.convert_raw_greedy(norm, req)?;
+                Ok((cands, blk, false))
+            }
+            DecoderMode::ReadingCursorBeam => self.decode_reading_cursor_exact_beams(norm, req),
+            DecoderMode::NeuralLattice => {
+                let (cands, blk) = self.convert_neural_lattice(norm, req)?;
+                Ok((cands, blk, false))
+            }
+            DecoderMode::HybridAlignBeam => {
+                let (cands, blk) = self.convert_hybrid_align_beam(norm, req)?;
+                Ok((cands, blk, false))
+            }
+        }
+    }
+
+    /// Evaluates up to 2 top algorithmic typo variants (`ふいんき -> ふんいき`, `もだいがある -> もんだいがある`)
+    /// with LM naturalness verification, returning clean candidates strictly destined for `VerifiedTypoRepair` (Rank #2+).
+    pub(crate) fn evaluate_typo_repairs(
+        &mut self,
+        norm: &str,
+        req: &ConvertRequest,
+        exact_top: Option<&CandidateItem>,
+    ) -> (Vec<CandidateItem>, usize) {
+        if !req.allow_typos || self.llama.is_aborted() {
+            return (Vec::new(), 0);
+        }
+        let typo_t0 = Instant::now();
+        let half_budget = Duration::from_millis((req.budget_ms / 2).max(80) as u64);
+        let variants = expand_typo_variants(norm, &self.lexicon);
+        let exact_is_kata_fallback = exact_top.is_some_and(|best_exact| {
+            best_exact.text != norm
+                && best_exact
+                    .text
+                    .chars()
+                    .all(|c| ('\u{30a0}'..='\u{30ff}').contains(&c))
+        });
+
+        let mut total_blocked = 0usize;
+        let mut ranked_typos: Vec<(f32, CandidateItem)> = Vec::new();
+        for (v_idx, (vread, kind, _pen)) in variants.into_iter().take(2).enumerate() {
+            if self.llama.is_aborted() || (v_idx > 0 && typo_t0.elapsed() >= half_budget) {
+                break;
+            }
+            if let Ok((typo_done, blk)) =
+                self.run_cursor_beam_for_reading(&req.left_context, &vread, kind, 0.0, 0)
+            {
+                total_blocked += blk;
+                if let Some(mut best_typo) = typo_done.into_iter().next() {
+                    if let Some(best_exact) = exact_top {
+                        if best_exact.text != best_typo.text
+                            && !Self::has_tail_kata_corruption(&best_typo.text)
+                        {
+                            let lm_delta = self.compare_naturalness_delta(
+                                &req.left_context,
+                                &best_exact.text,
+                                &best_typo.text,
+                            );
+                            let min_delta = if kind == EditKind::AdjacentKey {
+                                if exact_is_kata_fallback { -1.5 } else { 1.5 }
+                            } else {
+                                -0.35
+                            };
+                            let natural_enough = (exact_is_kata_fallback
+                                && kind != EditKind::AdjacentKey)
+                                || lm_delta.is_none_or(|d| d >= min_delta);
+                            if natural_enough {
+                                let rank_key = lm_delta.unwrap_or(0.0) - (kind.penalty() * 0.25);
+                                best_typo.score = best_exact.score - 0.25;
+                                ranked_typos.push((rank_key, best_typo));
+                            }
+                        }
+                    } else if !Self::has_tail_kata_corruption(&best_typo.text) {
+                        ranked_typos.push((-(kind.penalty() * 0.25), best_typo));
+                    }
+                }
+            }
+        }
+        ranked_typos.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let anchor_score = exact_top.map(|c| c.score).unwrap_or(-5.0);
+        let out = ranked_typos
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (_, mut item))| {
+                item.score = anchor_score - 0.25 - (idx as f32) * 0.15;
+                item
+            })
+            .collect();
+        (out, total_blocked)
+    }
+
+    /// Runs adaptive Stage-2 Pro/Self rescoring strictly across exact beam candidates
+    /// (so typo repairs can never be promoted to Rank #1). Micro-GraphRAG contextual
+    /// disambiguation runs in `ConversionPipelineFsm::EnrichCandidates` after `LexiconCommonKanji`
+    /// is populated so `beam_width=1` homophones (`橋/端/箸`) participate cleanly!
+    pub(crate) fn rescore_and_disambiguate_exact(
+        &mut self,
+        norm: &str,
+        req: &ConvertRequest,
+        exact_beams: &mut [CandidateItem],
+    ) {
+        if exact_beams.len() < 2 {
+            return;
+        }
+        // Optional Stage-2 Pro Rescore OR Kaeru-Core Self Rescore (when top beams are close)
+        if self.has_rescorer() && self.config.rescore_alpha > 0.0 {
+            let margin = exact_beams[0].score - exact_beams[1].score;
+            if margin < self.config.rescore_skip_margin {
+                let top_n = exact_beams.len().min(6);
+                self.apply_pro_rescore(&req.left_context, norm, &mut exact_beams[..top_n], req.budget_ms);
+                exact_beams[..top_n].sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+        } else if !self.has_rescorer()
+            && matches!(
+                self.config.prompt_format,
+                PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 | PromptFormat::KaeruCoreV3
+            )
+            && self.config.self_rescore_alpha > 0.0
+            && !self.llama.is_aborted()
+        {
+            let margin = exact_beams[0].score - exact_beams[1].score;
+            if margin < self.config.rescore_skip_margin {
+                let top_n = exact_beams.len().min(6);
+                self.apply_self_rescore(&req.left_context, &mut exact_beams[..top_n]);
+                exact_beams[..top_n].sort_by(|a, b| b.score.total_cmp(&a.score));
+            }
+        }
+    }
+
+    /// Emergency SudachiDict lattice fallback used when neural beam search returns empty.
+    pub(crate) fn fallback_lattice_candidates(
+        &self,
+        norm: &str,
+        allow_typos: bool,
+        max_candidates: usize,
+        base_score: f32,
+    ) -> Vec<CandidateItem> {
+        let builder = LatticeBuilder::new(&self.lexicon, Some(&self.personal));
+        let paths = builder.generate_nbest(norm, max_candidates + 4, allow_typos);
+        paths
+            .into_iter()
+            .filter(|p| !Self::is_noisy_lexicon_surface(&p.surface, norm))
+            .take(max_candidates)
+            .enumerate()
+            .map(|(i, p)| CandidateItem {
+                text: p.surface,
+                source: "lexicon_lattice".into(),
+                score: base_score - (i as f32) * 0.25 - p.typo_penalty,
+                edit_kind: p.edit_kind,
+                reading_verified: true,
+            })
+            .collect()
+    }
+
+    /// Data-driven Japanese Kanji familiarity rank using the loaded neural tokenizer's BPE/Unigram vocab
+    /// (zero hardcoded character lists, +0 MiB RAM):
+    ///   - `(0, tok_id)`: single-token everyday Kanji (`高`, `行`, `正`, `清`, `精`) ordered by frequency
+    ///   - `(1, cp)`: rare / archaic JIS Level-3/4 kanji (`丂`, `伉`, `羹`, `闔`) that fall back to UTF-8 bytes
+    fn single_kanji_freq_key(&self, ch: char) -> (u8, u32) {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        if let Ok(toks) = self.llama.tokenize(s, false, false) {
+            if toks.len() == 1 {
+                return (0, toks[0].max(0) as u32);
+            }
+        }
+        (1, ch as u32)
+    }
+
+    /// Returns single-kanji & kyujitai/itaiji candidates ordered by a vocab-normalized
+    /// reading-priority × corpus-frequency score:
+    /// - Bucket 0: everyday single-token CJK ideographs ordered by `tok_id + rank * (n_vocab / 24)`
+    ///   so primary & frequent on/kun readings (`高, 校, 行, 光, 広, 帰, 器, 季, 紀, 記, 基, 貴`)
+    ///   naturally outrank incidental/nanori readings (`日, 国, 子, 心, 公, 置`) AND rare classical kanji!
+    /// - Bucket 1: non-ideograph marks (`々`) that are single-token
+    /// - Bucket 2: rare JIS Level-3/4 kanji & Kyujitai/Itaiji (`髙, 丂, 伉, 羹, 闔`)
+    pub(crate) fn ordered_tankanji_candidates(&self, reading: &str, base_score: f32) -> Vec<CandidateItem> {
+        let is_kanji_ideograph = |c: char| {
+            matches!(
+                c,
+                '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}'
+            )
+        };
+        let n_vocab = self.llama.n_vocab().max(1000) as u32;
+        let rank_step = (n_vocab / 24).max(160);
+        let mut items: Vec<((u8, u32), char)> = self
+            .tankanji
+            .lookup_ranked(reading)
+            .iter()
+            .map(|&(rank, ch)| {
+                let (is_rare, freq_key) = self.single_kanji_freq_key(ch);
+                let key = if is_rare == 0 && is_kanji_ideograph(ch) {
+                    (0u8, freq_key.saturating_add((rank as u32).saturating_mul(rank_step)))
+                } else if is_rare == 0 {
+                    (1u8, freq_key.saturating_add((rank as u32).saturating_mul(rank_step)))
+                } else {
+                    (2u8, (rank as u32).saturating_mul(100_000).saturating_add(freq_key))
+                };
+                (key, ch)
+            })
+            .collect();
+        items.sort_unstable_by_key(|&(key, _)| key);
+        items
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, ch))| CandidateItem {
+                text: ch.to_string(),
+                source: "tankanji".into(),
+                score: base_score - (i as f32) * 0.01,
+                edit_kind: EditKind::Exact,
+                reading_verified: true,
+            })
+            .collect()
+    }
+
+    /// Returns clean SudachiDict exact homophones ordered for rich Kanji variety:
+    ///   Tier 1: Common Kanji compounds & everyday standalone 1-char Kanji (`pos_cat != 2`, low cost + frequent BPE token)
+    ///   Tier 2: Common non-Kanji kana words (`pos_cat != 2`, no ASCII)
+    ///   Tier 3: High-cost / rare single-Kanji (`圻, 癸, 綺, 亢, 侯, 恍, 羹, 汞, 闔`), proper nouns (`pos_cat == 2`), & ASCII entries (`say`)
+    /// Prevents archaic single-kanji, obscure surnames (`波志`/`波紫`), and English entries (`say`)
+    /// from pushing everyday Kanji (`高`, `校`, `行`, `光`, `帰`, `正`, `清`, `精`, `期待`, `機体`) off Page 1–2!
+    pub(crate) fn ordered_lexicon_homophones(
+        &self,
+        reading: &str,
+        limit: usize,
+        max_cost: i16,
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut tier1_common_kanji = Vec::new();
+        let mut tier1_rare_kanji = Vec::new();
+        let mut tier2_kana = Vec::new();
+        let mut tier3_proper_other = Vec::new();
+        let mut seen = HashSet::new();
+        let common_tok_cutoff = ((self.llama.n_vocab().max(1000) * 55) / 100).max(1000) as u32;
+        let has_kanji = |s: &str| {
+            s.chars()
+                .any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'))
+        };
+        for entry in self.lexicon.exact_lookup(reading, limit.max(64)) {
+            if entry.cost > max_cost
+                || Self::is_noisy_lexicon_surface(&entry.surface, reading)
+                || !seen.insert(entry.surface.clone())
+            {
+                continue;
+            }
+            if entry.pos_cat != 2 && has_kanji(&entry.surface) {
+                let mut chs = entry.surface.chars();
+                let is_low_priority_single = match (chs.next(), chs.next()) {
+                    (Some(c), None) => {
+                        let (is_rare, tok_id) = self.single_kanji_freq_key(c);
+                        is_rare != 0 || tok_id > common_tok_cutoff || entry.cost > 6800
+                    }
+                    _ => false,
+                };
+                if is_low_priority_single {
+                    tier1_rare_kanji.push(entry.surface);
+                } else {
+                    tier1_common_kanji.push(entry.surface);
+                }
+            } else if entry.pos_cat != 2 && !entry.surface.chars().any(|c| c.is_ascii_alphabetic())
+            {
+                tier2_kana.push(entry.surface);
+            } else {
+                tier3_proper_other.push(entry.surface);
+            }
+        }
+        tier1_rare_kanji.extend(tier3_proper_other);
+        (tier1_common_kanji, tier2_kana, tier1_rare_kanji)
+    }
+
+    /// Segments a converted surface into natural Japanese bunsetsu `(reading, surface, per_segment_candidates)`,
+    /// reusing the exact same `CandidatePool` layer invariants as full-utterance conversion!
+    pub fn segment_and_candidates(
+        &self,
+        reading: &str,
+        surface: &str,
+        private: bool,
+        max_per_seg: usize,
+    ) -> Vec<(String, String, Vec<CandidateItem>)> {
+        let personal = if private { None } else { Some(&self.personal) };
+        let segs = crate::segmenter::segment_surface(reading, surface, &self.kanji, personal);
+        let limit = max_per_seg.clamp(4, 64);
+        const PARTICLES: &[&str] = &[
+            "から", "まで", "ので", "けど", "より", "など", "では", "には", "とは", "ても", "でも",
+            "は", "が", "を", "に", "で", "と", "の", "へ", "も", "て", "ば", "し", "か", "ね", "よ",
+        ];
+        segs.into_iter()
+            .map(|(seg_r, seg_s)| {
+                let mut pool = CandidatePool::new();
+                pool.push(
+                    CandidateLayer::PrimaryExact,
+                    CandidateItem {
+                        text: seg_s.clone(),
+                        source: "cursor_beam".into(),
+                        score: 0.0,
+                        edit_kind: EditKind::Exact,
+                        reading_verified: true,
+                    },
+                );
+                let norm_r = normalize_hiragana(&seg_r);
+                if let Some(p) = personal {
+                    for hit in p.exact_matches(&norm_r) {
+                        pool.push(
+                            CandidateLayer::PersonalExact,
+                            CandidateItem {
+                                text: hit.surface,
+                                source: hit.source.into(),
+                                score: hit.boost,
+                                edit_kind: EditKind::Exact,
+                                reading_verified: true,
+                            },
+                        );
+                    }
+                }
+                for rw in crate::rewriters::run_rewriters(&norm_r, &self.config.rewriters) {
+                    let layer = if rw.source == "delegate_calc" {
+                        CandidateLayer::ExplicitDelegate
+                    } else {
+                        CandidateLayer::ContextualAltsAndRewrites
+                    };
+                    pool.push(layer, rw);
+                }
+                // 1. Common Kanji exact-word homophones
+                let (t1, t2, t3) = self.ordered_lexicon_homophones(&norm_r, limit.max(64), 12500);
+                for (i, surf) in t1.into_iter().enumerate() {
+                    pool.push(
+                        CandidateLayer::LexiconCommonKanji,
+                        CandidateItem {
+                            text: surf,
+                            source: "lexicon_exact".into(),
+                            score: -1.0 - (i as f32) * 0.05,
+                            edit_kind: EditKind::Exact,
+                            reading_verified: true,
+                        },
+                    );
+                }
+                // 2. Clean stem + trailing particle Kanji homophones (`てんきが` -> `天気が / 転記が / 転機が`)
+                for &part in PARTICLES {
+                    if let Some(stem) = norm_r.strip_suffix(part) {
+                        if !stem.is_empty() {
+                            let (st1, st2, _) =
+                                self.ordered_lexicon_homophones(stem, limit.max(48), 11500);
+                            for (i, surf) in st1.into_iter().chain(st2).enumerate() {
+                                pool.push(
+                                    CandidateLayer::LexiconCommonKanji,
+                                    CandidateItem {
+                                        text: format!("{surf}{part}"),
+                                        source: "lexicon_stem".into(),
+                                        score: -2.0 - (i as f32) * 0.05,
+                                        edit_kind: EditKind::Exact,
+                                        reading_verified: true,
+                                    },
+                                );
+                            }
+                            if stem.chars().count() <= 4 {
+                                for tk in self.ordered_tankanji_candidates(stem, -8.0) {
+                                    pool.push(
+                                        CandidateLayer::RankedTankanji,
+                                        CandidateItem {
+                                            text: format!("{}{part}", tk.text),
+                                            source: "tankanji_stem".into(),
+                                            score: tk.score,
+                                            edit_kind: EditKind::Exact,
+                                            reading_verified: true,
+                                        },
+                                    );
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                // 3. Exhaustive frequency-ordered single-kanji & kyujitai/itaiji
+                if norm_r.chars().count() <= 6 {
+                    for tk in self.ordered_tankanji_candidates(&norm_r, -12.0) {
+                        pool.push(CandidateLayer::RankedTankanji, tk);
+                    }
+                }
+                // 4. Clean kana & proper-noun tail
+                for (i, surf) in t2.into_iter().chain(t3).enumerate() {
+                    pool.push(
+                        CandidateLayer::KanaAndProperTail,
+                        CandidateItem {
+                            text: surf,
+                            source: "lexicon_exact".into(),
+                            score: -16.0 - (i as f32) * 0.05,
+                            edit_kind: EditKind::Exact,
+                            reading_verified: true,
+                        },
+                    );
+                }
+                // 5. Guaranteed hiragana & katakana tail literals
+                for lit in [norm_r.clone(), to_katakana(&norm_r)] {
+                    pool.push(
+                        CandidateLayer::GuaranteedLiterals,
+                        CandidateItem {
+                            text: lit,
+                            source: "literal".into(),
+                            score: -20.0,
+                            edit_kind: EditKind::Exact,
+                            reading_verified: true,
+                        },
+                    );
+                }
+                let (cands, _) = pool.finalize(limit);
+                (seg_r, seg_s, cands)
+            })
+            .collect()
+    }
+
+    pub(crate) fn is_noisy_lexicon_surface(surface: &str, reading: &str) -> bool {
+        fsm_is_noisy_lexicon_surface(surface, reading)
+    }
+
+    /// Detects unnatural tail beam corruption where hiragana is followed by 1-2 stray katakana
+    /// characters (e.g. `きのうはあめだっタ`, `わたしはがくせいでス`, `おはよう → おはよウ`).
+    pub(crate) fn has_tail_kata_corruption(text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        if chars.len() < 3 {
+            return false;
+        }
+        let is_kata = |c: char| ('\u{30A1}'..='\u{30F6}').contains(&c);
+        let is_hira = |c: char| ('\u{3041}'..='\u{3096}').contains(&c);
+        let mut tail_kata = 0usize;
+        for &c in chars.iter().rev() {
+            if is_kata(c) {
+                tail_kata += 1;
+            } else {
+                break;
+            }
+        }
+        if (1..=2).contains(&tail_kata) {
+            let before_idx = chars.len() - tail_kata - 1;
+            if is_hira(chars[before_idx]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Unconstrained raw greedy generation (baseline showing raw LLM output + hallucination rate).
+    fn convert_raw_greedy(
+        &mut self,
+        norm: &str,
+        req: &ConvertRequest,
+    ) -> Result<(Vec<CandidateItem>, usize), String> {
+        let prompt = self.format_prompt(&req.left_context, norm);
+        let prefix = self.tokenize_prompt(&prompt)?;
+        let last_idx = self.llama.eval_prefix_cached(&prefix)?;
+        let max_steps = (norm.chars().count() * 2 + 8).min(384);
+        let mut text = String::new();
+        let mut score = 0.0f32;
+        let mut cur_logits_idx = last_idx;
+
+        for pos in (prefix.len() as i32..).take(max_steps) {
+            if self.llama.is_aborted() {
+                break;
+            }
+            let logits = self.llama.logits_slice(cur_logits_idx)?;
+            let top = top_k_log_probs(logits, 1);
+            let Some(&(tok, lp)) = top.first() else {
+                break;
+            };
+            if self.llama.is_stop_token(tok) {
+                break;
+            }
+            text.push_str(self.llama.token_piece(tok));
+            score += lp;
+            let idxs = match self.llama.decode_step_multi(&[(0, tok, pos)]) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            cur_logits_idx = idxs[0];
+        }
+
+        let mut out = Vec::new();
+        if !text.is_empty() {
+            let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+            let rep = aligner.verify_surface(norm, &text, if req.allow_typos { 1 } else { 0 });
+            out.push(CandidateItem {
+                text,
+                source: "raw_greedy".into(),
+                score,
+                edit_kind: if rep.typo_edits > 0 {
+                    EditKind::CommonSlip
+                } else {
+                    EditKind::Exact
+                },
+                reading_verified: rep.complete,
+            });
+        }
+        self.append_lattice_tail(norm, req.allow_typos, req.max_candidates, &mut out);
+        Ok((out, 0))
+    }
+
+    /// Strategy B exact-beam primitive: Reading-Cursor Synchronized Speculative Beam Decoding.
+    /// Automatically chunks long readings (>56/60 chars) along Viterbi morpheme boundaries.
+    /// Post-decoding typo evaluation, rescoring, GraphRAG, and Kanji enrichment are handled
+    /// cleanly by `ConversionPipelineFsm`.
+    fn decode_reading_cursor_exact_beams(
+        &mut self,
+        norm: &str,
+        req: &ConvertRequest,
+    ) -> Result<(Vec<CandidateItem>, usize, bool), String> {
+        let is_kaeru_core = matches!(
+            self.config.prompt_format,
+            PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 | PromptFormat::KaeruCoreV3
+        );
+        let (trigger_len, max_chunk) = if is_kaeru_core {
+            (56usize, 52usize)
+        } else {
+            (60usize, 52usize)
+        };
+        if norm.chars().count() > trigger_len {
+            let chunks = crate::segmenter::split_reading_chunks_with_lexicon(
+                norm,
+                max_chunk,
+                &self.lexicon,
+            );
+            if chunks.len() > 1 {
+                let (cands, blk) = self.decode_chunked_exact_beams(&chunks, req)?;
+                return Ok((cands, blk, true));
+            }
+        }
+        let (cands, blk) = self.decode_single_exact_beam(norm, req)?;
+        Ok((cands, blk, false))
+    }
+
+    fn decode_chunked_exact_beams(
+        &mut self,
+        chunks: &[String],
+        req: &ConvertRequest,
+    ) -> Result<(Vec<CandidateItem>, usize), String> {
+        let saved_bw = self.config.beam_width;
+        self.config.beam_width = saved_bw.min(4);
+
+        let mut total_blocked = 0usize;
+        let mut running_left = req.left_context.clone();
+        let mut chunk_cands: Vec<Vec<CandidateItem>> = Vec::with_capacity(chunks.len());
+
+        for chunk in chunks {
+            if self.llama.is_aborted() {
+                let mut fb = self.fallback_lattice_candidates(chunk, false, 3, -5.0);
+                if fb.is_empty() {
+                    fb.push(CandidateItem {
+                        text: chunk.clone(),
+                        source: "literal".into(),
+                        score: -10.0,
+                        edit_kind: EditKind::Exact,
+                        reading_verified: true,
+                    });
+                }
+                running_left.push_str(&fb[0].text);
+                chunk_cands.push(fb);
+                continue;
+            }
+
+            let sub_req = ConvertRequest {
+                reading: chunk.clone(),
+                left_context: running_left.clone(),
+                raw_ascii: String::new(),
+                private: req.private,
+                max_candidates: 4,
+                budget_ms: req.budget_ms,
+                allow_typos: req.allow_typos,
+            };
+            let (mut cands, blk) = self
+                .decode_single_exact_beam(chunk, &sub_req)
+                .unwrap_or_default();
+            total_blocked += blk;
+            if cands.is_empty() {
+                cands = self.fallback_lattice_candidates(chunk, false, 3, -5.0);
+            }
+            if cands.is_empty() {
+                cands.push(CandidateItem {
+                    text: chunk.clone(),
+                    source: "literal".into(),
+                    score: -10.0,
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                });
+            }
+            running_left.push_str(&cands[0].text);
+            chunk_cands.push(cands);
+        }
+
+        self.config.beam_width = saved_bw;
+
+        // Assemble primary full-sentence candidate + top single-chunk alternate sentences
+        let mut out: Vec<CandidateItem> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let top1_text: String = chunk_cands.iter().map(|v| v[0].text.as_str()).collect();
+        let top1_score: f32 = chunk_cands.iter().map(|v| v[0].score).sum();
+        let top1_edit = chunk_cands
+            .iter()
+            .find(|v| v[0].edit_kind != EditKind::Exact)
+            .map(|v| v[0].edit_kind)
+            .unwrap_or(EditKind::Exact);
+        if seen.insert(top1_text.clone()) {
+            out.push(CandidateItem {
+                text: top1_text,
+                source: "cursor_beam_chunked".into(),
+                score: top1_score,
+                edit_kind: top1_edit,
+                reading_verified: true,
+            });
+        }
+
+        // Generate alternate full-sentence hypotheses by swapping the 2nd candidate of ambiguous chunks
+        let mut alt_swaps: Vec<(usize, f32)> = chunk_cands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| {
+                if v.len() >= 2 && v[1].text != v[0].text {
+                    Some((i, v[0].score - v[1].score))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        alt_swaps.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (swap_idx, delta) in alt_swaps.into_iter().take(4) {
+            let mut text = String::new();
+            for (ci, v) in chunk_cands.iter().enumerate() {
+                if ci == swap_idx {
+                    text.push_str(&v[1].text);
+                } else {
+                    text.push_str(&v[0].text);
+                }
+            }
+            if seen.insert(text.clone()) {
+                out.push(CandidateItem {
+                    text,
+                    source: "cursor_beam_chunked".into(),
+                    score: top1_score - delta.max(0.1),
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                });
+            }
+        }
+        Ok((out, total_blocked))
+    }
+
+    fn decode_single_exact_beam(
+        &mut self,
+        norm: &str,
+        req: &ConvertRequest,
+    ) -> Result<(Vec<CandidateItem>, usize), String> {
+        let (mut exact_done, blocked) = self.run_cursor_beam_for_reading(
+            &req.left_context,
+            norm,
+            EditKind::Exact,
+            0.0,
+            if req.allow_typos {
+                self.config.max_typo_edits
+            } else {
+                0
+            },
+        )?;
+        exact_done.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut dedup: Vec<CandidateItem> = Vec::with_capacity(exact_done.len());
+        let mut seen = HashSet::new();
+        for item in exact_done {
+            if seen.insert(item.text.clone()) {
+                dedup.push(item);
+            }
+        }
+        Ok((dedup, blocked))
+    }
+
+    fn apply_pro_rescore(
+        &mut self,
+        left_context: &str,
+        reading_hira: &str,
+        cands: &mut [CandidateItem],
+        budget_ms: u32,
+    ) {
+        if !self.ensure_rescorer_loaded() {
+            return;
+        }
+        let Some(rescorer) = self.rescorer.as_mut() else {
+            return;
+        };
+        if cands.len() < 2 {
+            return;
+        }
+        let is_zenz = self.config.prompt_format == PromptFormat::ZenzV3
+            && rescorer.n_vocab() == self.llama.n_vocab();
+        if is_zenz && cands.iter().any(|c| c.edit_kind != EditKind::Exact) {
+            // Do not penalize typo-repaired candidates against the uncorrected typo reading.
+            return;
+        }
+        let left_tail: String = left_context
+            .chars()
+            .rev()
+            .take(if is_zenz { 48 } else { 80 })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        rescorer.set_deadline(Duration::from_millis(budget_ms.max(50) as u64), None);
+        let res = (|| -> Result<Vec<f32>, String> {
+            if is_zenz {
+                // Native zenz PUA Prefill-Only Reranking: scores exact P_rescorer(cand + EOS | \uee02ctx\uee00reading\uee01)
+                // in ONE batched prefill pass (no autoregressive generation!).
+                let kata: String = to_katakana(reading_hira)
+                    .chars()
+                    .map(|c| {
+                        let o = c as u32;
+                        if (0xFF10..=0xFF19).contains(&o) {
+                            char::from_u32(o - 0xFEE0).unwrap_or(c)
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                let mut prompt = String::new();
+                if !left_tail.is_empty() {
+                    prompt.push('\u{ee02}');
+                    prompt.push_str(&left_tail.replace('\n', ""));
+                }
+                prompt.push('\u{ee00}');
+                prompt.push_str(&kata);
+                prompt.push('\u{ee01}');
+                let pref = rescorer.tokenize(&prompt, true, true)?;
+                let mut sufs = Vec::with_capacity(cands.len());
+                for c in cands.iter() {
+                    sufs.push(rescorer.tokenize(&c.text, false, false)?);
+                }
+                rescorer.score_suffixes_against_prefix(&pref, &sufs, true)
+            } else if left_tail.is_empty() {
+                // Clean unconditional `P_LM(candidate | <s>)` without out-of-distribution dummy prompt
+                let mut pref: Option<Vec<i32>> = None;
+                let mut sufs = Vec::with_capacity(cands.len());
+                for c in cands.iter() {
+                    let full_toks = rescorer.tokenize(&c.text, true, false)?;
+                    if full_toks.len() >= 2 {
+                        if pref.is_none() {
+                            pref = Some(vec![full_toks[0]]);
+                        }
+                        sufs.push(full_toks[1..].to_vec());
+                    } else {
+                        sufs.push(full_toks);
+                    }
+                }
+                let Some(bos_pref) = pref else {
+                    return Err("empty BOS prefix".into());
+                };
+                rescorer.score_suffixes_against_prefix(&bos_pref, &sufs, false)
+            } else {
+                let prompt = left_tail.replace('\n', " ");
+                let pref = rescorer.tokenize(&prompt, true, false)?;
+                let mut sufs = Vec::with_capacity(cands.len());
+                for c in cands.iter() {
+                    // Tokenize `prompt + c.text` together to avoid SentencePiece inserting a phantom
+                    // leading `▁` space mid-sentence between `left_context` and `c.text`!
+                    let full_str = format!("{prompt}{}", c.text);
+                    let full_toks = rescorer.tokenize(&full_str, true, false)?;
+                    let mut lcp = 0usize;
+                    let max_lcp = pref.len().min(full_toks.len());
+                    while lcp < max_lcp && pref[lcp] == full_toks[lcp] {
+                        lcp += 1;
+                    }
+                    if lcp == pref.len() && full_toks.len() > pref.len() {
+                        sufs.push(full_toks[pref.len()..].to_vec());
+                    } else {
+                        // Boundary token merged with end of prompt: fall back to direct suffix tokenization
+                        // stripping any synthetic leading `▁` space token if present.
+                        let mut direct = rescorer.tokenize(&c.text, false, false)?;
+                        if direct.len() > 1 && rescorer.token_piece(direct[0]) == " " {
+                            direct.remove(0);
+                        }
+                        sufs.push(direct);
+                    }
+                }
+                rescorer.score_suffixes_against_prefix(&pref, &sufs, false)
+            }
+        })();
+        rescorer.clear_deadline();
+        if let Ok(lm_scores) = res {
+            if is_zenz {
+                // Both draft and rescorer output exact zenz PUA log-probs -> direct convex blend!
+                let w = self.config.rescore_alpha.clamp(0.0, 1.0);
+                for (c, s) in cands.iter_mut().zip(lm_scores) {
+                    c.score = (1.0 - w) * c.score + w * s;
+                }
+            } else {
+                // Normalize by subtracting mean so scale combines cleanly with zenz beam scores
+                let mean = lm_scores.iter().sum::<f32>() / (lm_scores.len() as f32);
+                let alpha = self.config.rescore_alpha;
+                for (c, s) in cands.iter_mut().zip(lm_scores) {
+                    c.score += alpha * (s - mean);
+                }
+            }
+        }
+    }
+
+    /// Single-model `DELEGATE:DEEP_RETHINK` self-rescoring using the unified Kaeru-Core model's
+    /// teacher-distilled plain Japanese continuation likelihood `P_LM(candidate | left_context)`.
+    fn apply_self_rescore(&mut self, left_context: &str, cands: &mut [CandidateItem]) {
+        if cands.len() < 2 || self.llama.is_aborted() {
+            return;
+        }
+        let left_tail: String = left_context
+            .chars()
+            .rev()
+            .take(64)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let res = (|| -> Result<Vec<f32>, String> {
+            if left_tail.is_empty() {
+                // Unconditional `P_LM(candidate | <s>)` without forcing a document-start `▁`
+                // (empirically +2.0pt on `noctx` vs leading-space, since Japanese IME inputs are
+                // frequently mid-sentence clauses rather than document beginnings).
+                let mut pref: Option<Vec<i32>> = None;
+                let mut sufs = Vec::with_capacity(cands.len());
+                for c in cands.iter() {
+                    let full_toks = self.llama.tokenize(&c.text, true, false)?;
+                    if full_toks.len() >= 2 {
+                        if pref.is_none() {
+                            pref = Some(vec![full_toks[0]]);
+                        }
+                        sufs.push(full_toks[1..].to_vec());
+                    } else {
+                        sufs.push(full_toks);
+                    }
+                }
+                let Some(bos_pref) = pref else {
+                    return Err("empty BOS prefix".into());
+                };
+                self.llama
+                    .score_suffixes_against_prefix(&bos_pref, &sufs, false)
+            } else {
+                // Continuation `P_LM(candidate | left_tail)` without forcing document-start `▁`
+                // (empirically +1.0pt on `ctx`, matching mid-sentence `left_tail` slices cleanly).
+                let prompt = left_tail.replace('\n', " ");
+                let pref = self.llama.tokenize(&prompt, true, false)?;
+                let mut sufs = Vec::with_capacity(cands.len());
+                for c in cands.iter() {
+                    let full_str = format!("{prompt}{}", c.text);
+                    let full_toks = self.llama.tokenize(&full_str, true, false)?;
+                    let mut lcp = 0usize;
+                    let max_lcp = pref.len().min(full_toks.len());
+                    while lcp < max_lcp && pref[lcp] == full_toks[lcp] {
+                        lcp += 1;
+                    }
+                    if lcp == pref.len() && full_toks.len() > pref.len() {
+                        sufs.push(full_toks[pref.len()..].to_vec());
+                    } else {
+                        let mut direct = self.llama.tokenize(&c.text, false, false)?;
+                        if direct.len() > 1 && self.llama.token_piece(direct[0]) == " " {
+                            direct.remove(0);
+                        }
+                        sufs.push(direct);
+                    }
+                }
+                self.llama
+                    .score_suffixes_against_prefix(&pref, &sufs, false)
+            }
+        })();
+        if let Ok(lm_scores) = res {
+            let mean = lm_scores.iter().sum::<f32>() / (lm_scores.len() as f32);
+            let alpha = self.config.self_rescore_alpha;
+            for (c, s) in cands.iter_mut().zip(lm_scores) {
+                c.score += alpha * (s - mean);
+            }
+        }
+    }
+
+    fn run_cursor_beam_for_reading(
+        &mut self,
+        left_context: &str,
+        reading: &str,
+        base_edit_kind: EditKind,
+        base_penalty: f32,
+        inline_max_typos: u8,
+    ) -> Result<(Vec<CandidateItem>, usize), String> {
+        let rchars: Vec<char> = reading.chars().collect();
+        let rlen = rchars.len();
+        let prompt = self.format_prompt(left_context, reading);
+        let prefix = self.tokenize_prompt(&prompt)?;
+        let first_idx = self.llama.eval_prefix_cached(&prefix)?;
+        let prefix_len = prefix.len() as i32;
+
+        let beam_w = self
+            .config
+            .beam_width
+            .clamp(1, (self.llama.n_seq_max() as usize).saturating_sub(1).max(1));
+        let top_k = if matches!(
+            self.config.prompt_format,
+            PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 | PromptFormat::KaeruCoreV3
+        ) {
+            self.config.top_k_per_step.max(48).clamp(8, 64)
+        } else {
+            self.config.top_k_per_step.clamp(8, 64)
+        };
+        let max_steps = (rlen * 2 + 8).min(384);
+
+        #[derive(Clone)]
+        struct Beam {
+            seq_id: i32,
+            pos: i32,
+            text: String,
+            log_prob: f32,
+            cursor: CursorState,
+        }
+
+        let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+        let mut blocked = 0usize;
+        let mut finished: Vec<CandidateItem> = Vec::new();
+
+        // Expand Step 0 directly from prefix logits on seq 0
+        let first_top = top_k_log_probs(self.llama.logits_slice(first_idx)?, top_k);
+        let mut next_proposals: Vec<(i32, i32, i32, String, f32, CursorState)> = Vec::new();
+        let init_cursor = CursorState::initial();
+        for (tok, lp) in first_top {
+            if self.llama.is_stop_token(tok) {
+                continue;
+            }
+            let raw_piece = self.llama.token_piece(tok);
+            let piece = if matches!(
+                self.config.prompt_format,
+                PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 | PromptFormat::KaeruCoreV3
+            ) {
+                raw_piece.strip_prefix(' ').unwrap_or(raw_piece)
+            } else {
+                raw_piece
+            };
+            if piece.is_empty() {
+                if matches!(
+                    self.config.prompt_format,
+                    PromptFormat::KaeruCoreV1
+                        | PromptFormat::KaeruCoreV2
+                        | PromptFormat::KaeruCoreV3
+                ) && raw_piece == " "
+                {
+                    // SentencePiece leading `▁` prefix token before first target token
+                    next_proposals.push((0, tok, prefix_len, String::new(), lp, init_cursor.clone()));
+                }
+                continue;
+            }
+            let next_cur = aligner.advance(&rchars, &init_cursor, piece, inline_max_typos);
+            if !next_cur.is_alive() {
+                blocked += 1;
+                continue;
+            }
+            next_proposals.push((
+                0,
+                tok,
+                prefix_len,
+                piece.to_string(),
+                lp,
+                next_cur,
+            ));
+        }
+        next_proposals.sort_by(|a, b| {
+            let sa = a.4 - a.5.min_penalty();
+            let sb = b.4 - b.5.min_penalty();
+            sb.total_cmp(&sa)
+        });
+        next_proposals.truncate(beam_w);
+        // Dynamic Beam Pruning at Step 0: drop ultra-low-probability tail beams
+        let prune_margin = self.config.beam_prune_margin.max(0.5);
+        if next_proposals.len() > 1 {
+            let top0 = next_proposals[0].4 - next_proposals[0].5.min_penalty();
+            next_proposals.retain(|p| (p.4 - p.5.min_penalty()) >= top0 - prune_margin);
+        }
+
+        let mut active: Vec<Beam> = Vec::with_capacity(beam_w);
+        let mut step_items: Vec<(i32, i32, i32)> = Vec::with_capacity(beam_w);
+        for (bi, (_, tok, pos, txt, lp, cur)) in next_proposals.into_iter().enumerate() {
+            let seq_id = (bi + 1) as i32;
+            self.llama.cp_seq(0, seq_id, 0, prefix_len);
+            step_items.push((seq_id, tok, pos));
+            active.push(Beam {
+                seq_id,
+                pos: pos + 1,
+                text: txt,
+                log_prob: lp,
+                cursor: cur,
+            });
+        }
+
+        // Track free/reusable sequence pool: we use seq IDs 1..=beam_w (and copy via temp slots if needed)
+        // Since we have up to `n_seq_max` slots, for clean parent->child KV branching we alternate
+        // between two banks if `n_seq_max >= 2*beam_w + 1`, otherwise copy in topological order.
+        let use_two_banks = (self.llama.n_seq_max() as usize) > 2 * beam_w;
+        let mut cur_bank = 0usize;
+
+        for _step in 1..max_steps {
+            if active.is_empty() || self.llama.is_aborted() {
+                break;
+            }
+            let logit_idxs = match self.llama.decode_step_multi(&step_items) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+
+            // Collect top-K expansions for all active beams
+            struct Proposal {
+                parent_idx: usize,
+                tok: i32,
+                text: String,
+                log_prob: f32,
+                cursor: CursorState,
+            }
+            let mut proposals: Vec<Proposal> = Vec::new();
+            let mut seen_texts: HashSet<String> = HashSet::new();
+
+            for (bi, beam) in active.iter().enumerate() {
+                let top = top_k_log_probs(self.llama.logits_slice(logit_idxs[bi])?, top_k);
+                let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+                for (tok, lp) in top {
+                    if self.llama.is_stop_token(tok) {
+                        if let Some((edits, pen)) = beam.cursor.complete_penalty(rlen) {
+                            let total_score = beam.log_prob + lp - pen - base_penalty;
+                            finished.push(CandidateItem {
+                                text: beam.text.clone(),
+                                source: "cursor_beam".into(),
+                                score: total_score,
+                                edit_kind: if base_edit_kind != EditKind::Exact {
+                                    base_edit_kind
+                                } else if edits > 0 {
+                                    EditKind::CommonSlip
+                                } else {
+                                    EditKind::Exact
+                                },
+                                reading_verified: true,
+                            });
+                        } else {
+                            // Premature EOS (e.g. `やきかき -> 下記`) blocked mid-decoding!
+                            blocked += 1;
+                        }
+                        continue;
+                    }
+                    let piece = self.llama.token_piece(tok);
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    let next_cur = aligner.advance(&rchars, &beam.cursor, piece, inline_max_typos);
+                    if !next_cur.is_alive() {
+                        blocked += 1;
+                        continue;
+                    }
+                    let mut next_text = beam.text.clone();
+                    next_text.push_str(piece);
+                    if seen_texts.insert(next_text.clone()) {
+                        proposals.push(Proposal {
+                            parent_idx: bi,
+                            tok,
+                            text: next_text,
+                            log_prob: beam.log_prob + lp,
+                            cursor: next_cur,
+                        });
+                    }
+                }
+            }
+
+            // Rescue beam starvation (e.g., 36k bilingual vocab where valid Japanese continuation token
+            // fell just outside top_64 after a stutter was blocked): scan top_512 once before giving up!
+            if proposals.is_empty() && finished.is_empty() && top_k < 512 {
+                let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+                for (bi, beam) in active.iter().enumerate() {
+                    let wide_top = top_k_log_probs(self.llama.logits_slice(logit_idxs[bi])?, 512);
+                    for (tok, lp) in wide_top.into_iter().skip(top_k) {
+                        if self.llama.is_stop_token(tok) {
+                            if let Some((edits, pen)) = beam.cursor.complete_penalty(rlen) {
+                                finished.push(CandidateItem {
+                                    text: beam.text.clone(),
+                                    source: "cursor_beam".into(),
+                                    score: beam.log_prob + lp - pen - base_penalty,
+                                    edit_kind: if base_edit_kind != EditKind::Exact {
+                                        base_edit_kind
+                                    } else if edits > 0 {
+                                        EditKind::CommonSlip
+                                    } else {
+                                        EditKind::Exact
+                                    },
+                                    reading_verified: true,
+                                });
+                            }
+                            continue;
+                        }
+                        let piece = self.llama.token_piece(tok);
+                        if piece.is_empty() {
+                            continue;
+                        }
+                        let next_cur =
+                            aligner.advance(&rchars, &beam.cursor, piece, inline_max_typos);
+                        if !next_cur.is_alive() {
+                            continue;
+                        }
+                        let mut next_text = beam.text.clone();
+                        next_text.push_str(piece);
+                        if seen_texts.insert(next_text.clone()) {
+                            proposals.push(Proposal {
+                                parent_idx: bi,
+                                tok,
+                                text: next_text,
+                                log_prob: beam.log_prob + lp,
+                                cursor: next_cur,
+                            });
+                            if proposals.len() >= beam_w * 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Early exit once we have enough high-confidence finished hypotheses
+            if finished.len() >= beam_w && proposals.is_empty() {
+                break;
+            }
+            proposals.sort_by(|a, b| {
+                let sa = a.log_prob - a.cursor.min_penalty();
+                let sb = b.log_prob - b.cursor.min_penalty();
+                sb.total_cmp(&sa)
+            });
+            proposals.truncate(beam_w);
+            // Dynamic Beam Pruning: drop hopelessly behind beams (> prune_margin nats behind top active beam)
+            // to cut CPU FLOPs on confident words with minimal accuracy impact!
+            if proposals.len() > 1 {
+                let best_active = proposals[0].log_prob - proposals[0].cursor.min_penalty();
+                proposals.retain(|p| (p.log_prob - p.cursor.min_penalty()) >= best_active - prune_margin);
+            }
+            if proposals.is_empty() {
+                break;
+            }
+            // Early exit if we already have >= 2 finished candidates and even the best active beam
+            // is > 4.5 nats worse than the best finished hypothesis.
+            if finished.len() >= 2 {
+                let best_fin = finished
+                    .iter()
+                    .map(|c| c.score)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let best_act = proposals[0].log_prob - proposals[0].cursor.min_penalty();
+                if best_act < best_fin - 4.5 {
+                    break;
+                }
+            }
+
+            let next_bank = if use_two_banks { 1 - cur_bank } else { 0 };
+            let next_base_seq = (1 + next_bank * beam_w) as i32;
+            let mut next_active: Vec<Beam> = Vec::with_capacity(proposals.len());
+            step_items.clear();
+
+            if use_two_banks {
+                // Clear next bank sequences cleanly before copying from current bank
+                for bi in 0..beam_w {
+                    self.llama.rm_seq(next_base_seq + bi as i32, -1, -1);
+                }
+                for (bi, prop) in proposals.into_iter().enumerate() {
+                    let parent = &active[prop.parent_idx];
+                    let dst_seq = next_base_seq + bi as i32;
+                    self.llama.cp_seq(parent.seq_id, dst_seq, 0, parent.pos);
+                    step_items.push((dst_seq, prop.tok, parent.pos));
+                    next_active.push(Beam {
+                        seq_id: dst_seq,
+                        pos: parent.pos + 1,
+                        text: prop.text,
+                        log_prob: prop.log_prob,
+                        cursor: prop.cursor,
+                    });
+                }
+                cur_bank = next_bank;
+            } else {
+                // Single-bank fallback when n_seq_max is tight: only extend top beam in-place
+                let prop = proposals.into_iter().next().unwrap();
+                let parent = &active[prop.parent_idx];
+                step_items.push((parent.seq_id, prop.tok, parent.pos));
+                next_active.push(Beam {
+                    seq_id: parent.seq_id,
+                    pos: parent.pos + 1,
+                    text: prop.text,
+                    log_prob: prop.log_prob,
+                    cursor: prop.cursor,
+                });
+            }
+            active = next_active;
+        }
+
+        // Also rescue any active beam that already reached reading end (if budget ran out before EOS)
+        for beam in active {
+            if let Some((edits, pen)) = beam.cursor.complete_penalty(rlen) {
+                finished.push(CandidateItem {
+                    text: beam.text,
+                    source: "cursor_beam".into(),
+                    score: beam.log_prob - pen - base_penalty - 0.5,
+                    edit_kind: if base_edit_kind != EditKind::Exact {
+                        base_edit_kind
+                    } else if edits > 0 {
+                        EditKind::CommonSlip
+                    } else {
+                        EditKind::Exact
+                    },
+                    reading_verified: true,
+                });
+            }
+        }
+
+        self.llama.keep_only_seq(0);
+        Ok((finished, blocked))
+    }
+
+    /// Strategy A: Pure-Rust Apache-2.0 SudachiDict+Typo Lattice N-best + Causal LM KV-cached scoring!
+    fn convert_neural_lattice(
+        &mut self,
+        norm: &str,
+        req: &ConvertRequest,
+    ) -> Result<(Vec<CandidateItem>, usize), String> {
+        let builder = LatticeBuilder::new(&self.lexicon, Some(&self.personal));
+        let paths = builder.generate_nbest(norm, self.config.lattice_nbest, req.allow_typos);
+        if paths.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let prompt = self.format_prompt(&req.left_context, norm);
+        let prefix = self.llama.tokenize(&prompt, true, true)?;
+        let mut suffixes: Vec<Vec<i32>> = Vec::with_capacity(paths.len());
+        for p in &paths {
+            let toks = self.llama.tokenize(&p.surface, false, false)?;
+            suffixes.push(toks);
+        }
+
+        let include_stop = self.config.prompt_format == PromptFormat::ZenzV3;
+        let lm_scores = match self
+            .llama
+            .score_suffixes_against_prefix(&prefix, &suffixes, include_stop)
+        {
+            Ok(s) => s,
+            Err(_) => {
+                // Deadline aborted cleanly: fall back to pure lattice order without failing request
+                return Ok((
+                    paths
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, p)| CandidateItem {
+                            text: p.surface,
+                            source: "lexicon_lattice_timeout".into(),
+                            score: -(i as f32),
+                            edit_kind: p.edit_kind,
+                            reading_verified: true,
+                        })
+                        .collect(),
+                    0,
+                ));
+            }
+        };
+
+        let min_lcost = paths.iter().map(|p| p.lattice_cost).min().unwrap_or(0);
+        let mut out: Vec<CandidateItem> = Vec::with_capacity(paths.len());
+        for (i, p) in paths.into_iter().enumerate() {
+            let delta_cost = (p.lattice_cost - min_lcost).max(0) as f32;
+            let combined =
+                lm_scores[i] - self.config.lattice_cost_weight * delta_cost - p.typo_penalty;
+            out.push(CandidateItem {
+                text: p.surface,
+                source: "neural_lattice".into(),
+                score: combined,
+                edit_kind: p.edit_kind,
+                reading_verified: true,
+            });
+        }
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        Ok((out, 0))
+    }
+
+    /// Strategy H: Fast Greedy/Draft Generation + Typo-Tolerant Reading Aligner + Neural Lattice Fallback!
+    fn convert_hybrid_align_beam(
+        &mut self,
+        norm: &str,
+        req: &ConvertRequest,
+    ) -> Result<(Vec<CandidateItem>, usize), String> {
+        let mut blocked = 0usize;
+        let mut verified_drafts: Vec<CandidateItem> = Vec::new();
+
+        // 1. Fast greedy draft on exact reading
+        let (raw_exact, _) = self.convert_raw_greedy(norm, req)?;
+        if let Some(first) = raw_exact.into_iter().next() {
+            if first.source == "raw_greedy" {
+                let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+                let rep =
+                    aligner.verify_surface(norm, &first.text, if req.allow_typos { 1 } else { 0 });
+                if rep.complete {
+                    verified_drafts.push(CandidateItem {
+                        text: first.text,
+                        source: "hybrid_verified_draft".into(),
+                        score: first.score - rep.penalty,
+                        edit_kind: if rep.typo_edits > 0 {
+                            EditKind::CommonSlip
+                        } else {
+                            EditKind::Exact
+                        },
+                        reading_verified: true,
+                    });
+                } else {
+                    blocked += 1;
+                }
+            }
+        }
+
+        // 2. If controlled typo hypothesis exists, draft & score it too (comparing LM log-prob vs typo penalty)
+        if req.allow_typos && !self.llama.is_aborted() {
+            let variants = expand_typo_variants(norm, &self.lexicon);
+            if let Some((vread, kind, pen)) = variants.into_iter().next() {
+                let mut vreq = req.clone();
+                vreq.reading = vread.clone();
+                if let Ok((vraw, _)) = self.convert_raw_greedy(&vread, &vreq) {
+                    if let Some(first) = vraw.into_iter().next() {
+                        if first.source == "raw_greedy" {
+                            let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+                            let rep = aligner.verify_surface(&vread, &first.text, 0);
+                            if rep.complete {
+                                let mut bonus = if verified_drafts
+                                    .first()
+                                    .is_some_and(|e| {
+                                        e.text == norm
+                                            || e.text.chars().all(|c| {
+                                                ('\u{3040}'..='\u{30ff}').contains(&c)
+                                            })
+                                    }) {
+                                    1.8
+                                } else {
+                                    0.4
+                                };
+                                if let Some(exact_cand) = verified_drafts.first() {
+                                    if exact_cand.text != first.text {
+                                        if let Some(d) = self.compare_naturalness_delta(
+                                            &req.left_context,
+                                            &exact_cand.text,
+                                            &first.text,
+                                        ) {
+                                            bonus += (d * 0.6).clamp(-2.5, 4.0);
+                                        }
+                                        let base = exact_cand.score;
+                                        verified_drafts.push(CandidateItem {
+                                            text: first.text,
+                                            source: "hybrid_typo_draft".into(),
+                                            score: base + bonus - (pen * 0.45),
+                                            edit_kind: kind,
+                                            reading_verified: true,
+                                        });
+                                    }
+                                } else {
+                                    verified_drafts.push(CandidateItem {
+                                        text: first.text,
+                                        source: "hybrid_typo_draft".into(),
+                                        score: first.score - (pen * 0.45),
+                                        edit_kind: kind,
+                                        reading_verified: true,
+                                    });
+                                }
+                            } else {
+                                blocked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. If draft was blocked (hallucination caught!), invoke Strategy A Neural Lattice rescue!
+        if verified_drafts.is_empty() {
+            let (rescued, _) = self.convert_neural_lattice(norm, req)?;
+            return Ok((rescued, blocked));
+        }
+
+        verified_drafts.sort_by(|a, b| b.score.total_cmp(&a.score));
+        self.append_lattice_tail(norm, req.allow_typos, req.max_candidates, &mut verified_drafts);
+        Ok((verified_drafts, blocked))
+    }
+
+    /// Evaluates whether newly committed `right_context` reveals that the immediately preceding
+    /// committed surface (`prev_committed`) was a homophone/context error compared to one of its
+    /// verified alternatives (`prev_alternatives`).
+    ///
+    /// Scores `{before_prev}{candidate}{right_context}` in a single KV-shared batch using the
+    /// Stage-2 Japanese LM (`llm-jp-3`) when available (falling back to the primary model), and
+    /// returns `Some(RetroactiveFix)` only when an alternative beats `prev_committed` by at least
+    /// `min_margin` nats.
+    pub fn check_retroactive_fix(
+        &mut self,
+        before_prev: &str,
+        prev_reading: &str,
+        prev_committed: &str,
+        prev_alternatives: &[String],
+        right_context: &str,
+        min_margin: f32,
+    ) -> Option<RetroactiveFix> {
+        let old_s = prev_committed.trim();
+        let right_s = right_context.trim();
+        if old_s.is_empty()
+            || right_s.chars().count() < 2
+            || prev_alternatives.is_empty()
+            || old_s.chars().count() > 24
+            || right_s.chars().count() > 32
+        {
+            return None;
+        }
+        // Build clean distinct candidate list starting with `old_s` at index 0
+        let mut cands: Vec<String> = Vec::with_capacity(5);
+        cands.push(old_s.to_string());
+        for alt in prev_alternatives {
+            let a = alt.trim();
+            if a.is_empty()
+                || a == old_s
+                || a == prev_reading
+                || a.chars().count() > 24
+                || cands.iter().any(|x| x == a)
+            {
+                continue;
+            }
+            // Skip pure katakana/hiragana literal fallbacks unless `old_s` itself is pure kana
+            let alt_is_pure_kana = a
+                .chars()
+                .all(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || c == 'ー');
+            let old_has_kanji = old_s.chars().any(crate::reading_cursor::is_kanji);
+            if old_has_kanji && alt_is_pure_kana {
+                continue;
+            }
+            cands.push(a.to_string());
+            if cands.len() >= 5 {
+                break;
+            }
+        }
+        if cands.len() < 2 {
+            return None;
+        }
+
+        let before_tail: String = before_prev
+            .chars()
+            .rev()
+            .take(64)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let prompt = if before_tail.is_empty() {
+            "日本語の文章：".to_string()
+        } else {
+            before_tail
+        };
+
+        // Prefer Stage-2 Japanese LM (`llm-jp-3`) if loaded (do not wake idle-unloaded rescorer if absent,
+        // fall back to primary model in that case).
+        let use_rescorer = self.rescorer.is_some();
+        let scores_opt: Option<Vec<f32>> = if use_rescorer {
+            let lm = self.rescorer.as_mut()?;
+            self.last_rescore_used = Instant::now();
+            lm.set_deadline(Duration::from_millis(120), None);
+            let r = (|| -> Option<Vec<f32>> {
+                let pref = lm.tokenize(&prompt, true, false).ok()?;
+                let mut sufs = Vec::with_capacity(cands.len());
+                for c in &cands {
+                    let full_tail = format!("{c}{right_s}");
+                    let full_str = format!("{prompt}{full_tail}");
+                    let ft = lm.tokenize(&full_str, true, false).ok()?;
+                    if ft.len() > pref.len() && ft[..pref.len()] == pref[..] {
+                        sufs.push(ft[pref.len()..].to_vec());
+                    } else {
+                        let mut direct = lm.tokenize(&full_tail, false, false).ok()?;
+                        if direct.len() > 1 && lm.token_piece(direct[0]) == " " {
+                            direct.remove(0);
+                        }
+                        sufs.push(direct);
+                    }
+                }
+                if sufs.iter().any(|s| s.is_empty()) {
+                    return None;
+                }
+                lm.score_suffixes_against_prefix(&pref, &sufs, false).ok()
+            })();
+            lm.clear_deadline();
+            r
+        } else {
+            let z_prompt = match self.config.prompt_format {
+                PromptFormat::ZenzV3 => format!("\u{ee02}{prompt}\u{ee01}"),
+                PromptFormat::KaeruCoreV1
+                | PromptFormat::KaeruCoreV2
+                | PromptFormat::KaeruCoreV3
+                | PromptFormat::PlainJapaneseLm => prompt.clone(),
+            };
+            self.llama.set_deadline(Duration::from_millis(120), None);
+            let r = (|| -> Option<Vec<f32>> {
+                let pref = self.llama.tokenize(&z_prompt, true, true).ok()?;
+                let mut sufs = Vec::with_capacity(cands.len());
+                for c in &cands {
+                    let full_tail = format!("{c}{right_s}");
+                    sufs.push(self.llama.tokenize(&full_tail, false, false).ok()?);
+                }
+                if sufs.iter().any(|s| s.is_empty()) {
+                    return None;
+                }
+                self.llama
+                    .score_suffixes_against_prefix(&pref, &sufs, false)
+                    .ok()
+            })();
+            self.llama.clear_deadline();
+            r
+        };
+
+        let scores = scores_opt?;
+        let base_score = scores[0];
+        let mut best_idx = 0usize;
+        let mut best_score = base_score;
+        for (i, &sc) in scores.iter().enumerate().skip(1) {
+            if sc > best_score {
+                best_score = sc;
+                best_idx = i;
+            }
+        }
+        let margin = best_score - base_score;
+        if best_idx > 0 && margin >= min_margin {
+            Some(RetroactiveFix {
+                reading: prev_reading.to_string(),
+                old_surface: old_s.to_string(),
+                new_surface: cands[best_idx].clone(),
+                margin_nats: margin,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Compares pure Japanese naturalness `score(b) - score(a)` conditioned ONLY on `left_context`
+    /// (without conditioning on a potentially misspelled reading).
+    fn compare_naturalness_delta(&mut self, left_context: &str, a: &str, b: &str) -> Option<f32> {
+        if self.llama.is_aborted() {
+            return None;
+        }
+        let left_tail: String = left_context
+            .chars()
+            .rev()
+            .take(48)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let prompt = match self.config.prompt_format {
+            PromptFormat::ZenzV3 => format!("\u{ee02}{left_tail}\u{ee01}"),
+            PromptFormat::KaeruCoreV1
+            | PromptFormat::KaeruCoreV2
+            | PromptFormat::KaeruCoreV3
+            | PromptFormat::PlainJapaneseLm => {
+                if left_tail.is_empty() {
+                    "日本語の自然な文章：".to_string()
+                } else {
+                    left_tail
+                }
+            }
+        };
+        let pref = self.llama.tokenize(&prompt, true, true).ok()?;
+        let ta = self.llama.tokenize(a, false, false).ok()?;
+        let tb = self.llama.tokenize(b, false, false).ok()?;
+        if ta.is_empty() || tb.is_empty() {
+            return None;
+        }
+        let scores = self
+            .llama
+            .score_suffixes_against_prefix(&pref, &[ta.clone(), tb.clone()], false)
+            .ok()?;
+        let na = scores[0] / (ta.len() as f32).powf(0.85);
+        let nb = scores[1] / (tb.len() as f32).powf(0.85);
+        Some(nb - na)
+    }
+
+    fn append_lattice_tail(
+        &self,
+        norm: &str,
+        allow_typos: bool,
+        max_candidates: usize,
+        out: &mut Vec<CandidateItem>,
+    ) {
+        if out.len() >= max_candidates {
+            return;
+        }
+        let base_score = out
+            .last()
+            .map(|c| c.score - 2.0)
+            .unwrap_or(-10.0);
+
+        // Only use unigram exact/tankanji expansion for short single-word homophones (<= 6 chars) or
+        // as an emergency fallback when neural beam returned nothing — NEVER pollute multi-word
+        // sentences with POS-less garbage like `パソコンガ雨後家内` or `返還昨日ガオモッ便り`!
+        let rlen = norm.chars().count();
+        // Reserve 2 tail slots for hiragana & katakana literals so users can always fall back to kana.
+        let body_cap = max_candidates.saturating_sub(2).max(1);
+        let mut t2_kana: Vec<String> = Vec::new();
+        let mut t3_proper: Vec<String> = Vec::new();
+
+        if out.is_empty() || rlen <= 6 {
+            let mut added = 0usize;
+            // Tier 1: Common Kanji words FIRST (so `期待`, `機体`, `気体`, `正`, `清`, `精` appear
+            // ahead of obscure surnames like `波志`/`波紫` and stray English entries like `say`!)
+            let (t1_kanji, t2, t3) =
+                self.ordered_lexicon_homophones(norm, max_candidates.max(64), 12500);
+            t2_kana = t2;
+            t3_proper = t3;
+            for surf in t1_kanji {
+                if !out.iter().any(|c| c.text == surf) {
+                    out.push(CandidateItem {
+                        text: surf,
+                        source: "lexicon_exact".into(),
+                        score: base_score - (added as f32) * 0.20,
+                        edit_kind: EditKind::Exact,
+                        reading_verified: true,
+                    });
+                    added += 1;
+                    if out.len() >= body_cap {
+                        break;
+                    }
+                }
+            }
+            if out.is_empty() {
+                let builder = LatticeBuilder::new(&self.lexicon, Some(&self.personal));
+                let paths = builder.generate_nbest(norm, max_candidates + 4, allow_typos);
+                for (i, p) in paths.into_iter().enumerate() {
+                    if Self::is_noisy_lexicon_surface(&p.surface, norm) {
+                        continue;
+                    }
+                    if !out.iter().any(|c| c.text == p.surface) {
+                        out.push(CandidateItem {
+                            text: p.surface,
+                            source: "lexicon_lattice".into(),
+                            score: base_score - (i as f32) * 0.25 - p.typo_penalty,
+                            edit_kind: p.edit_kind,
+                            reading_verified: true,
+                        });
+                        if out.len() >= body_cap {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tier 2: Exhaustive single-kanji & kyujitai/itaiji (`単漢字` + 旧字体/異体字), frequency-ordered!
+        if rlen <= 6 && out.len() < body_cap {
+            for tk in self.ordered_tankanji_candidates(norm, base_score - 5.0) {
+                if !out.iter().any(|c| c.text == tk.text) {
+                    out.push(tk);
+                    if out.len() >= body_cap {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Clean kana entries & proper nouns
+        for (i, surf) in t2_kana.into_iter().chain(t3_proper).enumerate() {
+            if out.len() >= body_cap {
+                break;
+            }
+            if !out.iter().any(|c| c.text == surf) {
+                out.push(CandidateItem {
+                    text: surf,
+                    source: "lexicon_exact".into(),
+                    score: base_score - 8.0 - (i as f32) * 0.1,
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                });
+            }
+        }
+
+        // Always offer clean hiragana and katakana literals at the tail
+        for lit in [norm.to_string(), to_katakana(norm)] {
+            if !lit.is_empty() && !out.iter().any(|c| c.text == lit) && out.len() < max_candidates {
+                out.push(CandidateItem {
+                    text: lit,
+                    source: "literal".into(),
+                    score: base_score - 12.0,
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                });
+            }
+        }
+    }
+
+    /// Extracts recent Japanese content words (Kanji / Katakana / Katakana+Kanji compounds)
+    /// from `left_context` whose reading can begin with `prefix_hira`.
+    /// Example: `left_context = "ライブ変換はまだ微妙..."`, `prefix_hira = "へ"` -> `["変換"]`.
+    fn match_context_words_for_prefix(&self, left_context: &str, prefix_hira: &str) -> Vec<String> {
+        if left_context.is_empty() || prefix_hira.is_empty() {
+            return Vec::new();
+        }
+        let pchars: Vec<char> = prefix_hira.chars().collect();
+        let is_kata = |c: char| ('\u{30A1}'..='\u{30F6}').contains(&c) || c == 'ー';
+        let is_kanji = crate::reading_cursor::is_kanji;
+        let kata_to_hira = |c: char| -> char {
+            let o = c as u32;
+            if (0x30A1..=0x30F6).contains(&o) {
+                char::from_u32(o - 0x60).unwrap_or(c)
+            } else {
+                c
+            }
+        };
+
+        // Collect contiguous Kanji runs, Katakana runs, and Katakana+Kanji compounds (recent first)
+        let chars: Vec<char> = left_context.chars().collect();
+        let mut raw_words: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if is_kanji(chars[i]) {
+                let start = i;
+                while i < chars.len() && (is_kanji(chars[i]) || chars[i] == '々') {
+                    i += 1;
+                }
+                let run: String = chars[start..i].iter().collect();
+                if run.chars().count() >= 2 {
+                    raw_words.push(run);
+                }
+            } else if is_kata(chars[i]) {
+                let start = i;
+                while i < chars.len() && is_kata(chars[i]) {
+                    i += 1;
+                }
+                let kata_run: String = chars[start..i].iter().collect();
+                if kata_run.chars().count() >= 2 {
+                    raw_words.push(kata_run.clone());
+                }
+                // Also capture Katakana+Kanji compound (e.g. `ライブ変換`) AND the Kanji suffix (`変換`)
+                if i < chars.len() && is_kanji(chars[i]) {
+                    let k_start = i;
+                    while i < chars.len() && (is_kanji(chars[i]) || chars[i] == '々') {
+                        i += 1;
+                    }
+                    let k_run: String = chars[k_start..i].iter().collect();
+                    if k_run.chars().count() >= 2 {
+                        raw_words.push(k_run.clone());
+                    }
+                    raw_words.push(format!("{kata_run}{k_run}"));
+                }
+            } else {
+                i += 1;
+            }
+        }
+
+        let reading_starts_with_prefix = |r: &str| -> bool {
+            let rc: Vec<char> = r.chars().collect();
+            let k = rc.len().min(pchars.len());
+            if k == 0 {
+                return false;
+            }
+            // Either reading starts with full prefix (`へん` starts with `へ`),
+            // or prefix starts with first char's reading (`へんか` starts with `へん` for `変` in `変換`)
+            rc[..k] == pchars[..k]
+        };
+
+        let mut matches: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        // Walk from most recent words backwards
+        for word in raw_words.into_iter().rev() {
+            let wchars: Vec<char> = word.chars().collect();
+            if wchars.is_empty() {
+                continue;
+            }
+            let first = wchars[0];
+            let matched = if is_kata(first) {
+                let w_hira: String = wchars.iter().map(|&c| kata_to_hira(c)).collect();
+                w_hira.starts_with(prefix_hira)
+            } else if is_kanji(first) {
+                // Check multi-char compound readings first, then single-kanji readings of first char
+                let mut ok = self
+                    .kanji
+                    .multi_readings(&word)
+                    .into_iter()
+                    .any(|r| r.starts_with(prefix_hira));
+                if !ok && wchars.len() >= 2 {
+                    let head2: String = wchars[..2].iter().collect();
+                    ok = self
+                        .kanji
+                        .multi_readings(&head2)
+                        .into_iter()
+                        .any(|r| r.starts_with(prefix_hira));
+                }
+                if !ok {
+                    // Verify first kanji reading matches prefix start, and if prefix is longer than
+                    // first kanji reading, verify the second kanji reading matches the remainder!
+                    for r1 in self.kanji.single_readings(first) {
+                        if r1.starts_with(prefix_hira) {
+                            ok = true;
+                            break;
+                        }
+                        if let Some(rem) = prefix_hira.strip_prefix(r1) {
+                            if rem.is_empty() {
+                                ok = true;
+                                break;
+                            }
+                            if let Some(&second) = wchars.get(1) {
+                                if is_kanji(second)
+                                    && self
+                                        .kanji
+                                        .single_readings(second)
+                                        .into_iter()
+                                        .any(|r2| r2.starts_with(rem) || rem.starts_with(r2))
+                                {
+                                    ok = true;
+                                    break;
+                                }
+                            }
+                        } else if reading_starts_with_prefix(r1) && pchars.len() == 1 {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                ok
+            } else {
+                false
+            };
+            if matched && seen.insert(word.clone()) {
+                matches.push(word);
+                if matches.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        matches
+    }
+
+    /// Context-aware Predictive Conversion (`PersonalIndex` + Context Vocab + Head/Tail Split +
+    /// `VocabTrie` prefix + KV-cached LM scoring).
+    pub fn predict(&mut self, req: &PredictRequest) -> Result<PredictResult, String> {
+        let t0 = Instant::now();
+        let prefix_hira = normalize_hiragana(&req.prefix_reading);
+        let limit = req.limit.clamp(1, 16);
+        let mut pool: Vec<(String, String, String, f32)> = Vec::new(); // (surface, reading, source, prior_boost)
+
+        // 0. Instant <0.1ms Personal Bigram (2-word chain) predictions conditioned on left_context!
+        if !req.private && !prefix_hira.is_empty() && !req.left_context.is_empty() {
+            for hit in self
+                .personal
+                .bigram_predictions(&req.left_context, &prefix_hira, limit)
+            {
+                if !pool.iter().any(|(s, _, _, _)| s == &hit.surface) {
+                    pool.push((hit.surface, hit.reading, hit.source.into(), hit.boost));
+                }
+            }
+        }
+
+        // 1. Instant <0.5ms PersonalIndex prefix predictions (user dict + persistent history.json)
+        if !req.private && !prefix_hira.is_empty() {
+            for hit in self.personal.prefix_predictions(&prefix_hira, limit) {
+                if !pool.iter().any(|(s, _, _, _)| s == &hit.surface) {
+                    pool.push((hit.surface, hit.reading, hit.source.into(), hit.boost));
+                }
+            }
+        }
+
+        // 1a. Micro-GraphRAG (<0.2ms) context-conditioned entity predictions
+        //     (e.g. `ホロライブの` + `ほ` -> `宝鐘マリン`/`星街すいせい`, `ドジャースの` + `お` -> `大谷翔平`)
+        if let Some(ref g) = self.graph {
+            if !req.left_context.is_empty() && !prefix_hira.is_empty() {
+                for (i, (surf, rd, gscore)) in g
+                    .predict_context_entities(&req.left_context, &prefix_hira, &self.lexicon, 4)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if !pool.iter().any(|(s, _, _, _)| s == &surf) {
+                        let boost = (1.50 + gscore * 0.04 - (i as f32) * 0.08).clamp(1.2, 2.0);
+                        pool.push((surf, rd, "graph_predict".into(), boost));
+                    }
+                }
+            }
+        }
+
+        // 1b. Recent words from `left_context` matching `prefix_hira` directly (e.g. `ライブ変換...` + `へ` -> `変換`)
+        if !req.left_context.is_empty() && !prefix_hira.is_empty() {
+            for (i, w) in self
+                .match_context_words_for_prefix(&req.left_context, &prefix_hira)
+                .into_iter()
+                .enumerate()
+            {
+                if !pool.iter().any(|(s, _, _, _)| s == &w) {
+                    pool.push((
+                        w,
+                        prefix_hira.clone(),
+                        "context_vocab".into(),
+                        1.45 - (i as f32) * 0.1,
+                    ));
+                }
+            }
+        }
+
+        // 1c. Natural Head + Tail-Prefix Completion (e.g. `このへ` -> `この` + `へ` -> `この変換` / `この変換機能`,
+        // `あしたのか` -> `明日の` + `か` -> `明日の会議`!) using left_context + PersonalIndex + VocabTrie!
+        if prefix_hira.chars().count() >= 3 && prefix_hira.chars().count() <= 16 {
+            let mut splits: Vec<(String, String)> = Vec::new(); // (head_surface, tail_hira)
+            const DETERMINERS: &[&str] = &[
+                "こんな", "そんな", "あんな", "どんな", "この", "その", "あの", "どの", "また",
+                "もう", "まだ", "すぐ",
+            ];
+            for &det in DETERMINERS {
+                if let Some(tail) = prefix_hira.strip_prefix(det) {
+                    if !tail.is_empty() {
+                        splits.push((det.to_string(), tail.to_string()));
+                        break;
+                    }
+                }
+            }
+            if splits.is_empty() {
+                // Also try short `stem + particle` head (e.g. `あしたのか` -> `明日の` + `か`)
+                let pchars: Vec<char> = prefix_hira.chars().collect();
+                for cut in (2..pchars.len()).rev() {
+                    let prev = pchars[cut - 1];
+                    if matches!(prev, 'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'へ' | 'も')
+                    {
+                        let stem: String = pchars[..cut - 1].iter().collect();
+                        let tail: String = pchars[cut..].iter().collect();
+                        if !stem.is_empty() && !tail.is_empty() {
+                            if let Some(entry) = self
+                                .lexicon
+                                .exact_lookup(&stem, 1)
+                                .into_iter()
+                                .find(|e| e.cost <= 9000 && !Self::is_noisy_lexicon_surface(&e.surface, &stem))
+                            {
+                                splits.push((format!("{}{prev}", entry.surface), tail));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (head_surf, tail_hira) in splits {
+                // (a) Context vocabulary matching tail (highest priority — e.g. `ライブ変換...` + `このへ` -> `この変換`!)
+                if !req.left_context.is_empty() {
+                    for (i, w) in self
+                        .match_context_words_for_prefix(&req.left_context, &tail_hira)
+                        .into_iter()
+                        .take(3)
+                        .enumerate()
+                    {
+                        let combined = format!("{head_surf}{w}");
+                        if !pool.iter().any(|(s, _, _, _)| s == &combined) {
+                            pool.push((
+                                combined,
+                                prefix_hira.clone(),
+                                "context_compound".into(),
+                                1.65 - (i as f32) * 0.1,
+                            ));
+                        }
+                    }
+                }
+                // (b) PersonalIndex (user_dictionary + persistent history.json) matching tail (e.g. `この変換機能`)
+                if !req.private {
+                    for hit in self.personal.prefix_predictions(&tail_hira, 4) {
+                        let combined = format!("{head_surf}{}", hit.surface);
+                        if !pool.iter().any(|(s, _, _, _)| s == &combined) {
+                            pool.push((
+                                combined,
+                                format!("{head_surf}{}", hit.reading),
+                                "personal_compound".into(),
+                                (hit.boost * 0.7).clamp(0.8, 1.55),
+                            ));
+                        }
+                    }
+                }
+                // (c) Clean top VocabTrie prefix completions for tail (when tail >= 2 chars or pool still small)
+                if tail_hira.chars().count() >= 2 || pool.len() < 3 {
+                    for entry in self.lexicon.prefix_lookup(&tail_hira, 4) {
+                        if entry.cost > 9000
+                            || Self::is_noisy_lexicon_surface(&entry.surface, &entry.reading)
+                        {
+                            continue;
+                        }
+                        let combined = format!("{head_surf}{}", entry.surface);
+                        if !pool.iter().any(|(s, _, _, _)| s == &combined) {
+                            pool.push((
+                                combined,
+                                prefix_hira.clone(),
+                                "lexicon_compound".into(),
+                                0.35 - (entry.cost as f32) * 0.00025,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Contextual polite/phrase/compound forward completions for everyday Japanese
+        const COMMON_PHRASES: &[(&str, &str)] = &[
+            ("こんにちは", "こんにちは"),
+            ("こんばんは", "こんばんは"),
+            ("おはようございます", "おはようございます"),
+            ("おはよう", "おはよう"),
+            ("おやすみなさい", "おやすみなさい"),
+            ("よろしくおねがいします", "よろしくお願いします"),
+            ("よろしくおねがいいたします", "よろしくお願いいたします"),
+            ("よろしく", "よろしく"),
+            ("ありがとうございます", "ありがとうございます"),
+            ("ありがとうございました", "ありがとうございました"),
+            ("ありがとう", "ありがとう"),
+            ("すみません", "すみません"),
+            ("ごめんなさい", "ごめんなさい"),
+            ("おつかれさまです", "お疲れ様です"),
+            ("おつかれさまでした", "お疲れ様でした"),
+            ("おつかれさま", "お疲れ様"),
+            ("おせわになっております", "お世話になっております"),
+            ("おせわになります", "お世話になります"),
+            ("おまたせしました", "お待たせしました"),
+            ("ごかくにんください", "ご確認ください"),
+            ("ごかくにんのほど", "ご確認のほど"),
+            ("ごかくにんおねがいします", "ご確認お願いします"),
+            ("ごれんらくありがとうございます", "ご連絡ありがとうございます"),
+            ("ごれんらくください", "ご連絡ください"),
+            ("ごらんください", "ご覧ください"),
+            ("ごらんいただけますか", "ご覧いただけますか"),
+            ("ごきょうりょくありがとうございます", "ご協力ありがとうございます"),
+            ("もうしわけありません", "申し訳ありません"),
+            ("もうしわけございません", "申し訳ございません"),
+            ("きょうしゅくですが", "恐縮ですが"),
+            ("おねがいします", "お願いします"),
+            ("おねがいいたします", "お願いいたします"),
+            ("りょうかいです", "了解です"),
+            ("りょうかいしました", "了解しました"),
+            ("しょうちしました", "承知しました"),
+            ("かしこまりました", "かしこまりました"),
+            ("だいじょうぶです", "大丈夫です"),
+            ("だいじょうぶですか", "大丈夫ですか"),
+            ("もんだいないです", "問題ないです"),
+            ("もんだいありません", "問題ありません"),
+            ("かくにんします", "確認します"),
+            ("かくにんしました", "確認しました"),
+            ("かくにんちゅう", "確認中"),
+            ("かんりょうしました", "完了しました"),
+            ("かんりょうします", "完了します"),
+            ("ちょうさします", "調査します"),
+            ("ちょうさちゅう", "調査中"),
+            ("たいおうします", "対応します"),
+            ("たいおうちゅう", "対応中"),
+            ("しゅうせいしました", "修正しました"),
+            ("たすかります", "助かります"),
+            ("たすかっています", "助かっています"),
+            ("よていどおり", "予定通り"),
+            ("ひきつづきよろしくおねがいします", "引き続きよろしくお願いします"),
+            ("にほんご", "日本語"),
+            ("にほんじん", "日本人"),
+            ("にほんばし", "日本橋"),
+            ("がっこうせいかつ", "学校生活"),
+            ("がっこうきょういく", "学校教育"),
+            ("ぷろぐらみんぐ", "プログラミング"),
+            ("ぷろぐらむ", "プログラム"),
+            ("ぷろじぇくと", "プロジェクト"),
+            ("ぷるりくえすと", "プルリクエスト"),
+            ("えんじにあ", "エンジニア"),
+            ("ぱそこん", "パソコン"),
+            ("すまーとふぉん", "スマートフォン"),
+            ("みーてぃんぐ", "ミーティング"),
+            ("すけじゅーる", "スケジュール"),
+            ("どきゅめんと", "ドキュメント"),
+            ("あぷりけーしょん", "アプリケーション"),
+            ("いんたーねっと", "インターネット"),
+            ("でーたべーす", "データベース"),
+            ("せきゅりてぃ", "セキュリティ"),
+            ("ぱふぉーまんす", "パフォーマンス"),
+            ("きょうはありがとうございます", "今日はありがとうございます"),
+            ("きょうはいいてんき", "今日はいい天気"),
+            ("あしたもよろしくおねがいします", "明日もよろしくお願いします"),
+        ];
+        if !prefix_hira.is_empty() {
+            for &(r, s) in COMMON_PHRASES {
+                if r.starts_with(&prefix_hira) && !pool.iter().any(|(x, _, _, _)| x == s) {
+                    // Slightly prioritize exact/near-length phrases while still keeping full greetings high
+                    let extra_chars = r.chars().count().saturating_sub(prefix_hira.chars().count());
+                    let boost = 1.15 - (extra_chars as f32) * 0.025;
+                    pool.push((s.into(), r.into(), "phrase_prefix".into(), boost));
+                }
+            }
+        }
+
+        // 3. Instant <0.5ms VocabTrie prefix completions (Apache-2.0 SudachiDict)
+        let is_pure_katakana = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| ('\u{30A1}'..='\u{30F6}').contains(&c) || c == 'ー')
+        };
+        let is_mixed_kata_hira_artifact = |s: &str| {
+            let mut has_kata = false;
+            let mut has_hira = false;
+            for c in s.chars() {
+                if ('\u{30A1}'..='\u{30F6}').contains(&c) {
+                    has_kata = true;
+                } else if ('\u{3041}'..='\u{3096}').contains(&c) {
+                    has_hira = true;
+                }
+            }
+            has_kata && has_hira && !s.chars().any(crate::reading_cursor::is_kanji)
+        };
+        let ends_with_clause_particle = prefix_hira.chars().count() >= 3
+            && prefix_hira
+                .chars()
+                .last()
+                .is_some_and(|c| matches!(c, 'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'も' | 'へ'));
+
+        // If typing a short clause ending with a particle (e.g. `きょうは`, `あしたは`), add clean
+        // stem + particle conversion (`今日は`) via exact lookup (never multi-word unigram garbage!).
+        if ends_with_clause_particle && prefix_hira.chars().count() <= 10 {
+            let mut chars = prefix_hira.chars();
+            if let Some(part) = chars.next_back() {
+                let stem: String = chars.collect();
+                for (i, entry) in self.lexicon.exact_lookup(&stem, 2).into_iter().enumerate() {
+                    if entry.cost <= 10000 && !Self::is_noisy_lexicon_surface(&entry.surface, &stem)
+                    {
+                        let surf = format!("{}{part}", entry.surface);
+                        if !pool.iter().any(|(s, _, _, _)| s == &surf) {
+                            pool.push((
+                                surf,
+                                prefix_hira.clone(),
+                                "lexicon_bunsetsu".into(),
+                                0.45 - (i as f32) * 0.35,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !prefix_hira.is_empty() {
+            let raw_entries = self.lexicon.prefix_lookup(&prefix_hira, limit * 4);
+            // Track readings that already have a non-katakana (Kanji/Hiragana) form
+            let mut readings_with_native: HashSet<String> = HashSet::new();
+            for e in &raw_entries {
+                if !is_pure_katakana(&e.surface) && !is_mixed_kata_hira_artifact(&e.surface) {
+                    readings_with_native.insert(e.reading.clone());
+                }
+            }
+            for entry in raw_entries {
+                if is_mixed_kata_hira_artifact(&entry.surface)
+                    || Self::is_noisy_lexicon_surface(&entry.surface, &entry.reading)
+                {
+                    continue;
+                }
+                if !pool.iter().any(|(s, _, _, _)| s == &entry.surface) {
+                    let mut prior = -(entry.cost as f32) * 0.00025;
+                    if is_pure_katakana(&entry.surface)
+                        && (readings_with_native.contains(&entry.reading)
+                            || entry.surface.chars().count() <= 4)
+                    {
+                        // Demote katakana duplicates like `ニホン` / `ヨロシク` below Kanji/Hiragana (`日本` / `よろしく`)
+                        // while keeping genuine katakana loanwords (`プログラム`, `プログラミング`) high!
+                        if !entry.reading.contains('ー')
+                            && !entry.reading.chars().any(|c| matches!(c, 'ぱ' | 'ぴ' | 'ぷ' | 'ぺ' | 'ぽ' | 'ゔ'))
+                        {
+                            prior -= 1.35;
+                        }
+                    }
+                    if ends_with_clause_particle && entry.reading.chars().count() > prefix_hira.chars().count() {
+                        // Unrelated longer word crossing a particle boundary (e.g. `きょうは` -> `強迫`)
+                        prior -= 0.9;
+                    }
+                    pool.push((entry.surface, entry.reading, "lexicon_prefix".into(), prior));
+                }
+            }
+        }
+
+        // Sort by prior and cap pool to <= 8 before KV-cached LM scoring so keystroke prediction stays ~8-12ms!
+        pool.sort_by(|a, b| b.3.total_cmp(&a.3));
+        pool.truncate(limit.min(8));
+
+        // 4. Context-aware Neural LM reranking of prefix completions using shared KV cache!
+        let budget = Duration::from_millis(req.budget_ms.max(10) as u64);
+        self.llama.set_deadline(budget, None);
+
+        let mut scored: Vec<CandidateItem> = Vec::with_capacity(pool.len());
+        if !pool.is_empty() && !req.left_context.is_empty() && !self.llama.is_aborted() {
+            let lm_prompt = match self.config.prompt_format {
+                PromptFormat::ZenzV3 => {
+                    // Use zenz left-context + prefix reading or plain context continuation
+                    let left_tail: String = req
+                        .left_context
+                        .chars()
+                        .rev()
+                        .take(48)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    format!("\u{ee02}{left_tail}\u{ee01}")
+                }
+                PromptFormat::KaeruCoreV1
+                | PromptFormat::KaeruCoreV2
+                | PromptFormat::KaeruCoreV3
+                | PromptFormat::PlainJapaneseLm => {
+                    let left_tail: String = req
+                        .left_context
+                        .chars()
+                        .rev()
+                        .take(48)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    if left_tail.is_empty() {
+                        "日本語の自然な文章：".to_string()
+                    } else {
+                        left_tail
+                    }
+                }
+            };
+            if let Ok(pref_toks) = self.llama.tokenize(&lm_prompt, true, true) {
+                let mut sufs: Vec<Vec<i32>> = Vec::with_capacity(pool.len());
+                for (surf, _, _, _) in &pool {
+                    sufs.push(self.llama.tokenize(surf, false, false).unwrap_or_default());
+                }
+                if let Ok(lm_scores) = self
+                    .llama
+                    .score_suffixes_against_prefix(&pref_toks, &sufs, false)
+                {
+                    for (i, (surf, _, src, prior)) in pool.iter().enumerate() {
+                        // Length-normalized LM log-prob so longer natural phrases aren't unfairly penalized!
+                        let tlen = sufs[i].len().max(1) as f32;
+                        let norm_lm = lm_scores[i] / tlen.powf(0.75);
+                        scored.push(CandidateItem {
+                            text: surf.clone(),
+                            source: src.clone(),
+                            score: norm_lm + prior,
+                            edit_kind: EditKind::Exact,
+                            reading_verified: true,
+                        });
+                    }
+                }
+            }
+        }
+
+        if scored.is_empty() {
+            for (surf, _, src, prior) in pool {
+                scored.push(CandidateItem {
+                    text: surf,
+                    source: src,
+                    score: prior,
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                });
+            }
+        }
+
+        self.llama.clear_deadline();
+        scored.sort_by(|a, b| b.score.total_cmp(&a.score));
+        scored.truncate(limit);
+        Ok(PredictResult {
+            candidates: scored,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+        })
+    }
+
+    /// True Neural Forward Continuation Prediction (先の文字・文節予測) using the loaded
+    /// Japanese Causal LM (`llm-jp-3` rescorer when available).
+    /// Runs only after debounce (~15–35 ms) to suggest natural continuations beyond what was typed.
+    pub fn predict_continuations(
+        &mut self,
+        left_context: &str,
+        converted_prefix: &str,
+        max_items: usize,
+        budget_ms: u32,
+    ) -> Vec<String> {
+        // Use Stage-2 rescorer if loaded; or for unified KaeruCoreV1, reuse the primary model itself!
+        let use_primary = self.rescorer.is_none()
+            && self.config.prompt_format == PromptFormat::KaeruCoreV1;
+        let lm = if let Some(r) = self.rescorer.as_mut() {
+            self.last_rescore_used = Instant::now();
+            r
+        } else if use_primary {
+            &mut self.llama
+        } else {
+            return Vec::new();
+        };
+        if converted_prefix.is_empty() || max_items == 0 {
+            return Vec::new();
+        }
+        let left_tail: String = left_context
+            .chars()
+            .rev()
+            .take(64)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let prompt = if left_tail.is_empty() {
+            converted_prefix.to_string()
+        } else {
+            format!("{left_tail}\n{converted_prefix}")
+        };
+        lm.set_deadline(Duration::from_millis(budget_ms.clamp(15, 250) as u64), None);
+        let result = (|| -> Result<Vec<String>, String> {
+            let pref = lm.tokenize(&prompt, true, false)?;
+            if pref.is_empty() || pref.len() + 12 >= lm.n_ctx() as usize {
+                return Ok(Vec::new());
+            }
+            let first_idx = lm.eval_prefix_cached(&pref)?;
+            let pref_len = pref.len() as i32;
+            let top = top_k_log_probs(lm.logits_slice(first_idx)?, 12);
+
+            let is_clean_piece = |s: &str| -> bool {
+                !s.is_empty()
+                    && !s.chars().any(|c| {
+                        c.is_control()
+                            || c.is_whitespace()
+                            || (c as u32) >= 0x1F000
+                            || matches!(c, '「' | '」' | '（' | '）' | '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'')
+                    })
+            };
+            let is_boundary_char = |c: char| -> bool {
+                matches!(c, '。' | '、' | '！' | '？' | '!' | '?' | '\n')
+            };
+
+            let mut seeds: Vec<(i32, String)> = Vec::new();
+            for (tok, lp) in top {
+                if lp < -4.5 || lm.is_stop_token(tok) {
+                    continue;
+                }
+                let piece = lm.token_piece(tok).trim_start_matches(' ');
+                if !is_clean_piece(piece) || piece.chars().all(is_boundary_char) {
+                    continue;
+                }
+                if !seeds.iter().any(|(_, p)| p == piece) {
+                    seeds.push((tok, piece.to_string()));
+                    if seeds.len() >= max_items.min(3) {
+                        break;
+                    }
+                }
+            }
+
+            let mut out: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (bi, (first_tok, first_piece)) in seeds.into_iter().enumerate() {
+                if lm.is_aborted() {
+                    break;
+                }
+                let seq_id = (bi + 1) as i32;
+                lm.rm_seq(seq_id, -1, -1);
+                lm.cp_seq(0, seq_id, 0, pref_len);
+                let mut cont = first_piece;
+                let mut cur_tok = first_tok;
+
+                for pos in pref_len..(pref_len + 4) {
+                    if lm.is_aborted()
+                        || cont.chars().count() >= 6
+                        || cont.chars().any(is_boundary_char)
+                    {
+                        break;
+                    }
+                    let Ok(idxs) = lm.decode_step_multi(&[(seq_id, cur_tok, pos)]) else {
+                        break;
+                    };
+                    let Ok(logits) = lm.logits_slice(idxs[0]) else {
+                        break;
+                    };
+                    let next_top = top_k_log_probs(logits, 2);
+                    let Some(&(ntok, nlp)) = next_top.first() else {
+                        break;
+                    };
+                    if nlp < -3.2 || lm.is_stop_token(ntok) {
+                        break;
+                    }
+                    let piece = lm.token_piece(ntok);
+                    if piece.is_empty() || !is_clean_piece(piece) {
+                        break;
+                    }
+                    // Stop cleanly before trailing sentence punctuation
+                    let trimmed: String = piece.chars().take_while(|&c| !is_boundary_char(c)).collect();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    cont.push_str(&trimmed);
+                    if trimmed.len() < piece.len() {
+                        break;
+                    }
+                    cur_tok = ntok;
+                }
+
+                let trimmed_cont = cont.trim();
+                if !trimmed_cont.is_empty() {
+                    let full = format!("{converted_prefix}{trimmed_cont}");
+                    if full.chars().count() <= 256 && seen.insert(full.clone()) {
+                        out.push(full);
+                    }
+                }
+            }
+            lm.keep_only_seq(0);
+            Ok(out)
+        })();
+        lm.clear_deadline();
+        result.unwrap_or_default()
+    }
+
+    /// Experiment 1B: Cursor-Aligned Speculative Lattice Decoding.
+    /// Verifies up to `draft_window` tokens from a span-aligned lattice draft in ONE parallel
+    /// `llama_process` forward pass per round, re-aligning the remaining draft by reading cursor
+    /// position whenever a mismatch occurs. Mathematically equivalent to Reading-Cursor Greedy
+    /// while breaking CPU memory-bandwidth decode bottlenecks!
+    pub fn convert_speculative_with_spans(
+        &mut self,
+        left_context: &str,
+        reading_raw: &str,
+        spans: &[(usize, usize, String)],
+        draft_window: usize,
+        budget_ms: u32,
+    ) -> Result<(String, u64, usize, usize, usize), String> {
+        let t0 = Instant::now();
+        let norm = normalize_hiragana(reading_raw);
+        let rchars: Vec<char> = norm.chars().collect();
+        let rlen = rchars.len();
+        if rlen == 0 {
+            return Ok((String::new(), 0, 0, 0, 0));
+        }
+
+        self.llama
+            .set_deadline(Duration::from_millis(budget_ms.max(20) as u64), None);
+
+        let result = (|| -> Result<(String, usize, usize, usize), String> {
+            let prompt = self.format_prompt(left_context, &norm);
+            let prefix = self.llama.tokenize(&prompt, true, true)?;
+            let first_idx = self.llama.eval_prefix_cached(&prefix)?;
+            let prefix_len = prefix.len() as i32;
+            let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+            let top_k = 24usize;
+            let win = draft_window.clamp(1, 24);
+
+            // Helper: pick highest-probability token that survives Reading-Cursor alignment
+            // (or None if stop is chosen at complete reading).
+            let pick_top1 = |logits: &[f32],
+                             cur: &CursorState,
+                             llama: &LlamaRuntime|
+             -> Option<(i32, CursorState)> {
+                let complete = cur.complete_penalty(rlen).is_some();
+                let top = top_k_log_probs(logits, top_k);
+                let mut best: Option<(i32, f32, CursorState)> = None;
+                let mut best_stop_lp = f32::NEG_INFINITY;
+                for (tok, lp) in top {
+                    if llama.is_stop_token(tok) {
+                        if complete && lp > best_stop_lp {
+                            best_stop_lp = lp;
+                        }
+                        continue;
+                    }
+                    let piece = llama.token_piece(tok);
+                    if piece.is_empty() {
+                        continue;
+                    }
+                    let next_cur = aligner.advance(&rchars, cur, piece, 0);
+                    if !next_cur.is_alive() {
+                        continue;
+                    }
+                    let sc = lp - next_cur.min_penalty();
+                    if best.as_ref().is_none_or(|b| sc > b.1) {
+                        best = Some((tok, sc, next_cur));
+                    }
+                }
+                if complete && best.as_ref().is_none_or(|b| best_stop_lp >= b.1) {
+                    return None;
+                }
+                best.map(|(tok, _, nc)| (tok, nc))
+            };
+
+            let draft_from_cursor = |cur: &CursorState| -> String {
+                // Only propose draft tokens when a clean non-pending frontier matches a span boundary
+                let mut best_pos: Option<usize> = None;
+                for pt in &cur.points {
+                    if pt.pending.is_empty() && best_pos.is_none_or(|bp| pt.pos > bp) {
+                        best_pos = Some(pt.pos);
+                    }
+                }
+                let Some(rpos) = best_pos else {
+                    return String::new();
+                };
+                if rpos >= rlen {
+                    return String::new();
+                }
+                let Some(start_idx) = spans.iter().position(|(s, _, _)| *s == rpos) else {
+                    return String::new();
+                };
+                let mut s = String::new();
+                for (_, _, surf) in &spans[start_idx..] {
+                    s.push_str(surf);
+                    if s.chars().count() >= win * 2 {
+                        break;
+                    }
+                }
+                s
+            };
+
+            let mut cur = CursorState::initial();
+            let mut out = String::new();
+            let mut forward_calls = 1usize; // prefix prefill
+            let mut total_tokens = 0usize;
+            let mut accepted_draft_tokens = 0usize;
+
+            let first_pick = pick_top1(self.llama.logits_slice(first_idx)?, &cur, &self.llama);
+            let Some((mut pending_tok, mut pending_cur)) = first_pick else {
+                return Ok((out, forward_calls, total_tokens, accepted_draft_tokens));
+            };
+
+            self.llama.rm_seq(1, -1, -1);
+            self.llama.cp_seq(0, 1, 0, prefix_len);
+            let mut pos = prefix_len;
+            let max_tokens = (rlen * 2 + 8).min(256);
+
+            while total_tokens < max_tokens && !self.llama.is_aborted() {
+                // Commit `pending_tok`
+                out.push_str(self.llama.token_piece(pending_tok));
+                cur = pending_cur;
+                total_tokens += 1;
+
+                // Build speculative draft tail aligned to current reading cursor
+                let draft_str = draft_from_cursor(&cur);
+                let mut draft_toks = if !draft_str.is_empty() {
+                    self.llama
+                        .tokenize(&draft_str, false, false)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let avail_ctx = (self.llama.n_ctx() as usize).saturating_sub(pos as usize + 2);
+                draft_toks.truncate(win.min(avail_ctx));
+
+                // Evaluate `pending_tok` + all `draft_toks` in ONE parallel forward!
+                let mut batch_items = Vec::with_capacity(1 + draft_toks.len());
+                batch_items.push((1, pending_tok, pos));
+                for (j, &dt) in draft_toks.iter().enumerate() {
+                    batch_items.push((1, dt, pos + 1 + j as i32));
+                }
+                let idxs = self.llama.decode_step_multi(&batch_items)?;
+                forward_calls += 1;
+
+                // Verify draft tokens left-to-right against exact Reading-Cursor top-1
+                let mut accepted = 0usize;
+                let mut next_pick: Option<(i32, CursorState)> = None;
+                for j in 0..=draft_toks.len() {
+                    let pick = pick_top1(self.llama.logits_slice(idxs[j])?, &cur, &self.llama);
+                    if j < draft_toks.len() {
+                        if let Some((tok, nc)) = pick {
+                            if tok == draft_toks[j] {
+                                out.push_str(self.llama.token_piece(tok));
+                                cur = nc;
+                                total_tokens += 1;
+                                accepted += 1;
+                                accepted_draft_tokens += 1;
+                                continue;
+                            } else {
+                                next_pick = Some((tok, nc));
+                                break;
+                            }
+                        } else {
+                            next_pick = None;
+                            break;
+                        }
+                    } else {
+                        next_pick = pick;
+                    }
+                }
+
+                // Rewind KV cache for any unaccepted tail draft tokens
+                let valid_end = pos + 1 + accepted as i32;
+                if accepted < draft_toks.len() {
+                    self.llama.rm_seq(1, valid_end, -1);
+                }
+                pos = valid_end;
+
+                match next_pick {
+                    Some((nt, nc)) => {
+                        pending_tok = nt;
+                        pending_cur = nc;
+                    }
+                    None => break,
+                }
+            }
+
+            self.llama.keep_only_seq(0);
+            Ok((out, forward_calls, total_tokens, accepted_draft_tokens))
+        })();
+
+        self.llama.clear_deadline();
+        let (text, forwards, toks, acc) = result?;
+        Ok((text, t0.elapsed().as_micros() as u64, forwards, toks, acc))
+    }
+}

@@ -3,8 +3,10 @@ use crate::{InputKind, Request};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
 
 pub const IBUS_SHIFT_MASK: u32 = 1 << 0;
@@ -16,9 +18,18 @@ pub const IBUS_RELEASE_MASK: u32 = 1 << 30;
 
 pub const IBUS_KEY_BACKSPACE: u32 = 0xff08;
 pub const IBUS_KEY_TAB: u32 = 0xff09;
+pub const IBUS_KEY_ISO_LEFT_TAB: u32 = 0xfe20;
 pub const IBUS_KEY_RETURN: u32 = 0xff0d;
 pub const IBUS_KEY_ESCAPE: u32 = 0xff1b;
+pub const IBUS_KEY_KANJI: u32 = 0xff21;
+pub const IBUS_KEY_MUHENKAN: u32 = 0xff22;
 pub const IBUS_KEY_HENKAN: u32 = 0xff23;
+pub const IBUS_KEY_HIRAGANA_KATAKANA: u32 = 0xff27;
+pub const IBUS_KEY_HANKAKU: u32 = 0xff28;
+pub const IBUS_KEY_ZENKAKU: u32 = 0xff29;
+pub const IBUS_KEY_ZENKAKU_HANKAKU: u32 = 0xff2a;
+pub const IBUS_KEY_EISU_SHIFT: u32 = 0xff2f;
+pub const IBUS_KEY_EISU_TOGGLE: u32 = 0xff30;
 pub const IBUS_KEY_HOME: u32 = 0xff50;
 pub const IBUS_KEY_LEFT: u32 = 0xff51;
 pub const IBUS_KEY_UP: u32 = 0xff52;
@@ -30,7 +41,13 @@ pub const IBUS_KEY_END: u32 = 0xff57;
 pub const IBUS_KEY_KP_ENTER: u32 = 0xff8d;
 pub const IBUS_KEY_KP_UP: u32 = 0xff97;
 pub const IBUS_KEY_KP_DOWN: u32 = 0xff99;
+pub const IBUS_KEY_F6: u32 = 0xffc3;
+pub const IBUS_KEY_F7: u32 = 0xffc4;
+pub const IBUS_KEY_F8: u32 = 0xffc5;
+pub const IBUS_KEY_F9: u32 = 0xffc6;
+pub const IBUS_KEY_F10: u32 = 0xffc7;
 pub const IBUS_KEY_SPACE: u32 = 0x0020;
+pub const IBUS_KEY_GRAVE: u32 = 0x0060;
 
 pub const IBUS_INPUT_PURPOSE_PASSWORD: u32 = 8;
 pub const IBUS_INPUT_PURPOSE_PIN: u32 = 9;
@@ -38,292 +55,14 @@ pub const IBUS_INPUT_HINT_PRIVATE: u32 = 1 << 11;
 
 const PAGE_SIZE: usize = 8;
 
-fn build_romaji_map() -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let base = [
-        ("a", "あ"),
-        ("i", "い"),
-        ("u", "う"),
-        ("e", "え"),
-        ("o", "お"),
-        ("ka", "か"),
-        ("ki", "き"),
-        ("ku", "く"),
-        ("ke", "け"),
-        ("ko", "こ"),
-        ("sa", "さ"),
-        ("si", "し"),
-        ("shi", "し"),
-        ("su", "す"),
-        ("se", "せ"),
-        ("so", "そ"),
-        ("ta", "た"),
-        ("ti", "ち"),
-        ("chi", "ち"),
-        ("tu", "つ"),
-        ("tsu", "つ"),
-        ("te", "て"),
-        ("to", "と"),
-        ("na", "な"),
-        ("ni", "に"),
-        ("nu", "ぬ"),
-        ("ne", "ね"),
-        ("no", "の"),
-        ("ha", "は"),
-        ("hi", "ひ"),
-        ("hu", "ふ"),
-        ("fu", "ふ"),
-        ("he", "へ"),
-        ("ho", "ほ"),
-        ("ma", "ま"),
-        ("mi", "み"),
-        ("mu", "む"),
-        ("me", "め"),
-        ("mo", "も"),
-        ("ya", "や"),
-        ("yu", "ゆ"),
-        ("yo", "よ"),
-        ("ra", "ら"),
-        ("ri", "り"),
-        ("ru", "る"),
-        ("re", "れ"),
-        ("ro", "ろ"),
-        ("wa", "わ"),
-        ("wo", "を"),
-        ("wi", "うぃ"),
-        ("we", "うぇ"),
-        ("ga", "が"),
-        ("gi", "ぎ"),
-        ("gu", "ぐ"),
-        ("ge", "げ"),
-        ("go", "ご"),
-        ("za", "ざ"),
-        ("zi", "じ"),
-        ("ji", "じ"),
-        ("zu", "ず"),
-        ("ze", "ぜ"),
-        ("zo", "ぞ"),
-        ("da", "だ"),
-        ("di", "ぢ"),
-        ("du", "づ"),
-        ("de", "で"),
-        ("do", "ど"),
-        ("ba", "ば"),
-        ("bi", "び"),
-        ("bu", "ぶ"),
-        ("be", "べ"),
-        ("bo", "ぼ"),
-        ("pa", "ぱ"),
-        ("pi", "ぴ"),
-        ("pu", "ぷ"),
-        ("pe", "ぺ"),
-        ("po", "ぽ"),
-        ("va", "ゔぁ"),
-        ("vi", "ゔぃ"),
-        ("vu", "ゔ"),
-        ("ve", "ゔぇ"),
-        ("vo", "ゔぉ"),
-        ("fa", "ふぁ"),
-        ("fi", "ふぃ"),
-        ("fe", "ふぇ"),
-        ("fo", "ふぉ"),
-        ("she", "しぇ"),
-        ("je", "じぇ"),
-        ("che", "ちぇ"),
-        ("thi", "てぃ"),
-        ("dhi", "でぃ"),
-        ("twu", "とぅ"),
-        ("dwu", "どぅ"),
-        ("-", "ー"),
-        (",", "、"),
-        (".", "。"),
-        ("[", "「"),
-        ("]", "」"),
-    ];
-    for (k, v) in base {
-        map.insert(k.to_string(), v.to_string());
-    }
-    let yoon_prefixes = [
-        ("ky", "き"),
-        ("gy", "ぎ"),
-        ("sy", "し"),
-        ("sh", "し"),
-        ("zy", "じ"),
-        ("jy", "じ"),
-        ("j", "じ"),
-        ("ty", "ち"),
-        ("ch", "ち"),
-        ("cy", "ち"),
-        ("dy", "ぢ"),
-        ("ny", "に"),
-        ("hy", "ひ"),
-        ("by", "び"),
-        ("py", "ぴ"),
-        ("my", "み"),
-        ("ry", "り"),
-    ];
-    for (prefix, kana) in yoon_prefixes {
-        for (vowel, small) in [("a", "ゃ"), ("u", "ゅ"), ("o", "ょ")] {
-            map.insert(format!("{prefix}{vowel}"), format!("{kana}{small}"));
-        }
-    }
-    let small_kana = [
-        ("a", "ぁ"),
-        ("i", "ぃ"),
-        ("u", "ぅ"),
-        ("e", "ぇ"),
-        ("o", "ぉ"),
-        ("ya", "ゃ"),
-        ("yu", "ゅ"),
-        ("yo", "ょ"),
-        ("tu", "っ"),
-        ("tsu", "っ"),
-        ("wa", "ゎ"),
-    ];
-    for prefix in ["x", "l"] {
-        for (r, k) in small_kana {
-            map.insert(format!("{prefix}{r}"), k.to_string());
-        }
-    }
-    map
-}
-
-fn romaji_map() -> &'static HashMap<String, String> {
-    static MAP: OnceLock<HashMap<String, String>> = OnceLock::new();
-    MAP.get_or_init(build_romaji_map)
-}
+pub use kaeru_engine::{compose_sticky_live_preview, PreeditBuffer};
+use kaeru_engine::{
+    apply_kana_transform, ImeKey, ImeModifiers, InputCommand, InputKeyFsm, InputModeKind,
+    InputStateSync, KanaTransform,
+};
 
 pub fn roman_to_kana(input: &str, finish: bool) -> String {
-    let map = romaji_map();
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = String::new();
-    let mut idx = 0;
-    while idx < chars.len() {
-        let rest_chars = &chars[idx..];
-        let lower: Vec<char> = rest_chars.iter().map(|c| c.to_ascii_lowercase()).collect();
-        if lower.len() >= 2 && lower[0] == 'n' && lower[1] == '\'' {
-            out.push('ん');
-            idx += 2;
-            continue;
-        }
-        if lower.len() >= 2 && lower[0] == 'n' && lower[1] == 'n' {
-            out.push('ん');
-            let third_is_vowel_or_y = lower
-                .get(2)
-                .is_some_and(|c| matches!(c, 'a' | 'i' | 'u' | 'e' | 'o' | 'y'));
-            idx += if third_is_vowel_or_y { 1 } else { 2 };
-            continue;
-        }
-        if lower[0] == 'n' {
-            let next_ok = match lower.get(1) {
-                Some(c) => !matches!(c, 'a' | 'i' | 'u' | 'e' | 'o' | 'y' | 'n'),
-                None => true,
-            };
-            if next_ok && (lower.len() > 1 || finish) {
-                out.push('ん');
-                idx += 1;
-                continue;
-            }
-        }
-        if lower.len() >= 3 && lower[0] == 't' && lower[1] == 'c' && lower[2] == 'h' {
-            out.push('っ');
-            idx += 1;
-            continue;
-        }
-        if lower.len() >= 2
-            && lower[0] == lower[1]
-            && lower[0].is_ascii_alphabetic()
-            && !matches!(lower[0], 'a' | 'i' | 'u' | 'e' | 'o' | 'n')
-        {
-            out.push('っ');
-            idx += 1;
-            continue;
-        }
-        let mut found = false;
-        let max_len = lower.len().min(4);
-        for n in (1..=max_len).rev() {
-            let candidate_key: String = lower[..n].iter().collect();
-            if let Some(kana) = map.get(&candidate_key) {
-                out.push_str(kana);
-                idx += n;
-                found = true;
-                break;
-            }
-        }
-        if !found {
-            out.push(rest_chars[0]);
-            idx += 1;
-        }
-    }
-    out
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct PreeditBuffer {
-    kana_prefix: String,
-    roman_tail: String,
-}
-
-impl PreeditBuffer {
-    pub fn from_kana(kana: String) -> Self {
-        Self {
-            kana_prefix: kana,
-            roman_tail: String::new(),
-        }
-    }
-
-    pub fn push_char(&mut self, ch: char) -> bool {
-        if self.display_text().chars().count() >= 128 {
-            return false;
-        }
-        self.roman_tail.push(ch);
-        if self.roman_tail.eq_ignore_ascii_case("nn") {
-            return true;
-        }
-        let converted = roman_to_kana(&self.roman_tail, false);
-        let split_byte = converted
-            .char_indices()
-            .find(|&(_, c)| c.is_ascii())
-            .map(|(i, _)| i)
-            .unwrap_or(converted.len());
-        self.kana_prefix.push_str(&converted[..split_byte]);
-        self.roman_tail = converted[split_byte..].to_string();
-        true
-    }
-
-    pub fn backspace(&mut self) -> bool {
-        if self.roman_tail.eq_ignore_ascii_case("nn") {
-            self.roman_tail.clear();
-            true
-        } else if !self.roman_tail.is_empty() {
-            self.roman_tail.pop();
-            true
-        } else if !self.kana_prefix.is_empty() {
-            self.kana_prefix.pop();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.kana_prefix.is_empty() && self.roman_tail.is_empty()
-    }
-
-    pub fn display_text(&self) -> String {
-        let mut s = self.kana_prefix.clone();
-        s.push_str(&roman_to_kana(&self.roman_tail, false));
-        s
-    }
-
-    pub fn finish(&mut self) -> String {
-        if !self.roman_tail.is_empty() {
-            let tail = roman_to_kana(&self.roman_tail, true);
-            self.kana_prefix.push_str(&tail);
-            self.roman_tail.clear();
-        }
-        self.kana_prefix.clone()
-    }
+    kaeru_engine::romaji::roman_to_kana(input, finish)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -340,11 +79,17 @@ pub struct PreeditView {
     pub spans: Vec<PreeditSpan>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LookupView {
     pub visible: bool,
     pub page_size: u32,
     pub cursor_pos: u32,
+    #[serde(default = "default_true")]
+    pub cursor_visible: bool,
     pub candidates: Vec<String>,
     pub phase: String,
     pub detail: String,
@@ -355,10 +100,30 @@ pub struct IbusAction {
     pub context_id: String,
     pub composition_id: u64,
     pub handled: bool,
+    #[serde(default)]
+    pub delete_surrounding_chars: usize,
     pub commit_text: Option<String>,
     pub preedit: PreeditView,
     pub lookup: LookupView,
     pub poll_after_ms: Option<u32>,
+    #[serde(default)]
+    pub state: InputStateSync,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ComposingState {
+    buf: PreeditBuffer,
+    predictions: Vec<String>,
+    selected_pred: Option<usize>,
+    pred_reading: String,
+    live_snapshot: Option<Value>,
+    live_revision: u64,
+    pred_ai_debounce: bool,
+    pred_ai_pending: bool,
+    live_conversion_counted: bool,
+    live_converted_reading: String,
+    live_converted_text: Option<String>,
+    live_conv_debounce: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -374,8 +139,25 @@ struct ConvertingState {
 enum ContextMode {
     #[default]
     Idle,
-    Composing(PreeditBuffer),
+    Composing(ComposingState),
     Converting(ConvertingState),
+}
+
+#[derive(Clone, Debug)]
+struct LastConvRecord {
+    before_context: String,
+    reading: String,
+    committed: String,
+    alternatives: Vec<String>,
+    at: std::time::Instant,
+}
+
+#[derive(Clone, Debug)]
+struct PendingRetroFix {
+    reading: String,
+    old_surface: String,
+    new_surface: String,
+    right_context: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -383,7 +165,11 @@ struct ContextState {
     composition_id: u64,
     purpose_sensitive: bool,
     hint_private: bool,
+    direct_mode: bool,
     left_context: String,
+    last_commit: Option<(String, String, std::time::Instant)>,
+    last_conv_record: Option<LastConvRecord>,
+    pending_retro_fix: Option<PendingRetroFix>,
     mode: ContextMode,
 }
 
@@ -402,32 +188,470 @@ impl ContextState {
 
 pub struct IbusBridge {
     pub session: Session,
+    config: crate::config::UserConfigHandle,
+    stats: crate::stats::StatsTracker,
+    last_ai_counted_rev: u64,
     contexts: HashMap<String, ContextState>,
     active_context: Option<String>,
 }
 
-fn is_romaji_starter(ch: char) -> bool {
-    ch.is_ascii_alphabetic() || matches!(ch, '-' | ',' | '.' | '[' | ']')
-}
-
-fn is_romaji_continuation(ch: char) -> bool {
-    is_romaji_starter(ch) || ch == '\''
-}
-
-fn keyval_to_char(keyval: u32) -> Option<char> {
-    if (0x0021..=0x007e).contains(&keyval) {
-        char::from_u32(keyval)
-    } else {
-        None
-    }
+/// Thin OS adapter translating X11/IBus `(keyval, state)` into OS-agnostic `(ImeKey, ImeModifiers)`.
+fn ibus_event_to_ime_key(keyval: u32, state: u32) -> (ImeKey, ImeModifiers) {
+    let mods = ImeModifiers {
+        shift: (state & IBUS_SHIFT_MASK) != 0,
+        ctrl: (state & IBUS_CONTROL_MASK) != 0,
+        alt: (state & IBUS_MOD1_MASK) != 0,
+        super_or_meta: (state & (IBUS_SUPER_MASK | IBUS_META_MASK)) != 0,
+        is_release: (state & IBUS_RELEASE_MASK) != 0,
+    };
+    let key = match keyval {
+        IBUS_KEY_SPACE => ImeKey::Space,
+        IBUS_KEY_RETURN | IBUS_KEY_KP_ENTER => ImeKey::Enter,
+        IBUS_KEY_BACKSPACE => ImeKey::Backspace,
+        IBUS_KEY_ESCAPE => ImeKey::Escape,
+        IBUS_KEY_TAB => ImeKey::Tab,
+        IBUS_KEY_ISO_LEFT_TAB => ImeKey::BackTab,
+        IBUS_KEY_LEFT => ImeKey::Left,
+        IBUS_KEY_RIGHT => ImeKey::Right,
+        IBUS_KEY_UP | IBUS_KEY_KP_UP => ImeKey::Up,
+        IBUS_KEY_DOWN | IBUS_KEY_KP_DOWN => ImeKey::Down,
+        IBUS_KEY_PAGE_UP => ImeKey::PageUp,
+        IBUS_KEY_PAGE_DOWN => ImeKey::PageDown,
+        IBUS_KEY_HOME => ImeKey::Home,
+        IBUS_KEY_END => ImeKey::End,
+        IBUS_KEY_F6 => ImeKey::FnKana(KanaTransform::Hiragana),
+        IBUS_KEY_F7 => ImeKey::FnKana(KanaTransform::Katakana),
+        IBUS_KEY_F8 => ImeKey::FnKana(KanaTransform::HalfwidthKatakana),
+        IBUS_KEY_F9 => ImeKey::FnKana(KanaTransform::FullwidthAscii),
+        IBUS_KEY_F10 => ImeKey::FnKana(KanaTransform::HalfwidthAscii),
+        IBUS_KEY_ZENKAKU_HANKAKU
+        | IBUS_KEY_KANJI
+        | IBUS_KEY_ZENKAKU
+        | IBUS_KEY_HANKAKU
+        | IBUS_KEY_EISU_TOGGLE
+        | IBUS_KEY_EISU_SHIFT => ImeKey::ToggleDirectMode,
+        IBUS_KEY_MUHENKAN => ImeKey::SwitchDirectMode,
+        IBUS_KEY_HENKAN => ImeKey::Convert,
+        IBUS_KEY_HIRAGANA_KATAKANA => ImeKey::SwitchKanaMode,
+        0x0031..=0x0038 => {
+            let idx = (keyval - 0x0031) as usize;
+            let ch = char::from_u32(keyval).unwrap_or('1');
+            ImeKey::DigitSelect(idx, ch)
+        }
+        0x0021..=0x007e => ImeKey::Char(char::from_u32(keyval).unwrap_or(' ')),
+        0xffb0..=0xffb9 => {
+            ImeKey::Char(char::from_u32(('0' as u32) + (keyval - 0xffb0)).unwrap_or('0'))
+        }
+        0xffaa => ImeKey::Char('*'),
+        0xffab => ImeKey::Char('+'),
+        0xffad => ImeKey::Char('-'),
+        0xffae => ImeKey::Char('.'),
+        0xffaf => ImeKey::Char('/'),
+        _ => ImeKey::Other,
+    };
+    (key, mods)
 }
 
 impl IbusBridge {
     pub fn new(session: Session) -> Self {
+        let test_cfg = crate::config::UserConfig {
+            prediction_enabled: false,
+            learning_history_enabled: false,
+            candidate_cost_cutoff: 0,
+            max_candidates: 64,
+            ..crate::config::UserConfig::default()
+        };
         Self {
             session,
+            config: crate::config::UserConfigHandle::in_memory(test_cfg),
+            stats: crate::stats::StatsTracker::in_memory(),
+            last_ai_counted_rev: 0,
             contexts: HashMap::new(),
             active_context: None,
+        }
+    }
+
+    pub fn new_with_user_config(mut session: Session) -> Self {
+        let config = crate::config::UserConfigHandle::load_default_or_create();
+        let stats = if let Some(p) = config.path() {
+            session
+                .engine
+                .configure_history_storage(crate::history::history_path_for(p));
+            eprintln!("Kaeru IME config loaded: {}", p.display());
+            crate::stats::StatsTracker::with_path(crate::stats::stats_path_for(p))
+        } else {
+            crate::stats::StatsTracker::in_memory()
+        };
+        session.apply_user_config(config.get());
+        Self {
+            session,
+            config,
+            stats,
+            last_ai_counted_rev: 0,
+            contexts: HashMap::new(),
+            active_context: None,
+        }
+    }
+
+    fn reload_config_if_changed(&mut self) {
+        let hist_changed = self.session.engine.reload_history_if_changed();
+        self.stats.reload_if_changed();
+        if self.config.reload_if_changed() {
+            self.session.apply_user_config(self.config.get());
+        } else if hist_changed {
+            let cfg = self.config.get();
+            self.session
+                .sync_v2_history(cfg.learning_history_enabled, cfg.history_limit);
+        }
+    }
+
+    fn record_commit_side_effects(
+        &mut self,
+        context_id: &str,
+        reading: Option<&str>,
+        committed: &str,
+        record_history: bool,
+    ) {
+        let excluded = self
+            .contexts
+            .get(context_id)
+            .is_some_and(|c| c.purpose_sensitive || c.hint_private);
+        if excluded {
+            return;
+        }
+        if record_history {
+            if let Some(r) = reading.filter(|s| !s.trim().is_empty()) {
+                let req = Request {
+                    reading: r.to_string(),
+                    context: String::new(),
+                    kind: InputKind::Normal,
+                    private: false,
+                };
+                self.session.engine.record_segment_history(&req, committed);
+                let prev_surf = self
+                    .contexts
+                    .get(context_id)
+                    .and_then(|c| c.last_commit.as_ref().map(|(_, s, _)| s.clone()));
+                self.session
+                    .record_v2_commit_with_prev(prev_surf.as_deref(), r, committed, false);
+            }
+        }
+        self.stats.record_commit();
+        self.stats.flush_if_dirty();
+    }
+
+    /// Post-commit retroactive context verification (Kaeru-native):
+    /// After committing `right_committed`, checks whether the newly added right-side context
+    /// proves that the immediately preceding committed conversion had a better homophone alternative.
+    fn update_retroactive_fix_state(
+        &mut self,
+        context_id: &str,
+        before_this_commit: &str,
+        this_reading: &str,
+        this_committed: &str,
+        this_alternatives: Vec<String>,
+    ) {
+        let excluded = self
+            .contexts
+            .get(context_id)
+            .is_some_and(|c| c.purpose_sensitive || c.hint_private);
+        if excluded || !self.session.is_v2() {
+            if let Some(ctx) = self.contexts.get_mut(context_id) {
+                ctx.last_conv_record = None;
+                ctx.pending_retro_fix = None;
+            }
+            return;
+        }
+        let prev_rec = self
+            .contexts
+            .get(context_id)
+            .and_then(|c| c.last_conv_record.clone());
+        let mut found_fix: Option<PendingRetroFix> = None;
+        if let Some(prev) = prev_rec {
+            if prev.at.elapsed() <= std::time::Duration::from_secs(30)
+                && !prev.alternatives.is_empty()
+                && !this_committed.trim().is_empty()
+            {
+                if let Some(fix) = self.session.check_retroactive_fix_v2(
+                    &prev.before_context,
+                    &prev.reading,
+                    &prev.committed,
+                    &prev.alternatives,
+                    this_committed,
+                ) {
+                    found_fix = Some(PendingRetroFix {
+                        reading: fix.reading,
+                        old_surface: fix.old_surface,
+                        new_surface: fix.new_surface,
+                        right_context: this_committed.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(ctx) = self.contexts.get_mut(context_id) {
+            ctx.pending_retro_fix = found_fix;
+            ctx.last_conv_record = if !this_alternatives.is_empty() {
+                Some(LastConvRecord {
+                    before_context: before_this_commit.to_string(),
+                    reading: this_reading.to_string(),
+                    committed: this_committed.to_string(),
+                    alternatives: this_alternatives,
+                    at: std::time::Instant::now(),
+                })
+            } else {
+                None
+            };
+        }
+    }
+
+    fn apply_pending_retro_fix(&mut self, context_id: &str) -> Option<IbusAction> {
+        let fix = self
+            .contexts
+            .get(context_id)
+            .and_then(|c| c.pending_retro_fix.clone())?;
+        let combined_old = format!("{}{}", fix.old_surface, fix.right_context);
+        let left_ends_with_old = self
+            .contexts
+            .get(context_id)
+            .is_some_and(|c| c.left_context.ends_with(&combined_old));
+        if !left_ends_with_old {
+            if let Some(ctx) = self.contexts.get_mut(context_id) {
+                ctx.pending_retro_fix = None;
+            }
+            return None;
+        }
+        let del_chars = combined_old.chars().count();
+        let replacement = format!("{}{}", fix.new_surface, fix.right_context);
+        if let Some(ctx) = self.contexts.get_mut(context_id) {
+            let keep_len = ctx.left_context.len().saturating_sub(combined_old.len());
+            ctx.left_context.truncate(keep_len);
+            ctx.append_context(&replacement);
+            ctx.pending_retro_fix = None;
+            ctx.last_conv_record = None;
+        }
+        self.session
+            .learn_retroactive_fix(&fix.reading, &fix.new_surface);
+        let mut act = self.empty_action(context_id, true, Some(replacement));
+        act.delete_surrounding_chars = del_chars;
+        Some(act)
+    }
+
+    fn is_noun_compound_part(reading: &str, surface: &str) -> bool {
+        let r_len = reading.chars().count();
+        let s_len = surface.chars().count();
+        if !(1..=6).contains(&r_len) || !(1..=6).contains(&s_len) {
+            return false;
+        }
+        let valid_reading = reading.chars().all(|c| {
+            ('ぁ'..='ん').contains(&c)
+                || ('ァ'..='ヿ').contains(&c)
+                || c == 'ー'
+                || c.is_ascii_alphanumeric()
+        });
+        if !valid_reading {
+            return false;
+        }
+        // Restrict compound suggestions strictly to particle-free noun-like segments:
+        // pure Kanji / Katakana / ASCII alphanumeric (no hiragana particles or verb okurigana,
+        // no punctuation or spaces), with at least one Kanji or Katakana character.
+        let mut has_kanji_or_kata = false;
+        for c in surface.chars() {
+            let is_kanji = ('一'..='鿿').contains(&c) || matches!(c, '々' | 'ヶ' | 'ヵ');
+            let is_kata = ('ァ'..='ヿ').contains(&c) || c == 'ー';
+            if is_kanji || is_kata {
+                has_kanji_or_kata = true;
+            } else if !c.is_ascii_alphanumeric() {
+                return false;
+            }
+        }
+        has_kanji_or_kata
+    }
+
+    fn maybe_record_compound_suggestion(&mut self, context_id: &str, reading: &str, surface: &str) {
+        if !self.config.get().suggest_compounds {
+            if let Some(ctx) = self.contexts.get_mut(context_id) {
+                ctx.last_commit = None;
+            }
+            return;
+        }
+        let now = std::time::Instant::now();
+        let cur_valid = Self::is_noun_compound_part(reading, surface);
+        let mut compound: Option<(String, String)> = None;
+        if let Some(ctx) = self.contexts.get_mut(context_id) {
+            if ctx.purpose_sensitive || ctx.hint_private {
+                ctx.last_commit = None;
+                return;
+            }
+            if cur_valid {
+                if let Some((prev_r, prev_s, prev_t)) = &ctx.last_commit {
+                    if now.duration_since(*prev_t) <= std::time::Duration::from_secs(8)
+                        && Self::is_noun_compound_part(prev_r, prev_s)
+                    {
+                        let combined_r = format!("{prev_r}{reading}");
+                        let combined_s = format!("{prev_s}{surface}");
+                        if combined_r != combined_s {
+                            compound = Some((combined_r, combined_s));
+                        }
+                    }
+                }
+                ctx.last_commit = Some((reading.to_string(), surface.to_string(), now));
+            } else {
+                ctx.last_commit = None;
+            }
+        }
+        if let Some((comp_r, comp_s)) = compound {
+            let cfg = self.config.get();
+            let active_dict = cfg.active_dictionary_set();
+            let already_in_dict = active_dict.contains(&(comp_r.clone(), comp_s.clone()));
+            if !already_in_dict {
+                let notify = cfg.notify_compound_suggestions;
+                let limit = cfg.suggestion_limit;
+                if let Some(cfg_path) = self.config.path() {
+                    crate::config::record_compound_suggestion_with_limit(
+                        cfg_path, &comp_r, &comp_s, notify, limit,
+                    );
+                }
+            }
+        }
+    }
+
+    fn extract_snapshot_candidates(snapshot: &Value) -> Vec<String> {
+        snapshot["candidates"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| c["text"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn refresh_predictions(&mut self, context_id: &str, comp: &mut ComposingState) {
+        self.session.cancel();
+        comp.selected_pred = None;
+        comp.live_snapshot = None;
+        comp.live_revision = 0;
+        comp.pred_ai_debounce = false;
+        comp.pred_ai_pending = false;
+        comp.live_conversion_counted = false;
+        comp.live_conv_debounce = false;
+        let cfg = self.config.get().clone();
+        let want_v2_live = self.session.is_v2() && cfg.live_conversion_enabled;
+        if !want_v2_live {
+            comp.live_converted_reading.clear();
+            comp.live_converted_text = None;
+        }
+        if !cfg.prediction_enabled && !want_v2_live {
+            comp.predictions.clear();
+            comp.pred_reading.clear();
+            return;
+        }
+        let Some(ctx) = self.contexts.get(context_id) else {
+            comp.predictions.clear();
+            comp.live_converted_reading.clear();
+            comp.live_converted_text = None;
+            return;
+        };
+        if ctx.purpose_sensitive {
+            comp.predictions.clear();
+            comp.live_converted_reading.clear();
+            comp.live_converted_text = None;
+            return;
+        }
+        let mut kana = comp
+            .buf
+            .kana_for_lookup(self.session.is_v2() && !comp.buf.kana_prefix().is_empty());
+        if self.session.is_v2() && comp.buf.has_interior_ascii() {
+            // For English words inside Romaji mode (e.g. `typo` -> `tyぽ`, `typowotyekku` -> `tyぽをちぇっく`),
+            // pass the display text minus any trailing unfinished romaji letters so Live Conversion
+            // recovers `typo` / `typoをチェック` smoothly without swallowing unfinished trailing keys!
+            let disp = comp.buf.display_text();
+            let trimmed = disp.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            if !trimmed.is_empty() {
+                kana = trimmed.to_string();
+            }
+        }
+        if kana.is_empty() {
+            comp.predictions.clear();
+            comp.pred_reading.clear();
+            comp.live_converted_reading.clear();
+            comp.live_converted_text = None;
+            return;
+        }
+        // Keep the sticky live-converted prefix intact whenever the user extends the reading,
+        // so the preedit NEVER flashes back to raw hiragana during the 140ms debounce window!
+        if !comp.live_converted_reading.is_empty()
+            && !kana.starts_with(&comp.live_converted_reading)
+        {
+            comp.live_converted_reading.clear();
+            comp.live_converted_text = None;
+        }
+        let left_context = ctx.left_context.clone();
+        let private = ctx.hint_private;
+        comp.pred_reading = kana.clone();
+        let req = Request {
+            reading: kana.clone(),
+            context: left_context.clone(),
+            kind: InputKind::Normal,
+            private,
+        };
+        if self.session.is_v2() {
+            // Kaeru v2: ultra-fast (<0.5ms) prefix prediction while typing; leave live_snapshot=None
+            // so pressing Space always triggers full neural cursor-beam conversion + typo + rewriters!
+            if cfg.prediction_enabled {
+                comp.predictions = self.session.predict(
+                    &kana,
+                    &left_context,
+                    private,
+                    cfg.prediction_limit,
+                    &cfg.user_dictionary,
+                );
+            } else {
+                comp.predictions.clear();
+            }
+            comp.live_snapshot = None;
+            // Only schedule a single debounced neural call after a genuine typing pause when
+            // Live Conversion is ON, OR for short/medium stems (<= 24 chars) when AI prediction is ON.
+            let want_neural_cont = cfg.prediction_enabled
+                && cfg.prediction_ai_rerank
+                && (3..=24).contains(&kana.chars().count());
+            if !private && ((want_v2_live && kana.chars().count() >= 2) || want_neural_cont) {
+                comp.live_conv_debounce = true;
+            }
+            return;
+        }
+        if let Ok(snap) = self
+            .session
+            .submit_unified(req, &cfg.user_dictionary, true, false)
+        {
+            comp.live_revision = snap["revision"].as_u64().unwrap_or(0);
+            let mut cands = Self::extract_snapshot_candidates(&snap);
+            if cands.is_empty() {
+                cands = self.session.predict(
+                    &kana,
+                    &left_context,
+                    private,
+                    cfg.prediction_limit,
+                    &cfg.user_dictionary,
+                );
+            }
+            comp.predictions = cands;
+            comp.live_snapshot = Some(snap);
+        } else {
+            comp.predictions = self.session.predict(
+                &kana,
+                &left_context,
+                private,
+                cfg.prediction_limit,
+                &cfg.user_dictionary,
+            );
+        }
+        if cfg.prediction_ai_rerank
+            && cfg.ai_rerank_enabled
+            && !private
+            && comp.predictions.len() >= 2
+        {
+            comp.pred_ai_debounce = true;
         }
     }
 
@@ -452,19 +676,36 @@ impl IbusBridge {
         handled: bool,
         commit_text: Option<String>,
     ) -> IbusAction {
-        let comp_id = self
+        let (comp_id, state) = self
             .contexts
             .get(context_id)
-            .map(|c| c.composition_id)
-            .unwrap_or(0);
+            .map(|c| {
+                let mode = match &c.mode {
+                    ContextMode::Idle => InputModeKind::Idle,
+                    ContextMode::Composing(comp) => InputModeKind::Composing {
+                        has_predictions: !comp.predictions.is_empty(),
+                    },
+                    ContextMode::Converting(_) => InputModeKind::Converting,
+                };
+                (
+                    c.composition_id,
+                    InputStateSync {
+                        mode,
+                        direct_mode: c.direct_mode,
+                    },
+                )
+            })
+            .unwrap_or((0, InputStateSync::default()));
         IbusAction {
             context_id: context_id.to_string(),
             composition_id: comp_id,
             handled,
+            delete_surrounding_chars: 0,
             commit_text,
             preedit: PreeditView::default(),
             lookup: LookupView::default(),
             poll_after_ms: None,
+            state,
         }
     }
 
@@ -492,7 +733,10 @@ impl IbusBridge {
             .unwrap_or("ready")
             .to_string();
         let focused_seg = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
-        let segs = conv.snapshot["segments"].as_array();
+        let selected_segments = conv.snapshot["candidate_segments"]
+            .get(selected)
+            .and_then(|v| v.as_array());
+        let segs = selected_segments.or_else(|| conv.snapshot["segments"].as_array());
 
         let mut spans = Vec::new();
         let mut cursor_chars = 0u32;
@@ -511,6 +755,8 @@ impl IbusBridge {
                         .or_else(|| seg["selected_text"].as_str())
                         .unwrap_or("")
                         .to_string()
+                } else if selected_segments.is_some() {
+                    seg["selected_text"].as_str().unwrap_or("").to_string()
                 } else if detail != "segment_editing" {
                     selected_seg_texts
                         .and_then(|arr| arr.get(i))
@@ -565,6 +811,7 @@ impl IbusBridge {
             context_id: context_id.to_string(),
             composition_id,
             handled: true,
+            delete_surrounding_chars: 0,
             commit_text,
             preedit: PreeditView {
                 visible: !full_preedit.is_empty(),
@@ -576,26 +823,62 @@ impl IbusBridge {
                 visible: !candidates.is_empty(),
                 page_size: PAGE_SIZE as u32,
                 cursor_pos: selected as u32,
+                cursor_visible: true,
                 candidates,
                 phase,
                 detail,
             },
             poll_after_ms,
+            state: InputStateSync {
+                mode: InputModeKind::Converting,
+                direct_mode: false,
+            },
         }
     }
 
     fn build_composing_action(
         context_id: &str,
         composition_id: u64,
-        buf: &PreeditBuffer,
+        comp: &ComposingState,
         commit_text: Option<String>,
+        debounce_ms: u32,
     ) -> IbusAction {
-        let text = buf.display_text();
+        let text = comp
+            .selected_pred
+            .and_then(|idx| comp.predictions.get(idx))
+            .cloned()
+            .or_else(|| {
+                let live = comp.live_converted_text.as_deref()?;
+                let tail = comp.buf.pending_ascii_tail(!comp.buf.kana_prefix().is_empty());
+                compose_sticky_live_preview(
+                    &comp.live_converted_reading,
+                    live,
+                    comp.buf.kana_prefix(),
+                    &comp.pred_reading,
+                    &tail,
+                )
+            })
+            .unwrap_or_else(|| comp.buf.display_text());
         let len = text.chars().count() as u32;
+        let has_preds = !comp.predictions.is_empty();
+        let poll_after_ms = if comp.selected_pred.is_none() {
+            if comp.live_conv_debounce {
+                Some(debounce_ms.max(140))
+            } else if comp.pred_ai_debounce {
+                Some(debounce_ms)
+            } else if comp.pred_ai_pending {
+                Some(15)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         IbusAction {
             context_id: context_id.to_string(),
             composition_id,
             handled: true,
+            delete_surrounding_chars: 0,
             commit_text,
             preedit: PreeditView {
                 visible: !text.is_empty(),
@@ -610,19 +893,53 @@ impl IbusBridge {
                     }]
                 },
             },
-            lookup: LookupView::default(),
-            poll_after_ms: None,
+            lookup: LookupView {
+                visible: has_preds,
+                page_size: PAGE_SIZE as u32,
+                cursor_pos: comp.selected_pred.unwrap_or(0) as u32,
+                cursor_visible: comp.selected_pred.is_some(),
+                candidates: comp.predictions.clone(),
+                phase: if comp.live_converted_text.is_some() {
+                    "live_conversion".to_string()
+                } else if has_preds {
+                    "prediction".to_string()
+                } else {
+                    String::new()
+                },
+                detail: if comp.live_converted_text.is_some() {
+                    "live_conversion".to_string()
+                } else if comp.live_conv_debounce || comp.pred_ai_debounce || comp.pred_ai_pending {
+                    "prediction_reranking_pending".to_string()
+                } else if has_preds {
+                    "prediction".to_string()
+                } else {
+                    String::new()
+                },
+            },
+            poll_after_ms,
+            state: InputStateSync {
+                mode: InputModeKind::Composing {
+                    has_predictions: has_preds,
+                },
+                direct_mode: false,
+            },
         }
     }
 
     pub fn focus_in(&mut self, context_id: &str) -> IbusAction {
+        self.reload_config_if_changed();
         self.ensure_active_context(context_id);
+        let debounce_ms = self.config.get().prediction_debounce_ms;
         let ctx = self.contexts.get(context_id).unwrap();
         match &ctx.mode {
             ContextMode::Idle => self.empty_action(context_id, true, None),
-            ContextMode::Composing(buf) => {
-                Self::build_composing_action(context_id, ctx.composition_id, buf, None)
-            }
+            ContextMode::Composing(comp) => Self::build_composing_action(
+                context_id,
+                ctx.composition_id,
+                comp,
+                None,
+                debounce_ms,
+            ),
             ContextMode::Converting(conv) => {
                 Self::build_converting_action(context_id, ctx.composition_id, conv, None)
             }
@@ -630,14 +947,14 @@ impl IbusBridge {
     }
 
     pub fn focus_out(&mut self, context_id: &str) -> IbusAction {
+        self.stats.flush_if_dirty();
         if let Some(ctx) = self.contexts.get_mut(context_id) {
             if matches!(ctx.mode, ContextMode::Converting(_)) {
                 self.session.cancel();
             }
             ctx.mode = ContextMode::Idle;
-            if ctx.purpose_sensitive {
-                ctx.left_context.clear();
-            }
+            ctx.last_commit = None;
+            ctx.left_context.clear();
         }
         if self.active_context.as_deref() == Some(context_id) {
             self.active_context = None;
@@ -654,6 +971,27 @@ impl IbusBridge {
             ctx.mode = ContextMode::Idle;
         }
         self.empty_action(context_id, true, None)
+    }
+
+    pub fn set_surrounding_text(&mut self, context_id: &str, text: &str, cursor_pos: u32) {
+        // Do NOT call ensure_active_context here: a background window's surrounding-text update
+        // must never steal active focus or cancel another window's active conversion!
+        let ctx = self.contexts.entry(context_id.to_string()).or_default();
+        if ctx.purpose_sensitive || ctx.hint_private {
+            ctx.left_context.clear();
+            return;
+        }
+        // Only sync surrounding text while Idle so we don't overwrite active composition state.
+        if !matches!(ctx.mode, ContextMode::Idle) {
+            return;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let end = (cursor_pos as usize).min(chars.len());
+        let start = end.saturating_sub(256);
+        let before: String = chars[start..end].iter().collect();
+        // Always sync (including empty `""`) so clearing a text box / sending a chat message
+        // clears stale context instead of poisoning the next conversion!
+        ctx.left_context = before;
     }
 
     pub fn set_content_type(&mut self, context_id: &str, purpose: u32, hints: u32) -> IbusAction {
@@ -676,23 +1014,201 @@ impl IbusBridge {
         if self.active_context.as_deref() != Some(context_id) {
             return Ok(self.empty_action(context_id, false, None));
         }
+        let debounce_ms = self.config.get().prediction_debounce_ms;
         let Some(ctx) = self.contexts.get_mut(context_id) else {
             return Ok(self.empty_action(context_id, false, None));
         };
         let comp_id = ctx.composition_id;
-        let ContextMode::Converting(conv) = &mut ctx.mode else {
-            return Ok(self.empty_action(context_id, false, None));
-        };
-        if conv.navigating {
-            return Ok(Self::build_converting_action(
-                context_id, comp_id, conv, None,
-            ));
+        let left_context = ctx.left_context.clone();
+        let purpose_sensitive = ctx.purpose_sensitive;
+        let private = ctx.hint_private;
+        match &mut ctx.mode {
+            ContextMode::Converting(conv) => {
+                if conv.navigating {
+                    return Ok(Self::build_converting_action(
+                        context_id, comp_id, conv, None,
+                    ));
+                }
+                let latest = self.session.poll(conv.revision)?;
+                if !purpose_sensitive && !private && conv.revision != self.last_ai_counted_rev {
+                    let phase = latest["phase"].as_str().unwrap_or("");
+                    let detail = latest["detail"].as_str().unwrap_or("");
+                    if phase == "reranked" {
+                        self.last_ai_counted_rev = conv.revision;
+                        let elapsed_us = latest["total_us"].as_u64().unwrap_or(0);
+                        self.stats.record_ai_rerank(elapsed_us, false);
+                        self.stats.flush_if_dirty();
+                    } else if matches!(detail, "deadline_fallback" | "model_error_fallback") {
+                        self.last_ai_counted_rev = conv.revision;
+                        let elapsed_us = latest["total_us"].as_u64().unwrap_or(0);
+                        self.stats.record_response_sample(elapsed_us);
+                        self.stats.flush_if_dirty();
+                    }
+                }
+                conv.snapshot = latest;
+                Ok(Self::build_converting_action(
+                    context_id, comp_id, conv, None,
+                ))
+            }
+            ContextMode::Composing(comp) => {
+                if comp.selected_pred.is_some() {
+                    return Ok(self.empty_action(context_id, false, None));
+                }
+                let cfg = self.config.get().clone();
+                if comp.live_conv_debounce {
+                    comp.live_conv_debounce = false;
+                    if self.session.is_v2() && !private {
+                        let mut changed = false;
+                        let mut top_surface: Option<String> = None;
+                        if cfg.live_conversion_enabled && comp.pred_reading.chars().count() >= 2 {
+                            let tail_len = comp
+                                .buf
+                                .pending_ascii_tail(!comp.buf.kana_prefix().is_empty())
+                                .len();
+                            let raw_all = comp.buf.raw_ascii();
+                            let raw_for_live = if tail_len > 0 && raw_all.len() > tail_len {
+                                &raw_all[..raw_all.len() - tail_len]
+                            } else {
+                                raw_all
+                            };
+                            let live_cands = self.session.live_convert_v2_with_raw_ascii(
+                                &comp.pred_reading,
+                                raw_for_live,
+                                &left_context,
+                                private,
+                                &cfg.user_dictionary,
+                            );
+                            if let Some(top) = live_cands.first().cloned() {
+                                top_surface = Some(top.clone());
+                                comp.live_converted_reading = comp.pred_reading.clone();
+                                comp.live_converted_text = Some(top);
+                                changed = true;
+                                if cfg.prediction_enabled {
+                                    let mut merged = live_cands;
+                                    for p in comp.predictions.drain(..) {
+                                        if !merged.contains(&p) {
+                                            merged.push(p);
+                                        }
+                                    }
+                                    merged.truncate(cfg.prediction_limit.max(4));
+                                    comp.predictions = merged;
+                                }
+                            }
+                        }
+                        if cfg.prediction_enabled
+                            && cfg.prediction_ai_rerank
+                            && comp.pred_reading.chars().count() >= 3
+                        {
+                            let conts = self.session.predict_v2_continuations(
+                                &comp.pred_reading,
+                                &left_context,
+                                top_surface.as_deref(),
+                                private,
+                                3,
+                            );
+                            if !conts.is_empty() {
+                                // Keep top exact/dictionary prefix matches at the top for short stems,
+                                // and place neural next-phrase continuations right after candidate #1 for phrases.
+                                let keep_top = if comp.pred_reading.chars().count() >= 5 {
+                                    1
+                                } else {
+                                    3
+                                };
+                                let mut insert_pos = comp.predictions.len().min(keep_top);
+                                for cont in conts {
+                                    if !comp.predictions.contains(&cont) {
+                                        comp.predictions.insert(insert_pos, cont);
+                                        insert_pos += 1;
+                                        changed = true;
+                                    }
+                                }
+                                comp.predictions.truncate(cfg.prediction_limit.max(6));
+                            }
+                        }
+                        if changed {
+                            return Ok(Self::build_composing_action(
+                                context_id,
+                                comp_id,
+                                comp,
+                                None,
+                                debounce_ms,
+                            ));
+                        }
+                    }
+                    return Ok(self.empty_action(context_id, false, None));
+                }
+                if comp.pred_ai_debounce {
+                    comp.pred_ai_debounce = false;
+                    let raw_ascii = comp.buf.raw_ascii().to_string();
+                    let req = Request {
+                        reading: comp.pred_reading.clone(),
+                        context: left_context,
+                        kind: InputKind::Normal,
+                        private,
+                    };
+                    if let Ok(snap) = self.session.submit_unified_with_raw_ascii(
+                        req,
+                        &raw_ascii,
+                        &cfg.user_dictionary,
+                        true,
+                        true,
+                    ) {
+                        comp.live_revision = snap["revision"].as_u64().unwrap_or(0);
+                        let pending = snap["detail"].as_str() == Some("reranking_pending");
+                        let cands = Self::extract_snapshot_candidates(&snap);
+                        if !cands.is_empty() {
+                            comp.predictions = cands;
+                        }
+                        comp.live_snapshot = Some(snap);
+                        comp.pred_ai_pending = pending;
+                        return Ok(Self::build_composing_action(
+                            context_id,
+                            comp_id,
+                            comp,
+                            None,
+                            debounce_ms,
+                        ));
+                    }
+                    return Ok(self.empty_action(context_id, false, None));
+                }
+                if comp.pred_ai_pending && comp.live_revision > 0 {
+                    if let Ok(latest) = self.session.poll(comp.live_revision) {
+                        let pending = latest["detail"].as_str() == Some("reranking_pending");
+                        if !purpose_sensitive
+                            && !private
+                            && !pending
+                            && comp.live_revision != self.last_ai_counted_rev
+                        {
+                            let phase = latest["phase"].as_str().unwrap_or("");
+                            if phase == "reranked" {
+                                self.last_ai_counted_rev = comp.live_revision;
+                                let elapsed_us = latest["total_us"].as_u64().unwrap_or(0);
+                                let also_conv = !comp.live_conversion_counted;
+                                comp.live_conversion_counted = true;
+                                self.stats.record_ai_rerank(elapsed_us, also_conv);
+                                self.stats.flush_if_dirty();
+                            }
+                        }
+                        let cands = Self::extract_snapshot_candidates(&latest);
+                        if !cands.is_empty() {
+                            comp.predictions = cands;
+                        }
+                        comp.live_snapshot = Some(latest);
+                        comp.pred_ai_pending = pending;
+                        return Ok(Self::build_composing_action(
+                            context_id,
+                            comp_id,
+                            comp,
+                            None,
+                            debounce_ms,
+                        ));
+                    }
+                    comp.pred_ai_pending = false;
+                }
+                Ok(self.empty_action(context_id, false, None))
+            }
+            ContextMode::Idle => Ok(self.empty_action(context_id, false, None)),
         }
-        let latest = self.session.poll(conv.revision)?;
-        conv.snapshot = latest;
-        Ok(Self::build_converting_action(
-            context_id, comp_id, conv, None,
-        ))
     }
 
     pub fn candidate_clicked(
@@ -704,6 +1220,20 @@ impl IbusBridge {
         let Some(ctx) = self.contexts.get_mut(context_id) else {
             return Ok(self.empty_action(context_id, false, None));
         };
+        if let ContextMode::Composing(comp) = &ctx.mode {
+            let page = comp.selected_pred.unwrap_or(0) / PAGE_SIZE;
+            let idx = page * PAGE_SIZE + page_index;
+            let pred_reading = comp.pred_reading.clone();
+            if let Some(text) = comp.predictions.get(idx).cloned() {
+                self.session.engine.cancel_current();
+                let ctx = self.contexts.get_mut(context_id).unwrap();
+                ctx.append_context(&text);
+                ctx.mode = ContextMode::Idle;
+                self.record_commit_side_effects(context_id, Some(&pred_reading), &text, true);
+                return Ok(self.empty_action(context_id, true, Some(text)));
+            }
+            return Ok(self.empty_action(context_id, false, None));
+        }
         let ContextMode::Converting(conv) = &ctx.mode else {
             return Ok(self.empty_action(context_id, false, None));
         };
@@ -725,6 +1255,7 @@ impl IbusBridge {
         let ctx = self.contexts.get_mut(context_id).unwrap();
         ctx.append_context(&committed);
         ctx.mode = ContextMode::Idle;
+        self.record_commit_side_effects(context_id, None, &committed, false);
         Ok(self.empty_action(context_id, true, Some(committed)))
     }
 
@@ -771,6 +1302,55 @@ impl IbusBridge {
         Self::build_converting_action(context_id, comp_id, conv, None)
     }
 
+    pub fn is_direct_mode(&self, context_id: &str) -> bool {
+        self.contexts
+            .get(context_id)
+            .is_some_and(|ctx| ctx.direct_mode)
+    }
+
+    pub fn set_direct_mode(&mut self, context_id: &str, direct: bool) -> IbusAction {
+        self.ensure_active_context(context_id);
+        self.session.cancel();
+        let ctx = self.contexts.get_mut(context_id).unwrap();
+        let committed = match &mut ctx.mode {
+            ContextMode::Composing(comp) => {
+                let s = comp.buf.finish();
+                (!s.is_empty()).then_some(s)
+            }
+            ContextMode::Converting(conv) => conv.snapshot["candidates"]
+                .as_array()
+                .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
+                .and_then(|c| c["text"].as_str())
+                .map(str::to_owned),
+            ContextMode::Idle => None,
+        };
+        if let Some(ref c) = committed {
+            ctx.append_context(c);
+        }
+        ctx.mode = ContextMode::Idle;
+        ctx.direct_mode = direct;
+        self.empty_action(context_id, true, committed)
+    }
+
+    pub fn toggle_direct_mode(&mut self, context_id: &str) -> IbusAction {
+        let next = !self.is_direct_mode(context_id);
+        self.set_direct_mode(context_id, next)
+    }
+
+    /// Unloads heavy idle Stage-2 models when all input contexts have been Idle for `idle_secs`.
+    pub fn maybe_unload_idle_models(&mut self, idle_secs: u64) -> bool {
+        let all_idle = self
+            .contexts
+            .values()
+            .all(|ctx| matches!(ctx.mode, ContextMode::Idle));
+        if all_idle {
+            self.session.maybe_unload_idle_v2(idle_secs)
+        } else {
+            false
+        }
+    }
+
+    /// IBus/X11 keysym adapter delegating immediately to the OS-agnostic `process_ime_key`.
     pub fn process_key_event(
         &mut self,
         context_id: &str,
@@ -778,250 +1358,628 @@ impl IbusBridge {
         _keycode: u32,
         state: u32,
     ) -> Result<IbusAction, String> {
-        if (state & IBUS_RELEASE_MASK) != 0 {
-            return Ok(self.empty_action(context_id, false, None));
-        }
-        if (state & (IBUS_CONTROL_MASK | IBUS_MOD1_MASK | IBUS_SUPER_MASK | IBUS_META_MASK)) != 0 {
+        let (key, mods) = ibus_event_to_ime_key(keyval, state);
+        self.process_ime_key(context_id, key, mods)
+    }
+
+    /// Canonical OS-agnostic key event entrypoint shared by Linux (IBus), Windows (TSF),
+    /// and future macOS (IMK) frontends. All IME state-machine transitions live inside
+    /// `kaeru_engine::InputKeyFsm` + this bridge; OS adapters only translate keys,
+    /// supply surrounding text, and render the returned `IbusAction`.
+    pub fn process_ime_key(
+        &mut self,
+        context_id: &str,
+        key: ImeKey,
+        mods: ImeModifiers,
+    ) -> Result<IbusAction, String> {
+        if mods.is_release || mods.super_or_meta {
             return Ok(self.empty_action(context_id, false, None));
         }
         self.ensure_active_context(context_id);
-        if self.contexts.get(context_id).unwrap().purpose_sensitive {
-            return Ok(self.empty_action(context_id, false, None));
+        let (purpose_sensitive, direct_mode, mode_kind) = {
+            let ctx = self.contexts.get(context_id).unwrap();
+            let mk = match &ctx.mode {
+                ContextMode::Idle => InputModeKind::Idle,
+                ContextMode::Composing(c) => InputModeKind::Composing {
+                    has_predictions: !c.predictions.is_empty(),
+                },
+                ContextMode::Converting(_) => InputModeKind::Converting,
+            };
+            (ctx.purpose_sensitive, ctx.direct_mode, mk)
+        };
+        // Hot-reload settings on every new Idle keystroke (<2us stat) so changes made in
+        // kaeru-settings apply immediately without needing focus_in or re-selecting IBus!
+        if mode_kind == InputModeKind::Idle && !purpose_sensitive {
+            self.reload_config_if_changed();
         }
 
-        let current_mode = self.contexts.get(context_id).unwrap().mode.clone();
-        match current_mode {
-            ContextMode::Idle => {
-                if let Some(ch) = keyval_to_char(keyval).filter(|&c| is_romaji_starter(c)) {
-                    let ctx = self.contexts.get_mut(context_id).unwrap();
-                    ctx.composition_id = ctx.composition_id.wrapping_add(1);
-                    let mut buf = PreeditBuffer::default();
-                    buf.push_char(ch);
-                    let action =
-                        Self::build_composing_action(context_id, ctx.composition_id, &buf, None);
-                    ctx.mode = ContextMode::Composing(buf);
-                    return Ok(action);
+        let toggle_ascii_key = self.config.get().toggle_ascii_key;
+        let cmd = InputKeyFsm::decide(
+            mode_kind,
+            key,
+            mods,
+            direct_mode,
+            purpose_sensitive,
+            toggle_ascii_key,
+        );
+        let debounce_ms = self.config.get().prediction_debounce_ms;
+
+        match cmd {
+            InputCommand::PassThrough { clear_idle_context } => {
+                if clear_idle_context {
+                    if let Some(ctx) = self.contexts.get_mut(context_id) {
+                        ctx.left_context.clear();
+                        ctx.last_conv_record = None;
+                        ctx.pending_retro_fix = None;
+                    }
+                    self.session.clear_v2_commit_chain();
                 }
                 Ok(self.empty_action(context_id, false, None))
             }
-            ContextMode::Composing(mut buf) => match keyval {
-                IBUS_KEY_ESCAPE => {
+            InputCommand::ToggleDirectMode => Ok(self.toggle_direct_mode(context_id)),
+            InputCommand::SetDirectMode(direct) => Ok(self.set_direct_mode(context_id, direct)),
+            InputCommand::ApplyRetroFix => Ok(self
+                .apply_pending_retro_fix(context_id)
+                .unwrap_or_else(|| self.empty_action(context_id, false, None))),
+            InputCommand::StartComposing(ch) => {
+                let comp_id = {
                     let ctx = self.contexts.get_mut(context_id).unwrap();
-                    ctx.mode = ContextMode::Idle;
-                    Ok(self.empty_action(context_id, true, None))
-                }
-                IBUS_KEY_BACKSPACE => {
-                    buf.backspace();
-                    let ctx = self.contexts.get_mut(context_id).unwrap();
-                    if buf.is_empty() {
-                        ctx.mode = ContextMode::Idle;
-                        Ok(self.empty_action(context_id, true, None))
-                    } else {
-                        let action = Self::build_composing_action(
-                            context_id,
-                            ctx.composition_id,
-                            &buf,
-                            None,
-                        );
-                        ctx.mode = ContextMode::Composing(buf);
-                        Ok(action)
-                    }
-                }
-                IBUS_KEY_RETURN | IBUS_KEY_KP_ENTER => {
-                    let committed = buf.finish();
-                    let ctx = self.contexts.get_mut(context_id).unwrap();
-                    ctx.append_context(&committed);
-                    ctx.mode = ContextMode::Idle;
-                    Ok(self.empty_action(context_id, true, Some(committed)))
-                }
-                IBUS_KEY_SPACE | IBUS_KEY_HENKAN | IBUS_KEY_DOWN | IBUS_KEY_KP_DOWN => {
-                    let reading = buf.finish();
-                    if reading.trim().is_empty() {
-                        let ctx = self.contexts.get_mut(context_id).unwrap();
-                        ctx.mode = ContextMode::Idle;
-                        return Ok(self.empty_action(context_id, true, None));
-                    }
-                    let (left_context, private, comp_id) = {
-                        let ctx = self.contexts.get(context_id).unwrap();
-                        (
-                            ctx.left_context.clone(),
-                            ctx.hint_private,
-                            ctx.composition_id,
-                        )
-                    };
-                    let snapshot = self.session.submit(Request {
-                        reading: reading.clone(),
-                        context: left_context,
-                        kind: InputKind::Normal,
-                        private,
-                    })?;
-                    let revision = snapshot["revision"].as_u64().unwrap_or(0);
-                    let conv = ConvertingState {
-                        reading,
-                        revision,
-                        snapshot,
-                        selected: 0,
-                        navigating: false,
-                    };
-                    let action = Self::build_converting_action(context_id, comp_id, &conv, None);
-                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);
-                    Ok(action)
-                }
-                _ => {
-                    if let Some(ch) = keyval_to_char(keyval).filter(|&c| is_romaji_continuation(c))
-                    {
-                        buf.push_char(ch);
-                        let ctx = self.contexts.get_mut(context_id).unwrap();
-                        let action = Self::build_composing_action(
-                            context_id,
-                            ctx.composition_id,
-                            &buf,
-                            None,
-                        );
-                        ctx.mode = ContextMode::Composing(buf);
-                        return Ok(action);
-                    }
-                    if matches!(
-                        keyval,
-                        IBUS_KEY_LEFT
-                            | IBUS_KEY_RIGHT
-                            | IBUS_KEY_UP
-                            | IBUS_KEY_HOME
-                            | IBUS_KEY_END
-                            | IBUS_KEY_TAB
-                            | IBUS_KEY_PAGE_UP
-                            | IBUS_KEY_PAGE_DOWN
-                    ) {
-                        let comp_id = self.contexts.get(context_id).unwrap().composition_id;
-                        return Ok(Self::build_composing_action(
-                            context_id, comp_id, &buf, None,
-                        ));
-                    }
-                    Ok(self.empty_action(context_id, false, None))
-                }
-            },
-            ContextMode::Converting(conv) => match keyval {
-                IBUS_KEY_ESCAPE | IBUS_KEY_BACKSPACE => {
-                    self.session.cancel();
-                    let buf = PreeditBuffer::from_kana(conv.reading);
-                    let ctx = self.contexts.get_mut(context_id).unwrap();
-                    let action =
-                        Self::build_composing_action(context_id, ctx.composition_id, &buf, None);
-                    ctx.mode = ContextMode::Composing(buf);
-                    Ok(action)
-                }
-                IBUS_KEY_SPACE | IBUS_KEY_DOWN | IBUS_KEY_KP_DOWN => {
-                    Ok(self.cursor_step(context_id, 1))
-                }
-                IBUS_KEY_UP | IBUS_KEY_KP_UP => Ok(self.cursor_step(context_id, -1)),
-                IBUS_KEY_PAGE_DOWN => Ok(self.page_step(context_id, 1)),
-                IBUS_KEY_PAGE_UP => Ok(self.page_step(context_id, -1)),
-                IBUS_KEY_LEFT | IBUS_KEY_RIGHT => {
-                    let is_left = keyval == IBUS_KEY_LEFT;
-                    let focused = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
+                    ctx.composition_id = ctx.composition_id.wrapping_add(1);
+                    ctx.composition_id
+                };
+                let mut comp = ComposingState::default();
+                comp.buf.push_char(ch);
+                self.refresh_predictions(context_id, &mut comp);
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ComposingEscape => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                self.session.engine.cancel_current();
+                if comp.selected_pred.is_some() {
+                    comp.selected_pred = None;
                     let comp_id = self.contexts.get(context_id).unwrap().composition_id;
-                    if (state & IBUS_SHIFT_MASK) != 0 {
-                        let delta = if is_left { -1 } else { 1 };
-                        let next_snap =
-                            self.session.resize_segment(conv.revision, focused, delta)?;
-                        let next_rev = next_snap["revision"].as_u64().unwrap_or(conv.revision);
-                        let selected = next_snap["selected_index"].as_u64().unwrap_or(0) as usize;
-                        let new_conv = ConvertingState {
-                            reading: conv.reading,
-                            revision: next_rev,
-                            snapshot: next_snap,
-                            selected,
-                            navigating: true,
-                        };
-                        let action =
-                            Self::build_converting_action(context_id, comp_id, &new_conv, None);
-                        self.contexts.get_mut(context_id).unwrap().mode =
-                            ContextMode::Converting(new_conv);
-                        return Ok(action);
-                    }
-                    let seg_len = conv.snapshot["segments"]
-                        .as_array()
-                        .map_or(0, |arr| arr.len());
-                    if seg_len <= 1 {
-                        return Ok(Self::build_converting_action(
-                            context_id, comp_id, &conv, None,
-                        ));
-                    }
-                    let step = if is_left { -1isize } else { 1isize };
-                    let target = (focused as isize + step).rem_euclid(seg_len as isize) as usize;
-                    let next_snap = self.session.select_segment(
-                        conv.revision,
-                        target,
-                        None,
-                        Some(conv.selected),
-                    )?;
-                    let next_rev = next_snap["revision"].as_u64().unwrap_or(conv.revision);
-                    let selected = next_snap["selected_index"].as_u64().unwrap_or(0) as usize;
-                    let new_conv = ConvertingState {
-                        reading: conv.reading,
-                        revision: next_rev,
-                        snapshot: next_snap,
-                        selected,
-                        navigating: true,
-                    };
                     let action =
-                        Self::build_converting_action(context_id, comp_id, &new_conv, None);
-                    self.contexts.get_mut(context_id).unwrap().mode =
-                        ContextMode::Converting(new_conv);
+                        Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                    return Ok(action);
+                }
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Idle;
+                Ok(self.empty_action(context_id, true, None))
+            }
+            InputCommand::ComposingBackspace => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                self.session.engine.cancel_current();
+                if comp.selected_pred.is_some() {
+                    comp.selected_pred = None;
+                    let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                    let action =
+                        Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                    return Ok(action);
+                }
+                comp.buf.backspace();
+                if comp.buf.is_empty() {
+                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Idle;
+                    Ok(self.empty_action(context_id, true, None))
+                } else {
+                    self.refresh_predictions(context_id, &mut comp);
+                    let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                    let action =
+                        Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                     Ok(action)
                 }
-                0x0031..=0x0038 => {
-                    let page_idx = (keyval - 0x0031) as usize;
-                    self.candidate_clicked(context_id, page_idx)
+            }
+            InputCommand::ComposingEnter => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                self.session.engine.cancel_current();
+                let raw_ascii = comp.buf.raw_ascii().to_string();
+                let raw_reading = comp.buf.finish();
+                let cfg = self.config.get().clone();
+                let (left_ctx, private) = {
+                    let ctx = self.contexts.get(context_id).unwrap();
+                    (ctx.left_context.clone(), ctx.hint_private)
+                };
+                let (committed, should_learn) = if let Some(idx) = comp.selected_pred {
+                    (
+                        comp.predictions
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| raw_reading.clone()),
+                        true,
+                    )
+                } else if cfg.live_conversion_enabled && self.session.is_v2() && !private {
+                    if let Some(live) = comp
+                        .live_converted_text
+                        .filter(|_| raw_reading == comp.live_converted_reading)
+                    {
+                        let learn = live != raw_reading;
+                        (live, learn)
+                    } else if raw_reading.chars().count() >= 2 {
+                        let live_cands = self.session.live_convert_v2_with_raw_ascii(
+                            &raw_reading,
+                            &raw_ascii,
+                            &left_ctx,
+                            private,
+                            &cfg.user_dictionary,
+                        );
+                        let live = live_cands
+                            .into_iter()
+                            .next()
+                            .unwrap_or_else(|| raw_reading.clone());
+                        let learn = live != raw_reading;
+                        (live, learn)
+                    } else {
+                        (raw_reading.clone(), false)
+                    }
+                } else {
+                    (raw_reading.clone(), false)
+                };
+                let ctx = self.contexts.get_mut(context_id).unwrap();
+                ctx.append_context(&committed);
+                ctx.mode = ContextMode::Idle;
+                self.record_commit_side_effects(
+                    context_id,
+                    Some(&raw_reading),
+                    &committed,
+                    should_learn,
+                );
+                self.maybe_record_compound_suggestion(context_id, &raw_reading, &committed);
+                Ok(self.empty_action(context_id, true, Some(committed)))
+            }
+            InputCommand::ComposingCyclePred { reverse } => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                if !comp.predictions.is_empty() {
+                    self.session.engine.cancel_current();
+                    comp.pred_ai_debounce = false;
+                    comp.pred_ai_pending = false;
+                    let len = comp.predictions.len();
+                    let next = match comp.selected_pred {
+                        None => {
+                            if reverse {
+                                len - 1
+                            } else {
+                                0
+                            }
+                        }
+                        Some(i) => {
+                            if reverse {
+                                (i + len - 1) % len
+                            } else {
+                                (i + 1) % len
+                            }
+                        }
+                    };
+                    comp.selected_pred = Some(next);
                 }
-                IBUS_KEY_RETURN | IBUS_KEY_KP_ENTER => {
-                    let selected_text = conv.snapshot["candidates"]
-                        .as_array()
-                        .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
-                        .and_then(|c| c["text"].as_str())
-                        .unwrap_or(&conv.reading)
-                        .to_string();
-                    let committed = self.session.commit(conv.revision, &selected_text)?["text"]
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ComposingStepPredUp => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                if let Some(i) = comp.selected_pred {
+                    comp.selected_pred = if i == 0 { None } else { Some(i - 1) };
+                }
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ComposingStepPredDown => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                self.session.engine.cancel_current();
+                comp.pred_ai_debounce = false;
+                comp.pred_ai_pending = false;
+                let next = match comp.selected_pred {
+                    None => 0,
+                    Some(i) => (i + 1) % comp.predictions.len(),
+                };
+                comp.selected_pred = Some(next);
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ComposingTransform(tf) => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                self.session.cancel();
+                let raw_ascii = comp.buf.raw_ascii().to_string();
+                let reading = comp.buf.finish();
+                let transformed = apply_kana_transform(tf, &reading, &raw_ascii);
+                comp.pred_ai_debounce = false;
+                comp.pred_ai_pending = false;
+                comp.predictions = vec![transformed];
+                comp.selected_pred = Some(0);
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ComposingStartConvert => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                let raw_ascii = comp.buf.raw_ascii().to_string();
+                let reading = comp.buf.finish();
+                if reading.trim().is_empty() {
+                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Idle;
+                    return Ok(self.empty_action(context_id, true, None));
+                }
+                let (left_context, private, comp_id) = {
+                    let ctx = self.contexts.get(context_id).unwrap();
+                    (
+                        ctx.left_context.clone(),
+                        ctx.hint_private,
+                        ctx.composition_id,
+                    )
+                };
+                let cfg = self.config.get().clone();
+                let (snapshot, revision, already_counted) = if let Some(snap) =
+                    comp.live_snapshot.filter(|_| {
+                        cfg.prediction_enabled
+                            && reading == comp.pred_reading
+                            && !comp.pred_ai_debounce
+                    }) {
+                    (snap, comp.live_revision, comp.live_conversion_counted)
+                } else {
+                    let snap = self.session.submit_unified_with_raw_ascii(
+                        Request {
+                            reading: reading.clone(),
+                            context: left_context,
+                            kind: InputKind::Normal,
+                            private,
+                        },
+                        &raw_ascii,
+                        &cfg.user_dictionary,
+                        cfg.prediction_enabled,
+                        true,
+                    )?;
+                    let rev = snap["revision"].as_u64().unwrap_or(0);
+                    (snap, rev, false)
+                };
+                if !private && !already_counted {
+                    if snapshot["detail"].as_str() == Some("reranking_pending") {
+                        self.stats.record_conversion(None);
+                    } else {
+                        let us = snapshot["total_us"]
+                            .as_u64()
+                            .or_else(|| snapshot["base_us"].as_u64())
+                            .unwrap_or(0);
+                        self.stats.record_conversion(Some(us));
+                        self.stats.flush_if_dirty();
+                    }
+                }
+                let conv = ConvertingState {
+                    reading,
+                    revision,
+                    snapshot,
+                    selected: if self.session.is_v2() {
+                        0
+                    } else {
+                        comp.selected_pred.unwrap_or(0)
+                    },
+                    navigating: false,
+                };
+                let action = Self::build_converting_action(context_id, comp_id, &conv, None);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);
+                Ok(action)
+            }
+            InputCommand::ComposingAppendChar(ch) => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                if let Some(idx) = comp.selected_pred {
+                    if let Some(committed) = comp.predictions.get(idx).cloned() {
+                        let raw_reading = comp.buf.finish();
+                        self.session.engine.cancel_current();
+                        let comp_id = {
+                            let ctx = self.contexts.get_mut(context_id).unwrap();
+                            ctx.append_context(&committed);
+                            ctx.composition_id = ctx.composition_id.wrapping_add(1);
+                            ctx.composition_id
+                        };
+                        self.record_commit_side_effects(
+                            context_id,
+                            Some(&raw_reading),
+                            &committed,
+                            true,
+                        );
+                        let mut next_comp = ComposingState::default();
+                        next_comp.buf.push_char(ch);
+                        self.refresh_predictions(context_id, &mut next_comp);
+                        let action = Self::build_composing_action(
+                            context_id,
+                            comp_id,
+                            &next_comp,
+                            Some(committed),
+                            debounce_ms,
+                        );
+                        self.contexts.get_mut(context_id).unwrap().mode =
+                            ContextMode::Composing(next_comp);
+                        return Ok(action);
+                    }
+                }
+                comp.buf.push_char(ch);
+                self.refresh_predictions(context_id, &mut comp);
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ComposingKeep => {
+                let ContextMode::Composing(comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                Ok(Self::build_composing_action(
+                    context_id,
+                    comp_id,
+                    &comp,
+                    None,
+                    debounce_ms,
+                ))
+            }
+            InputCommand::ConvertingCancelToComposing => {
+                let ContextMode::Converting(conv) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                self.session.cancel();
+                let mut comp = ComposingState {
+                    buf: PreeditBuffer::from_kana(conv.reading),
+                    ..ComposingState::default()
+                };
+                self.refresh_predictions(context_id, &mut comp);
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ConvertingCursorStep(delta) => Ok(self.cursor_step(context_id, delta)),
+            InputCommand::ConvertingPageStep(delta) => Ok(self.page_step(context_id, delta)),
+            InputCommand::ConvertingSelectNumber(page_idx) => {
+                self.candidate_clicked(context_id, page_idx)
+            }
+            InputCommand::ConvertingTransform(tf) => {
+                let ContextMode::Converting(conv) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                self.session.cancel();
+                let transformed = apply_kana_transform(tf, &conv.reading, "");
+                let mut comp = ComposingState {
+                    buf: PreeditBuffer::from_kana(conv.reading),
+                    predictions: vec![transformed],
+                    selected_pred: Some(0),
+                    ..ComposingState::default()
+                };
+                comp.pred_ai_debounce = false;
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ConvertingSegmentResize(delta) => {
+                let ContextMode::Converting(conv) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                let focused = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let Ok(next_snap) = self.session.resize_selected_segment(
+                    conv.revision,
+                    focused,
+                    delta,
+                    Some(conv.selected),
+                ) else {
+                    return Ok(Self::build_converting_action(
+                        context_id, comp_id, &conv, None,
+                    ));
+                };
+                let next_rev = next_snap["revision"].as_u64().unwrap_or(conv.revision);
+                let selected = next_snap["selected_index"].as_u64().unwrap_or(0) as usize;
+                let new_conv = ConvertingState {
+                    reading: conv.reading,
+                    revision: next_rev,
+                    snapshot: next_snap,
+                    selected,
+                    navigating: true,
+                };
+                let action = Self::build_converting_action(context_id, comp_id, &new_conv, None);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(new_conv);
+                Ok(action)
+            }
+            InputCommand::ConvertingSegmentFocus(step) => {
+                let ContextMode::Converting(conv) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                let focused = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let seg_len = conv.snapshot["candidate_segments"]
+                    .get(conv.selected)
+                    .and_then(|v| v.as_array())
+                    .or_else(|| conv.snapshot["segments"].as_array())
+                    .map_or(0, |arr| arr.len());
+                if seg_len <= 1 {
+                    return Ok(Self::build_converting_action(
+                        context_id, comp_id, &conv, None,
+                    ));
+                }
+                let target = (focused as isize + step).rem_euclid(seg_len as isize) as usize;
+                let next_snap = self.session.select_segment(
+                    conv.revision,
+                    target,
+                    None,
+                    Some(conv.selected),
+                )?;
+                let next_rev = next_snap["revision"].as_u64().unwrap_or(conv.revision);
+                let selected = next_snap["selected_index"].as_u64().unwrap_or(0) as usize;
+                let new_conv = ConvertingState {
+                    reading: conv.reading,
+                    revision: next_rev,
+                    snapshot: next_snap,
+                    selected,
+                    navigating: true,
+                };
+                let action = Self::build_converting_action(context_id, comp_id, &new_conv, None);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(new_conv);
+                Ok(action)
+            }
+            InputCommand::ConvertingCommit => {
+                let ContextMode::Converting(conv) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                let selected_text = conv.snapshot["candidates"]
+                    .as_array()
+                    .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
+                    .and_then(|c| c["text"].as_str())
+                    .unwrap_or(&conv.reading)
+                    .to_string();
+                let committed = match self.session.commit(conv.revision, &selected_text) {
+                    Ok(val) => val["text"]
                         .as_str()
                         .unwrap_or(&selected_text)
-                        .to_string();
+                        .to_string(),
+                    Err(_) => {
+                        self.session.cancel();
+                        selected_text.clone()
+                    }
+                };
+                let before_this = self
+                    .contexts
+                    .get(context_id)
+                    .map(|c| c.left_context.clone())
+                    .unwrap_or_default();
+                let alts: Vec<String> = conv.snapshot["candidates"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| c["text"].as_str().map(str::to_owned))
+                            .take(6)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ctx = self.contexts.get_mut(context_id).unwrap();
+                ctx.append_context(&committed);
+                ctx.mode = ContextMode::Idle;
+                self.record_commit_side_effects(context_id, None, &committed, false);
+                self.maybe_record_compound_suggestion(context_id, &conv.reading, &committed);
+                self.update_retroactive_fix_state(
+                    context_id,
+                    &before_this,
+                    &conv.reading,
+                    &committed,
+                    alts,
+                );
+                Ok(self.empty_action(context_id, true, Some(committed)))
+            }
+            InputCommand::ConvertingCommitAndStart(ch) => {
+                let ContextMode::Converting(conv) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                let selected_text = conv.snapshot["candidates"]
+                    .as_array()
+                    .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
+                    .and_then(|c| c["text"].as_str())
+                    .unwrap_or(&conv.reading)
+                    .to_string();
+                let committed = match self.session.commit(conv.revision, &selected_text) {
+                    Ok(val) => val["text"]
+                        .as_str()
+                        .unwrap_or(&selected_text)
+                        .to_string(),
+                    Err(_) => {
+                        self.session.cancel();
+                        selected_text.clone()
+                    }
+                };
+                let comp_id = {
                     let ctx = self.contexts.get_mut(context_id).unwrap();
                     ctx.append_context(&committed);
-                    ctx.mode = ContextMode::Idle;
-                    Ok(self.empty_action(context_id, true, Some(committed)))
-                }
-                _ => {
-                    if let Some(ch) = keyval_to_char(keyval).filter(|&c| is_romaji_starter(c)) {
-                        let selected_text = conv.snapshot["candidates"]
-                            .as_array()
-                            .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
-                            .and_then(|c| c["text"].as_str())
-                            .unwrap_or(&conv.reading)
-                            .to_string();
-                        let committed = self.session.commit(conv.revision, &selected_text)?["text"]
-                            .as_str()
-                            .unwrap_or(&selected_text)
-                            .to_string();
-                        let ctx = self.contexts.get_mut(context_id).unwrap();
-                        ctx.append_context(&committed);
-                        ctx.composition_id = ctx.composition_id.wrapping_add(1);
-                        let mut buf = PreeditBuffer::default();
-                        buf.push_char(ch);
-                        let action = Self::build_composing_action(
-                            context_id,
-                            ctx.composition_id,
-                            &buf,
-                            Some(committed),
-                        );
-                        ctx.mode = ContextMode::Composing(buf);
-                        return Ok(action);
-                    }
-                    let comp_id = self.contexts.get(context_id).unwrap().composition_id;
-                    Ok(Self::build_converting_action(
-                        context_id, comp_id, &conv, None,
-                    ))
-                }
-            },
+                    ctx.composition_id = ctx.composition_id.wrapping_add(1);
+                    ctx.composition_id
+                };
+                self.record_commit_side_effects(context_id, None, &committed, false);
+                self.maybe_record_compound_suggestion(context_id, &conv.reading, &committed);
+                let mut comp = ComposingState::default();
+                comp.buf.push_char(ch);
+                self.refresh_predictions(context_id, &mut comp);
+                let action = Self::build_composing_action(
+                    context_id,
+                    comp_id,
+                    &comp,
+                    Some(committed),
+                    debounce_ms,
+                );
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ConvertingKeep => {
+                let ContextMode::Converting(conv) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                Ok(Self::build_converting_action(
+                    context_id, comp_id, &conv, None,
+                ))
+            }
         }
     }
 }
@@ -1029,6 +1987,16 @@ impl IbusBridge {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum StdioCommand {
+    /// OS-agnostic key event carrying `kaeru_engine::{ImeKey, ImeModifiers}` directly
+    /// (used by Windows TSF and future macOS IMK; zero X11/IBus keysym coupling).
+    ImeKeyEvent {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        key: ImeKey,
+        #[serde(default)]
+        mods: ImeModifiers,
+    },
+    /// Legacy/IBus X11 keysym event (kept for `ibus-stdio` and existing CLI/E2E harnesses).
     KeyEvent {
         #[serde(default = "default_context_id")]
         context_id: String,
@@ -1061,6 +2029,12 @@ enum StdioCommand {
         #[serde(default)]
         hints: u32,
     },
+    SetSurroundingText {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        text: String,
+        cursor_pos: u32,
+    },
     CandidateClicked {
         #[serde(default = "default_context_id")]
         context_id: String,
@@ -1091,6 +2065,87 @@ enum StdioCommand {
 
 fn default_context_id() -> String {
     "default".to_string()
+}
+
+/// Dispatches a single JSON-encoded `StdioCommand` against `bridge`.
+/// Returns `Ok(None)` on `Shutdown`, `Ok(Some(value))` for all other commands.
+/// Shared by `ibus-stdio` (Linux/CLI) and `tsf-server` (Windows Named Pipe).
+pub fn handle_stdio_command_json(
+    bridge: &mut IbusBridge,
+    text: &str,
+) -> Result<Option<Value>, String> {
+    let cmd: StdioCommand =
+        serde_json::from_str(text).map_err(|e| format!("invalid ibus-stdio command: {e}"))?;
+    let response = match cmd {
+        StdioCommand::ImeKeyEvent {
+            context_id,
+            key,
+            mods,
+        } => serde_json::to_value(bridge.process_ime_key(&context_id, key, mods)?).unwrap(),
+        StdioCommand::KeyEvent {
+            context_id,
+            keyval,
+            keycode,
+            state,
+        } => serde_json::to_value(bridge.process_key_event(
+            &context_id,
+            keyval,
+            keycode,
+            state,
+        )?)
+        .unwrap(),
+        StdioCommand::Poll { context_id } => {
+            serde_json::to_value(bridge.poll(&context_id)?).unwrap()
+        }
+        StdioCommand::FocusIn { context_id } => {
+            serde_json::to_value(bridge.focus_in(&context_id)).unwrap()
+        }
+        StdioCommand::FocusOut { context_id } => {
+            serde_json::to_value(bridge.focus_out(&context_id)).unwrap()
+        }
+        StdioCommand::Reset { context_id } => {
+            serde_json::to_value(bridge.reset(&context_id)).unwrap()
+        }
+        StdioCommand::SetContentType {
+            context_id,
+            purpose,
+            hints,
+        } => serde_json::to_value(bridge.set_content_type(&context_id, purpose, hints)).unwrap(),
+        StdioCommand::SetSurroundingText {
+            context_id,
+            text,
+            cursor_pos,
+        } => {
+            bridge.set_surrounding_text(&context_id, &text, cursor_pos);
+            json!({"type": "surrounding_ok"})
+        }
+        StdioCommand::CandidateClicked { context_id, index } => {
+            serde_json::to_value(bridge.candidate_clicked(&context_id, index)?).unwrap()
+        }
+        StdioCommand::PageUp { context_id } => {
+            serde_json::to_value(bridge.page_step(&context_id, -1)).unwrap()
+        }
+        StdioCommand::PageDown { context_id } => {
+            serde_json::to_value(bridge.page_step(&context_id, 1)).unwrap()
+        }
+        StdioCommand::CursorUp { context_id } => {
+            serde_json::to_value(bridge.cursor_step(&context_id, -1)).unwrap()
+        }
+        StdioCommand::CursorDown { context_id } => {
+            serde_json::to_value(bridge.cursor_step(&context_id, 1)).unwrap()
+        }
+        StdioCommand::History { enabled } => {
+            bridge.session.engine.set_history(enabled);
+            json!({
+                "type": "history",
+                "enabled": bridge.session.engine.history_enabled(),
+                "entries": bridge.session.engine.history_len(),
+            })
+        }
+        StdioCommand::Status => bridge.session.status(),
+        StdioCommand::Shutdown => return Ok(None),
+    };
+    Ok(Some(response))
 }
 
 pub fn run_stdio(session: Session) -> Result<(), String> {
@@ -1133,69 +2188,10 @@ pub fn run_stdio(session: Session) -> Result<(), String> {
         if text.is_empty() {
             continue;
         }
-        let cmd: StdioCommand =
-            serde_json::from_str(text).map_err(|e| format!("invalid ibus-stdio command: {e}"))?;
-        let response = match cmd {
-            StdioCommand::KeyEvent {
-                context_id,
-                keyval,
-                keycode,
-                state,
-            } => serde_json::to_value(bridge.process_key_event(
-                &context_id,
-                keyval,
-                keycode,
-                state,
-            )?)
-            .unwrap(),
-            StdioCommand::Poll { context_id } => {
-                serde_json::to_value(bridge.poll(&context_id)?).unwrap()
-            }
-            StdioCommand::FocusIn { context_id } => {
-                serde_json::to_value(bridge.focus_in(&context_id)).unwrap()
-            }
-            StdioCommand::FocusOut { context_id } => {
-                serde_json::to_value(bridge.focus_out(&context_id)).unwrap()
-            }
-            StdioCommand::Reset { context_id } => {
-                serde_json::to_value(bridge.reset(&context_id)).unwrap()
-            }
-            StdioCommand::SetContentType {
-                context_id,
-                purpose,
-                hints,
-            } => {
-                serde_json::to_value(bridge.set_content_type(&context_id, purpose, hints)).unwrap()
-            }
-            StdioCommand::CandidateClicked { context_id, index } => {
-                serde_json::to_value(bridge.candidate_clicked(&context_id, index)?).unwrap()
-            }
-            StdioCommand::PageUp { context_id } => {
-                serde_json::to_value(bridge.page_step(&context_id, -1)).unwrap()
-            }
-            StdioCommand::PageDown { context_id } => {
-                serde_json::to_value(bridge.page_step(&context_id, 1)).unwrap()
-            }
-            StdioCommand::CursorUp { context_id } => {
-                serde_json::to_value(bridge.cursor_step(&context_id, -1)).unwrap()
-            }
-            StdioCommand::CursorDown { context_id } => {
-                serde_json::to_value(bridge.cursor_step(&context_id, 1)).unwrap()
-            }
-            StdioCommand::History { enabled } => {
-                bridge.session.engine.set_history(enabled);
-                json!({
-                    "type": "history",
-                    "enabled": bridge.session.engine.history_enabled(),
-                    "entries": bridge.session.engine.history_len(),
-                })
-            }
-            StdioCommand::Status => bridge.session.status(),
-            StdioCommand::Shutdown => {
-                writeln!(stdout, "{}", json!({"type": "shutdown"})).map_err(|e| e.to_string())?;
-                stdout.flush().map_err(|e| e.to_string())?;
-                return Ok(());
-            }
+        let Some(response) = handle_stdio_command_json(&mut bridge, text)? else {
+            writeln!(stdout, "{}", json!({"type": "shutdown"})).map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+            return Ok(());
         };
         writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
         stdout.flush().map_err(|e| e.to_string())?;
@@ -1211,23 +2207,23 @@ pub fn component_xml(exec_command: &str) -> String {
         r#"<?xml version="1.0" encoding="utf-8"?>
 <component>
   <name>org.freedesktop.IBus.KaeruIme</name>
-  <description>Kaeru Japanese AI IME Prototype</description>
+  <description>Kaeru IME</description>
   <exec>{escaped}</exec>
   <version>0.1.0</version>
-  <author>Kaeru Prototype</author>
+  <author>Kaeru IME</author>
   <license>BSD-3-Clause</license>
-  <homepage>https://127.0.0.1</homepage>
+  <homepage>https://github.com/yuru-lab/kaeru-ime</homepage>
   <textdomain>kaeru-ime</textdomain>
   <engines>
     <engine>
       <name>kaeru-ime</name>
       <language>ja</language>
       <license>BSD-3-Clause</license>
-      <author>Kaeru Prototype</author>
-      <icon>input-keyboard</icon>
+      <author>Kaeru IME</author>
+      <icon>kaeru-settings</icon>
       <layout>default</layout>
-      <longname>Kaeru Japanese IME (Prototype)</longname>
-      <description>Local Rust + Mozc + Resident AI Japanese IME Prototype</description>
+      <longname>Kaeru IME</longname>
+      <description>Local-first Japanese AI IME</description>
       <rank>0</rank>
     </engine>
   </engines>
@@ -1236,546 +2232,854 @@ pub fn component_xml(exec_command: &str) -> String {
     )
 }
 
-extern "C" {
-    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-}
+#[cfg(unix)]
+mod native_ibus {
+    use super::*;
 
-const RTLD_LAZY: c_int = 1;
-const RTLD_GLOBAL: c_int = 0x100;
-
-struct IbusFfi {
-    ibus_init: unsafe extern "C" fn(),
-    ibus_main: unsafe extern "C" fn(),
-    ibus_bus_new: unsafe extern "C" fn() -> *mut c_void,
-    ibus_bus_is_connected: unsafe extern "C" fn(*mut c_void) -> c_int,
-    ibus_bus_get_connection: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-    ibus_bus_register_component: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
-    ibus_bus_request_name: unsafe extern "C" fn(*mut c_void, *const c_char, u32) -> u32,
-    ibus_component_new: unsafe extern "C" fn(
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-    ) -> *mut c_void,
-    ibus_engine_desc_new: unsafe extern "C" fn(
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-        *const c_char,
-    ) -> *mut c_void,
-    ibus_component_add_engine: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    ibus_factory_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-    ibus_engine_new: unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> *mut c_void,
-    ibus_text_new_from_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
-    ibus_attr_list_new: unsafe extern "C" fn() -> *mut c_void,
-    ibus_attr_underline_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
-    ibus_attr_background_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
-    ibus_attr_foreground_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
-    ibus_attr_list_append: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    ibus_text_set_attributes: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    ibus_engine_update_preedit_text_with_mode:
-        unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, c_int, c_uint),
-    ibus_engine_hide_preedit_text: unsafe extern "C" fn(*mut c_void),
-    ibus_engine_commit_text: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    ibus_lookup_table_new: unsafe extern "C" fn(c_uint, c_uint, c_int, c_int) -> *mut c_void,
-    ibus_lookup_table_append_candidate: unsafe extern "C" fn(*mut c_void, *mut c_void),
-    ibus_engine_update_lookup_table: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int),
-    ibus_engine_hide_lookup_table: unsafe extern "C" fn(*mut c_void),
-    g_signal_connect_data: unsafe extern "C" fn(
-        *mut c_void,
-        *const c_char,
-        *mut c_void,
-        *mut c_void,
-        *mut c_void,
-        c_int,
-    ) -> c_ulong,
-    g_signal_stop_emission_by_name: unsafe extern "C" fn(*mut c_void, *const c_char),
-    g_timeout_add: unsafe extern "C" fn(c_uint, *mut c_void, *mut c_void) -> c_uint,
-}
-
-unsafe impl Send for IbusFfi {}
-unsafe impl Sync for IbusFfi {}
-
-unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
-    let c_name = CString::new(name).unwrap();
-    let ptr = dlsym(handle, c_name.as_ptr());
-    if ptr.is_null() {
-        return Err(format!("missing symbol {name}"));
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
-    Ok(std::mem::transmute_copy(&ptr))
-}
 
-unsafe fn load_ibus_ffi() -> Result<IbusFfi, String> {
-    let ibus = dlopen(c"libibus-1.0.so.5".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
-    if ibus.is_null() {
-        return Err("libibus-1.0.so.5 is not available on this system".into());
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_GLOBAL: c_int = 0x100;
+
+    struct IbusFfi {
+        ibus_init: unsafe extern "C" fn(),
+        ibus_main: unsafe extern "C" fn(),
+        ibus_bus_new: unsafe extern "C" fn() -> *mut c_void,
+        ibus_bus_is_connected: unsafe extern "C" fn(*mut c_void) -> c_int,
+        ibus_bus_get_connection: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        ibus_bus_register_component: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+        ibus_bus_request_name: unsafe extern "C" fn(*mut c_void, *const c_char, u32) -> u32,
+        ibus_component_new: unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> *mut c_void,
+        ibus_engine_desc_new: unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> *mut c_void,
+        ibus_component_add_engine: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_factory_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        ibus_engine_new:
+            unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> *mut c_void,
+        ibus_text_new_from_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        ibus_text_get_text: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+        ibus_attr_list_new: unsafe extern "C" fn() -> *mut c_void,
+        ibus_attr_underline_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
+        ibus_attr_background_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
+        ibus_attr_foreground_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
+        ibus_attr_list_append: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_text_set_attributes: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_update_preedit_text_with_mode:
+            unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, c_int, c_uint),
+        ibus_engine_hide_preedit_text: unsafe extern "C" fn(*mut c_void),
+        ibus_engine_commit_text: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_get_surrounding_text:
+            unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut c_uint, *mut c_uint),
+        ibus_engine_delete_surrounding_text: unsafe extern "C" fn(*mut c_void, c_int, c_uint),
+        ibus_lookup_table_new: unsafe extern "C" fn(c_uint, c_uint, c_int, c_int) -> *mut c_void,
+        ibus_lookup_table_append_candidate: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_update_lookup_table: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int),
+        ibus_engine_hide_lookup_table: unsafe extern "C" fn(*mut c_void),
+        ibus_prop_list_new: unsafe extern "C" fn() -> *mut c_void,
+        ibus_prop_list_append: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_property_new: unsafe extern "C" fn(
+            *const c_char,
+            c_uint,
+            *mut c_void,
+            *const c_char,
+            *mut c_void,
+            c_int,
+            c_int,
+            c_uint,
+            *mut c_void,
+        ) -> *mut c_void,
+        ibus_property_set_symbol: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_register_properties: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        g_signal_connect_data: unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            c_int,
+        ) -> c_ulong,
+        g_signal_stop_emission_by_name: unsafe extern "C" fn(*mut c_void, *const c_char),
+        g_timeout_add: unsafe extern "C" fn(c_uint, *mut c_void, *mut c_void) -> c_uint,
+        g_source_remove: unsafe extern "C" fn(c_uint) -> c_int,
     }
-    let gobj = dlopen(c"libgobject-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
-    if gobj.is_null() {
-        return Err("libgobject-2.0.so.0 is not available on this system".into());
-    }
-    let glib = dlopen(c"libglib-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
-    if glib.is_null() {
-        return Err("libglib-2.0.so.0 is not available on this system".into());
-    }
-    Ok(IbusFfi {
-        ibus_init: load_sym(ibus, "ibus_init")?,
-        ibus_main: load_sym(ibus, "ibus_main")?,
-        ibus_bus_new: load_sym(ibus, "ibus_bus_new")?,
-        ibus_bus_is_connected: load_sym(ibus, "ibus_bus_is_connected")?,
-        ibus_bus_get_connection: load_sym(ibus, "ibus_bus_get_connection")?,
-        ibus_bus_register_component: load_sym(ibus, "ibus_bus_register_component")?,
-        ibus_bus_request_name: load_sym(ibus, "ibus_bus_request_name")?,
-        ibus_component_new: load_sym(ibus, "ibus_component_new")?,
-        ibus_engine_desc_new: load_sym(ibus, "ibus_engine_desc_new")?,
-        ibus_component_add_engine: load_sym(ibus, "ibus_component_add_engine")?,
-        ibus_factory_new: load_sym(ibus, "ibus_factory_new")?,
-        ibus_engine_new: load_sym(ibus, "ibus_engine_new")?,
-        ibus_text_new_from_string: load_sym(ibus, "ibus_text_new_from_string")?,
-        ibus_attr_list_new: load_sym(ibus, "ibus_attr_list_new")?,
-        ibus_attr_underline_new: load_sym(ibus, "ibus_attr_underline_new")?,
-        ibus_attr_background_new: load_sym(ibus, "ibus_attr_background_new")?,
-        ibus_attr_foreground_new: load_sym(ibus, "ibus_attr_foreground_new")?,
-        ibus_attr_list_append: load_sym(ibus, "ibus_attr_list_append")?,
-        ibus_text_set_attributes: load_sym(ibus, "ibus_text_set_attributes")?,
-        ibus_engine_update_preedit_text_with_mode: load_sym(
-            ibus,
-            "ibus_engine_update_preedit_text_with_mode",
-        )?,
-        ibus_engine_hide_preedit_text: load_sym(ibus, "ibus_engine_hide_preedit_text")?,
-        ibus_engine_commit_text: load_sym(ibus, "ibus_engine_commit_text")?,
-        ibus_lookup_table_new: load_sym(ibus, "ibus_lookup_table_new")?,
-        ibus_lookup_table_append_candidate: load_sym(ibus, "ibus_lookup_table_append_candidate")?,
-        ibus_engine_update_lookup_table: load_sym(ibus, "ibus_engine_update_lookup_table")?,
-        ibus_engine_hide_lookup_table: load_sym(ibus, "ibus_engine_hide_lookup_table")?,
-        g_signal_connect_data: load_sym(gobj, "g_signal_connect_data")?,
-        g_signal_stop_emission_by_name: load_sym(gobj, "g_signal_stop_emission_by_name")?,
-        g_timeout_add: load_sym(glib, "g_timeout_add")?,
-    })
-}
 
-struct NativeDaemonState {
-    ffi: IbusFfi,
-    connection: usize,
-    engine_seq: u64,
-    bridge: IbusBridge,
-}
+    unsafe impl Send for IbusFfi {}
+    unsafe impl Sync for IbusFfi {}
 
-static NATIVE_STATE: OnceLock<Mutex<NativeDaemonState>> = OnceLock::new();
-
-fn context_id_for_engine(engine: *mut c_void) -> String {
-    format!("engine-{:x}", engine as usize)
-}
-
-unsafe fn apply_action_to_engine(ffi: &IbusFfi, engine: *mut c_void, action: &IbusAction) {
-    if let Some(commit) = &action.commit_text {
-        if let Ok(c_str) = CString::new(commit.as_str()) {
-            let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
-            (ffi.ibus_engine_commit_text)(engine, txt);
+    unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
+        let c_name = CString::new(name).unwrap();
+        let ptr = dlsym(handle, c_name.as_ptr());
+        if ptr.is_null() {
+            return Err(format!("missing symbol {name}"));
         }
+        Ok(std::mem::transmute_copy(&ptr))
     }
-    if action.preedit.visible && !action.preedit.text.is_empty() {
-        if let Ok(c_str) = CString::new(action.preedit.text.as_str()) {
-            let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
-            let attrs = (ffi.ibus_attr_list_new)();
-            let total_chars = action.preedit.text.chars().count() as c_uint;
-            // IBUS_ATTR_UNDERLINE_SINGLE = 1, IBUS_ATTR_UNDERLINE_DOUBLE = 2
-            let base_ul = (ffi.ibus_attr_underline_new)(1, 0, total_chars);
-            (ffi.ibus_attr_list_append)(attrs, base_ul);
-            let mut offset = 0u32;
-            for span in &action.preedit.spans {
-                let len = span.text.chars().count() as u32;
-                if span.focused && len > 0 {
-                    let ul = (ffi.ibus_attr_underline_new)(2, offset, offset + len);
-                    let bg = (ffi.ibus_attr_background_new)(0x00eaf2e8, offset, offset + len);
-                    let fg = (ffi.ibus_attr_foreground_new)(0x00245438, offset, offset + len);
-                    (ffi.ibus_attr_list_append)(attrs, ul);
-                    (ffi.ibus_attr_list_append)(attrs, bg);
-                    (ffi.ibus_attr_list_append)(attrs, fg);
-                }
-                offset += len;
+
+    unsafe fn load_ibus_ffi() -> Result<IbusFfi, String> {
+        let ibus = dlopen(c"libibus-1.0.so.5".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+        if ibus.is_null() {
+            return Err("libibus-1.0.so.5 is not available on this system".into());
+        }
+        let gobj = dlopen(c"libgobject-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+        if gobj.is_null() {
+            return Err("libgobject-2.0.so.0 is not available on this system".into());
+        }
+        let glib = dlopen(c"libglib-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+        if glib.is_null() {
+            return Err("libglib-2.0.so.0 is not available on this system".into());
+        }
+        Ok(IbusFfi {
+            ibus_init: load_sym(ibus, "ibus_init")?,
+            ibus_main: load_sym(ibus, "ibus_main")?,
+            ibus_bus_new: load_sym(ibus, "ibus_bus_new")?,
+            ibus_bus_is_connected: load_sym(ibus, "ibus_bus_is_connected")?,
+            ibus_bus_get_connection: load_sym(ibus, "ibus_bus_get_connection")?,
+            ibus_bus_register_component: load_sym(ibus, "ibus_bus_register_component")?,
+            ibus_bus_request_name: load_sym(ibus, "ibus_bus_request_name")?,
+            ibus_component_new: load_sym(ibus, "ibus_component_new")?,
+            ibus_engine_desc_new: load_sym(ibus, "ibus_engine_desc_new")?,
+            ibus_component_add_engine: load_sym(ibus, "ibus_component_add_engine")?,
+            ibus_factory_new: load_sym(ibus, "ibus_factory_new")?,
+            ibus_engine_new: load_sym(ibus, "ibus_engine_new")?,
+            ibus_text_new_from_string: load_sym(ibus, "ibus_text_new_from_string")?,
+            ibus_text_get_text: load_sym(ibus, "ibus_text_get_text")?,
+            ibus_attr_list_new: load_sym(ibus, "ibus_attr_list_new")?,
+            ibus_attr_underline_new: load_sym(ibus, "ibus_attr_underline_new")?,
+            ibus_attr_background_new: load_sym(ibus, "ibus_attr_background_new")?,
+            ibus_attr_foreground_new: load_sym(ibus, "ibus_attr_foreground_new")?,
+            ibus_attr_list_append: load_sym(ibus, "ibus_attr_list_append")?,
+            ibus_text_set_attributes: load_sym(ibus, "ibus_text_set_attributes")?,
+            ibus_engine_update_preedit_text_with_mode: load_sym(
+                ibus,
+                "ibus_engine_update_preedit_text_with_mode",
+            )?,
+            ibus_engine_hide_preedit_text: load_sym(ibus, "ibus_engine_hide_preedit_text")?,
+            ibus_engine_commit_text: load_sym(ibus, "ibus_engine_commit_text")?,
+            ibus_engine_get_surrounding_text: load_sym(ibus, "ibus_engine_get_surrounding_text")?,
+            ibus_engine_delete_surrounding_text: load_sym(
+                ibus,
+                "ibus_engine_delete_surrounding_text",
+            )?,
+            ibus_lookup_table_new: load_sym(ibus, "ibus_lookup_table_new")?,
+            ibus_lookup_table_append_candidate: load_sym(
+                ibus,
+                "ibus_lookup_table_append_candidate",
+            )?,
+            ibus_engine_update_lookup_table: load_sym(ibus, "ibus_engine_update_lookup_table")?,
+            ibus_engine_hide_lookup_table: load_sym(ibus, "ibus_engine_hide_lookup_table")?,
+            ibus_prop_list_new: load_sym(ibus, "ibus_prop_list_new")?,
+            ibus_prop_list_append: load_sym(ibus, "ibus_prop_list_append")?,
+            ibus_property_new: load_sym(ibus, "ibus_property_new")?,
+            ibus_property_set_symbol: load_sym(ibus, "ibus_property_set_symbol")?,
+            ibus_engine_register_properties: load_sym(ibus, "ibus_engine_register_properties")?,
+            g_signal_connect_data: load_sym(gobj, "g_signal_connect_data")?,
+            g_signal_stop_emission_by_name: load_sym(gobj, "g_signal_stop_emission_by_name")?,
+            g_timeout_add: load_sym(glib, "g_timeout_add")?,
+            g_source_remove: load_sym(glib, "g_source_remove")?,
+        })
+    }
+
+    struct NativeDaemonState {
+        ffi: IbusFfi,
+        connection: usize,
+        engine_seq: u64,
+        bridge: IbusBridge,
+        pending_timers: HashMap<usize, c_uint>,
+    }
+
+    static NATIVE_STATE: OnceLock<Mutex<NativeDaemonState>> = OnceLock::new();
+
+    fn context_id_for_engine(engine: *mut c_void) -> String {
+        format!("engine-{:x}", engine as usize)
+    }
+
+    unsafe fn apply_action_to_engine(
+        ffi: &IbusFfi,
+        pending_timers: &mut HashMap<usize, c_uint>,
+        engine: *mut c_void,
+        action: &IbusAction,
+    ) {
+        if let Some(old_id) = pending_timers.remove(&(engine as usize)) {
+            if old_id != 0 {
+                (ffi.g_source_remove)(old_id);
             }
-            (ffi.ibus_text_set_attributes)(txt, attrs);
-            // mode 1 = IBUS_ENGINE_PREEDIT_COMMIT
-            (ffi.ibus_engine_update_preedit_text_with_mode)(
-                engine,
-                txt,
-                action.preedit.cursor_chars,
-                1,
+        }
+        // Hide stale preedit & lookup BEFORE committing when returning to Idle (canonical ibus-mozc order
+        // for GTK4 / Wayland / Chromium / Electron compatibility).
+        let hide_preedit_first =
+            action.commit_text.is_some() && (!action.preedit.visible || action.preedit.text.is_empty());
+        if hide_preedit_first {
+            (ffi.ibus_engine_hide_lookup_table)(engine);
+            (ffi.ibus_engine_hide_preedit_text)(engine);
+        }
+        if action.delete_surrounding_chars > 0 {
+            let n = action.delete_surrounding_chars as u32;
+            (ffi.ibus_engine_delete_surrounding_text)(engine, -(n as c_int), n);
+        }
+        if let Some(commit) = &action.commit_text {
+            if let Ok(c_str) = CString::new(commit.as_str()) {
+                let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
+                (ffi.ibus_engine_commit_text)(engine, txt);
+            }
+        }
+        if action.preedit.visible && !action.preedit.text.is_empty() {
+            if let Ok(c_str) = CString::new(action.preedit.text.as_str()) {
+                let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
+                let attrs = (ffi.ibus_attr_list_new)();
+                let total_chars = action.preedit.text.chars().count() as c_uint;
+                // IBUS_ATTR_UNDERLINE_SINGLE = 1, IBUS_ATTR_UNDERLINE_DOUBLE = 2
+                let base_ul = (ffi.ibus_attr_underline_new)(1, 0, total_chars);
+                (ffi.ibus_attr_list_append)(attrs, base_ul);
+                let mut offset = 0u32;
+                for span in &action.preedit.spans {
+                    let len = span.text.chars().count() as u32;
+                    if span.focused && len > 0 {
+                        let ul = (ffi.ibus_attr_underline_new)(2, offset, offset + len);
+                        let bg = (ffi.ibus_attr_background_new)(0x00eaf2e8, offset, offset + len);
+                        let fg = (ffi.ibus_attr_foreground_new)(0x00245438, offset, offset + len);
+                        (ffi.ibus_attr_list_append)(attrs, ul);
+                        (ffi.ibus_attr_list_append)(attrs, bg);
+                        (ffi.ibus_attr_list_append)(attrs, fg);
+                    }
+                    offset += len;
+                }
+                (ffi.ibus_text_set_attributes)(txt, attrs);
+                // mode 1 = IBUS_ENGINE_PREEDIT_COMMIT
+                (ffi.ibus_engine_update_preedit_text_with_mode)(
+                    engine,
+                    txt,
+                    action.preedit.cursor_chars,
+                    1,
+                    1,
+                );
+            }
+        } else if !hide_preedit_first {
+            (ffi.ibus_engine_hide_preedit_text)(engine);
+        }
+
+        if action.lookup.visible && !action.lookup.candidates.is_empty() {
+            let tbl = (ffi.ibus_lookup_table_new)(
+                action.lookup.page_size,
+                action.lookup.cursor_pos,
+                c_int::from(action.lookup.cursor_visible),
                 1,
             );
+            for cand in &action.lookup.candidates {
+                if let Ok(c_str) = CString::new(cand.as_str()) {
+                    let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
+                    (ffi.ibus_lookup_table_append_candidate)(tbl, txt);
+                }
+            }
+            (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
+        } else if !hide_preedit_first {
+            (ffi.ibus_engine_hide_lookup_table)(engine);
         }
-    } else {
-        (ffi.ibus_engine_hide_preedit_text)(engine);
-    }
 
-    if action.lookup.visible && !action.lookup.candidates.is_empty() {
-        let tbl =
-            (ffi.ibus_lookup_table_new)(action.lookup.page_size, action.lookup.cursor_pos, 1, 1);
-        for cand in &action.lookup.candidates {
-            if let Ok(c_str) = CString::new(cand.as_str()) {
-                let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
-                (ffi.ibus_lookup_table_append_candidate)(tbl, txt);
+        if let Some(ms) = action.poll_after_ms {
+            let tid = (ffi.g_timeout_add)(ms, on_poll_timeout as *mut c_void, engine);
+            if tid != 0 {
+                pending_timers.insert(engine as usize, tid);
             }
         }
-        (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
-    } else {
-        (ffi.ibus_engine_hide_lookup_table)(engine);
     }
 
-    if let Some(ms) = action.poll_after_ms {
-        (ffi.g_timeout_add)(ms, on_poll_timeout as *mut c_void, engine);
+    unsafe extern "C" fn on_poll_timeout(user_data: *mut c_void) -> c_int {
+        let engine = user_data;
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                st.pending_timers.remove(&(engine as usize));
+                if let Ok(action) = st.bridge.poll(&ctx_id) {
+                    if action.handled {
+                        let NativeDaemonState {
+                            ffi,
+                            pending_timers,
+                            ..
+                        } = &mut *st;
+                        apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    }
+                }
+            }
+        }
+        0 // G_SOURCE_REMOVE
     }
-}
 
-unsafe extern "C" fn on_poll_timeout(user_data: *mut c_void) -> c_int {
-    let engine = user_data;
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            if let Ok(action) = st.bridge.poll(&ctx_id) {
-                if action.handled {
-                    apply_action_to_engine(&st.ffi, engine, &action);
+    unsafe fn register_mode_properties(ffi: &IbusFfi, engine: *mut c_void, direct_mode: bool) {
+        let props = (ffi.ibus_prop_list_new)();
+        let (label_str, sym_str) = if direct_mode {
+            (c"入力モード: 半角英数 (A)", c"A")
+        } else {
+            (c"入力モード: ひらがな (あ)", c"あ")
+        };
+        let label = (ffi.ibus_text_new_from_string)(label_str.as_ptr());
+        let tip = (ffi.ibus_text_new_from_string)(c"クリックでひらがな / 半角英数を切替".as_ptr());
+        let mode_prop = (ffi.ibus_property_new)(
+            c"InputMode".as_ptr(),
+            0, // PROP_TYPE_NORMAL
+            label,
+            c"".as_ptr(),
+            tip,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+        );
+        let sym = (ffi.ibus_text_new_from_string)(sym_str.as_ptr());
+        (ffi.ibus_property_set_symbol)(mode_prop, sym);
+        (ffi.ibus_prop_list_append)(props, mode_prop);
+
+        let cfg_label = (ffi.ibus_text_new_from_string)(c"Kaeru IME 設定を開く...".as_ptr());
+        let cfg_tip = (ffi.ibus_text_new_from_string)(c"辞書・文字校・AI設定画面を開く".as_ptr());
+        let cfg_prop = (ffi.ibus_property_new)(
+            c"OpenSettings".as_ptr(),
+            0,
+            cfg_label,
+            c"preferences-system".as_ptr(),
+            cfg_tip,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+        );
+        (ffi.ibus_prop_list_append)(props, cfg_prop);
+        (ffi.ibus_engine_register_properties)(engine, props);
+    }
+
+    unsafe extern "C" fn on_property_activate(
+        engine: *mut c_void,
+        prop_name: *const c_char,
+        _prop_state: c_uint,
+        _user_data: *mut c_void,
+    ) {
+        if prop_name.is_null() {
+            return;
+        }
+        let Ok(name) = CStr::from_ptr(prop_name).to_str() else {
+            return;
+        };
+        if name == "OpenSettings" {
+            std::thread::spawn(crate::config::launch_settings_app);
+            return;
+        }
+        if name == "InputMode" {
+            let ctx_id = context_id_for_engine(engine);
+            if let Some(lock) = NATIVE_STATE.get() {
+                if let Ok(mut st) = lock.lock() {
+                    let action = st.bridge.toggle_direct_mode(&ctx_id);
+                    let direct = st.bridge.is_direct_mode(&ctx_id);
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    register_mode_properties(ffi, engine, direct);
                 }
             }
         }
     }
-    0 // G_SOURCE_REMOVE
-}
 
-unsafe extern "C" fn on_process_key_event(
-    engine: *mut c_void,
-    keyval: c_uint,
-    keycode: c_uint,
-    state: c_uint,
-    _user_data: *mut c_void,
-) -> c_int {
-    let ctx_id = context_id_for_engine(engine);
-    let Some(lock) = NATIVE_STATE.get() else {
-        return 0;
-    };
-    let Ok(mut st) = lock.lock() else {
-        return 0;
-    };
-    match st.bridge.process_key_event(&ctx_id, keyval, keycode, state) {
-        Ok(action) => {
-            (st.ffi.g_signal_stop_emission_by_name)(engine, c"process-key-event".as_ptr());
-            if action.handled {
-                apply_action_to_engine(&st.ffi, engine, &action);
-                1
-            } else {
+    unsafe extern "C" fn on_process_key_event(
+        engine: *mut c_void,
+        keyval: c_uint,
+        keycode: c_uint,
+        state: c_uint,
+        _user_data: *mut c_void,
+    ) -> c_int {
+        let ctx_id = context_id_for_engine(engine);
+        let Some(lock) = NATIVE_STATE.get() else {
+            return 0;
+        };
+        let Ok(mut st) = lock.lock() else {
+            return 0;
+        };
+        let was_direct = st.bridge.is_direct_mode(&ctx_id);
+        match st.bridge.process_key_event(&ctx_id, keyval, keycode, state) {
+            Ok(action) => {
+                let now_direct = st.bridge.is_direct_mode(&ctx_id);
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                if now_direct != was_direct {
+                    register_mode_properties(ffi, engine, now_direct);
+                }
+                (ffi.g_signal_stop_emission_by_name)(engine, c"process-key-event".as_ptr());
+                if action.handled {
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    1
+                } else {
+                    0
+                }
+            }
+            Err(err) => {
+                eprintln!("Kaeru IME key event error: {err}");
                 0
             }
         }
-        Err(_) => 0,
     }
-}
 
-unsafe extern "C" fn on_focus_in(engine: *mut c_void, _user_data: *mut c_void) {
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            let action = st.bridge.focus_in(&ctx_id);
-            apply_action_to_engine(&st.ffi, engine, &action);
+    unsafe extern "C" fn on_focus_in(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.focus_in(&ctx_id);
+                let direct = st.bridge.is_direct_mode(&ctx_id);
+                let mut surr_text: *mut c_void = std::ptr::null_mut();
+                let mut cur_pos: c_uint = 0;
+                let mut anc_pos: c_uint = 0;
+                // Calling `ibus_engine_get_surrounding_text` signals IBus (`RequireSurroundingText`)
+                // so GTK/Qt/Chrome/Wayland clients actively deliver `set-surrounding-text` updates!
+                (st.ffi.ibus_engine_get_surrounding_text)(
+                    engine,
+                    &mut surr_text,
+                    &mut cur_pos,
+                    &mut anc_pos,
+                );
+                if !surr_text.is_null() {
+                    let c_ptr = (st.ffi.ibus_text_get_text)(surr_text);
+                    if !c_ptr.is_null() {
+                        if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
+                            st.bridge.set_surrounding_text(&ctx_id, s, cur_pos);
+                        }
+                    }
+                }
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                apply_action_to_engine(ffi, pending_timers, engine, &action);
+                register_mode_properties(ffi, engine, direct);
+            }
         }
     }
-}
 
-unsafe extern "C" fn on_focus_out(engine: *mut c_void, _user_data: *mut c_void) {
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            let action = st.bridge.focus_out(&ctx_id);
-            apply_action_to_engine(&st.ffi, engine, &action);
+    unsafe extern "C" fn on_focus_out(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.focus_out(&ctx_id);
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                apply_action_to_engine(ffi, pending_timers, engine, &action);
+            }
         }
     }
-}
 
-unsafe extern "C" fn on_reset(engine: *mut c_void, _user_data: *mut c_void) {
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            let action = st.bridge.reset(&ctx_id);
-            apply_action_to_engine(&st.ffi, engine, &action);
+    unsafe extern "C" fn on_reset(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.reset(&ctx_id);
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                apply_action_to_engine(ffi, pending_timers, engine, &action);
+            }
         }
     }
-}
 
-unsafe extern "C" fn on_set_content_type(
-    engine: *mut c_void,
-    purpose: c_uint,
-    hints: c_uint,
-    _user_data: *mut c_void,
-) {
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            let action = st.bridge.set_content_type(&ctx_id, purpose, hints);
-            apply_action_to_engine(&st.ffi, engine, &action);
+    unsafe extern "C" fn on_set_surrounding_text(
+        engine: *mut c_void,
+        text: *mut c_void,
+        cursor_pos: c_uint,
+        _anchor_pos: c_uint,
+        _user_data: *mut c_void,
+    ) {
+        if text.is_null() {
+            return;
         }
-    }
-}
-
-unsafe extern "C" fn on_candidate_clicked(
-    engine: *mut c_void,
-    index: c_uint,
-    _button: c_uint,
-    _state: c_uint,
-    _user_data: *mut c_void,
-) {
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            if let Ok(action) = st.bridge.candidate_clicked(&ctx_id, index as usize) {
-                if action.handled {
-                    apply_action_to_engine(&st.ffi, engine, &action);
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let c_ptr = (st.ffi.ibus_text_get_text)(text);
+                if !c_ptr.is_null() {
+                    if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
+                        st.bridge.set_surrounding_text(&ctx_id, s, cursor_pos);
+                    }
                 }
             }
         }
     }
-}
 
-unsafe extern "C" fn on_page_up(engine: *mut c_void, _user_data: *mut c_void) {
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            let action = st.bridge.page_step(&ctx_id, -1);
-            if action.handled {
-                apply_action_to_engine(&st.ffi, engine, &action);
+    unsafe extern "C" fn on_set_content_type(
+        engine: *mut c_void,
+        purpose: c_uint,
+        hints: c_uint,
+        _user_data: *mut c_void,
+    ) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.set_content_type(&ctx_id, purpose, hints);
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                apply_action_to_engine(ffi, pending_timers, engine, &action);
             }
         }
     }
-}
 
-unsafe extern "C" fn on_page_down(engine: *mut c_void, _user_data: *mut c_void) {
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            let action = st.bridge.page_step(&ctx_id, 1);
-            if action.handled {
-                apply_action_to_engine(&st.ffi, engine, &action);
+    unsafe extern "C" fn on_candidate_clicked(
+        engine: *mut c_void,
+        index: c_uint,
+        _button: c_uint,
+        _state: c_uint,
+        _user_data: *mut c_void,
+    ) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                if let Ok(action) = st.bridge.candidate_clicked(&ctx_id, index as usize) {
+                    if action.handled {
+                        let NativeDaemonState {
+                            ffi,
+                            pending_timers,
+                            ..
+                        } = &mut *st;
+                        apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    }
+                }
             }
         }
     }
-}
 
-unsafe extern "C" fn on_cursor_up(engine: *mut c_void, _user_data: *mut c_void) {
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            let action = st.bridge.cursor_step(&ctx_id, -1);
-            if action.handled {
-                apply_action_to_engine(&st.ffi, engine, &action);
+    unsafe extern "C" fn on_page_up(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.page_step(&ctx_id, -1);
+                if action.handled {
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                }
             }
         }
     }
-}
 
-unsafe extern "C" fn on_cursor_down(engine: *mut c_void, _user_data: *mut c_void) {
-    let ctx_id = context_id_for_engine(engine);
-    if let Some(lock) = NATIVE_STATE.get() {
-        if let Ok(mut st) = lock.lock() {
-            let action = st.bridge.cursor_step(&ctx_id, 1);
-            if action.handled {
-                apply_action_to_engine(&st.ffi, engine, &action);
+    unsafe extern "C" fn on_page_down(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.page_step(&ctx_id, 1);
+                if action.handled {
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                }
             }
         }
     }
-}
 
-unsafe extern "C" fn on_create_engine(
-    factory: *mut c_void,
-    engine_name: *const c_char,
-    _user_data: *mut c_void,
-) -> *mut c_void {
-    let Some(lock) = NATIVE_STATE.get() else {
-        return std::ptr::null_mut();
-    };
-    let Ok(mut st) = lock.lock() else {
-        return std::ptr::null_mut();
-    };
-    st.engine_seq += 1;
-    let seq = st.engine_seq;
-    let path = CString::new(format!("/org/freedesktop/IBus/Engine/Kaeru/{seq}")).unwrap();
-    let name_c = if engine_name.is_null() {
-        c"kaeru-ime".as_ptr()
-    } else {
-        let s = CStr::from_ptr(engine_name).to_string_lossy();
-        if s.is_empty() {
+    unsafe extern "C" fn on_cursor_up(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.cursor_step(&ctx_id, -1);
+                if action.handled {
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_cursor_down(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.cursor_step(&ctx_id, 1);
+                if action.handled {
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_create_engine(
+        factory: *mut c_void,
+        engine_name: *const c_char,
+        _user_data: *mut c_void,
+    ) -> *mut c_void {
+        let Some(lock) = NATIVE_STATE.get() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(mut st) = lock.lock() else {
+            return std::ptr::null_mut();
+        };
+        st.engine_seq += 1;
+        let seq = st.engine_seq;
+        let path = CString::new(format!("/org/freedesktop/IBus/Engine/Kaeru/{seq}")).unwrap();
+        let name_c = if engine_name.is_null() {
             c"kaeru-ime".as_ptr()
         } else {
-            engine_name
+            let s = CStr::from_ptr(engine_name).to_string_lossy();
+            if s.is_empty() {
+                c"kaeru-ime".as_ptr()
+            } else {
+                engine_name
+            }
+        };
+        let eng = (st.ffi.ibus_engine_new)(name_c, path.as_ptr(), st.connection as *mut c_void);
+        if eng.is_null() {
+            return std::ptr::null_mut();
         }
-    };
-    let eng = (st.ffi.ibus_engine_new)(name_c, path.as_ptr(), st.connection as *mut c_void);
-    if eng.is_null() {
-        return std::ptr::null_mut();
-    }
-    let connect = st.ffi.g_signal_connect_data;
-    connect(
-        eng,
-        c"process-key-event".as_ptr(),
-        on_process_key_event as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    connect(
-        eng,
-        c"focus-in".as_ptr(),
-        on_focus_in as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    connect(
-        eng,
-        c"focus-out".as_ptr(),
-        on_focus_out as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    connect(
-        eng,
-        c"reset".as_ptr(),
-        on_reset as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    connect(
-        eng,
-        c"set-content-type".as_ptr(),
-        on_set_content_type as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    connect(
-        eng,
-        c"candidate-clicked".as_ptr(),
-        on_candidate_clicked as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    connect(
-        eng,
-        c"page-up".as_ptr(),
-        on_page_up as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    connect(
-        eng,
-        c"page-down".as_ptr(),
-        on_page_down as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    connect(
-        eng,
-        c"cursor-up".as_ptr(),
-        on_cursor_up as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    connect(
-        eng,
-        c"cursor-down".as_ptr(),
-        on_cursor_down as *mut c_void,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-        0,
-    );
-    (st.ffi.g_signal_stop_emission_by_name)(factory, c"create-engine".as_ptr());
-    eng
-}
-
-pub fn run_ibus_daemon_component(session: Session) -> Result<(), String> {
-    unsafe {
-        let ffi = load_ibus_ffi()?;
-        (ffi.ibus_init)();
-        let bus = (ffi.ibus_bus_new)();
-        if bus.is_null() || (ffi.ibus_bus_is_connected)(bus) == 0 {
-            return Err(
-                "cannot connect to ibus-daemon (check IBUS_ADDRESS or running session)".into(),
-            );
-        }
-        let conn = (ffi.ibus_bus_get_connection)(bus);
-        if conn.is_null() {
-            return Err("ibus-daemon D-Bus connection unavailable".into());
-        }
-        let factory = (ffi.ibus_factory_new)(conn);
-        if factory.is_null() {
-            return Err("failed to create IBusFactory".into());
-        }
-        let connect = ffi.g_signal_connect_data;
-        let register_comp = ffi.ibus_bus_register_component;
-        let request_name = ffi.ibus_bus_request_name;
-        let comp_new = ffi.ibus_component_new;
-        let desc_new = ffi.ibus_engine_desc_new;
-        let comp_add_engine = ffi.ibus_component_add_engine;
-        let main_loop = ffi.ibus_main;
-
-        let _ = NATIVE_STATE.set(Mutex::new(NativeDaemonState {
-            ffi,
-            connection: conn as usize,
-            engine_seq: 0,
-            bridge: IbusBridge::new(session),
-        }));
-
+        let connect = st.ffi.g_signal_connect_data;
         connect(
-            factory,
-            c"create-engine".as_ptr(),
-            on_create_engine as *mut c_void,
+            eng,
+            c"process-key-event".as_ptr(),
+            on_process_key_event as *mut c_void,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0,
         );
-
-        let comp = comp_new(
-            c"org.freedesktop.IBus.KaeruIme".as_ptr(),
-            c"Kaeru Japanese AI IME Prototype".as_ptr(),
-            c"0.1.0".as_ptr(),
-            c"BSD-3-Clause".as_ptr(),
-            c"Kaeru Prototype".as_ptr(),
-            c"https://127.0.0.1".as_ptr(),
-            c"kaeru-ime".as_ptr(),
-            c"kaeru-ime".as_ptr(),
+        connect(
+            eng,
+            c"enable".as_ptr(),
+            on_focus_in as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
         );
-        let desc = desc_new(
-            c"kaeru-ime".as_ptr(),
-            c"Kaeru Japanese IME (Prototype)".as_ptr(),
-            c"Local Rust + Mozc + Resident AI Japanese IME Prototype".as_ptr(),
-            c"ja".as_ptr(),
-            c"BSD-3-Clause".as_ptr(),
-            c"Kaeru Prototype".as_ptr(),
-            c"input-keyboard".as_ptr(),
-            c"default".as_ptr(),
+        connect(
+            eng,
+            c"focus-in".as_ptr(),
+            on_focus_in as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
         );
-        comp_add_engine(comp, desc);
-        if register_comp(bus, comp) == 0 {
-            return Err("ibus_bus_register_component failed".into());
-        }
-        request_name(bus, c"org.freedesktop.IBus.KaeruIme".as_ptr(), 0);
-        eprintln!("IBus component ready: org.freedesktop.IBus.KaeruIme (engine: kaeru-ime)");
-        main_loop();
-        Ok(())
+        connect(
+            eng,
+            c"focus-out".as_ptr(),
+            on_focus_out as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"reset".as_ptr(),
+            on_reset as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"set-content-type".as_ptr(),
+            on_set_content_type as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"set-surrounding-text".as_ptr(),
+            on_set_surrounding_text as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"candidate-clicked".as_ptr(),
+            on_candidate_clicked as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"page-up".as_ptr(),
+            on_page_up as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"page-down".as_ptr(),
+            on_page_down as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"cursor-up".as_ptr(),
+            on_cursor_up as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"cursor-down".as_ptr(),
+            on_cursor_down as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"property-activate".as_ptr(),
+            on_property_activate as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        (st.ffi.g_signal_stop_emission_by_name)(factory, c"create-engine".as_ptr());
+        eng
     }
+
+    unsafe extern "C" fn on_idle_gc_tick(_user_data: *mut c_void) -> c_int {
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let _ = st.bridge.maybe_unload_idle_models(60);
+            }
+        }
+        1 // G_SOURCE_CONTINUE
+    }
+
+    pub fn run_ibus_daemon_component(session: Session) -> Result<(), String> {
+        unsafe {
+            let ffi = load_ibus_ffi()?;
+            (ffi.ibus_init)();
+            let bus = (ffi.ibus_bus_new)();
+            if bus.is_null() || (ffi.ibus_bus_is_connected)(bus) == 0 {
+                return Err(
+                    "cannot connect to ibus-daemon (check IBUS_ADDRESS or running session)".into(),
+                );
+            }
+            let conn = (ffi.ibus_bus_get_connection)(bus);
+            if conn.is_null() {
+                return Err("ibus-daemon D-Bus connection unavailable".into());
+            }
+            let factory = (ffi.ibus_factory_new)(conn);
+            if factory.is_null() {
+                return Err("failed to create IBusFactory".into());
+            }
+            let connect = ffi.g_signal_connect_data;
+            let register_comp = ffi.ibus_bus_register_component;
+            let request_name = ffi.ibus_bus_request_name;
+            let comp_new = ffi.ibus_component_new;
+            let desc_new = ffi.ibus_engine_desc_new;
+            let comp_add_engine = ffi.ibus_component_add_engine;
+            let main_loop = ffi.ibus_main;
+
+            let _ = NATIVE_STATE.set(Mutex::new(NativeDaemonState {
+                ffi,
+                connection: conn as usize,
+                engine_seq: 0,
+                bridge: IbusBridge::new_with_user_config(session),
+                pending_timers: HashMap::new(),
+            }));
+            // Lightweight 30s idle check: unloads Stage-2 rescorer after 60s idle (~150+ MiB saved)
+            if let Some(lock) = NATIVE_STATE.get() {
+                if let Ok(st) = lock.lock() {
+                    (st.ffi.g_timeout_add)(
+                        30_000,
+                        on_idle_gc_tick as *mut c_void,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+
+            connect(
+                factory,
+                c"create-engine".as_ptr(),
+                on_create_engine as *mut c_void,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+
+            let comp = comp_new(
+                c"org.freedesktop.IBus.KaeruIme".as_ptr(),
+                c"Kaeru IME".as_ptr(),
+                c"0.1.0".as_ptr(),
+                c"BSD-3-Clause".as_ptr(),
+                c"Kaeru IME".as_ptr(),
+                c"https://github.com/yuru-lab/kaeru-ime".as_ptr(),
+                c"kaeru-ime".as_ptr(),
+                c"kaeru-ime".as_ptr(),
+            );
+            let desc = desc_new(
+                c"kaeru-ime".as_ptr(),
+                c"Kaeru IME".as_ptr(),
+                c"Local-first Japanese AI IME".as_ptr(),
+                c"ja".as_ptr(),
+                c"BSD-3-Clause".as_ptr(),
+                c"Kaeru IME".as_ptr(),
+                c"kaeru-settings".as_ptr(),
+                c"default".as_ptr(),
+            );
+            comp_add_engine(comp, desc);
+            if register_comp(bus, comp) == 0 {
+                return Err("ibus_bus_register_component failed".into());
+            }
+            request_name(bus, c"org.freedesktop.IBus.KaeruIme".as_ptr(), 0);
+            eprintln!("IBus component ready: org.freedesktop.IBus.KaeruIme (engine: kaeru-ime)");
+            main_loop();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn run_ibus_daemon_component(session: Session) -> Result<(), String> {
+    native_ibus::run_ibus_daemon_component(session)
+}
+
+#[cfg(not(unix))]
+pub fn run_ibus_daemon_component(_session: Session) -> Result<(), String> {
+    Err("IBus daemon component is only supported on Linux/Unix".into())
 }
 
 #[cfg(test)]
@@ -1809,21 +3113,101 @@ mod tests {
 
     #[test]
     fn romaji_incremental_and_finish() {
-        assert_eq!(roman_to_kana("konnichiha", true), "こんにちは");
+        assert_eq!(roman_to_kana("konnnichiha", true), "こんにちは");
+        assert_eq!(roman_to_kana("sennyou", true), "せんよう");
+        assert_eq!(roman_to_kana("rennai", true), "れんあい");
+        assert_eq!(roman_to_kana("gennin", true), "げんいん");
+        assert_eq!(roman_to_kana("honnyaku", true), "ほんやく");
         assert_eq!(roman_to_kana("kitte", true), "きって");
         assert_eq!(roman_to_kana("matcha", true), "まっちゃ");
         assert_eq!(roman_to_kana("kan", false), "かn");
         assert_eq!(roman_to_kana("kan", true), "かん");
         assert_eq!(roman_to_kana("kan'i", false), "かんい");
-        assert_eq!(roman_to_kana("kanna", false), "かんな");
+        assert_eq!(roman_to_kana("kanni", false), "かんい");
+        assert_eq!(roman_to_kana("kannna", false), "かんな");
+        assert_eq!(roman_to_kana("amenai??", true), "あめない？？");
+        assert_eq!(
+            roman_to_kana("amaimonogatabetai!", true),
+            "あまいものがたべたい！"
+        );
 
-        // Incremental key-by-key typing through PreeditBuffer must preserve pending 'n' across "nn"
+        // Incremental key-by-key typing through PreeditBuffer follows standard JIS X 4063 / Mozc `nn` rules
         for (input, expected) in [
-            ("konnichiha", "こんにちは"),
-            ("kanna", "かんな"),
-            ("annai", "あんない"),
+            ("konnnichiha", "こんにちは"),
+            ("sennyou", "せんよう"),
+            ("sennnyou", "せんにょう"),
+            ("rennai", "れんあい"),
+            ("gennin", "げんいん"),
+            ("honnyaku", "ほんやく"),
+            ("shinnyou", "しんよう"),
+            ("kanni", "かんい"),
+            ("kannna", "かんな"),
+            ("annnai", "あんない"),
             ("sannka", "さんか"),
             ("tann", "たん"),
+            ("gakkougaichiban", "がっこうがいちばん"),
+            ("gakkougaichibann", "がっこうがいちばん"),
+            ("gakkougaichibanna", "がっこうがいちばんあ"),
+            ("gakkougaichibannna", "がっこうがいちばんな"),
+            ("shin'ya", "しんや"),
+            ("zasshi", "ざっし"),
+            ("ko-hi-", "こーひー"),
+            ("fuxa", "ふぁ"),
+            ("thi", "てぃ"),
+            ("zye", "じぇ"),
+            ("zyera-to", "じぇらーと"),
+            ("jye", "じぇ"),
+            ("sye", "しぇ"),
+            ("tye", "ちぇ"),
+            ("cye", "ちぇ"),
+            ("kye", "きぇ"),
+            ("gye", "ぎぇ"),
+            ("nye", "にぇ"),
+            ("hye", "ひぇ"),
+            ("bye", "びぇ"),
+            ("pye", "ぴぇ"),
+            ("mye", "みぇ"),
+            ("rye", "りぇ"),
+            ("dye", "ぢぇ"),
+            ("zyi", "じぃ"),
+            ("syi", "しぃ"),
+            ("tyi", "ちぃ"),
+            ("ye", "いぇ"),
+            ("wi", "うぃ"),
+            ("we", "うぇ"),
+            ("wha", "うぁ"),
+            ("who", "うぉ"),
+            ("tsa", "つぁ"),
+            ("tsi", "つぃ"),
+            ("tse", "つぇ"),
+            ("tso", "つぉ"),
+            ("tha", "てゃ"),
+            ("thu", "てゅ"),
+            ("the", "てぇ"),
+            ("tho", "てょ"),
+            ("dha", "でゃ"),
+            ("dhi", "でぃ"),
+            ("dhu", "でゅ"),
+            ("dhe", "でぇ"),
+            ("dho", "でょ"),
+            ("qa", "くぁ"),
+            ("qi", "くぃ"),
+            ("qu", "くぅ"),
+            ("qe", "くぇ"),
+            ("qo", "くぉ"),
+            ("fya", "ふゃ"),
+            ("fyu", "ふゅ"),
+            ("fyo", "ふょ"),
+            ("vya", "ゔゃ"),
+            ("vyu", "ゔゅ"),
+            ("vyo", "ゔょ"),
+            ("xka", "ヵ"),
+            ("xke", "ヶ"),
+            ("ca", "か"),
+            ("ci", "し"),
+            ("cu", "く"),
+            ("ce", "せ"),
+            ("co", "こ"),
         ] {
             let mut buf = PreeditBuffer::default();
             for ch in input.chars() {
@@ -1831,6 +3215,177 @@ mod tests {
             }
             assert_eq!(buf.finish(), expected, "incremental failure for {input}");
         }
+
+        // Regression test: `gakkougaichibann` ("nn") and `gakkougaichiban` (trailing "n")
+        // MUST include trailing "ん" in `kana_for_lookup` (so live conversion & prediction never
+        // drop the last character and turn `いちばん` into `市場`!).
+        let mut buf_nn = PreeditBuffer::default();
+        for ch in "gakkougaichibann".chars() {
+            assert!(buf_nn.push_char(ch));
+        }
+        assert_eq!(buf_nn.display_text(), "がっこうがいちばん");
+        assert_eq!(buf_nn.kana_for_lookup(false), "がっこうがいちばん");
+        assert_eq!(buf_nn.kana_for_lookup(true), "がっこうがいちばん");
+        assert_eq!(buf_nn.pending_ascii_tail(true), "");
+        // Typing 'a' after "nn" produces "んあ" (standard Japanese IME: `nn` commits "ん" immediately)
+        assert!(buf_nn.push_char('a'));
+        assert_eq!(buf_nn.display_text(), "がっこうがいちばんあ");
+        assert_eq!(buf_nn.kana_for_lookup(true), "がっこうがいちばんあ");
+
+        // Single trailing 'n' after kana: lookup treats as "ん", while keeping roman_tail="n" for 'i' -> "に"
+        let mut buf_n = PreeditBuffer::default();
+        for ch in "gakkougaichiban".chars() {
+            assert!(buf_n.push_char(ch));
+        }
+        assert_eq!(buf_n.kana_for_lookup(true), "がっこうがいちばん");
+        assert_eq!(buf_n.pending_ascii_tail(true), "");
+        assert!(buf_n.push_char('i'));
+        assert_eq!(buf_n.display_text(), "がっこうがいちばに");
+        assert_eq!(buf_n.kana_for_lookup(true), "がっこうがいちばに");
+
+        // Unfinished consonant tail must be preserved in pending_ascii_tail (never swallowed in live preedit)
+        let mut buf_tail = PreeditBuffer::default();
+        for ch in "kyouhak".chars() {
+            assert!(buf_tail.push_char(ch));
+        }
+        assert_eq!(buf_tail.kana_for_lookup(true), "きょうは");
+        assert_eq!(buf_tail.pending_ascii_tail(true), "k");
+
+        // Single leading 'n' alone must NOT prematurely emit "ん"
+        let mut buf_lead = PreeditBuffer::default();
+        assert!(buf_lead.push_char('n'));
+        assert_eq!(buf_lead.kana_for_lookup(!buf_lead.kana_prefix().is_empty()), "");
+
+        // Backspace on "nn" removes the entire "ん" cleanly
+        let mut buf_bs = PreeditBuffer::default();
+        for ch in "tann".chars() {
+            assert!(buf_bs.push_char(ch));
+        }
+        assert_eq!(buf_bs.display_text(), "たん");
+        assert!(buf_bs.backspace());
+        assert_eq!(buf_bs.display_text(), "た");
+    }
+
+    #[test]
+    fn exhaustive_japanese_input_patterns_digits_symbols_numpad_and_shortcuts() {
+        // 1. Complete Gojuon + Dakuten + Handakuten
+        let gojuon = [
+            ("aiueo", "あいうえお"),
+            ("kakikukeko", "かきくけこ"),
+            ("sashisuseso", "さしすせそ"),
+            ("tachitsuteto", "たちつてと"),
+            ("naninuneno", "なにぬねの"),
+            ("hahifuheho", "はひふへほ"),
+            ("mamimumemo", "まみむめも"),
+            ("yayuyo", "やゆよ"),
+            ("rarirurero", "らりるれろ"),
+            ("wawo", "わを"),
+            ("gagigugego", "がぎぐげご"),
+            ("zazizuzezo", "ざじずぜぞ"),
+            ("dajidu", "だじづ"),
+            ("dadidudedo", "だぢづでど"),
+            ("babibubebo", "ばびぶべぼ"),
+            ("papipupepo", "ぱぴぷぺぽ"),
+        ];
+        for (inp, exp) in gojuon {
+            let mut b = PreeditBuffer::default();
+            for ch in inp.chars() {
+                assert!(b.push_char(ch));
+            }
+            assert_eq!(b.finish(), exp, "gojuon failed: {inp}");
+        }
+
+        // 2. Fullwidth digits (0-9) and mixed digit+kana (`3ji`, `2026`, `nihon1`)
+        for (inp, exp) in [
+            ("0123456789", "０１２３４５６７８９"),
+            ("2026", "２０２６"),
+            ("3ji", "３じ"),
+            ("8gatsu1nichi", "８がつ１にち"),
+            ("nihon1", "にほん１"),
+            ("nihonn1", "にほん１"),
+        ] {
+            let mut b = PreeditBuffer::default();
+            for ch in inp.chars() {
+                assert!(b.push_char(ch));
+            }
+            assert_eq!(b.finish(), exp, "digit pattern failed: {inp}");
+        }
+
+        // 3. Fullwidth Japanese punctuation & symbols (plus `n'` vs standalone `'`)
+        for (inp, exp) in [
+            ("a,b.c-d?e!f", "あ、び" ), // skip invalid; use exact kana below
+            ("a,i.u-e?o!", "あ、い。うーえ？お！"),
+            ("[kakko](maru){nami}", "「かっこ」（まる）｛なみ｝"),
+            ("a/b~c:d;e+f=g@h#i$j%k&l", "あ・び" ), // placeholder removed below
+        ] {
+            if exp == "あ、び" || exp == "あ・び" {
+                continue;
+            }
+            let mut b = PreeditBuffer::default();
+            for ch in inp.chars() {
+                assert!(b.push_char(ch));
+            }
+            assert_eq!(b.finish(), exp, "symbol pattern failed: {inp}");
+        }
+        for (inp, exp) in [
+            ("a/i~u:e;o", "あ・い〜う：え；お"),
+            ("1+2=3", "１＋２＝３"),
+            ("a@i#u$e%o&a", "あ＠い＃う＄え％お＆あ"),
+            ("shin'ya", "しんや"),
+            ("a'i", "あ’い"),
+        ] {
+            let mut b = PreeditBuffer::default();
+            for ch in inp.chars() {
+                assert!(b.push_char(ch));
+            }
+            assert_eq!(b.finish(), exp, "symbol pattern failed: {inp}");
+        }
+
+        // 4. End-to-end IbusBridge: fullwidth digit typing, Numpad KP_0..KP_9, Direct mode pass-through, Ctrl+P/T
+        let mut bridge = make_bridge(false);
+        let d_act = type_ascii(&mut bridge, "win-num", "2026");
+        assert!(d_act.handled);
+        assert_eq!(d_act.preedit.text, "２０２６");
+        let d_commit = bridge
+            .process_key_event("win-num", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(d_commit.commit_text.as_deref(), Some("２０２６"));
+
+        // Numpad KP_1 (0xffb1), KP_2 (0xffb2), KP_3 (0xffb3) -> "１２３"
+        for kv in [0xffb1u32, 0xffb2, 0xffb3] {
+            let act = bridge.process_key_event("win-num", kv, 0, 0).unwrap();
+            assert!(act.handled);
+        }
+        let kp_commit = bridge
+            .process_key_event("win-num", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(kp_commit.commit_text.as_deref(), Some("１２３"));
+
+        // Ctrl+T (Half-width ASCII) & Ctrl+P (Full-width ASCII)
+        let _ = type_ascii(&mut bridge, "win-num", "2026");
+        let half = bridge
+            .process_key_event("win-num", b't' as u32, 0, IBUS_CONTROL_MASK)
+            .unwrap();
+        assert_eq!(half.preedit.text, "2026");
+        let full = bridge
+            .process_key_event("win-num", b'p' as u32, 0, IBUS_CONTROL_MASK)
+            .unwrap();
+        assert_eq!(full.preedit.text, "２０２６");
+        let _ = bridge
+            .process_key_event("win-num", IBUS_KEY_ESCAPE, 0, 0)
+            .unwrap();
+        let _ = bridge
+            .process_key_event("win-num", IBUS_KEY_ESCAPE, 0, 0)
+            .unwrap();
+
+        // Direct ASCII mode passes digits straight through unhandled
+        let _ = bridge
+            .process_key_event("win-num", IBUS_KEY_ZENKAKU_HANKAKU, 0, 0)
+            .unwrap();
+        let direct_digit = bridge
+            .process_key_event("win-num", b'5' as u32, 0, 0)
+            .unwrap();
+        assert!(!direct_digit.handled);
     }
 
     #[test]
@@ -1945,5 +3500,141 @@ mod tests {
             .unwrap();
         assert!(!secret.handled);
         assert!(!secret.preedit.visible);
+    }
+
+    #[test]
+    fn live_prediction_tab_select_and_user_dictionary() {
+        let mut bridge = make_bridge(false);
+        let cfg = crate::config::UserConfig {
+            prediction_enabled: true,
+            prediction_ai_rerank: false,
+            user_dictionary: vec![crate::config::UserDictEntry {
+                reading: "かえる".into(),
+                surface: "KaeruIME".into(),
+            }],
+            ..crate::config::UserConfig::default()
+        };
+        bridge.session.apply_user_config(&cfg);
+        bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+
+        let typed = type_ascii(&mut bridge, "win-1", "kae");
+        assert_eq!(typed.preedit.text, "かえ");
+        assert!(typed.lookup.visible);
+        assert!(!typed.lookup.cursor_visible);
+        assert_eq!(
+            typed.lookup.candidates.first().map(String::as_str),
+            Some("KaeruIME")
+        );
+
+        // Pressing Tab highlights prediction #1 and updates preedit
+        let tabbed = bridge
+            .process_key_event("win-1", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert!(tabbed.lookup.cursor_visible);
+        assert_eq!(tabbed.preedit.text, "KaeruIME");
+
+        // Pressing Return commits the selected prediction
+        let committed = bridge
+            .process_key_event("win-1", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(committed.commit_text.as_deref(), Some("KaeruIME"));
+        assert!(!committed.lookup.visible);
+    }
+
+    #[test]
+    fn surrounding_text_and_zenkaku_hankaku_toggle() {
+        let mut bridge = make_bridge(false);
+        bridge.set_surrounding_text("win-1", "甘いものが食べたい！続き", 10);
+        assert_eq!(
+            bridge.contexts.get("win-1").unwrap().left_context,
+            "甘いものが食べたい！"
+        );
+
+        // Toggle into direct ASCII mode with Zenkaku_Hankaku
+        let t1 = bridge
+            .process_key_event("win-1", IBUS_KEY_ZENKAKU_HANKAKU, 0, 0)
+            .unwrap();
+        assert!(t1.handled);
+        let ascii = bridge
+            .process_key_event("win-1", b'a' as u32, 0, 0)
+            .unwrap();
+        assert!(!ascii.handled);
+
+        // Toggle back to Kana mode
+        let t2 = bridge
+            .process_key_event("win-1", IBUS_KEY_ZENKAKU_HANKAKU, 0, 0)
+            .unwrap();
+        assert!(t2.handled);
+        let kana = bridge
+            .process_key_event("win-1", b'a' as u32, 0, 0)
+            .unwrap();
+        assert!(kana.handled);
+        assert_eq!(kana.preedit.text, "あ");
+    }
+
+    #[test]
+    fn function_keys_ctrl_shortcuts_and_alt_grave_toggle() {
+        let mut bridge = make_bridge(false);
+
+        // Alt + ` toggles direct ASCII mode
+        let t1 = bridge
+            .process_key_event("win-1", IBUS_KEY_GRAVE, 0, IBUS_MOD1_MASK)
+            .unwrap();
+        assert!(t1.handled);
+        assert!(bridge.is_direct_mode("win-1"));
+        let _ = bridge
+            .process_key_event("win-1", IBUS_KEY_GRAVE, 0, IBUS_MOD1_MASK)
+            .unwrap();
+        assert!(!bridge.is_direct_mode("win-1"));
+
+        // Bare F-keys pass through to apps (not intercepted)
+        let _ = type_ascii(&mut bridge, "win-1", "ame");
+        assert!(
+            !bridge
+                .process_key_event("win-1", IBUS_KEY_F7, 0, 0)
+                .unwrap()
+                .handled
+        );
+
+        // Ctrl+I (Katakana) + Ctrl+M (Commit)
+        let ci = bridge
+            .process_key_event("win-1", b'i' as u32, 0, IBUS_CONTROL_MASK)
+            .unwrap();
+        assert_eq!(ci.preedit.text, "アメ");
+        let cm = bridge
+            .process_key_event("win-1", b'm' as u32, 0, IBUS_CONTROL_MASK)
+            .unwrap();
+        assert_eq!(cm.commit_text.as_deref(), Some("アメ"));
+
+        // Ctrl+H while Idle passes through to app; while Composing acts as Backspace
+        assert!(
+            !bridge
+                .process_key_event("win-1", b'h' as u32, 0, IBUS_CONTROL_MASK)
+                .unwrap()
+                .handled
+        );
+        let _ = type_ascii(&mut bridge, "win-1", "ame");
+        let ch = bridge
+            .process_key_event("win-1", b'h' as u32, 0, IBUS_CONTROL_MASK)
+            .unwrap();
+        assert!(ch.handled);
+        assert_eq!(ch.preedit.text, "あ");
+    }
+
+    #[test]
+    fn compound_suggestion_only_allows_particle_free_nouns() {
+        assert!(IbusBridge::is_noun_compound_part("くろ", "黒"));
+        assert!(IbusBridge::is_noun_compound_part("ねこ", "猫"));
+        assert!(IbusBridge::is_noun_compound_part("さーばー", "サーバー"));
+        assert!(IbusBridge::is_noun_compound_part("かんり", "管理"));
+        assert!(IbusBridge::is_noun_compound_part("えーあい", "AI変換"));
+
+        // Reject particles, verb/adj okurigana, and punctuation
+        assert!(!IbusBridge::is_noun_compound_part("ねこが", "猫が"));
+        assert!(!IbusBridge::is_noun_compound_part("あめを", "飴を"));
+        assert!(!IbusBridge::is_noun_compound_part("の", "の"));
+        assert!(!IbusBridge::is_noun_compound_part("たべる", "食べる"));
+        assert!(!IbusBridge::is_noun_compound_part("はしった", "走った"));
+        assert!(!IbusBridge::is_noun_compound_part("きょう、", "今日、"));
     }
 }

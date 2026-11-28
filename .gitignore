@@ -1,16 +1,26 @@
 /target/
+platforms/windows/kaeru-tsf/target/
+/dist/
 /.toolchain/
-/artifacts/*.pid
-/artifacts/server.log
-/artifacts/*.png
-/artifacts/browser-interaction-qa.json
-/artifacts/ibus-e2e-verification.json
+/artifacts/
 /history.json
 /models/
-*.gguf
 /.experiments/
+
+*.gguf
+*.onnx
+*.onnx.data
+*.pt
+*.safetensors
 *.zip
 *.tar.gz
 
 __pycache__/
 *.pyc
+.pytest_cache/
+apps/kaeru-settings/node_modules/
+apps/kaeru-settings/dist/
+apps/kaeru-settings/src-tauri/gen/
+
+# Internal session handoff notes (local only)
+/docs/ANTIGRAVITY_HANDOFF.md

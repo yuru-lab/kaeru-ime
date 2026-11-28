@@ -37,6 +37,18 @@ pub struct NativeTimings {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct NativeSpanCandidate {
+    pub start_segment: u32,
+    pub end_segment: u32,
+    pub reading: String,
+    pub text: String,
+    pub cost: i32,
+    #[serde(default)]
+    pub native_ranks: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct NativeConversion {
     pub format_version: u32,
     pub backend: String,
@@ -45,6 +57,40 @@ pub struct NativeConversion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<NativeTimings>,
     pub segments: Vec<NativeSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub span_candidates: Vec<NativeSpanCandidate>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NativePredictionCandidate {
+    pub index: u32,
+    pub text: String,
+    pub key: String,
+    pub cost: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NativePrediction {
+    pub format_version: u32,
+    pub backend: String,
+    pub reading: String,
+    pub candidates: Vec<NativePredictionCandidate>,
+}
+
+impl NativePrediction {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() as u64 > MAX_NATIVE_BYTES {
+            return Err("native prediction exceeds size limit".into());
+        }
+        let parsed: Self = serde_json::from_slice(bytes)
+            .map_err(|e| format!("invalid native prediction JSON: {e}"))?;
+        if parsed.format_version != 1 {
+            return Err("unsupported native prediction format_version".into());
+        }
+        Ok(parsed)
+    }
 }
 
 fn valid_text(text: &str, empty_allowed: bool) -> bool {
@@ -113,7 +159,40 @@ impl NativeConversion {
             }
         }
         if combined != self.reading {
-            return Err("segment readings do not reconstruct the input".into());
+            let norm_width = |s: &str| -> String {
+                s.chars()
+                    .map(|c| match c {
+                        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                        '\u{3000}' => ' ',
+                        _ => c,
+                    })
+                    .collect()
+            };
+            if norm_width(&combined) != norm_width(&self.reading) {
+                return Err("segment readings do not reconstruct the input".into());
+            }
+        }
+        if self.span_candidates.len() > 64 {
+            return Err("too many native span candidates".into());
+        }
+        for sc in &self.span_candidates {
+            if sc.start_segment >= sc.end_segment
+                || (sc.end_segment as usize) > self.segments.len()
+                || !valid_text(&sc.reading, false)
+                || !valid_text(&sc.text, false)
+            {
+                return Err("invalid native span candidate".into());
+            }
+            if sc.native_ranks.len() > 128 {
+                return Err("invalid native rank provenance".into());
+            }
+            let reading: String = self.segments[sc.start_segment as usize..sc.end_segment as usize]
+                .iter()
+                .map(|s| s.reading.as_str())
+                .collect();
+            if sc.reading != reading {
+                return Err("native span reading does not match its segments".into());
+            }
         }
         Ok(())
     }
@@ -258,6 +337,7 @@ mod tests {
                     })
                     .collect(),
             }],
+            span_candidates: Vec::new(),
         }
     }
     fn snapshot(phase: &str, texts: &[&str]) -> Snapshot {
@@ -275,6 +355,23 @@ mod tests {
             base_us: 1,
             total_us: 2,
         }
+    }
+    #[test]
+    fn span_ranges_must_match_segment_readings() {
+        let mut conv = fixture();
+        conv.span_candidates.push(NativeSpanCandidate {
+            start_segment: 0,
+            end_segment: 1,
+            reading: "かみ".into(),
+            text: "紙".into(),
+            cost: 100,
+            native_ranks: Vec::new(),
+        });
+        assert!(conv.validate().is_err());
+        conv.span_candidates[0].reading = conv.segments[0].reading.clone();
+        assert!(conv.validate().is_ok());
+        conv.span_candidates[0].end_segment = 2;
+        assert!(conv.validate().is_err());
     }
     #[test]
     fn validates_and_retains_duplicate_surfaces() {
@@ -443,5 +540,132 @@ mod tests {
         assert_eq!(p.segment_index, 1);
         assert_eq!(p.selected_text.as_deref(), Some("です"));
         assert_eq!(p.candidate_order, vec![0, 1]);
+    }
+}
+
+/// Full reading paths from the pinned converter lattice, independent of menu segments.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatticeEdge {
+    pub start: usize,
+    pub end: usize,
+    pub reading: String,
+    pub surface: String,
+    pub lid: u16,
+    pub rid: u16,
+    pub word_cost: i32,
+    pub attributes: u16,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatticeCandidate {
+    pub candidate_id: u32,
+    pub surface: String,
+    pub mozc_cost: i64,
+    pub mozc_rank: u32,
+    pub source: String,
+    pub edges: Vec<LatticeEdge>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LatticeSnapshot {
+    pub schema: String,
+    pub reading: String,
+    pub search_truncated: bool,
+    #[serde(default)]
+    pub truncation_reason: Option<String>,
+    pub expansions: u64,
+    pub node_count: u64,
+    pub candidates: Vec<LatticeCandidate>,
+}
+impl LatticeSnapshot {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() as u64 > MAX_NATIVE_BYTES {
+            return Err("lattice response exceeds 512 KiB".into());
+        }
+        let snapshot: Self =
+            serde_json::from_slice(bytes).map_err(|_| "invalid lattice response")?;
+        if let Some(reason) = snapshot.truncation_reason.as_deref() {
+            if !matches!(
+                reason,
+                "none" | "time_limit" | "agenda_limit" | "expansion_limit" | "response_limit"
+            ) || snapshot.search_truncated == (reason == "none")
+            {
+                return Err("invalid lattice truncation reason".into());
+            }
+        }
+        if snapshot.schema != "lattice_paths_v1"
+            || !valid_text(&snapshot.reading, false)
+            || snapshot.candidates.len() > 128
+        {
+            return Err("invalid lattice schema or bounds".into());
+        }
+        let mut seen = HashSet::new();
+        for (index, candidate) in snapshot.candidates.iter().enumerate() {
+            if candidate.candidate_id as usize != index
+                || candidate.source != "mozc_lattice"
+                || !valid_text(&candidate.surface, false)
+                || !seen.insert(&candidate.surface)
+                || candidate.edges.is_empty()
+                || candidate.edges.len() > 128
+            {
+                return Err("invalid lattice candidate".into());
+            }
+            let mut end = 0;
+            let mut reading = String::new();
+            let mut surface = String::new();
+            for edge in &candidate.edges {
+                if edge.start != end
+                    || edge.end <= end
+                    || !valid_text(&edge.reading, false)
+                    || !valid_text(&edge.surface, false)
+                    || edge.end - edge.start != edge.reading.chars().count()
+                {
+                    return Err("invalid lattice edge".into());
+                }
+                end = edge.end;
+                reading.push_str(&edge.reading);
+                surface.push_str(&edge.surface);
+            }
+            if reading != snapshot.reading
+                || surface != candidate.surface
+                || end != reading.chars().count()
+            {
+                return Err("lattice path does not reconstruct input/output".into());
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod lattice_tests {
+    use super::*;
+    #[test]
+    fn lattice_rejects_disconnected_or_forged_paths() {
+        let good = serde_json::json!({"schema":"lattice_paths_v1", "reading":"はし",
+            "search_truncated":false,"expansions":3,"node_count":2,"candidates":[{
+                "candidate_id":0,"surface":"橋","mozc_cost":4,"mozc_rank":0,"source":"mozc_lattice",
+                "edges":[{"start":0,"end":2,"reading":"はし","surface":"橋","lid":1,"rid":2,"word_cost":3,"attributes":0}]}]});
+        assert!(LatticeSnapshot::from_bytes(&serde_json::to_vec(&good).unwrap()).is_ok());
+        let mut reason = good.clone();
+        reason["truncation_reason"] = serde_json::json!("none");
+        assert!(LatticeSnapshot::from_bytes(&serde_json::to_vec(&reason).unwrap()).is_ok());
+        reason["truncation_reason"] = serde_json::json!("time_limit");
+        assert!(LatticeSnapshot::from_bytes(&serde_json::to_vec(&reason).unwrap()).is_err());
+        reason["search_truncated"] = serde_json::json!(true);
+        assert!(LatticeSnapshot::from_bytes(&serde_json::to_vec(&reason).unwrap()).is_ok());
+        reason["truncation_reason"] = serde_json::json!("unknown");
+        assert!(LatticeSnapshot::from_bytes(&serde_json::to_vec(&reason).unwrap()).is_err());
+        for field in ["start", "end"] {
+            let mut bad = good.clone();
+            bad["candidates"][0]["edges"][0][field] = serde_json::json!(8);
+            assert!(LatticeSnapshot::from_bytes(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+        let mut bad = good.clone();
+        bad["candidates"][0]["surface"] = serde_json::json!("箸");
+        assert!(LatticeSnapshot::from_bytes(&serde_json::to_vec(&bad).unwrap()).is_err());
     }
 }

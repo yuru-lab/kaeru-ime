@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Tauri system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build Kaeru Settings frontend
+        working-directory: apps/kaeru-settings
+        run: npm ci && npm run build
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  rust-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build Kaeru Settings frontend
+        working-directory: apps/kaeru-settings
+        run: npm ci && npm run build
+      - name: Run unit tests & Clippy on Windows
+        run: |
+          cargo test --workspace --lib
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path platforms/windows/kaeru-tsf/Cargo.toml -- -D warnings
+      - name: Build release binaries & Windows TSF DLL
+        run: |
+          cargo build --release --workspace
+          cargo build --release --manifest-path platforms/windows/kaeru-tsf/Cargo.toml
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaeru-ime-windows-x64
+          path: |
+            target/release/kaeru-ime.exe
+            target/release/kaeru-engine-bench.exe
+            target/release/kaeru-settings.exe
+            platforms/windows/kaeru-tsf/target/release/kaeru_tsf.dll
+
+  rust-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build Kaeru Settings frontend
+        working-directory: apps/kaeru-settings
+        run: npm ci && npm run build
+      - name: Run unit tests on macOS
+        run: cargo test --workspace --lib
+      - name: Build release binaries on macOS
+        run: cargo build --release --workspace
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaeru-ime-macos-arm64
+          path: |
+            target/release/kaeru-ime
+            target/release/kaeru-engine-bench
+            target/release/kaeru-settings

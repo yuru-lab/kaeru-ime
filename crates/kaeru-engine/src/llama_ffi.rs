@@ -1,0 +1,938 @@
+//! Direct dynamic (`dlopen`) Rust FFI to `libllama.so` (llama.cpp v0.9.0, MIT license).
+//!
+//! Zero subprocess IPC overhead, persistent KV-cache prefix reuse (`seq_id = 0`),
+//! batched multi-beam stepping, and direct top-K logit access for Reading-Cursor
+//! Synchronized Beam Search & Neural-Guided Lattice Scoring.
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+static ACTIVE_LLAMA_RUNTIMES: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union LlamaKvOverrideVal {
+    pub val_i64: i64,
+    pub val_f64: f64,
+    pub val_bool: bool,
+    pub val_str: [c_char; 128],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LlamaModelKvOverride {
+    pub tag: i32, // 0=INT, 1=FLOAT, 2=BOOL, 3=STR
+    pub key: [c_char; 128],
+    pub val: LlamaKvOverrideVal,
+}
+
+impl Default for LlamaModelKvOverride {
+    fn default() -> Self {
+        Self {
+            tag: 0,
+            key: [0; 128],
+            val: LlamaKvOverrideVal { val_i64: 0 },
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LlamaModelParams {
+    pub devices: *mut c_void,
+    pub tensor_buft_overrides: *const c_void,
+    pub n_gpu_layers: i32,
+    pub split_mode: i32,
+    pub load_mode: i32,
+    pub lazy_mode: i32,
+    pub main_gpu: i32,
+    pub tensor_split: *const f32,
+    pub progress_callback: Option<extern "C" fn(f32, *mut c_void) -> bool>,
+    pub progress_callback_user_data: *mut c_void,
+    pub kv_overrides: *const LlamaModelKvOverride,
+    pub vocab_only: bool,
+    pub check_tensors: bool,
+    pub use_extra_bufts: bool,
+    pub no_host: bool,
+    pub no_alloc: bool,
+    pub load_mtp: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LlamaContextParams {
+    pub n_ctx: u32,
+    pub n_batch: u32,
+    pub n_ubatch: u32,
+    pub n_seq_max: u32,
+    pub n_rs_seq: u32,
+    pub n_outputs_max: u32,
+    pub n_outputs_max_per_seq: u32,
+    pub n_threads: i32,
+    pub n_threads_batch: i32,
+    pub ctx_type: i32,
+    pub rope_scaling_type: i32,
+    pub pooling_type: i32,
+    pub attention_type: i32,
+    pub flash_attn_type: i32,
+    pub rope_freq_base: f32,
+    pub rope_freq_scale: f32,
+    pub yarn_ext_factor: f32,
+    pub yarn_attn_factor: f32,
+    pub yarn_beta_fast: f32,
+    pub yarn_beta_slow: f32,
+    pub yarn_orig_ctx: u32,
+    pub defrag_thold: f32,
+    pub cb_eval: *const c_void,
+    pub cb_eval_user_data: *mut c_void,
+    pub type_k: i32,
+    pub type_v: i32,
+    pub moe_cache_size: usize,
+    pub abort_callback: Option<extern "C" fn(*mut c_void) -> bool>,
+    pub abort_callback_data: *mut c_void,
+    pub embeddings: bool,
+    pub offload_kqv: bool,
+    pub no_perf: bool,
+    pub op_offload: bool,
+    pub swa_full: bool,
+    pub kv_unified: bool,
+    pub samplers: *mut c_void,
+    pub n_samplers: usize,
+    pub ctx_other: *mut c_void,
+}
+
+type FnBackendInit = unsafe extern "C" fn();
+type FnBackendFree = unsafe extern "C" fn();
+type FnLogSet = unsafe extern "C" fn(Option<extern "C" fn(i32, *const c_char, *mut c_void)>, *mut c_void);
+type FnModelDefaultParams = unsafe extern "C" fn() -> LlamaModelParams;
+type FnContextDefaultParams = unsafe extern "C" fn() -> LlamaContextParams;
+type FnModelLoadFromFile =
+    unsafe extern "C" fn(*const c_char, LlamaModelParams) -> *mut c_void;
+type FnModelFree = unsafe extern "C" fn(*mut c_void);
+type FnModelGetVocab = unsafe extern "C" fn(*const c_void) -> *const c_void;
+type FnInitFromModel = unsafe extern "C" fn(*mut c_void, LlamaContextParams) -> *mut c_void;
+type FnFree = unsafe extern "C" fn(*mut c_void);
+type FnGetMemory = unsafe extern "C" fn(*const c_void) -> *mut c_void;
+type FnMemoryClear = unsafe extern "C" fn(*mut c_void, bool);
+type FnMemorySeqRm = unsafe extern "C" fn(*mut c_void, i32, i32, i32) -> bool;
+type FnMemorySeqCp = unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32);
+type FnMemorySeqKeep = unsafe extern "C" fn(*mut c_void, i32);
+type FnVocabNTokens = unsafe extern "C" fn(*const c_void) -> i32;
+type FnVocabIsEog = unsafe extern "C" fn(*const c_void, i32) -> bool;
+type FnTokenize =
+    unsafe extern "C" fn(*const c_void, *const c_char, i32, *mut i32, i32, bool, bool) -> i32;
+type FnTokenToPiece =
+    unsafe extern "C" fn(*const c_void, i32, *mut c_char, i32, i32, bool) -> i32;
+type FnBatchExtInit = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type FnBatchExtFree = unsafe extern "C" fn(*mut c_void);
+type FnBatchExtClear = unsafe extern "C" fn(*mut c_void);
+type FnBatchExtAddToken = unsafe extern "C" fn(*mut c_void, i32, i32) -> i32;
+type FnBatchExtSetPos = unsafe extern "C" fn(*mut c_void, i32, *const i32) -> bool;
+type FnBatchExtSetOutputLogits = unsafe extern "C" fn(*mut c_void, i32, bool) -> bool;
+type FnProcess = unsafe extern "C" fn(*mut c_void, i32, *mut c_void) -> i32;
+type FnGetLogitsIth = unsafe extern "C" fn(*mut c_void, i32) -> *const f32;
+
+const LLAMA_PROCESS_TYPE_DECODE: i32 = 1;
+
+extern "C" fn silent_log(_level: i32, _text: *const c_char, _user_data: *mut c_void) {}
+
+struct AbortState {
+    deadline: Option<Instant>,
+    cancelled: Option<Arc<AtomicBool>>,
+}
+
+extern "C" fn abort_cb(user_data: *mut c_void) -> bool {
+    if user_data.is_null() {
+        return false;
+    }
+    let state = unsafe { &*(user_data as *const AbortState) };
+    if let Some(flag) = &state.cancelled {
+        if flag.load(Ordering::Relaxed) {
+            return true;
+        }
+    }
+    if let Some(dl) = state.deadline {
+        if Instant::now() >= dl {
+            return true;
+        }
+    }
+    false
+}
+
+struct LlamaApi {
+    _handle: *mut c_void,
+    backend_init: FnBackendInit,
+    backend_free: FnBackendFree,
+    log_set: FnLogSet,
+    model_default_params: FnModelDefaultParams,
+    context_default_params: FnContextDefaultParams,
+    model_load_from_file: FnModelLoadFromFile,
+    model_free: FnModelFree,
+    model_get_vocab: FnModelGetVocab,
+    init_from_model: FnInitFromModel,
+    free: FnFree,
+    get_memory: FnGetMemory,
+    memory_clear: FnMemoryClear,
+    memory_seq_rm: FnMemorySeqRm,
+    memory_seq_cp: FnMemorySeqCp,
+    memory_seq_keep: FnMemorySeqKeep,
+    vocab_n_tokens: FnVocabNTokens,
+    vocab_is_eog: FnVocabIsEog,
+    tokenize: FnTokenize,
+    token_to_piece: FnTokenToPiece,
+    batch_ext_init: FnBatchExtInit,
+    batch_ext_free: FnBatchExtFree,
+    batch_ext_clear: FnBatchExtClear,
+    batch_ext_add_token: FnBatchExtAddToken,
+    batch_ext_set_pos: FnBatchExtSetPos,
+    batch_ext_set_output_logits: FnBatchExtSetOutputLogits,
+    process: FnProcess,
+    get_logits_ith: FnGetLogitsIth,
+}
+
+#[cfg(unix)]
+unsafe fn llama_dlopen(dylib_path: &Path) -> Result<*mut c_void, String> {
+    let cpath = CString::new(dylib_path.to_string_lossy().as_bytes())
+        .map_err(|_| "invalid dylib path")?;
+    let handle = libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+    if handle.is_null() {
+        let p = libc::dlerror();
+        let err = if p.is_null() {
+            "unknown dlopen error".to_string()
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        };
+        return Err(format!("dlopen {} failed: {err}", dylib_path.display()));
+    }
+    Ok(handle)
+}
+
+#[cfg(unix)]
+unsafe fn llama_dlsym(handle: *mut c_void, name: &CStr) -> *mut c_void {
+    libc::dlsym(handle, name.as_ptr())
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn LoadLibraryExW(
+        lp_lib_file_name: *const u16,
+        h_file: *mut c_void,
+        dw_flags: u32,
+    ) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+}
+
+#[cfg(windows)]
+unsafe fn llama_dlopen(dylib_path: &Path) -> Result<*mut c_void, String> {
+    use std::os::windows::ffi::OsStrExt;
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    // Resolve to an absolute path (without verbatim `\\?\`) so `LOAD_WITH_ALTERED_SEARCH_PATH`
+    // reliably locates sibling `ggml.dll` / `ggml-base.dll` / `ggml-cpu.dll` in the same folder.
+    let abs = if dylib_path.is_absolute() {
+        dylib_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dylib_path))
+            .unwrap_or_else(|_| dylib_path.to_path_buf())
+    };
+    let clean = std::fs::canonicalize(&abs).unwrap_or(abs);
+    let clean_str = clean.to_string_lossy();
+    let stripped = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+    let wide: Vec<u16> = std::ffi::OsStr::new(stripped)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = LoadLibraryExW(
+        wide.as_ptr(),
+        std::ptr::null_mut(),
+        LOAD_WITH_ALTERED_SEARCH_PATH,
+    );
+    if handle.is_null() {
+        return Err(format!("LoadLibraryExW {} failed", dylib_path.display()));
+    }
+    Ok(handle)
+}
+
+#[cfg(windows)]
+unsafe fn llama_dlsym(handle: *mut c_void, name: &CStr) -> *mut c_void {
+    GetProcAddress(handle, name.as_ptr())
+}
+
+#[cfg(not(any(unix, windows)))]
+unsafe fn llama_dlopen(dylib_path: &Path) -> Result<*mut c_void, String> {
+    Err(format!(
+        "dynamic loading {} is not supported on this platform",
+        dylib_path.display()
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+unsafe fn llama_dlsym(_handle: *mut c_void, _name: &CStr) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, String> {
+    let cstr = CStr::from_bytes_with_nul(name).map_err(|_| "bad symbol name".to_string())?;
+    let ptr = llama_dlsym(handle, cstr);
+    if ptr.is_null() {
+        return Err(format!("missing libllama symbol: {}", cstr.to_string_lossy()));
+    }
+    Ok(std::mem::transmute_copy(&ptr))
+}
+
+impl LlamaApi {
+    fn load(dylib_path: &Path) -> Result<Self, String> {
+        let handle = unsafe { llama_dlopen(dylib_path)? };
+        unsafe {
+            Ok(Self {
+                _handle: handle,
+                backend_init: load_sym(handle, b"llama_backend_init\0")?,
+                backend_free: load_sym(handle, b"llama_backend_free\0")?,
+                log_set: load_sym(handle, b"llama_log_set\0")?,
+                model_default_params: load_sym(handle, b"llama_model_default_params\0")?,
+                context_default_params: load_sym(handle, b"llama_context_default_params\0")?,
+                model_load_from_file: load_sym(handle, b"llama_model_load_from_file\0")?,
+                model_free: load_sym(handle, b"llama_model_free\0")?,
+                model_get_vocab: load_sym(handle, b"llama_model_get_vocab\0")?,
+                init_from_model: load_sym(handle, b"llama_init_from_model\0")?,
+                free: load_sym(handle, b"llama_free\0")?,
+                get_memory: load_sym(handle, b"llama_get_memory\0")?,
+                memory_clear: load_sym(handle, b"llama_memory_clear\0")?,
+                memory_seq_rm: load_sym(handle, b"llama_memory_seq_rm\0")?,
+                memory_seq_cp: load_sym(handle, b"llama_memory_seq_cp\0")?,
+                memory_seq_keep: load_sym(handle, b"llama_memory_seq_keep\0")?,
+                vocab_n_tokens: load_sym(handle, b"llama_vocab_n_tokens\0")?,
+                vocab_is_eog: load_sym(handle, b"llama_vocab_is_eog\0")?,
+                tokenize: load_sym(handle, b"llama_tokenize\0")?,
+                token_to_piece: load_sym(handle, b"llama_token_to_piece\0")?,
+                batch_ext_init: load_sym(handle, b"llama_batch_ext_init\0")?,
+                batch_ext_free: load_sym(handle, b"llama_batch_ext_free\0")?,
+                batch_ext_clear: load_sym(handle, b"llama_batch_ext_clear\0")?,
+                batch_ext_add_token: load_sym(handle, b"llama_batch_ext_add_token\0")?,
+                batch_ext_set_pos: load_sym(handle, b"llama_batch_ext_set_pos\0")?,
+                batch_ext_set_output_logits: load_sym(
+                    handle,
+                    b"llama_batch_ext_set_output_logits\0",
+                )?,
+                process: load_sym(handle, b"llama_process\0")?,
+                get_logits_ith: load_sym(handle, b"llama_get_logits_ith\0")?,
+            })
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LlamaConfig {
+    pub n_ctx: u32,
+    pub n_batch: u32,
+    pub n_seq_max: u32,
+    pub n_threads: i32,
+    pub n_gpu_layers: i32,
+    pub gpt2_pretokenizer_compat: bool,
+}
+
+impl Default for LlamaConfig {
+    fn default() -> Self {
+        Self {
+            n_ctx: 1024,
+            n_batch: 512,
+            n_seq_max: 8,
+            n_threads: 4,
+            n_gpu_layers: 0,
+            gpt2_pretokenizer_compat: false,
+        }
+    }
+}
+
+/// Safe in-process `llama.cpp` runtime with persistent prefix KV caching and multi-sequence support.
+pub struct LlamaRuntime {
+    api: LlamaApi,
+    model: *mut c_void,
+    ctx: *mut c_void,
+    vocab: *const c_void,
+    batch: *mut c_void,
+    abort_state: Box<AbortState>,
+    n_vocab: usize,
+    n_ctx: u32,
+    n_batch: u32,
+    n_seq_max: u32,
+    vocab_blob: String,
+    vocab_spans: Vec<(u32, u16)>,
+    vocab_is_eog: Vec<bool>,
+    vocab_is_zenz_marker: Vec<bool>,
+    cached_prefix: Vec<i32>,
+}
+
+// Safety: LlamaRuntime owns its exclusive llama_context & model and is used via `&mut self`.
+unsafe impl Send for LlamaRuntime {}
+
+impl LlamaRuntime {
+    pub fn load(dylib_path: &Path, model_path: &Path, cfg: LlamaConfig) -> Result<Self, String> {
+        let api = LlamaApi::load(dylib_path)?;
+        let prev_active = ACTIVE_LLAMA_RUNTIMES.fetch_add(1, Ordering::AcqRel);
+        unsafe {
+            (api.log_set)(Some(silent_log), std::ptr::null_mut());
+            if prev_active == 0 {
+                (api.backend_init)();
+            }
+        }
+
+        let mut mp = unsafe { (api.model_default_params)() };
+        mp.n_gpu_layers = cfg.n_gpu_layers;
+
+        let mut overrides = [LlamaModelKvOverride::default(); 2];
+        if cfg.gpt2_pretokenizer_compat {
+            overrides[0].tag = 3; // LLAMA_KV_OVERRIDE_TYPE_STR
+            for (i, &b) in b"tokenizer.ggml.pre".iter().enumerate() {
+                overrides[0].key[i] = b as c_char;
+            }
+            let mut val_str = [0 as c_char; 128];
+            for (i, &b) in b"gpt-2".iter().enumerate() {
+                val_str[i] = b as c_char;
+            }
+            overrides[0].val = LlamaKvOverrideVal { val_str };
+            mp.kv_overrides = overrides.as_ptr();
+        }
+
+        let cmodel = CString::new(model_path.to_string_lossy().as_bytes())
+            .map_err(|_| "invalid model path")?;
+        let model = unsafe { (api.model_load_from_file)(cmodel.as_ptr(), mp) };
+        if model.is_null() {
+            if ACTIVE_LLAMA_RUNTIMES.fetch_sub(1, Ordering::AcqRel) == 1 {
+                unsafe { (api.backend_free)() };
+            }
+            return Err(format!(
+                "llama_model_load_from_file failed for {}",
+                model_path.display()
+            ));
+        }
+
+        let mut abort_state = Box::new(AbortState {
+            deadline: None,
+            cancelled: None,
+        });
+
+        let mut cp = unsafe { (api.context_default_params)() };
+        cp.n_ctx = cfg.n_ctx;
+        cp.n_batch = cfg.n_batch;
+        cp.n_ubatch = cfg.n_batch.min(192);
+        cp.n_seq_max = cfg.n_seq_max.max(2);
+        cp.n_threads = cfg.n_threads.max(1);
+        cp.n_threads_batch = cfg.n_threads.max(1);
+        cp.flash_attn_type = 1; // LLAMA_FLASH_ATTN_TYPE_ENABLED (required for Q8_0 V cache)
+        cp.type_k = 8; // GGML_TYPE_Q8_0 (50% smaller KV cache vs FP16, zero accuracy drop)
+        cp.type_v = 8; // GGML_TYPE_Q8_0
+        cp.no_perf = true;
+        cp.kv_unified = true;
+        cp.abort_callback = Some(abort_cb);
+        cp.abort_callback_data = (&mut *abort_state) as *mut AbortState as *mut c_void;
+
+        let ctx = unsafe { (api.init_from_model)(model, cp) };
+        if ctx.is_null() {
+            unsafe {
+                (api.model_free)(model);
+            }
+            if ACTIVE_LLAMA_RUNTIMES.fetch_sub(1, Ordering::AcqRel) == 1 {
+                unsafe { (api.backend_free)() };
+            }
+            return Err("llama_init_from_model failed".into());
+        }
+
+        let vocab = unsafe { (api.model_get_vocab)(model) };
+        let batch = unsafe { (api.batch_ext_init)(ctx) };
+        if batch.is_null() {
+            unsafe {
+                (api.free)(ctx);
+                (api.model_free)(model);
+            }
+            if ACTIVE_LLAMA_RUNTIMES.fetch_sub(1, Ordering::AcqRel) == 1 {
+                unsafe { (api.backend_free)() };
+            }
+            return Err("llama_batch_ext_init failed".into());
+        }
+
+        let n_vocab = unsafe { (api.vocab_n_tokens)(vocab) }.max(0) as usize;
+        // Pack all token pieces into ONE contiguous String + (offset, len) spans instead of
+        // N separate heap Strings (~10 MiB less allocator overhead on 100k-vocab models!).
+        let mut vocab_blob = String::with_capacity(n_vocab * 8);
+        let mut vocab_spans = Vec::with_capacity(n_vocab);
+        let mut vocab_is_eog = Vec::with_capacity(n_vocab);
+        let mut vocab_is_zenz_marker = Vec::with_capacity(n_vocab);
+        let mut buf = [0u8; 512];
+        for tok in 0..n_vocab {
+            let eog = unsafe { (api.vocab_is_eog)(vocab, tok as i32) };
+            let len = unsafe {
+                (api.token_to_piece)(
+                    vocab,
+                    tok as i32,
+                    buf.as_mut_ptr() as *mut c_char,
+                    buf.len() as i32,
+                    0,
+                    false,
+                )
+            };
+            let off = vocab_blob.len() as u32;
+            let mut plen = 0u16;
+            let mut is_marker = false;
+            if len > 0 && (len as usize) <= buf.len() {
+                let piece = String::from_utf8_lossy(&buf[..len as usize]);
+                is_marker = piece
+                    .chars()
+                    .any(|c| ('\u{ee00}'..='\u{ee07}').contains(&c));
+                let bytes_len = piece.len().min(u16::MAX as usize);
+                vocab_blob.push_str(&piece[..bytes_len]);
+                plen = bytes_len as u16;
+            } else {
+                // Also inspect special tokens (`special = true`) so zenz PUA control tokens
+                // `\uee00..\uee07` are accurately flagged as markers / stop tokens!
+                let slen = unsafe {
+                    (api.token_to_piece)(
+                        vocab,
+                        tok as i32,
+                        buf.as_mut_ptr() as *mut c_char,
+                        buf.len() as i32,
+                        0,
+                        true,
+                    )
+                };
+                if slen > 0 && (slen as usize) <= buf.len() {
+                    let piece = String::from_utf8_lossy(&buf[..slen as usize]);
+                    is_marker = piece
+                        .chars()
+                        .any(|c| ('\u{ee00}'..='\u{ee07}').contains(&c));
+                }
+            }
+            vocab_is_eog.push(eog);
+            vocab_is_zenz_marker.push(is_marker);
+            vocab_spans.push((off, plen));
+        }
+        vocab_blob.shrink_to_fit();
+
+        trim_process_heap();
+
+        Ok(Self {
+            api,
+            model,
+            ctx,
+            vocab,
+            batch,
+            abort_state,
+            n_vocab,
+            n_ctx: cfg.n_ctx,
+            n_batch: cfg.n_batch.max(1),
+            n_seq_max: cfg.n_seq_max.max(2),
+            vocab_blob,
+            vocab_spans,
+            vocab_is_eog,
+            vocab_is_zenz_marker,
+            cached_prefix: Vec::new(),
+        })
+    }
+
+    #[inline]
+    pub fn is_zenz_model(&self) -> bool {
+        self.vocab_is_zenz_marker.iter().any(|&b| b)
+    }
+
+    #[inline]
+    pub fn n_vocab(&self) -> usize {
+        self.n_vocab
+    }
+
+    #[inline]
+    pub fn n_seq_max(&self) -> u32 {
+        self.n_seq_max
+    }
+
+    #[inline]
+    pub fn n_ctx(&self) -> u32 {
+        self.n_ctx
+    }
+
+    #[inline]
+    pub fn token_piece(&self, token: i32) -> &str {
+        self.vocab_spans
+            .get(token as usize)
+            .and_then(|&(off, len)| {
+                let start = off as usize;
+                let end = start + (len as usize);
+                self.vocab_blob.get(start..end)
+            })
+            .unwrap_or("")
+    }
+
+    #[inline]
+    pub fn is_stop_token(&self, token: i32) -> bool {
+        let idx = token as usize;
+        self.vocab_is_eog.get(idx).copied().unwrap_or(true)
+            || self.vocab_is_zenz_marker.get(idx).copied().unwrap_or(false)
+    }
+
+    pub fn set_deadline(&mut self, budget: Duration, cancel: Option<Arc<AtomicBool>>) {
+        self.abort_state.deadline = Some(Instant::now() + budget);
+        self.abort_state.cancelled = cancel;
+    }
+
+    pub fn clear_deadline(&mut self) {
+        self.abort_state.deadline = None;
+        self.abort_state.cancelled = None;
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        abort_cb((&*self.abort_state) as *const AbortState as *mut c_void)
+    }
+
+    pub fn tokenize(&self, text: &str, add_special: bool, parse_special: bool) -> Result<Vec<i32>, String> {
+        let n = unsafe {
+            (self.api.tokenize)(
+                self.vocab,
+                text.as_ptr() as *const c_char,
+                text.len() as i32,
+                std::ptr::null_mut(),
+                0,
+                add_special,
+                parse_special,
+            )
+        };
+        let count = if n < 0 { -n } else { n };
+        if count <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut tokens = vec![0i32; count as usize];
+        let got = unsafe {
+            (self.api.tokenize)(
+                self.vocab,
+                text.as_ptr() as *const c_char,
+                text.len() as i32,
+                tokens.as_mut_ptr(),
+                count,
+                add_special,
+                parse_special,
+            )
+        };
+        if got < 0 {
+            return Err("llama_tokenize failed".into());
+        }
+        tokens.truncate(got as usize);
+        Ok(tokens)
+    }
+
+    pub fn clear_kv(&mut self) {
+        let mem = unsafe { (self.api.get_memory)(self.ctx) };
+        unsafe { (self.api.memory_clear)(mem, false) };
+        self.cached_prefix.clear();
+    }
+
+    pub fn keep_only_seq(&mut self, seq_id: i32) {
+        let mem = unsafe { (self.api.get_memory)(self.ctx) };
+        unsafe { (self.api.memory_seq_keep)(mem, seq_id) };
+    }
+
+    pub fn rm_seq(&mut self, seq_id: i32, p0: i32, p1: i32) {
+        let mem = unsafe { (self.api.get_memory)(self.ctx) };
+        unsafe {
+            (self.api.memory_seq_rm)(mem, seq_id, p0, p1);
+        }
+    }
+
+    pub fn cp_seq(&mut self, src: i32, dst: i32, p0: i32, p1: i32) {
+        let mem = unsafe { (self.api.get_memory)(self.ctx) };
+        unsafe {
+            (self.api.memory_seq_cp)(mem, src, dst, p0, p1);
+        }
+    }
+
+    /// Decodes `prefix` on `seq_id = 0`, reusing any matching KV prefix from previous calls!
+    /// After this returns `Ok(last_idx)`, `logits_slice(last_idx)` holds the next-token logits
+    /// right after `prefix` (if at least 1 token was decoded; if 100% cached, re-evaluates last token).
+    pub fn eval_prefix_cached(&mut self, prefix: &[i32]) -> Result<i32, String> {
+        if prefix.is_empty() {
+            return Err("empty prefix".into());
+        }
+        if prefix.len() + 64 >= self.n_ctx as usize {
+            return Err("prefix exceeds context window".into());
+        }
+        let mem = unsafe { (self.api.get_memory)(self.ctx) };
+        // Drop any secondary sequences from previous beam/lattice runs
+        unsafe { (self.api.memory_seq_keep)(mem, 0) };
+
+        // Longest common prefix with cached `seq_id = 0` (leave at least 1 token to produce fresh logits)
+        let max_lcp = prefix.len().saturating_sub(1).min(self.cached_prefix.len());
+        let mut lcp = 0usize;
+        while lcp < max_lcp && prefix[lcp] == self.cached_prefix[lcp] {
+            lcp += 1;
+        }
+
+        if lcp == 0 {
+            unsafe { (self.api.memory_clear)(mem, false) };
+        } else {
+            unsafe {
+                (self.api.memory_seq_rm)(mem, 0, lcp as i32, -1);
+            }
+        }
+
+        let delta = &prefix[lcp..];
+        let mut last_idx = 0i32;
+        let chunk_size = 256usize;
+        let mut offset = 0usize;
+        while offset < delta.len() {
+            let end = (offset + chunk_size).min(delta.len());
+            let is_final_chunk = end == delta.len();
+            unsafe { (self.api.batch_ext_clear)(self.batch) };
+            for (i, &tok) in delta[offset..end].iter().enumerate() {
+                let idx = unsafe { (self.api.batch_ext_add_token)(self.batch, 0, tok) };
+                let pos = (lcp + offset + i) as i32;
+                unsafe { (self.api.batch_ext_set_pos)(self.batch, idx, &pos) };
+                if is_final_chunk && i + 1 == end - offset {
+                    unsafe { (self.api.batch_ext_set_output_logits)(self.batch, idx, true) };
+                    last_idx = idx;
+                }
+            }
+            let rc = unsafe { (self.api.process)(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch) };
+            if rc != 0 {
+                self.cached_prefix.clear();
+                return Err(format!("llama_process prefix decode failed (rc={rc})"));
+            }
+            offset = end;
+        }
+        self.cached_prefix.clear();
+        self.cached_prefix.extend_from_slice(prefix);
+        Ok(last_idx)
+    }
+
+    /// Evaluates a batch of `(seq_id, token, pos)` entries in ONE `llama_process` call,
+    /// requesting output logits for every item. Returns the batch indices in the same order.
+    pub fn decode_step_multi(&mut self, items: &[(i32, i32, i32)]) -> Result<Vec<i32>, String> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        unsafe { (self.api.batch_ext_clear)(self.batch) };
+        let mut indices = Vec::with_capacity(items.len());
+        for &(seq_id, tok, pos) in items {
+            let idx = unsafe { (self.api.batch_ext_add_token)(self.batch, seq_id, tok) };
+            unsafe {
+                (self.api.batch_ext_set_pos)(self.batch, idx, &pos);
+                (self.api.batch_ext_set_output_logits)(self.batch, idx, true);
+            }
+            indices.push(idx);
+        }
+        let rc = unsafe { (self.api.process)(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch) };
+        if rc != 0 {
+            return Err(format!("llama_process multi-step failed (rc={rc})"));
+        }
+        Ok(indices)
+    }
+
+    /// Returns the raw logits slice for batch output index `idx`.
+    #[inline]
+    pub fn logits_slice(&self, idx: i32) -> Result<&[f32], String> {
+        let ptr = unsafe { (self.api.get_logits_ith)(self.ctx, idx) };
+        if ptr.is_null() {
+            return Err(format!("null logits for idx={idx}"));
+        }
+        Ok(unsafe { std::slice::from_raw_parts(ptr, self.n_vocab) })
+    }
+
+    /// Computes exact sum of log-probabilities `sum log P(tok_t | prefix, tok_<t>)` for each candidate
+    /// suffix sequence, sharing the KV cache of `prefix` across all candidates!
+    pub fn score_suffixes_against_prefix(
+        &mut self,
+        prefix: &[i32],
+        suffixes: &[Vec<i32>],
+        include_stop_bonus: bool,
+    ) -> Result<Vec<f32>, String> {
+        if suffixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let first_idx = self.eval_prefix_cached(prefix)?;
+        let first_logits = self.logits_slice(first_idx)?.to_vec();
+        let first_lse = log_sum_exp(&first_logits);
+
+        let prefix_len = prefix.len() as i32;
+        let mut scores = vec![0.0f32; suffixes.len()];
+
+        // Score token 0 of every suffix from the already-computed prefix logits!
+        for (i, suf) in suffixes.iter().enumerate() {
+            if let Some(&t0) = suf.first() {
+                if (t0 as usize) < first_logits.len() {
+                    scores[i] += first_logits[t0 as usize] - first_lse;
+                }
+            }
+        }
+
+        // Batch remaining suffix tokens in groups of `(n_seq_max - 1)` sequences sharing `seq_id = 0`!
+        let max_parallel = (self.n_seq_max as usize).saturating_sub(1).max(1);
+        let mut chunk_start = 0usize;
+        while chunk_start < suffixes.len() {
+            if self.is_aborted() {
+                return Err("deadline exceeded during suffix scoring".into());
+            }
+            let chunk_end = (chunk_start + max_parallel).min(suffixes.len());
+            let chunk = &suffixes[chunk_start..chunk_end];
+
+            // Clean secondary seqs and copy prefix from seq 0
+            self.keep_only_seq(0);
+            let mut active: Vec<(usize, i32)> = Vec::new();
+            for (local_i, suf) in chunk.iter().enumerate() {
+                if suf.len() > 1 || (include_stop_bonus && !suf.is_empty()) {
+                    let seq_id = (local_i + 1) as i32;
+                    self.cp_seq(0, seq_id, 0, prefix_len);
+                    active.push((chunk_start + local_i, seq_id));
+                }
+            }
+
+            let max_len = chunk.iter().map(Vec::len).max().unwrap_or(0);
+            // TRUE Prefill-Only Batched Scoring: pack ALL `(seq_id, suf[t], prefix_len + t)` entries
+            // across all active candidates and token positions into `n_batch`-sized `llama_process`
+            // calls (typically 1-2 GEMM passes total instead of `max_len` separate token-by-token calls!).
+            let batch_cap = (self.n_batch as usize).clamp(16, 192);
+            let mut batch_items: Vec<(i32, i32, i32)> = Vec::with_capacity(batch_cap);
+            let mut targets: Vec<(usize, Option<i32>)> = Vec::with_capacity(batch_cap);
+
+            let flush_batch = |rt: &mut Self,
+                               items: &mut Vec<(i32, i32, i32)>,
+                               tgts: &mut Vec<(usize, Option<i32>)>,
+                               scores: &mut [f32]|
+             -> Result<(), String> {
+                if items.is_empty() {
+                    return Ok(());
+                }
+                let idxs = rt.decode_step_multi(items)?;
+                for (b_i, &(cand_i, next_opt)) in tgts.iter().enumerate() {
+                    let logits = rt.logits_slice(idxs[b_i])?;
+                    let lse = log_sum_exp(logits);
+                    if let Some(nt) = next_opt {
+                        if (nt as usize) < logits.len() {
+                            scores[cand_i] += logits[nt as usize] - lse;
+                        }
+                    } else if include_stop_bonus {
+                        let mut best_stop = f32::NEG_INFINITY;
+                        for (tid, &lv) in logits.iter().enumerate() {
+                            if rt.is_stop_token(tid as i32) && lv > best_stop {
+                                best_stop = lv;
+                            }
+                        }
+                        if best_stop.is_finite() {
+                            scores[cand_i] += best_stop - lse;
+                        }
+                    }
+                }
+                items.clear();
+                tgts.clear();
+                Ok(())
+            };
+
+            // Iterate `t` outer so every `seq_id` receives tokens in strictly ascending `pos` order.
+            for t in 0..max_len {
+                if self.is_aborted() {
+                    return Err("deadline exceeded during suffix scoring".into());
+                }
+                for &(cand_i, seq_id) in &active {
+                    let suf = &suffixes[cand_i];
+                    if t < suf.len() {
+                        let next_tok = suf.get(t + 1).copied();
+                        if next_tok.is_some() || include_stop_bonus {
+                            if batch_items.len() >= batch_cap {
+                                flush_batch(self, &mut batch_items, &mut targets, &mut scores)?;
+                            }
+                            batch_items.push((seq_id, suf[t], prefix_len + t as i32));
+                            targets.push((cand_i, next_tok));
+                        }
+                    }
+                }
+            }
+            flush_batch(self, &mut batch_items, &mut targets, &mut scores)?;
+
+            chunk_start = chunk_end;
+        }
+
+        // Restore clean seq 0 prefix cache
+        self.keep_only_seq(0);
+        Ok(scores)
+    }
+}
+
+impl Drop for LlamaRuntime {
+    fn drop(&mut self) {
+        unsafe {
+            (self.api.batch_ext_free)(self.batch);
+            (self.api.free)(self.ctx);
+            (self.api.model_free)(self.model);
+        }
+        if ACTIVE_LLAMA_RUNTIMES.fetch_sub(1, Ordering::AcqRel) == 1 {
+            unsafe {
+                (self.api.backend_free)();
+            }
+        }
+        trim_process_heap();
+    }
+}
+
+/// Computes `log(sum(exp(x_i)))` stably.
+#[inline]
+pub fn log_sum_exp(logits: &[f32]) -> f32 {
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    if !max_v.is_finite() {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for &v in logits {
+        sum += ((v - max_v) as f64).exp();
+    }
+    max_v + (sum.ln() as f32)
+}
+
+/// Extracts top-K `(token_id, log_prob)` pairs from `logits` without full sorting.
+pub fn top_k_log_probs(logits: &[f32], k: usize) -> Vec<(i32, f32)> {
+    let k = k.min(logits.len());
+    if k == 0 {
+        return Vec::new();
+    }
+    let lse = log_sum_exp(logits);
+    let mut best: Vec<(i32, f32)> = Vec::with_capacity(k + 1);
+    let mut min_in_best = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if best.len() < k {
+            best.push((i as i32, v));
+            if best.len() == k {
+                best.sort_by(|a, b| b.1.total_cmp(&a.1));
+                min_in_best = best[k - 1].1;
+            }
+        } else if v > min_in_best {
+            best[k - 1] = (i as i32, v);
+            let mut j = k - 1;
+            while j > 0 && best[j].1 > best[j - 1].1 {
+                best.swap(j, j - 1);
+                j -= 1;
+            }
+            min_in_best = best[k - 1].1;
+        }
+    }
+    if best.len() < k {
+        best.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    for item in &mut best {
+        item.1 -= lse;
+    }
+    best
+}
+
+#[cfg(target_os = "linux")]
+pub fn trim_process_heap() {
+    extern "C" {
+        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn trim_process_heap() {}

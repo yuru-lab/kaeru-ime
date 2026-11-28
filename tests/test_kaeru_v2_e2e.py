@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""Real-operation E2E test suite for 100% Mozc-free Kaeru v2 (IBus + crates/kaeru-engine + libllama.so).
+
+Runs on a completely isolated `ibus-daemon` socket so it NEVER touches the live desktop session.
+"""
+import json
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import warnings
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BIN = ROOT / "target/release/kaeru-ime"
+LAUNCHER = ROOT / "platforms/linux/kaeru-ibus.sh"
+
+
+def find_kaeru_and_mozc_pids(daemon_pid: int) -> tuple[list[int], list[int]]:
+    kaeru_pids = []
+    mozc_pids = []
+    # Walk /proc for processes in the daemon's process group or descendants
+    pgid = os.getpgid(daemon_pid)
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            if os.getpgid(pid) != pgid:
+                continue
+            cmd = (entry / "cmdline").read_bytes().decode("utf-8", "ignore")
+            if "kaeru-ime" in cmd and "ibus" in cmd:
+                kaeru_pids.append(pid)
+            if "mozc_candidate_bridge" in cmd:
+                mozc_pids.append(pid)
+        except OSError:
+            continue
+    return kaeru_pids, mozc_pids
+
+
+def read_rss_mib(pid: int) -> float:
+    try:
+        for line in pathlib.Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024.0
+    except OSError:
+        pass
+    return 0.0
+
+
+def run_v2_e2e():
+    import gi
+
+    gi.require_version("IBus", "1.0")
+    from gi.repository import GLib, IBus
+
+    warnings.filterwarnings("ignore", message=".*g_object_is_floating.*", category=Warning)
+
+    with tempfile.TemporaryDirectory(prefix="kaeru_v2_e2e_") as td:
+        td_path = pathlib.Path(td)
+        comp_dir = td_path / "component"
+        comp_dir.mkdir()
+        cfg_path = td_path / "config.json"
+
+        cfg = {
+            "prediction_enabled": True,
+            "prediction_ai_rerank": False,
+            "prediction_limit": 8,
+            "prediction_debounce_ms": 60,
+            "learning_history_enabled": True,
+            "ai_rerank_enabled": True,
+            "active_model": "kaeru_v2_std",
+            "toggle_ascii_key": True,
+            "theme": "system",
+            "suggest_compounds": False,
+            "notify_compound_suggestions": False,
+            "extra_dictionaries": [str(ROOT / "data/modern_extra_dict.tsv")],
+            "active_style_preset": "none",
+            "style_rules": [],
+            "max_candidates": 16,
+            "user_dictionary": [{"reading": "かえるえーあい", "surface": "Kaeru AI v2"}],
+        }
+        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        xml = subprocess.check_output(
+            [str(BIN), "ibus-xml", "--exec", f"{LAUNCHER} --ibus"],
+            text=True,
+        )
+        (comp_dir / "kaeru-ime.xml").write_text(xml, encoding="utf-8")
+
+        env = os.environ.copy()
+        env["IBUS_COMPONENT_PATH"] = str(comp_dir)
+        env["XDG_CACHE_HOME"] = str(td_path / "cache")
+        env["XDG_CONFIG_HOME"] = str(td_path / "config")
+        env["KAERU_IME_CONFIG"] = str(cfg_path)
+        addr = f"unix:path={td}/ibus.sock"
+        env["IBUS_ADDRESS"] = addr
+        os.environ["IBUS_ADDRESS"] = addr
+        os.environ["XDG_CONFIG_HOME"] = env["XDG_CONFIG_HOME"]
+
+        daemon = subprocess.Popen(
+            [
+                "ibus-daemon",
+                f"--address={addr}",
+                "--panel=disable",
+                "--config=disable",
+                "--emoji-extension=disable",
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            for _ in range(80):
+                if os.path.exists(f"{td}/ibus.sock"):
+                    break
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("isolated ibus-daemon socket did not appear")
+
+            IBus.init()
+            bus = IBus.Bus.new()
+            assert bus.is_connected(), "IBus bus not connected"
+
+            caps = (
+                IBus.Capabilite.PREEDIT_TEXT
+                | IBus.Capabilite.LOOKUP_TABLE
+                | IBus.Capabilite.FOCUS
+                | IBus.Capabilite.SURROUNDING_TEXT
+            )
+            ctx = bus.create_input_context("kaeru-v2-e2e")
+            ctx.set_capabilities(caps)
+
+            state = {"preedit": "", "candidates": [], "lookup_vis": False, "commits": [], "deletes": []}
+
+            def on_preedit(_c, text, _pos, _vis):
+                state["preedit"] = text.get_text()
+
+            def on_lookup(_c, tbl, vis):
+                state["lookup_vis"] = bool(vis)
+                state["candidates"] = [
+                    tbl.get_candidate(i).get_text()
+                    for i in range(tbl.get_number_of_candidates())
+                ]
+
+            ctx.connect("update-preedit-text", on_preedit)
+            ctx.connect("hide-preedit-text", lambda _c: state.update(preedit=""))
+            ctx.connect("update-lookup-table", on_lookup)
+            ctx.connect("hide-lookup-table", lambda _c: state.update(lookup_vis=False, candidates=[]))
+            ctx.connect("commit-text", lambda _c, t: state["commits"].append(t.get_text()))
+            ctx.connect("delete-surrounding-text", lambda _c, off, n: state["deletes"].append((off, n)))
+
+            gctx = GLib.MainContext.default()
+
+            def pump(ms=40):
+                end = time.monotonic() + ms / 1000.0
+                while time.monotonic() < end:
+                    while gctx.iteration(False):
+                        pass
+                    time.sleep(0.002)
+
+            def type_str(s):
+                for ch in s:
+                    assert ctx.process_key_event(ord(ch), 0, 0) is True, f"key {ch!r} not handled"
+
+            def clear_esc():
+                ctx.process_key_event(0xFF1B, 0, 0)
+                pump(25)
+                ctx.process_key_event(0xFF1B, 0, 0)
+                pump(25)
+
+            ctx.focus_in()
+            pump(30)
+            assert bus.set_global_engine("kaeru-ime"), "failed to set kaeru-ime engine"
+            # Wait for v2 GGUF models to finish loading
+            pump(1200)
+
+            passed = []
+
+            # 1. Confirm ZERO Mozc subprocess running!
+            kpids, mpids = find_kaeru_and_mozc_pids(daemon.pid)
+            assert len(kpids) >= 1, f"expected running kaeru-ime process, found {kpids}"
+            assert len(mpids) == 0, f"Kaeru v2 must be 100% Mozc-free, found mozc pids: {mpids}"
+            passed.append(f"1. 100% Mozc-free process verified (kaeru pid={kpids[0]}, mozc=0)")
+
+            # 2. Live prediction (`yoroshi` -> よろしくお願いします / よろしく)
+            type_str("yoroshi")
+            pump(120)
+            assert state["lookup_vis"] and any(
+                c in ("よろしくお願いします", "よろしくお願いいたします", "よろしく")
+                for c in state["candidates"][:5]
+            ), f"unexpected prediction candidates: {state['candidates']}"
+            clear_esc()
+            passed.append(f"2. Live prediction ({state['candidates'][:3]})")
+
+            # 3. Context conversion + anti-hallucination (`広島の海鮮` -> `yakikaki` -> `焼き牡蠣`, NEVER `下記`!)
+            type_str("hirosimanokaisenn")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(40)
+            type_str("yakikaki")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            assert state["candidates"], "no candidates for yakikaki"
+            assert state["candidates"][0] in ("焼き牡蠣", "焼きかき", "焼きカキ"), state["candidates"][:5]
+            assert "下記" not in state["candidates"][:5], state["candidates"][:5]
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(40)
+            passed.append(f"3. Context anti-hallucination (やきかき -> {state['commits'][-1]})")
+
+            # 4. Controlled typo recovery (`fuinnkigaii` -> 雰囲気が良い / 雰囲気がいい)
+            type_str("fuinnkigaii")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(350)
+            assert any(
+                c in ("雰囲気が良い", "雰囲気がいい") for c in state["candidates"][:2]
+            ), f"typo fix missing in top-2: {state['candidates'][:5]}"
+            clear_esc()
+            passed.append(f"4. Controlled typo recovery ({state['candidates'][:2]})")
+
+            # 5. Pure-Rust deterministic date rewriter (`kyou` -> YYYY年MM月DD日 present!)
+            type_str("kyou")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            assert any("年" in c and "月" in c and "日" in c for c in state["candidates"]), (
+                f"date rewriter missing for kyou: {state['candidates']}"
+            )
+            clear_esc()
+            passed.append("5. Pure-Rust deterministic date rewriter (きょう -> 年月日)")
+
+            # 6. User dictionary instant match (`kaerue-ai` -> `Kaeru AI v2`)
+            type_str("kaerue-ai")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            assert state["candidates"][0] == "Kaeru AI v2", state["candidates"][:5]
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(40)
+            passed.append("6. User dictionary instant match (Kaeru AI v2)")
+
+            # 7. Long sentence (>135 chars) conversion — must produce clean candidates without failing!
+            long_romaji = (
+                "kyouhaasakaraamegahutteitanode,iedeyukkurihonnwoyominagara"
+                "atatakaiko-hi-wononndeimasita.sonoatoyuugataninatteamegayandanode,"
+                "tikakunosu-pa-madekaimononiittebanngohannnozairyouwokaimasita."
+            )
+            type_str(long_romaji)
+            pump(60)
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(900)
+            assert state["lookup_vis"] and len(state["candidates"]) >= 2, (
+                f"long sentence failed to produce candidates: {state}"
+            )
+            top_long = state["candidates"][0]
+            assert "雨" in top_long and "買い物" in top_long, (
+                f"long sentence conversion quality issue: {top_long!r}"
+            )
+            clear_esc()
+            passed.append(f"7. Long 135+ char sentence conversion ({len(top_long)}c: {top_long[:24]}...)")
+
+            # 8. Multi-segment bunsetsu focus (Right) + boundary resize (Shift+Left / Shift+Right)
+            type_str("kyouhatennkigaiinodekouennheikimasita")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(350)
+            assert state["candidates"], "no candidates for multi-segment sentence"
+            first_full = state["candidates"][0]
+            # Move segment focus right (IBUS_KEY_Right = 0xFF53)
+            ctx.process_key_event(0xFF53, 0, 0)
+            pump(120)
+            assert state["lookup_vis"] and len(state["candidates"]) >= 2, (
+                f"segment focus right failed: {state}"
+            )
+            # Resize focused segment boundary with Shift+Left (state = 1 = IBUS_SHIFT_MASK)
+            ctx.process_key_event(0xFF51, 0, 1)
+            pump(300)
+            assert state["lookup_vis"] and state["preedit"], (
+                f"segment Shift+Left resize failed: {state}"
+            )
+            clear_esc()
+            passed.append(f"8. Multi-segment focus & Shift+Arrow boundary resize ({first_full})")
+
+            # 9. Live Conversion toggle + trailing `n`/`nn` & unfinished consonant regression tests!
+            cfg["live_conversion_enabled"] = True
+            cfg["prediction_ai_rerank"] = True
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            ctx.focus_out()
+            pump(30)
+            ctx.focus_in()
+            pump(40)
+            type_str("kyouhatennkigaii")
+            pump(550)
+            assert "天気" in state["preedit"] or "今日" in state["preedit"], (
+                f"live conversion did not update preedit: {state['preedit']!r}"
+            )
+            commits_before = len(state["commits"])
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(60)
+            assert len(state["commits"]) == commits_before + 1
+            live_committed = state["commits"][-1]
+            assert "天気" in live_committed or "今日" in live_committed, (
+                f"live conversion Enter commit unexpected: {live_committed!r}"
+            )
+            passed.append(f"9. Live conversion auto-preedit & Enter commit ({live_committed})")
+
+            # 10. Trailing `ん` (`nn` AND single `n`) regression: `がっこうがいちばん` MUST be `学校が一番`, NEVER `市場`!
+            type_str("gakkougaichibann")
+            pump(600)
+            assert state["preedit"] == "学校が一番", (
+                f"gakkougaichibann dropped trailing ん! got preedit={state['preedit']!r}, cands={state['candidates'][:5]}"
+            )
+            clear_esc()
+            type_str("gakkougaichiban")
+            pump(600)
+            assert state["preedit"] == "学校が一番", (
+                f"gakkougaichiban (single n) failed! got preedit={state['preedit']!r}"
+            )
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(50)
+            assert state["commits"][-1] == "学校が一番", state["commits"][-1]
+            # Unfinished consonant must NOT be hidden in live preedit (`kyouhak` -> `今日はk`)
+            type_str("kyouhak")
+            pump(250)
+            assert state["preedit"].endswith("k"), (
+                f"unfinished trailing consonant swallowed in live preedit: {state['preedit']!r}"
+            )
+            clear_esc()
+            passed.append("10. Trailing ん (nn & single n) + unfinished consonant regression (学校が一番)")
+
+            # 11. Forward Prediction (先の文字予測): greetings, kanji-over-katakana, loanwords, history & neural continuation!
+            cfg["live_conversion_enabled"] = False
+            cfg["prediction_ai_rerank"] = True
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            ctx.focus_out()
+            pump(30)
+            ctx.focus_in()
+            pump(40)
+            for romaji, expected_any in [
+                ("konnni", ("こんにちは",)),
+                ("nihonn", ("日本", "日本語")),
+                ("purogu", ("プログラム", "プログラミング", "プログラマー")),
+                ("ariga", ("ありがとうございます", "ありがとうございました", "ありがとう")),
+            ]:
+                type_str(romaji)
+                pump(120)
+                assert any(c in expected_any for c in state["candidates"][:4]), (
+                    f"forward prediction failed for {romaji}: {state['candidates'][:6]}"
+                )
+                clear_esc()
+            # Neural next-phrase continuation prediction (`きょうはてんきが` -> predicts longer phrase!)
+            type_str("kyouhatennkiga")
+            pump(450)
+            longer_conts = [c for c in state["candidates"] if c.startswith("今日は天気が") and len(c) > len("今日は天気が")]
+            assert longer_conts, (
+                f"neural next-phrase continuation missing for kyouhatennkiga: {state['candidates'][:8]}"
+            )
+            clear_esc()
+            passed.append(f"11. Forward prediction & neural continuation ({longer_conts[:2]})")
+
+            # 12. Context isolation across Idle Enter + zero garbage candidates (`変換機能` NOT `変換昨日`!)
+            type_str("kyouhaiitennki")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(40)
+            # Idle Enter (newline/send) must clear stale left_context so `今日` never poisons `機能` -> `昨日`!
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(30)
+            type_str("hennkannkinougaomottayori")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(300)
+            assert state["candidates"], "no candidates for hennkannkinougaomottayori"
+            assert state["candidates"][0].startswith("変換機能"), (
+                f"stale left_context poisoned conversion: {state['candidates'][:5]}"
+            )
+            assert not any("オモッ便り" in c or "雨後家内" in c or "外囲" in c for c in state["candidates"]), (
+                f"garbage lattice candidates leaked: {state['candidates']}"
+            )
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(40)
+            assert state["commits"][-1].startswith("変換機能"), state["commits"][-1]
+            passed.append(f"12. Context isolation & clean candidate list ({state['commits'][-1]})")
+
+            # 13. Context-aware & persistent history compound prediction (`ライブ変換は...` + `このへ` -> `この変換` / `この変換機能`)!
+            # Seed persistent history.json entry and verify hot-reload into Kaeru v2 PersonalIndex
+            hist_path = td_path / "history.json"
+            hist_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "entries": [
+                            {
+                                "reading": "へんかんきのう",
+                                "surface": "変換機能",
+                                "count": 5,
+                                "last_used_unix": 1795430000,
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            ctx.focus_out()
+            pump(30)
+            ctx.focus_in()
+            pump(40)
+            ctx.set_surrounding_text(
+                IBus.Text.new_from_string("ライブ変換はまだ微妙なところかな。まぁいっか。"),
+                len("ライブ変換はまだ微妙なところかな。まぁいっか。"),
+                len("ライブ変換はまだ微妙なところかな。まぁいっか。"),
+            )
+            pump(30)
+            type_str("konohe")
+            pump(120)
+            assert any(c in ("この変換", "この変換機能") for c in state["candidates"][:4]), (
+                f"context/history compound prediction failed for このへ: {state['candidates'][:8]}"
+            )
+            ctx_preds_found = [c for c in state["candidates"][:4] if c in ("この変換", "この変換機能")]
+            clear_esc()
+            passed.append(f"13. Context & history.json compound prediction (このへ -> {ctx_preds_found})")
+
+            # 14. Extended romaji (`zye` -> `じぇ`), fullwidth digits (`2026` -> `２０２６` / `2026` / `令和8年`),
+            # mixed digit+kana (`8gatsu1nichi` -> `8月1日`), and symbols (`(tesuto)` -> `（テスト）`)!
+            type_str("zyera-to")
+            pump(40)
+            assert state["preedit"] == "じぇらーと", f"zye romaji failed: {state['preedit']!r}"
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            assert any("ジェラート" in c for c in state["candidates"][:4]), state["candidates"][:5]
+            clear_esc()
+
+            type_str("2026")
+            pump(40)
+            assert state["preedit"] == "２０２６", f"fullwidth digit preedit failed: {state['preedit']!r}"
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            assert "２０２６" in state["candidates"] and "2026" in state["candidates"] and "令和8年" in state["candidates"], (
+                f"digit rewriter missing expected forms: {state['candidates']}"
+            )
+            clear_esc()
+
+            type_str("dai3sha")
+            pump(40)
+            assert state["preedit"] == "だい３しゃ", f"dai3sha preedit order/fullwidth failed: {state['preedit']!r}"
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            assert "第3者" in state["candidates"][:4] and "第３者" in state["candidates"][:4], (
+                f"dai3sha conversion missing half/fullwidth digit forms: {state['candidates'][:6]}"
+            )
+            clear_esc()
+
+            type_str("8gatsu1nichi")
+            pump(40)
+            assert state["preedit"] == "８がつ１にち", state["preedit"]
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            assert any(c in ("8月1日", "８月１日") for c in state["candidates"][:4]), state["candidates"][:5]
+            clear_esc()
+            passed.append("14. Extended romaji (zye->ジェラート), fullwidth digits (２０２６/だい３しゃ->第3者・第３者), mixed dates (8月1日)")
+
+            # 15. Process RSS verification (Mozc-free Kaeru v2 Standard)
+            rss_mib = read_rss_mib(kpids[0])
+            assert 50.0 < rss_mib < 500.0, f"unexpected Kaeru v2 RSS: {rss_mib:.1f} MiB"
+            passed.append(f"15. Mozc-free Kaeru v2 Standard live RSS = {rss_mib:.1f} MiB")
+
+            # 16. Personal Bigram (2-word chain) <0.1ms prediction (`お疲れ様です` -> `確認します`)
+            ctx.process_key_event(0xFF0D, 0, 0)  # idle Enter clears prior context
+            pump(30)
+            type_str("otsukaresamadesu")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(40)
+            type_str("kakuninnshimasu")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(40)
+            # Reset context, type `お疲れ様です` again, then just 1 kana `か` -> `確認します` must appear at top!
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(30)
+            type_str("otsukaresamadesu")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(40)
+            type_str("ka")
+            pump(80)
+            assert "確認します" in state["candidates"][:2], (
+                f"personal bigram prediction failed after お疲れ様です + か: {state['candidates'][:6]}"
+            )
+            bg_cands = list(state["candidates"][:3])
+            clear_esc()
+            passed.append(f"16. Personal bigram 2-word chain prediction (お疲れ様です + か -> {bg_cands})")
+
+            # 17. Post-commit Retroactive Context Correction (`箸` + `を渡る` -> Ctrl+Shift+R -> `橋を渡る`!)
+            ctx.process_key_event(0xFF0D, 0, 0)
+            pump(30)
+            type_str("hashi")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            # Deliberately pick `箸` (or if `橋` is top, step to `箸`) so right-context `を渡る` contradicts it!
+            hashi_cands = list(state["candidates"])
+            if "箸" in hashi_cands and "橋" in hashi_cands:
+                target_idx = hashi_cands.index("箸")
+                for _ in range(target_idx):
+                    ctx.process_key_event(0x0020, 0, 0)
+                    pump(30)
+                ctx.process_key_event(0xFF0D, 0, 0)
+                pump(50)
+                assert state["commits"][-1] == "箸", f"expected 箸 commit, got {state['commits'][-1]}"
+                type_str("wowataru")
+                ctx.process_key_event(0x0020, 0, 0)
+                pump(250)
+                ctx.process_key_event(0xFF0D, 0, 0)
+                pump(300)
+                assert state["commits"][-1] == "を渡る", state["commits"][-1]
+                deletes_before = len(state["deletes"])
+                # Press Ctrl+Shift+R (0x0052, state = IBUS_SHIFT_MASK | IBUS_CONTROL_MASK = 5)
+                handled_retro = ctx.process_key_event(0x0052, 0, 5)
+                pump(80)
+                assert handled_retro is True, "Ctrl+Shift+R was not handled for pending retroactive fix"
+                assert len(state["deletes"]) == deletes_before + 1, f"expected delete_surrounding_text, got {state['deletes']}"
+                assert state["deletes"][-1] == (-4, 4), f"unexpected delete range: {state['deletes'][-1]}"
+                assert state["commits"][-1] == "橋を渡る", f"retroactive fix failed: {state['commits'][-1]!r}"
+                passed.append("17. Post-commit retroactive context correction (箸 + を渡る -> Ctrl+Shift+R -> 橋を渡る)")
+            else:
+                raise AssertionError(f"expected both 橋 and 箸 in candidates for はし: {hashi_cands}")
+
+            # 18. Kaeru-Duplex DELEGATE:DATE / CALC (natural Japanese tax & relative weekday calculation)
+            type_str("zeikomi1280")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            tax_cands = list(state["candidates"])
+            assert tax_cands and tax_cands[0] == "1,408円", f"expected 1,408円 at rank 0 for ぜいこみ1280, got {tax_cands}"
+            clear_esc()
+            type_str("raisyuunomokuyoubi")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            date_cands = list(state["candidates"])
+            assert any("月" in c and "日(木)" in c for c in date_cands[:4]), f"expected next-Thu date in {date_cands}"
+            clear_esc()
+            passed.append(f"18. Kaeru-Duplex DELEGATE:DATE/CALC (ぜいこみ1280->{tax_cands[0]}, らいしゅうのもくようび->{date_cands[:2]})")
+
+            # 19. Seamless English/Acronym in Romaji mode (`typo` != `tyぽ`, `ime` -> `IME`/`ime`) + strong typos
+            type_str("typo")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            typo_cands = list(state["candidates"])
+            assert typo_cands and typo_cands[0] == "typo", f"`typo` mangled: {typo_cands}"
+            clear_esc()
+            type_str("ime")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(250)
+            ime_cands = list(state["candidates"])
+            assert ime_cands and ime_cands[0] == "IME" and "ime" in ime_cands[:3], f"`ime` missing IME/ime: {ime_cands}"
+            clear_esc()
+            type_str("modaigaaru")
+            ctx.process_key_event(0x0020, 0, 0)
+            pump(350)
+            modai_cands = list(state["candidates"])
+            assert any("問題がある" == c for c in modai_cands[:2]), f"`もだいがある` missed 問題がある: {modai_cands}"
+            clear_esc()
+            # Also verify hot-reload WITHOUT focus_out/focus_in (no IME re-select!) + Live Conversion for `typo`, `ime`, & mixed `typowotyekku`!
+            cfg["live_conversion_enabled"] = True
+            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Intentionally DO NOT call focus_out/focus_in — next Idle keystroke must hot-reload config.json!
+            type_str("typo")
+            pump(350)
+            assert state["preedit"] == "typo", f"live conversion (hot-reloaded without focus_in) mangled `typo`: {state['preedit']!r}"
+            clear_esc()
+            type_str("ime")
+            pump(550)
+            assert state["preedit"] == "IME", f"live conversion (hot-reloaded without focus_in) mangled `ime`: {state['preedit']!r}"
+            clear_esc()
+            type_str("typowotyekku")
+            pump(500)
+            assert state["preedit"] == "typoをチェック", f"live conversion swallowed `typowotyekku`: {state['preedit']!r}"
+            clear_esc()
+            type_str("fsmdemoderukasubekidesune")
+            pump(650)
+            assert state["preedit"] == "FSMでモデル化すべきですね", f"live conversion failed on `fsmdemoderukasubekidesune`: {state['preedit']!r}"
+            clear_esc()
+            passed.append(f"19. ConversionRouteFsm mixed sentences (`typoをチェック`, `FSMでモデル化すべきですね`), Rank-2+ typo & no-refocus hot-reload E2E")
+
+            print("KAERU V2 MOZC-FREE IBUS E2E PASSED:")
+            for p in passed:
+                print(f"  [PASS] {p}")
+        finally:
+            try:
+                os.killpg(os.getpgid(daemon.pid), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                daemon.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(os.getpgid(daemon.pid), signal.SIGKILL)
+
+
+if __name__ == "__main__":
+    run_v2_e2e()

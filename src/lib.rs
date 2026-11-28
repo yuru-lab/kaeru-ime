@@ -1,4 +1,5 @@
-//! Experimental Rust host with sample and real-Mozc paths, not an installed OS IME.
+//! Kaeru IME: local-first Japanese/Bilingual AI IME (Pure Rust FSM core + Linux IBus + Windows TSF).
+pub mod config;
 pub mod dictionary;
 pub mod engine;
 pub mod history;
@@ -7,11 +8,81 @@ pub mod interaction;
 pub mod ipc;
 pub mod model;
 pub mod native;
+pub mod onnx_reranker;
 pub mod pipeline;
 pub mod resident;
-pub mod server;
+pub mod stats;
+pub mod tsf_server;
 
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EditKind {
+    #[default]
+    Exact,
+    SingleNOmission,
+    SmallKana,
+    Dakuten,
+    ParticleSlip,
+    TrailingSlip,
+    Transposition,
+}
+
+impl EditKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::SingleNOmission => "single_n",
+            Self::SmallKana => "small_kana",
+            Self::Dakuten => "dakuten",
+            Self::ParticleSlip => "particle_slip",
+            Self::TrailingSlip => "trailing_slip",
+            Self::Transposition => "transposition",
+        }
+    }
+
+    pub fn is_reading_modified(self) -> bool {
+        self != Self::Exact
+    }
+
+    pub fn default_penalty(self) -> f32 {
+        match self {
+            Self::Exact => 0.0,
+            Self::ParticleSlip => 0.35,
+            Self::SingleNOmission => 0.45,
+            Self::SmallKana => 0.45,
+            Self::TrailingSlip => 0.40,
+            Self::Dakuten => 0.65,
+            Self::Transposition => 0.75,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CandidateMetadata {
+    pub candidate_id: u32,
+    pub original_reading: String,
+    pub candidate_reading: String,
+    pub edit_kind: EditKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mozc_rank: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mozc_cost: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SegmentOption {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<i32>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SegmentChoice {
+    pub reading: String,
+    pub options: Vec<SegmentOption>,
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -52,11 +123,11 @@ pub struct Snapshot {
 }
 
 pub fn validate_request(r: &Request) -> Result<(), &'static str> {
-    if r.reading.chars().count() > 128 {
-        return Err("reading exceeds 128 characters");
+    if r.reading.chars().count() > 256 {
+        return Err("reading exceeds 256 characters");
     }
-    if r.context.chars().count() > 256 {
-        return Err("context exceeds 256 characters");
+    if r.context.chars().count() > 512 {
+        return Err("context exceeds 512 characters");
     }
     if r.reading
         .chars()

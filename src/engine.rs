@@ -1,7 +1,9 @@
 use crate::dictionary::Dictionary;
 use crate::history::History;
-use crate::model::{validate_order, CancellationToken, Reranker};
-use crate::{validate_request, Candidate, InputKind, Request, Snapshot};
+use crate::model::{CancellationToken, Reranker};
+use crate::{
+    validate_request, Candidate, CandidateMetadata, InputKind, Request, SegmentChoice, Snapshot,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -10,11 +12,13 @@ struct Job {
     revision: u64,
     request: Request,
     candidates: Vec<Candidate>,
+    metadata: Vec<CandidateMetadata>,
+    segments: Vec<SegmentChoice>,
     start: Instant,
 }
 struct ResultMessage {
     revision: u64,
-    result: Result<Vec<usize>, String>,
+    result: Result<Vec<Candidate>, String>,
     elapsed: Duration,
 }
 struct Pending {
@@ -40,6 +44,8 @@ pub struct Engine {
     rx: Option<Arc<Mutex<Option<ResultMessage>>>>,
     current: Option<Current>,
     budget: Duration,
+    ai_enabled: bool,
+    ai_candidate_limit: Option<usize>,
     pub model_name: String,
 }
 impl Engine {
@@ -58,6 +64,8 @@ impl Engine {
             rx: None,
             current: None,
             budget,
+            ai_enabled: true,
+            ai_candidate_limit: None,
             model_name: "disabled".into(),
         };
         if let Some(mut model) = reranker {
@@ -86,15 +94,41 @@ impl Engine {
                 }
                 let remaining = budget.saturating_sub(job.start.elapsed());
                 let result = model
-                    .rank_cancelable(
+                    .rerank_with_segments(
                         &job.request,
                         &job.candidates,
+                        &job.metadata,
+                        &job.segments,
                         remaining,
                         &CancellationToken::new(sequence.clone(), job.revision),
                     )
-                    .and_then(|order| {
-                        validate_order(&order, job.candidates.len())?;
-                        Ok(order)
+                    .and_then(|ranked| {
+                        let mut seen = std::collections::HashSet::new();
+                        for c in &ranked {
+                            if c.text.is_empty()
+                                || c.text.chars().count() > 256
+                                || c.text.chars().any(char::is_control)
+                                || !seen.insert(&c.text)
+                            {
+                                return Err("invalid reranked candidate".into());
+                            }
+                            let allowed_generated = (c.source == "zenz_verified_draft"
+                                && matches!(
+                                    model.name(),
+                                    "resident_zenz_onnx_hybrid" | "resident_zenz_verified"
+                                ))
+                                || (c.source == "mozc_segment_refined"
+                                    && model.name().contains("shared_decision"));
+                            if !job.candidates.iter().any(|old| old.text == c.text)
+                                && !allowed_generated
+                            {
+                                return Err("unverified generated candidate".into());
+                            }
+                        }
+                        if ranked.len() > job.candidates.len() + 1 {
+                            return Err("too many generated candidates".into());
+                        }
+                        Ok(ranked)
                     });
                 if sequence.load(Ordering::Acquire) == job.revision {
                     *results.lock().unwrap() = Some(ResultMessage {
@@ -111,7 +145,7 @@ impl Engine {
         engine
     }
     pub fn submit(&mut self, request: Request) -> Result<Snapshot, String> {
-        self.submit_inner(request, None)
+        self.submit_inner(request, None, Vec::new(), Vec::new())
     }
     /// Accept real IME candidates without replacing their text with generated words.
     /// The caller must supply trusted input-scope flags and enforce its own UI epoch.
@@ -120,6 +154,23 @@ impl Engine {
         request: Request,
         texts: Vec<String>,
     ) -> Result<Snapshot, String> {
+        self.submit_external_with_metadata(request, texts, Vec::new())
+    }
+    pub fn submit_external_with_metadata(
+        &mut self,
+        request: Request,
+        texts: Vec<String>,
+        metadata: Vec<CandidateMetadata>,
+    ) -> Result<Snapshot, String> {
+        self.submit_external_with_segments(request, texts, metadata, Vec::new())
+    }
+    pub fn submit_external_with_segments(
+        &mut self,
+        request: Request,
+        texts: Vec<String>,
+        metadata: Vec<CandidateMetadata>,
+        segments: Vec<SegmentChoice>,
+    ) -> Result<Snapshot, String> {
         if request.kind == InputKind::Normal {
             if texts.len() > 64 {
                 return Err("at most 64 external candidates are supported".into());
@@ -127,7 +178,7 @@ impl Engine {
             let mut seen = std::collections::HashSet::new();
             for text in &texts {
                 if text.is_empty()
-                    || text.chars().count() > 128
+                    || text.chars().count() > 256
                     || text.chars().any(char::is_control)
                     || !seen.insert(text.clone())
                 {
@@ -142,12 +193,38 @@ impl Engine {
                 source: "external_ime".into(),
             })
             .collect();
-        self.submit_inner(request, Some(candidates))
+        self.submit_inner(request, Some(candidates), metadata, segments)
+    }
+    pub fn submit_external_candidates_with_segments(
+        &mut self,
+        request: Request,
+        candidates: Vec<Candidate>,
+        metadata: Vec<CandidateMetadata>,
+        segments: Vec<SegmentChoice>,
+    ) -> Result<Snapshot, String> {
+        if request.kind == InputKind::Normal {
+            if candidates.len() > 64 {
+                return Err("at most 64 external candidates are supported".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            for c in &candidates {
+                if c.text.is_empty()
+                    || c.text.chars().count() > 256
+                    || c.text.chars().any(char::is_control)
+                    || !seen.insert(c.text.clone())
+                {
+                    return Err("invalid or duplicate external candidate".into());
+                }
+            }
+        }
+        self.submit_inner(request, Some(candidates), metadata, segments)
     }
     fn submit_inner(
         &mut self,
         request: Request,
         external: Option<Vec<Candidate>>,
+        mut metadata: Vec<CandidateMetadata>,
+        segments: Vec<SegmentChoice>,
     ) -> Result<Snapshot, String> {
         validate_request(&request).map_err(str::to_owned)?;
         let start = Instant::now();
@@ -162,7 +239,31 @@ impl Engine {
         } else {
             external.unwrap_or_else(|| self.dictionary.lookup(&request.reading))
         };
+        let before_history: Vec<String> = candidates.iter().map(|c| c.text.clone()).collect();
         self.history.apply(&request, &mut candidates);
+        if !metadata.is_empty() && metadata.len() == before_history.len() {
+            let mut reordered_meta = Vec::with_capacity(candidates.len());
+            for c in &candidates {
+                if let Some(pos) = before_history.iter().position(|t| t == &c.text) {
+                    reordered_meta.push(metadata[pos].clone());
+                }
+            }
+            if reordered_meta.len() == candidates.len() {
+                metadata = reordered_meta;
+            }
+        }
+        // This mode verifies the original reading, including on timeout or rejection.
+        if self.model_name == "resident_zenz_verified" && metadata.len() == candidates.len() {
+            if let Some(base) = metadata
+                .iter()
+                .position(|m| m.edit_kind == crate::EditKind::Exact)
+            {
+                let original = candidates.remove(base);
+                candidates.insert(0, original);
+                let original_meta = metadata.remove(base);
+                metadata.insert(0, original_meta);
+            }
+        }
         let base_us = start.elapsed().as_micros() as u64;
         let mut snapshot = Snapshot {
             revision,
@@ -180,21 +281,32 @@ impl Engine {
             total_us: base_us,
         };
         let mut waiting = false;
-        if !sensitive && !request.private && !candidates.is_empty() {
+        if !sensitive && !request.private && !candidates.is_empty() && self.ai_enabled {
             if let Some(pending) = &self.pending {
-                let limit = if self.model_name.contains("zenz")
+                let default_limit = if self.model_name.contains("zenz")
                     || self.model_name.contains("context_rule")
+                    || self.model_name.contains("shared_decision")
                 {
                     64
+                } else if self.model_name.contains("diff_v1") || self.model_name.contains("plan_v2")
+                {
+                    12
                 } else {
                     8
                 };
+                let limit = self
+                    .ai_candidate_limit
+                    .map_or(default_limit, |n| n.clamp(1, default_limit));
                 let model_candidates: Vec<Candidate> =
                     candidates.iter().take(limit).cloned().collect();
+                let model_metadata: Vec<CandidateMetadata> =
+                    metadata.into_iter().take(limit).collect();
                 *pending.job.lock().map_err(|_| "worker queue unavailable")? = Some(Job {
                     revision,
                     request: request.clone(),
                     candidates: model_candidates,
+                    metadata: model_metadata,
+                    segments,
                     start,
                 });
                 pending.wake.notify_one();
@@ -235,12 +347,13 @@ impl Engine {
                         current.snapshot.detail = "deadline_fallback".into();
                     } else {
                         match message.result {
-                            Ok(order) => {
-                                let old = current.snapshot.candidates.clone();
-                                let scored = order.len();
-                                let mut reordered: Vec<Candidate> =
-                                    order.into_iter().map(|i| old[i].clone()).collect();
-                                reordered.extend_from_slice(&old[scored..]);
+                            Ok(mut reordered) => {
+                                for old in &current.snapshot.candidates {
+                                    if !reordered.iter().any(|c| c.text == old.text) {
+                                        reordered.push(old.clone());
+                                    }
+                                }
+                                reordered.truncate(64);
                                 current.snapshot.candidates = reordered;
                                 current.snapshot.phase = "reranked".into();
                                 current.snapshot.detail = self.model_name.clone();
@@ -311,8 +424,20 @@ impl Engine {
         }
         self.current = None;
     }
+    pub fn configure_history_storage(&mut self, path: std::path::PathBuf) {
+        self.history.configure_storage(path);
+    }
+    pub fn reload_history_if_changed(&mut self) -> bool {
+        self.history.reload_if_changed()
+    }
+    pub fn clear_history_persisted(&mut self) {
+        self.history.clear_persisted();
+    }
     pub fn set_history(&mut self, enabled: bool) {
         self.history.set_enabled(enabled);
+    }
+    pub fn set_history_limit(&mut self, limit: usize) {
+        self.history.set_max_entries(limit);
     }
     pub fn history_enabled(&self) -> bool {
         self.history.enabled()
@@ -320,11 +445,29 @@ impl Engine {
     pub fn history_len(&self) -> usize {
         self.history.len()
     }
+    pub fn history_entries_snapshot(&self) -> Vec<(String, String, u32, u64)> {
+        self.history.entries_snapshot()
+    }
     pub fn clear_history(&mut self) {
         self.history.clear();
     }
     pub fn dictionary(&self) -> &Dictionary {
         &self.dictionary
+    }
+    pub fn dictionary_mut(&mut self) -> &mut Dictionary {
+        &mut self.dictionary
+    }
+    pub fn set_ai_enabled(&mut self, enabled: bool) {
+        self.ai_enabled = enabled;
+    }
+    pub fn set_ai_candidate_limit(&mut self, limit: Option<usize>) {
+        self.ai_candidate_limit = limit;
+    }
+    pub fn ai_enabled_flag(&self) -> bool {
+        self.ai_enabled
+    }
+    pub fn ai_enabled(&self) -> bool {
+        self.ai_enabled && self.pending.is_some()
     }
     pub fn apply_history(&self, request: &Request, candidates: &mut [Candidate]) {
         self.history.apply(request, candidates);
@@ -353,6 +496,33 @@ impl Drop for Engine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn verified_generation_starts_with_original_reading_baseline() {
+        let mut e = Engine::new(Dictionary::demo(), None, Duration::from_millis(1));
+        e.model_name = "resident_zenz_verified".into();
+        let metadata = vec![
+            CandidateMetadata {
+                edit_kind: crate::EditKind::Dakuten,
+                ..Default::default()
+            },
+            CandidateMetadata {
+                edit_kind: crate::EditKind::Exact,
+                ..Default::default()
+            },
+        ];
+        let snapshot = e
+            .submit_external_with_metadata(
+                r("かいき"),
+                vec!["会議".into(), "回帰".into()],
+                metadata,
+            )
+            .unwrap();
+        assert_eq!(snapshot.candidates[0].text, "回帰");
+        assert_eq!(
+            e.poll(snapshot.revision).unwrap().candidates[0].text,
+            "回帰"
+        );
+    }
     use super::*;
     use crate::model::DemoReranker;
     fn r(reading: &str) -> Request {
@@ -473,7 +643,8 @@ mod tests {
     #[test]
     fn length_limit() {
         let mut e = engine(1, 100);
-        assert!(e.submit(r(&"あ".repeat(129))).is_err());
+        assert!(e.submit(r(&"あ".repeat(200))).is_ok());
+        assert!(e.submit(r(&"あ".repeat(257))).is_err());
     }
     #[test]
     fn external_candidates_preserved() {
@@ -491,7 +662,7 @@ mod tests {
         assert!(e
             .submit_external(r("はし"), vec!["橋".into(), "橋".into()])
             .is_err());
-        assert!(e.submit_external(r("はし"), vec!["x".repeat(129)]).is_err());
+        assert!(e.submit_external(r("はし"), vec!["x".repeat(257)]).is_err());
     }
     #[test]
     fn duplicate_commit_idempotent() {
@@ -504,5 +675,38 @@ mod tests {
         let second = e.submit(r("はし")).unwrap();
         e.commit_text(second.revision, "橋").unwrap();
         assert_eq!(e.submit(r("はし")).unwrap().candidates[0].text, "橋");
+    }
+    #[test]
+    fn ai_candidate_limit_reranks_prefix_and_preserves_tail() {
+        let mut e = engine(1, 200);
+        e.set_ai_candidate_limit(Some(2));
+        // Case 1: "箸" is inside the top-2 AI range -> AI promotes it to #1, tail stays intact
+        let s1 = e
+            .submit_external(
+                r("はし"),
+                vec!["橋".into(), "箸".into(), "端".into(), "嘴".into()],
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let after1 = e.poll(s1.revision).unwrap();
+        assert_eq!(after1.phase, "reranked");
+        let texts1: Vec<&str> = after1.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts1, vec!["箸", "橋", "端", "嘴"]);
+        // Tail candidates beyond the AI range remain fully committable.
+        assert_eq!(e.commit_text(after1.revision, "嘴").unwrap(), "嘴");
+
+        // Case 2: "箸" is outside the top-2 AI range (index 2) -> untouched by AI, still preserved
+        let s2 = e
+            .submit_external(
+                r("はし"),
+                vec!["橋".into(), "端".into(), "箸".into(), "嘴".into()],
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let after2 = e.poll(s2.revision).unwrap();
+        assert_eq!(after2.phase, "reranked");
+        let texts2: Vec<&str> = after2.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts2, vec!["橋", "端", "箸", "嘴"]);
+        assert_eq!(e.commit_text(after2.revision, "箸").unwrap(), "箸");
     }
 }

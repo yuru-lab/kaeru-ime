@@ -1,1 +1,0 @@
-EXPERIMENT: overriding GGUF pre-tokenizer to gpt-2. Tokenizer equivalence is not fully certified.

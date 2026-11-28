@@ -1,0 +1,156 @@
+use kaeru_engine::rewriters::{
+    natural_calc_candidates, natural_date_candidates, run_rewriters, special_rewrite_candidates,
+    weekday_sun0, RewriterConfig,
+};
+use kaeru_engine::{default_symbol_table, lookup_symbols};
+
+#[test]
+fn default_symbols_tsv_loads_cleanly_and_supports_runtime_extension() {
+    let tbl = default_symbol_table();
+    assert!(tbl.reading_count() >= 60, "count={}", tbl.reading_count());
+    assert!(lookup_symbols("きごう").iter().any(|s| s == "※"));
+    assert!(lookup_symbols("ぎりしゃ").iter().any(|s| s == "λ"));
+    assert!(lookup_symbols("すうがく").iter().any(|s| s == "∞"));
+    assert!(lookup_symbols("たんい").iter().any(|s| s == "℃"));
+    assert!(lookup_symbols("ろーま").iter().any(|s| s == "Ⅳ"));
+    assert!(lookup_symbols("けいせん").iter().any(|s| s == "┌"));
+    assert!(lookup_symbols("やじるし").iter().any(|s| s == "⇒"));
+    assert!(lookup_symbols("おんぷ").iter().any(|s| s == "♪"));
+    assert!(lookup_symbols("ちぇっく").iter().any(|s| s == "✓"));
+
+    let mut custom = tbl.clone();
+    custom.extend_from_tsv("かえる\t🐸\tcustom\n");
+    assert!(custom.lookup("かえる").iter().any(|s| s == "🐸"));
+}
+
+#[test]
+fn rewrites_era_symbols_and_dates() {
+    let era = special_rewrite_candidates("2026");
+    assert!(era.iter().any(|c| c.text == "令和8年"));
+    assert!(era.iter().any(|c| c.text == "２０２６"));
+
+    let sym = special_rewrite_candidates("やじるし");
+    assert!(sym.iter().any(|c| c.text == "→"));
+
+    let today = special_rewrite_candidates("きょう");
+    assert!(today.iter().any(|c| c.text.contains('年') && c.text.contains('日')));
+
+    let big_num = special_rewrite_candidates("1250000");
+    assert!(big_num.iter().any(|c| c.text == "1,250,000"));
+    assert!(big_num.iter().any(|c| c.text == "125万"));
+}
+
+#[test]
+fn delegate_natural_date_explicit_weekday_and_calc() {
+    assert_eq!(weekday_sun0(2026, 11, 25), 3); // 水
+    let next_thu = natural_date_candidates("らいしゅうのもくようび", 2026, 11, 25, 9, 10);
+    assert!(next_thu.contains(&"12月3日(木)".to_string()), "got {next_thu:?}");
+
+    // Arbitrary explicit dates -> automatic weekday (2026-12-25 is Friday = 金)
+    let xmas_md = natural_date_candidates("12/25", 2026, 11, 25, 9, 10);
+    assert!(xmas_md.contains(&"12月25日(金)".to_string()), "got {xmas_md:?}");
+
+    let xmas_jp = natural_date_candidates("12がつ25にち", 2026, 11, 25, 9, 10);
+    assert!(xmas_jp.contains(&"12月25日(金)".to_string()), "got {xmas_jp:?}");
+
+    let xmas_ymd = natural_date_candidates("2026/12/25", 2026, 11, 25, 9, 10);
+    assert!(xmas_ymd.contains(&"2026年12月25日(金)".to_string()), "got {xmas_ymd:?}");
+    assert!(xmas_ymd.contains(&"令和8年12月25日(金)".to_string()), "got {xmas_ymd:?}");
+
+    // Leap year validation: 2026-02-29 invalid, 2028-02-29 valid (Tuesday = 火)
+    assert!(natural_date_candidates("2026/2/29", 2026, 11, 25, 9, 10).is_empty());
+    let leap = natural_date_candidates("2028/2/29", 2026, 11, 25, 9, 10);
+    assert!(leap.contains(&"2028年2月29日(火)".to_string()), "got {leap:?}");
+
+    // Time offsets
+    let in_3h = natural_date_candidates("3じかんご", 2026, 11, 25, 9, 10);
+    assert!(in_3h.contains(&"12:10".to_string()), "got {in_3h:?}");
+
+    let in_3d = natural_date_candidates("みっかご", 2026, 11, 25, 9, 10);
+    assert!(in_3d.contains(&"11月28日(土)".to_string()), "got {in_3d:?}");
+
+    // Tax, discount, split-bill & arithmetic
+    let tax = natural_calc_candidates("ぜいこみ1280");
+    assert!(tax.contains(&"1,408円".to_string()), "got {tax:?}");
+
+    let disc = natural_calc_candidates("20%びき3980");
+    assert!(disc.contains(&"3,184円".to_string()), "got {disc:?}");
+
+    let split = natural_calc_candidates("わりかん12500/4");
+    assert!(split.contains(&"3,125円".to_string()), "got {split:?}");
+
+    let expr = natural_calc_candidates("1280*1.1=");
+    assert!(expr.contains(&"1408".to_string()), "got {expr:?}");
+    assert!(expr.contains(&"1,408".to_string()), "got {expr:?}");
+
+    // Explicit `12/25=` still evaluates as arithmetic when `=` is typed, while `12/25` stays date
+    assert!(natural_calc_candidates("12/25").is_empty());
+    assert!(natural_calc_candidates("12/25=").contains(&"0.48".to_string()));
+
+    let parens = natural_calc_candidates("(1500+2500)/4");
+    assert!(parens.contains(&"1000".to_string()), "got {parens:?}");
+
+    assert!(natural_calc_candidates("10/0").is_empty());
+}
+
+#[test]
+fn rewriter_plugins_respect_individual_on_off_toggles() {
+    let def = RewriterConfig::default();
+
+    // Developer plugins are OFF by default (zero noise for everyday users!)
+    assert!(run_rewriters("えぽっく", &def).is_empty());
+    assert!(run_rewriters("ゆーゆーあいでぃー", &def).is_empty());
+    assert!(run_rewriters("0xff", &def).is_empty());
+    assert!(!run_rewriters("1700000000", &def).iter().any(|c| c.source == "delegate_epoch"));
+
+    // Turning OFF `symbols` disables ONLY symbols while keeping `calc` & `date_weekday` ON!
+    let no_sym = RewriterConfig {
+        symbols: false,
+        ..def.clone()
+    };
+    assert!(run_rewriters("やじるし", &no_sym).is_empty());
+    assert!(!run_rewriters("ぜいこみ1280", &no_sym).is_empty());
+
+    // Turning OFF `date_weekday` disables ONLY dates while keeping symbols ON!
+    let no_date = RewriterConfig {
+        date_weekday: false,
+        ..def.clone()
+    };
+    assert!(run_rewriters("12/25", &no_date).is_empty());
+    assert!(!run_rewriters("やじるし", &no_date).is_empty());
+
+    // Developer plugins ON: Unix Epoch bidirectional, UUID v7/v4, Hex/Bin base conversion
+    let dev = RewriterConfig {
+        unix_epoch: true,
+        uuid: true,
+        base_convert: true,
+        ..def
+    };
+    let ep_fwd = run_rewriters("えぽっく", &dev);
+    assert!(ep_fwd.iter().any(|c| c.text.contains("+09:00")), "got {ep_fwd:?}");
+
+    // 1700000000 UTC = 2023-11-14 22:13:20 UTC = 2023-11-15 07:13:20 JST (Wednesday = 水)
+    let ep_rev = run_rewriters("1700000000", &dev);
+    assert!(
+        ep_rev.iter().any(|c| c.text == "2023-11-15 07:13:20 JST"),
+        "got {ep_rev:?}"
+    );
+    assert!(
+        ep_rev.iter().any(|c| c.text == "2023年11月15日(水) 07:13:20"),
+        "got {ep_rev:?}"
+    );
+
+    let uuids = run_rewriters("ゆーゆーあいでぃー", &dev);
+    assert_eq!(uuids.len(), 2);
+    assert_eq!(uuids[0].text.len(), 36);
+    assert_eq!(uuids[0].text.chars().nth(14), Some('7')); // UUID v7
+    assert_eq!(uuids[1].text.chars().nth(14), Some('4')); // UUID v4
+
+    let hex = run_rewriters("0xff", &dev);
+    assert!(hex.iter().any(|c| c.text == "255"), "got {hex:?}");
+    assert!(hex.iter().any(|c| c.text == "0b11111111"), "got {hex:?}");
+
+    let bin = run_rewriters("0b101010", &dev);
+    assert!(bin.iter().any(|c| c.text == "42"), "got {bin:?}");
+    assert!(bin.iter().any(|c| c.text == "0x2A"), "got {bin:?}");
+}

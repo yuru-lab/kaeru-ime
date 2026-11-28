@@ -1,0 +1,222 @@
+//! End-to-end tests for `ConversionPipelineFsm`, `CandidatePool`, `ConvertIntent`, and `ConversionTrace`.
+use kaeru_engine::{
+    romaji::roman_to_kana, CandidateLayer, ConversionEngine, ConvertIntent, ConvertRequest,
+    DecoderMode, EngineConfig, EnglishAssist, KanjiReadingsTable, KnowledgeGraph, LlamaConfig,
+    LlamaRuntime, PersonalIndex, PipelineStage, PromptFormat, VocabTrie,
+};
+use std::path::Path;
+
+fn try_load_real_engine() -> Option<ConversionEngine<VocabTrie>> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dylib_candidates: &[&str] = if cfg!(windows) {
+        &[
+            ".experiments/llama-build-v2/bin/Release/llama.dll",
+            ".experiments/llama-build-v2/bin/llama.dll",
+        ]
+    } else if cfg!(target_os = "macos") {
+        &[".experiments/llama-build-v2/bin/libllama.dylib"]
+    } else {
+        &[".experiments/llama-build-v2/bin/libllama.so"]
+    };
+    let dylib = dylib_candidates
+        .iter()
+        .map(|rel| root.join(rel))
+        .find(|p| p.is_file())?;
+    let model = root.join(".experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf");
+    let lex_dir = root.join(".experiments/v2-assets/lexicon");
+    if !model.is_file()
+        || !lex_dir.join("kanji_readings.klex").is_file()
+        || !lex_dir.join("vocab_trie.klex").is_file()
+    {
+        return None;
+    }
+    let kanji = KanjiReadingsTable::open(&lex_dir.join("kanji_readings.klex")).ok()?;
+    let vocab = VocabTrie::open(&lex_dir.join("vocab_trie.klex")).ok()?;
+    let llama = LlamaRuntime::load(
+        &dylib,
+        &model,
+        LlamaConfig {
+            n_ctx: 512,
+            n_batch: 192,
+            n_seq_max: 6,
+            n_threads: 4,
+            n_gpu_layers: 0,
+            gpt2_pretokenizer_compat: true,
+        },
+    )
+    .ok()?;
+    let mut eng = ConversionEngine::new(
+        llama,
+        kanji,
+        vocab,
+        PersonalIndex::new(200),
+        EngineConfig {
+            mode: DecoderMode::ReadingCursorBeam,
+            prompt_format: PromptFormat::ZenzV3,
+            beam_width: 1,
+            rescore_alpha: 0.0,
+            ..Default::default()
+        },
+    );
+    let gpath = lex_dir.join("knowledge.kgraph");
+    if gpath.is_file() {
+        if let Ok(g) = KnowledgeGraph::open(&gpath) {
+            eng = eng.with_graph(g);
+        }
+    }
+    if let Ok(ea) = EnglishAssist::load_from_dir(&lex_dir) {
+        eng = eng.with_english(ea);
+    }
+    Some(eng)
+}
+
+#[test]
+fn conversion_fsm_traces_all_routes_intents_and_layer_invariants() {
+    let Some(mut eng) = try_load_real_engine() else {
+        eprintln!("skipping conversion_fsm_tests: local model/lexicon assets not present");
+        return;
+    };
+
+    // 1. Empty route short-circuits immediately
+    let res_empty = eng
+        .convert(&ConvertRequest {
+            reading: String::new(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(res_empty.candidates.is_empty());
+    assert_eq!(res_empty.trace.route, "Empty");
+    assert_eq!(
+        res_empty.trace.stages,
+        vec![PipelineStage::ClassifyRoute, PipelineStage::Done]
+    );
+
+    // 2. StandaloneAscii route
+    let res_ascii = eng
+        .convert(&ConvertRequest {
+            reading: roman_to_kana("typo", true),
+            raw_ascii: "typo".into(),
+            max_candidates: 8,
+            budget_ms: 2000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(res_ascii.candidates[0].text, "typo");
+    assert_eq!(res_ascii.trace.route, "StandaloneAscii");
+    assert_eq!(
+        res_ascii.trace.stages,
+        vec![
+            PipelineStage::ClassifyRoute,
+            PipelineStage::BuildStandaloneAscii,
+            PipelineStage::ApplyPersonal,
+            PipelineStage::FinalizePool,
+            PipelineStage::Done,
+        ]
+    );
+
+    // 3. Multi-ASCII flat MixedAsciiJapanese route (zero recursion!)
+    let res_multi = eng
+        .convert(&ConvertRequest {
+            reading: roman_to_kana("rustdetypowotyekku", true),
+            raw_ascii: "rustdetypowotyekku".into(),
+            max_candidates: 8,
+            budget_ms: 5000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(res_multi.candidates[0].text, "rustでtypoをチェック");
+    assert_eq!(res_multi.trace.route, "MixedAsciiJapanese");
+    assert_eq!(
+        res_multi.trace.stages,
+        vec![
+            PipelineStage::ClassifyRoute,
+            PipelineStage::ComposeMixedSegments,
+            PipelineStage::ApplyPersonal,
+            PipelineStage::FinalizePool,
+            PipelineStage::Done,
+        ]
+    );
+
+    // 4. LivePreview vs FullConvert intent differentiation:
+    //    LivePreview MUST skip EvaluateTypo and heavy RankedTankanji expansion!
+    let req_kou = ConvertRequest {
+        reading: "こう".into(),
+        max_candidates: 48,
+        budget_ms: 5000,
+        allow_typos: true,
+        ..Default::default()
+    };
+    let live_res = eng.convert_live(&req_kou).unwrap();
+    assert_eq!(live_res.trace.intent, ConvertIntent::LivePreview);
+    assert!(
+        !live_res.trace.stages.contains(&PipelineStage::EvaluateTypo),
+        "LivePreview must skip EvaluateTypo: {:?}",
+        live_res.trace.stages
+    );
+    assert_eq!(
+        live_res.trace.layer_counts[CandidateLayer::RankedTankanji.index()],
+        0,
+        "LivePreview must skip heavy 48-kanji Tankanji expansion"
+    );
+
+    let full_res = eng.convert(&req_kou).unwrap();
+    assert_eq!(full_res.trace.intent, ConvertIntent::FullConvert);
+    assert!(
+        full_res.trace.stages.contains(&PipelineStage::EvaluateTypo),
+        "FullConvert with allow_typos must traverse EvaluateTypo: {:?}",
+        full_res.trace.stages
+    );
+    assert!(
+        full_res.trace.layer_counts[CandidateLayer::RankedTankanji.index()] >= 30,
+        "FullConvert on `こう` must populate rich RankedTankanji layer, got {:?}",
+        full_res.trace.layer_counts
+    );
+
+    // 5. Structural Typo Rank #2+ invariant via VerifiedTypoRepair layer
+    let res_typo = eng
+        .convert(&ConvertRequest {
+            reading: "ふいんき".into(),
+            max_candidates: 12,
+            budget_ms: 5000,
+            allow_typos: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        res_typo.candidates[0].edit_kind,
+        kaeru_engine::EditKind::Exact,
+        "Rank #1 must ALWAYS be EditKind::Exact, got {:?}",
+        res_typo.candidates
+    );
+    assert!(
+        res_typo
+            .candidates
+            .iter()
+            .skip(1)
+            .take(3)
+            .any(|c| c.text == "雰囲気"),
+        "`ふいんき` must offer `雰囲気` in Rank #2..#4 via VerifiedTypoRepair, got {:?}",
+        res_typo.candidates
+    );
+    assert!(
+        res_typo.trace.layer_counts[CandidateLayer::VerifiedTypoRepair.index()] >= 1,
+        "VerifiedTypoRepair layer count must be >= 1: {:?}",
+        res_typo.trace.layer_counts
+    );
+
+    // 6. ExplicitDelegate (calculator) > PrimaryExact invariant
+    let res_calc = eng
+        .convert(&ConvertRequest {
+            reading: "ぜいこみ1280".into(),
+            max_candidates: 8,
+            budget_ms: 3000,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(res_calc.candidates[0].text, "1,408円");
+    assert!(
+        res_calc.trace.layer_counts[CandidateLayer::ExplicitDelegate.index()] >= 1,
+        "ExplicitDelegate layer must hold calculator result: {:?}",
+        res_calc.trace.layer_counts
+    );
+}

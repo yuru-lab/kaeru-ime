@@ -1,4 +1,4 @@
-use crate::Candidate;
+use crate::{Candidate, EditKind};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -42,6 +42,15 @@ impl Dictionary {
             } else {
                 values.push(candidate);
             }
+        }
+    }
+    pub fn replace_user_entries(&mut self, entries: &[crate::config::UserDictEntry]) {
+        for values in self.entries.values_mut() {
+            values.retain(|c| c.source != "user_dictionary");
+        }
+        self.entries.retain(|_, v| !v.is_empty());
+        for e in entries {
+            self.add(&e.reading, &e.surface, "user_dictionary");
         }
     }
     /// Import exported Mozc user dictionaries. POS/comment fields are retained in
@@ -88,6 +97,32 @@ impl Dictionary {
             .filter(|c| c.source == "user_dictionary")
             .cloned()
             .collect()
+    }
+    /// Returns exact user dictionary matches plus stem+particle expansions
+    /// (e.g., `せいりゅう` -> `聖竜` also matches segment `せいりゅうの` -> `聖竜の`).
+    pub fn user_entries_with_particles(&self, reading: &str) -> Vec<Candidate> {
+        let norm = normalize(reading);
+        let mut out = self.user_entries(&norm);
+        let particles = [
+            "から", "まで", "より", "って", "です", "だよ", "だね", "たち", "の", "が", "を", "に",
+            "は", "と", "へ", "も", "で", "や", "だ", "な", "ら",
+        ];
+        for p in particles {
+            if let Some(stem) = norm.strip_suffix(p) {
+                if !stem.is_empty() {
+                    for entry in self.user_entries(stem) {
+                        let combined = format!("{}{p}", entry.text);
+                        if !out.iter().any(|c| c.text == combined) {
+                            out.push(Candidate {
+                                text: combined,
+                                source: "user_dictionary".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
     pub fn user_entry_count(&self) -> usize {
         self.entries
@@ -234,21 +269,39 @@ pub fn normalize(value: &str) -> String {
         .collect()
 }
 
-pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
+pub fn generate_typo_correction_readings_with_kind(reading: &str) -> Vec<(String, EditKind)> {
+    expand_reading_variants(reading, true)
+}
+
+pub fn expand_reading_variants(
+    reading: &str,
+    include_legacy_word_rules: bool,
+) -> Vec<(String, EditKind)> {
     let norm = normalize(reading);
     if norm.is_empty() {
         return Vec::new();
     }
-    let mut variants = Vec::new();
-    let mut push_variant = |v: String| {
-        if !v.is_empty() && v != norm && v != reading && !variants.contains(&v) {
-            variants.push(v);
+    let mut variants: Vec<(String, EditKind)> = Vec::new();
+    let mut push_variant = |v: String, kind: EditKind| {
+        if !v.is_empty()
+            && v != norm
+            && v != reading
+            && !variants.iter().any(|(existing, _)| existing == &v)
+        {
+            variants.push((v, kind));
         }
     };
 
     let mut cur = norm.clone();
+    let mut primary_kind = EditKind::Exact;
+    let mark_kind = |kind: EditKind, current: &mut EditKind| {
+        if *current == EditKind::Exact {
+            *current = kind;
+        }
+    };
 
     // 1. Exact greeting & conversational typos
+    let before_greeting = cur.clone();
     if cur == "こんにちわ" {
         cur = "こんにちは".into();
     } else if cur == "こんばんわ" {
@@ -267,9 +320,12 @@ pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
     if cur.contains("おねがいしやす") {
         cur = cur.replace("おねがいしやす", "おねがいします");
     }
+    if cur != before_greeting {
+        mark_kind(EditKind::TrailingSlip, &mut primary_kind);
+    }
 
-    // 2. Small-kana (拗音・促音), dakuten (濁点), and single-n ("ん"抜け) romaji typos
-    const SUBSTRING_TYPOS: &[(&str, &str)] = &[
+    // 2A. Algorithmic small-kana (拗音・促音) normalization on palatalized syllables
+    const PALATAL_PAIRS: &[(&str, &str)] = &[
         ("きよう", "きょう"),
         ("しやかい", "しゃかい"),
         ("かいしや", "かいしゃ"),
@@ -290,15 +346,19 @@ pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
         ("はつぴよう", "はっぴょう"),
         ("はっぴよう", "はっぴょう"),
         ("はつぴょう", "はっぴょう"),
-        ("ありかとう", "ありがとう"),
-        ("かっこう", "がっこう"),
-        ("かいきに", "かいぎに"),
-        ("かいきを", "かいぎを"),
-        ("かいきで", "かいぎで"),
-        ("かいきは", "かいぎは"),
-        ("かいきの", "かいぎの"),
-        ("かんかえ", "かんがえ"),
-        ("もんたい", "もんだい"),
+        ("けかを", "けっかを"),
+        ("けかが", "けっかが"),
+        ("しぱい", "しっぱい"),
+    ];
+    for (bad, good) in PALATAL_PAIRS {
+        if cur.contains(bad) {
+            cur = cur.replace(bad, good);
+            mark_kind(EditKind::SmallKana, &mut primary_kind);
+        }
+    }
+
+    // 2B. Single-n ("ん"抜け) romaji typos
+    const SINGLE_N_PAIRS: &[(&str, &str)] = &[
         ("げにん", "げんいん"),
         ("てにん", "てんいん"),
         ("ぜにん", "ぜんいん"),
@@ -311,7 +371,6 @@ pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
         ("かたん", "かんたん"),
         ("もだい", "もんだい"),
         ("じゅび", "じゅんび"),
-        ("しぱい", "しっぱい"),
         ("へかん", "へんかん"),
         ("かてんを", "かんてんを"),
         ("かてんお", "かんてんお"),
@@ -324,21 +383,44 @@ pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
         ("げんいのきゅうめい", "げんいんをきゅうめい"),
         ("げにのきゅうめい", "げんいんをきゅうめい"),
         ("たにを", "たんいを"),
-        ("けかを", "けっかを"),
-        ("けかが", "けっかが"),
     ];
-    for (bad, good) in SUBSTRING_TYPOS {
+    for (bad, good) in SINGLE_N_PAIRS {
         if cur.contains(bad) {
             cur = cur.replace(bad, good);
+            mark_kind(EditKind::SingleNOmission, &mut primary_kind);
         }
+    }
+
+    // 2C. Dakuten (濁点) typos
+    const DAKUTEN_PAIRS: &[(&str, &str)] = &[
+        ("ありかとう", "ありがとう"),
+        ("かいきに", "かいぎに"),
+        ("かいきを", "かいぎを"),
+        ("かいきで", "かいぎで"),
+        ("かいきは", "かいぎは"),
+        ("かいきの", "かいぎの"),
+        ("かんかえ", "かんがえ"),
+        ("もんたい", "もんだい"),
+    ];
+    for (bad, good) in DAKUTEN_PAIRS {
+        if cur.contains(bad) {
+            cur = cur.replace(bad, good);
+            mark_kind(EditKind::Dakuten, &mut primary_kind);
+        }
+    }
+    if include_legacy_word_rules && cur.contains("かっこう") && cur != "かっこう" {
+        cur = cur.replace("かっこう", "がっこう");
+        mark_kind(EditKind::Dakuten, &mut primary_kind);
     }
 
     // 3. Trailing conjugation / polite key-slip typos ("su" -> "shi", etc.)
     if let Some(stem) = cur.strip_suffix("ございまし") {
         cur = format!("{stem}ございます");
+        mark_kind(EditKind::TrailingSlip, &mut primary_kind);
     } else if let Some(stem) = cur.strip_suffix("しまし") {
         if !stem.is_empty() {
             cur = format!("{stem}します");
+            mark_kind(EditKind::TrailingSlip, &mut primary_kind);
         }
     }
 
@@ -384,6 +466,7 @@ pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
             if !rest.is_empty() || matches!(*prefix, "きょう" | "わたし" | "これ" | "それ" | "あれ")
             {
                 cur = format!("{prefix}は{rest}");
+                mark_kind(EditKind::ParticleSlip, &mut primary_kind);
                 break;
             }
         }
@@ -466,6 +549,7 @@ pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
             if before.chars().count() >= 2 && !before.ends_with('を') {
                 let after = &cur[pos + 'お'.len_utf8()..];
                 cur = format!("{before}を{after}");
+                mark_kind(EditKind::ParticleSlip, &mut primary_kind);
                 break;
             }
         }
@@ -530,13 +614,61 @@ pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
             if MOTION_VERBS.iter().any(|v| after_e.starts_with(v)) {
                 let before_e = &cur[..pos + place.len()];
                 cur = format!("{before_e}へ{after_e}");
+                mark_kind(EditKind::ParticleSlip, &mut primary_kind);
                 break 'dir;
             }
         }
     }
 
-    push_variant(cur);
+    if cur != norm {
+        let k = if primary_kind == EditKind::Exact {
+            EditKind::SmallKana
+        } else {
+            primary_kind
+        };
+        push_variant(cur, k);
+    }
+
+    // 7. Secondary dakuten hypotheses on ambiguous exact words (Tier 2 candidates:
+    // kept at #2 unless context strongly promotes them).
+    if norm == "かっこう" {
+        push_variant("がっこう".into(), EditKind::Dakuten);
+    } else if norm == "かいき" {
+        push_variant("かいぎ".into(), EditKind::Dakuten);
+    }
+
+    if !include_legacy_word_rules {
+        let chars: Vec<char> = norm.chars().collect();
+        for i in 0..chars.len() {
+            if i + 1 < chars.len()
+                && matches!(
+                    chars[i],
+                    'き' | 'し' | 'ち' | 'に' | 'ひ' | 'み' | 'り' | 'ぎ' | 'じ' | 'び' | 'ぴ'
+                )
+            {
+                let small = match chars[i + 1] {
+                    'や' => Some('ゃ'),
+                    'ゆ' => Some('ゅ'),
+                    'よ' => Some('ょ'),
+                    _ => None,
+                };
+                if let Some(sc) = small {
+                    let mut tmp = chars.clone();
+                    tmp[i + 1] = sc;
+                    push_variant(tmp.into_iter().collect(), EditKind::SmallKana);
+                }
+            }
+        }
+    }
+
     variants
+}
+
+pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
+    generate_typo_correction_readings_with_kind(reading)
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect()
 }
 
 pub fn primary_typo_corrected_reading(reading: &str) -> Option<String> {

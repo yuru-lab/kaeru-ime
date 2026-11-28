@@ -1,9 +1,0 @@
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
-     Running tests/protocol.rs (target/debug/deps/protocol-506c6c1bbc81b9fd)
-
-running 2 tests
-test jsonl_rejects_oversized_line ... ok
-test http_privacy_and_protocol ... ok
-
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-

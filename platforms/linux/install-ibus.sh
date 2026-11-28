@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Zero-to-Ready Installer for Kaeru IME on Linux (IBus + Settings App)
+# Supports both standalone Release tarball (`kaeru-ime-linux-x64.tar.gz`) and source repo layout.
+# Pass `--no-system-ibus` for isolated sandbox testing without sudo / host IBus restart.
+set -euo pipefail
+
+NO_SYSTEM_IBUS=0
+LEXICON_ARCHIVE=""
+SKIP_MODEL_DOWNLOAD=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-system-ibus) NO_SYSTEM_IBUS=1; shift ;;
+    --lexicon) LEXICON_ARCHIVE="$2"; shift 2 ;;
+    --skip-model-download) SKIP_MODEL_DOWNLOAD=1; shift ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+INSTALL_DIR="$DATA_HOME/kaeru-ime"
+LEX_DST="$INSTALL_DIR/lexicon"
+MODEL_DST="$INSTALL_DIR/models/ggml-model-Q5_K_M.gguf"
+
+if [[ -x "$HERE/bin/kaeru-ime" ]]; then
+  IS_RELEASE=1
+  BIN_IME="$HERE/bin/kaeru-ime"
+  BIN_SETTINGS="$HERE/bin/kaeru-settings"
+  LIB_DIR="$HERE/lib"
+  DATA_SRC="$HERE/data"
+  LIC_SRC="$HERE/licenses"
+  ICON_SRC="$HERE/kaeru-settings.png"
+  DL_SCRIPT="$HERE/download-model.sh"
+  REPO_LEX_SRC=""
+  REPO_MODEL_SRC=""
+else
+  IS_RELEASE=0
+  ROOT="$(cd "$HERE/../.." && pwd)"
+  BIN_IME="$ROOT/target/release/kaeru-ime"
+  BIN_SETTINGS="$ROOT/target/release/kaeru-settings"
+  LIB_DIR="$ROOT/.experiments/llama-build-v2/bin"
+  [[ -f "$LIB_DIR/libllama.so" ]] || LIB_DIR="$ROOT/.experiments/llama-build/bin"
+  DATA_SRC="$ROOT/data"
+  LIC_SRC="$ROOT/licenses"
+  ICON_SRC="$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png"
+  DL_SCRIPT="$ROOT/scripts/release/download-model.sh"
+  REPO_LEX_SRC="$ROOT/.experiments/v2-assets/lexicon"
+  REPO_MODEL_SRC="$ROOT/.experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf"
+fi
+
+if [[ ! -x "$BIN_IME" ]]; then
+  echo "kaeru-ime release binary not found: $BIN_IME" >&2
+  exit 1
+fi
+
+echo "[1/5] Installing runtime files to $INSTALL_DIR..."
+mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib" "$INSTALL_DIR/data" "$INSTALL_DIR/licenses" "$LEX_DST" "$(dirname "$MODEL_DST")"
+cp -f "$BIN_IME" "$INSTALL_DIR/bin/kaeru-ime"
+chmod +x "$INSTALL_DIR/bin/kaeru-ime"
+if [[ -x "$BIN_SETTINGS" ]]; then
+  cp -f "$BIN_SETTINGS" "$INSTALL_DIR/bin/kaeru-settings"
+  chmod +x "$INSTALL_DIR/bin/kaeru-settings"
+fi
+if [[ -f "$LIB_DIR/libllama.so" ]]; then
+  cp -a "$LIB_DIR"/libllama.so* "$LIB_DIR"/libggml*.so* "$INSTALL_DIR/lib/"
+fi
+for f in symbols.tsv itaiji_variants.tsv modern_extra_dict.tsv; do
+  [[ -f "$DATA_SRC/$f" ]] && cp -f "$DATA_SRC/$f" "$INSTALL_DIR/data/"
+done
+[[ -d "$LIC_SRC" ]] && cp -f "$LIC_SRC"/* "$INSTALL_DIR/licenses/" 2>/dev/null || true
+cp -f "$HERE/kaeru-ibus.sh" "$INSTALL_DIR/kaeru-ibus.sh"
+[[ -f "$HERE/uninstall.sh" ]] && cp -f "$HERE/uninstall.sh" "$INSTALL_DIR/uninstall.sh"
+[[ -f "$HERE/uninstall-ibus.sh" ]] && cp -f "$HERE/uninstall-ibus.sh" "$INSTALL_DIR/uninstall.sh"
+[[ -f "$DL_SCRIPT" ]] && cp -f "$DL_SCRIPT" "$INSTALL_DIR/download-model.sh"
+chmod +x "$INSTALL_DIR/kaeru-ibus.sh"
+[[ -f "$INSTALL_DIR/uninstall.sh" ]] && chmod +x "$INSTALL_DIR/uninstall.sh"
+[[ -f "$INSTALL_DIR/download-model.sh" ]] && chmod +x "$INSTALL_DIR/download-model.sh"
+
+echo "[2/5] Setting up lexicon & Micro-GraphRAG assets in $LEX_DST..."
+if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
+  FOUND_LEX=""
+  for cand in "$LEXICON_ARCHIVE" "$HERE/kaeru-lexicon-v2.tar.gz" "$(dirname "$HERE")/kaeru-lexicon-v2.tar.gz"; do
+    if [[ -n "$cand" && -f "$cand" ]]; then
+      FOUND_LEX="$cand"
+      break
+    fi
+  done
+  if [[ -n "$FOUND_LEX" ]]; then
+    echo "  Extracting $FOUND_LEX..."
+    TMP_LEX="$(mktemp -d)"
+    tar -xzf "$FOUND_LEX" -C "$TMP_LEX"
+    if [[ -d "$TMP_LEX/kaeru-lexicon-v2" ]]; then
+      cp -rf "$TMP_LEX/kaeru-lexicon-v2"/* "$LEX_DST/"
+    else
+      cp -rf "$TMP_LEX"/* "$LEX_DST/"
+    fi
+    rm -rf "$TMP_LEX"
+  elif [[ -n "$REPO_LEX_SRC" && -f "$REPO_LEX_SRC/vocab_trie.klex" ]]; then
+    cp -f "$REPO_LEX_SRC"/* "$LEX_DST/"
+  else
+    echo "WARNING: kaeru-lexicon-v2.tar.gz not found; extract it into $LEX_DST." >&2
+  fi
+fi
+
+echo "[3/5] Checking neural model (zenz-v3.2-small, CC-BY-SA 4.0)..."
+if [[ ! -f "$MODEL_DST" ]]; then
+  if [[ "$SKIP_MODEL_DOWNLOAD" == "0" && -x "$INSTALL_DIR/download-model.sh" ]]; then
+    "$INSTALL_DIR/download-model.sh" "$MODEL_DST"
+  elif [[ -n "$REPO_MODEL_SRC" && -f "$REPO_MODEL_SRC" ]]; then
+    cp -f "$REPO_MODEL_SRC" "$MODEL_DST"
+  fi
+fi
+
+echo "[4/5] Installing Kaeru Settings desktop launcher..."
+if [[ -x "$INSTALL_DIR/bin/kaeru-settings" ]]; then
+  DESKTOP_DIR="$DATA_HOME/applications"
+  ICON_DIR="$DATA_HOME/icons/hicolor/256x256/apps"
+  mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
+  [[ -f "$ICON_SRC" ]] && cp -f "$ICON_SRC" "$ICON_DIR/kaeru-settings.png"
+  cat > "$DESKTOP_DIR/kaeru-settings.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Kaeru IME 設定
+Comment=Kaeru Japanese/Bilingual AI IME Settings, Dictionary & Proofreading
+Exec=$INSTALL_DIR/bin/kaeru-settings
+Icon=kaeru-settings
+StartupWMClass=kaeru-settings
+Terminal=false
+Categories=Settings;
+Keywords=IME;Japanese;Kaeru;
+EOF
+  command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$DATA_HOME/icons/hicolor" 2>/dev/null || true
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+fi
+
+if [[ "$NO_SYSTEM_IBUS" == "1" ]]; then
+  echo "[5/5] Skipping system IBus registration (--no-system-ibus)."
+  "$INSTALL_DIR/bin/kaeru-ime" ibus-xml --exec "$INSTALL_DIR/kaeru-ibus.sh --ibus" > "$INSTALL_DIR/kaeru-ime.xml"
+  echo "[OK] Isolated Linux install ready at $INSTALL_DIR"
+  exit 0
+fi
+
+echo "[5/5] Registering IBus component & GNOME Input Sources (requires sudo)..."
+COMP_XML="/usr/share/ibus/component/kaeru-ime.xml"
+TMP_XML="$(mktemp)"
+trap 'rm -f "$TMP_XML"' EXIT
+"$INSTALL_DIR/bin/kaeru-ime" ibus-xml --exec "$INSTALL_DIR/kaeru-ibus.sh --ibus" > "$TMP_XML"
+sudo install -m 0644 "$TMP_XML" "$COMP_XML"
+ibus write-cache || true
+command -v ibus >/dev/null 2>&1 && ibus restart || true
+
+if command -v gsettings >/dev/null 2>&1; then
+  CURRENT="$(gsettings get org.gnome.desktop.input-sources sources)"
+  if [[ "$CURRENT" != *"'kaeru-ime'"* ]]; then
+    NEW_SOURCES="$(python3 - "$CURRENT" <<'PY'
+import ast, sys
+sources = ast.literal_eval(sys.argv[1])
+sources.append(("ibus", "kaeru-ime"))
+print(repr(sources))
+PY
+)"
+    gsettings set org.gnome.desktop.input-sources sources "$NEW_SOURCES"
+  fi
+fi
+
+echo ""
+echo "[OK] Kaeru IME installed cleanly to $INSTALL_DIR!"
+echo "     Select 'Kaeru IME' with Super + Space, or launch 'Kaeru IME 設定' from your app launcher."

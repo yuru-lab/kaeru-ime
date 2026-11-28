@@ -1,0 +1,120 @@
+# Kaeru IME Symbol & Special Character Table (BSD-3-Clause)
+# Format (TSV): reading<TAB>space-separated symbols<TAB>category
+# Loaded at compile time as default and extensible at runtime without recompiling.
+
+# === 基本一覧 ===
+きごう	※ 〒 ○ ● ◎ △ ▲ □ ■ ★ ☆ ◆ ◇ → ← ↑ ↓ ⇒ ⇔ ♪ ♥ … 〜 ・ 々 〆 〇 ℃ ㎡ ✓ ⚠	general
+
+# === 図形・チェック ===
+まる	○ ● ◎ ◯ 〇 ⭕	shape
+ばつ	× ✕ ✖ ❌	shape
+さんかく	△ ▲ ▽ ▼ ◁ ▷	shape
+しかく	□ ■ ▢ ▣ ⬜ ⬛	shape
+ひしがた	◇ ◆ ❖	shape
+ほし	★ ☆ ✦ ✧ ⭐	shape
+ちぇっく	✓ ✔ ☑ ☐ ✅	shape
+
+# === 矢印 ===
+やじるし	→ ← ↑ ↓ ⇒ ⇐ ⇑ ⇓ ↔ ⇔ ↗ ↘ ↙ ↖	arrow
+みぎ	→ ⇒ ▶ ▷ ➡	arrow
+ひだり	← ⇐ ◀ ◁ ⬅	arrow
+うえ	↑ ⇑ ▲ △ ⬆	arrow
+した	↓ ⇓ ▼ ▽ ⬇	arrow
+りょうやじるし	↔ ⇔ ⇄ ⇆	arrow
+
+# === 括弧 ===
+かっこ	（） () 【】 「」 『』 ［］ [] ｛｝ {} 〈〉 《》	bracket
+かぎかっこ	「」 『』 「 」 『 』	bracket
+すみつき	【】 【 】 〖〗	bracket
+やまかっこ	〈〉 《》 <> ＜＞	bracket
+かくかっこ	[] ［］ 【】 〔〕	bracket
+なみかっこ	{} ｛｝	bracket
+
+# === 句読点・約物・ASCII記号 ===
+てん	・ … 、 。 ‥ ． .	punct
+さんてん	… ・・・ ...	punct
+から	〜 ～ − -	punct
+なみ	〜 ～ ~	punct
+こめ	※ ＊ *	punct
+ゆうびん	〒	punct
+おなじ	々 〃 仝 ゝ ゞ	punct
+しめ	〆 〼	punct
+はてな	？ ? ⁉ ⁈ ❓	punct
+びっくり	！ ! ‼ ⁉ ❗	punct
+だっしゅ	— ― – ――	punct
+はいふん	- ‐ − ー －	punct
+すらっしゅ	/ ／ ＼ \	punct
+あっと	@ ＠	punct
+しゃーぷ	# ＃ ♯	punct
+あんど	& ＆	punct
+ぱーせんと	% ％ ‰	punct
+ころん	: ：	punct
+せみころん	; ；	punct
+あんだーばー	_ ＿	punct
+ぱいぷ	| ｜	punct
+
+# === 数学・論理 ===
+すうがく	± × ÷ ≠ ≒ ≦ ≧ ≪ ≫ ∞ √ ∑ ∏ ∫ ∂ ∇ ∈ ∉ ⊂ ⊃ ∪ ∩ ∀ ∃ ⇒ ⇔ ∴ ∵ ⊥ ∥ ∠ ∝	math
+ぷらす	+ ＋ ±	math
+まいなす	- − － ∓	math
+ぷらすまいなす	± ∓	math
+かける	× * ＊ ・	math
+わる	÷ / ／	math
+いこーる	= ＝ ≠ ≒ ≡	math
+ふとうごう	≠ ≒ ≦ ≧ < > ＜ ＞ ≪ ≫	math
+むげん	∞	math
+るーと	√	math
+しぐま	Σ σ ∑	math
+いんてぐらる	∫ ∬	math
+ぱい	π Π	math
+ゆえに	∴ ∵	math
+
+# === ギリシャ文字 ===
+ぎりしゃ	α β γ δ ε ζ η θ ι κ λ μ ν ξ ο π ρ σ τ υ φ χ ψ ω Γ Δ Θ Λ Ξ Π Σ Φ Ψ Ω	greek
+あるふぁ	α Α	greek
+べーた	β Β	greek
+がんま	γ Γ	greek
+でるた	δ Δ	greek
+いぷしろん	ε Ε	greek
+ぜーた	ζ Ζ	greek
+いーた	η Η	greek
+しーた	θ Θ	greek
+らむだ	λ Λ	greek
+みゅー	μ Μ	greek
+ろー	ρ Ρ	greek
+たう	τ Τ	greek
+ふぁい	φ Φ ϕ	greek
+ぷさい	ψ Ψ	greek
+おめが	ω Ω	greek
+
+# === 単位・通貨 ===
+たんい	℃ ℉ ° ㎡ ㎥ ㎞ ㎏ ㎜ ㎝ ㎖ ℓ ％ ‰ ¥ ￥ $ € £ ¢	unit
+えん	¥ ￥	unit
+どる	$ ＄	unit
+ゆーろ	€	unit
+ぽんど	£	unit
+ど	° ℃ ℉	unit
+へいほうめーとる	㎡ m²	unit
+りっぽうめーとる	㎥ m³	unit
+
+# === ローマ数字・丸数字 ===
+ろーま	Ⅰ Ⅱ Ⅲ Ⅳ Ⅴ Ⅵ Ⅶ Ⅷ Ⅸ Ⅹ ⅰ ⅱ ⅲ ⅳ ⅴ	numeral
+まるすうじ	① ② ③ ④ ⑤ ⑥ ⑦ ⑧ ⑨ ⑩ ⑪ ⑫ ⑬ ⑭ ⑮ ⑯ ⑰ ⑱ ⑲ ⑳	numeral
+
+# === 罫線 ===
+けいせん	─ │ ┌ ┐ └ ┘ ├ ┤ ┬ ┴ ┼ ━ ┃ ┏ ┓ ┗ ┛ ┣ ┫ ┳ ┻ ╋	box
+
+# === 音楽・天気・トランプ・日常記号 ===
+おんぷ	♪ ♫ ♬ ♩ ♭ ♯ ♮	misc
+はーと	♥ ♡ ❤ 💕 💗	misc
+てんき	☀ ☁ ☂ ☃ ⚡ 🌈	misc
+はれ	☀ 🌞	misc
+くもり	☁	misc
+あめ	☂ ☔	misc
+ゆき	☃ ❄	misc
+かみなり	⚡	misc
+とらんぷ	♠ ♥ ♦ ♣ ♤ ♡ ♢ ♧	misc
+でんわ	☎ 📞 📱	misc
+めーる	✉ 📧	misc
+ちゅうい	⚠ ※ ❗	misc
+おっけー	OK 🆗 🙆	misc

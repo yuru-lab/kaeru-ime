@@ -13,6 +13,10 @@ pub const VERSION: u8 = 1;
 pub const REQUEST: u8 = 1;
 pub const CANCEL: u8 = 2;
 pub const SHUTDOWN: u8 = 3;
+pub const REQUEST_WITH_CONTEXT: u8 = 4;
+pub const VERIFY_READING: u8 = 5;
+pub const LATTICE_PATHS: u8 = 7;
+pub const PREDICT: u8 = 8;
 pub const RESPONSE: u8 = 0x80;
 pub const MAX_MODEL_FRAME: usize = 65_536;
 pub const MAX_MOZC_FRAME: usize = 512 * 1024;
@@ -104,8 +108,8 @@ fn nonblocking(input: &impl std::os::fd::AsRawFd) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(unix))]
-fn nonblocking(_: &ChildStdin) -> Result<(), String> {
-    Err("private worker IPC currently supports Unix only".into())
+fn nonblocking<T>(_: &T) -> Result<(), String> {
+    Ok(())
 }
 
 // Nonblocking read plus stop flag bounds cleanup even if a descendant keeps
@@ -122,7 +126,22 @@ impl Read for StoppableOutput {
             }
             match self.output.read(bytes) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
+                    #[cfg(unix)]
+                    {
+                        use std::os::fd::AsRawFd;
+                        let mut pfd = libc::pollfd {
+                            fd: self.output.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        unsafe {
+                            libc::poll(&mut pfd, 1, 50);
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                 }
                 other => return other,
             }

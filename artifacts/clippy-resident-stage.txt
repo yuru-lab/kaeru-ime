@@ -1,2 +1,0 @@
-    Checking kaeru-ime v0.1.0 (/workspace/scratch/0d6d908e9ef7/japanese_ime_v01)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.77s

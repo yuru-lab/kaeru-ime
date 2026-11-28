@@ -1,0 +1,234 @@
+//! Windows Named Pipe server (`\\.\pipe\kaeru-ime-v2`) powering the native Windows TSF IME DLL (`kaeru_tsf.dll`).
+//!
+//! Architecture (2-process isolation, identical to Mozc / Google Japanese Input):
+//! - `kaeru_tsf.dll` runs ultra-lightweight inside every Windows app (Notepad, Chrome, VS Code, UWP).
+//! - This single resident server holds the 210 MiB neural model (`zenz-v3.2-small`, SudachiDict `.klex`,
+//!   and Micro-GraphRAG `.kgraph`) and shares one `IbusBridge` (with per-window `context_id` isolation!)
+//!   across all connected applications via a Low-Integrity / AppContainer-accessible Named Pipe.
+use crate::interaction::Session;
+
+#[cfg(windows)]
+pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
+    use crate::ibus::{handle_stdio_command_json, IbusBridge};
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::{Arc, Mutex};
+
+    type Handle = isize;
+    const INVALID_HANDLE_VALUE: Handle = -1;
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *mut SecurityAttributes,
+        ) -> Handle;
+        fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut c_void) -> i32;
+        fn DisconnectNamedPipe(h_named_pipe: Handle) -> i32;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn WriteFile(
+            h_file: Handle,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn FlushFileBuffers(h_file: Handle) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn GetLastError() -> u32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn write_all_pipe(handle: Handle, mut data: &[u8]) -> Result<(), String> {
+        while !data.is_empty() {
+            let mut written: u32 = 0;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    data.as_ptr(),
+                    data.len().min(65536) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || written == 0 {
+                return Err("WriteFile failed".into());
+            }
+            data = &data[written as usize..];
+        }
+        unsafe {
+            FlushFileBuffers(handle);
+        }
+        Ok(())
+    }
+
+    let bridge = Arc::new(Mutex::new(IbusBridge::new_with_user_config(session)));
+    let pipe_name = to_wide_nul(r"\\.\pipe\kaeru-ime-v2");
+    // Allow Everyone (WD) + ALL APPLICATION PACKAGES (AC, Windows 11 Notepad/UWP/Edge) + Low Integrity (LW)
+    let sddl = to_wide_nul("D:(A;;GA;;;WD)(A;;GA;;;AC)S:(ML;;NW;;;LW)");
+
+    eprintln!("[kaeru-tsf-server] listening on \\\\.\\pipe\\kaeru-ime-v2");
+
+    loop {
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let sd_ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        let mut sa = SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: if sd_ok != 0 { sd } else { std::ptr::null_mut() },
+            b_inherit_handle: 0,
+        };
+        let handle = unsafe {
+            CreateNamedPipeW(
+                pipe_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                65536,
+                65536,
+                0,
+                if sd_ok != 0 {
+                    &mut sa as *mut SecurityAttributes
+                } else {
+                    std::ptr::null_mut()
+                },
+            )
+        };
+        if !sd.is_null() {
+            unsafe {
+                LocalFree(sd);
+            }
+        }
+        if handle == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            return Err(format!("CreateNamedPipeW failed with Win32 error {err}"));
+        }
+
+        let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
+        if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
+            unsafe {
+                CloseHandle(handle);
+            }
+            continue;
+        }
+
+        let bridge_clone = Arc::clone(&bridge);
+        std::thread::spawn(move || {
+            let mut acc: Vec<u8> = Vec::with_capacity(1024);
+            let mut buf = [0u8; 4096];
+            loop {
+                let mut read_bytes: u32 = 0;
+                let ok = unsafe {
+                    ReadFile(
+                        handle,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut read_bytes,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || read_bytes == 0 {
+                    break;
+                }
+                acc.extend_from_slice(&buf[..read_bytes as usize]);
+                while let Some(nl) = acc.iter().position(|&b| b == b'\n') {
+                    let raw_line: Vec<u8> = acc.drain(..=nl).collect();
+                    let text = match std::str::from_utf8(&raw_line) {
+                        Ok(s) => s.trim(),
+                        Err(_) => continue,
+                    };
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let resp_line = {
+                        let Ok(mut guard) = bridge_clone.lock() else {
+                            break;
+                        };
+                        match handle_stdio_command_json(&mut guard, text) {
+                            Ok(Some(val)) => format!("{val}\n"),
+                            Ok(None) => {
+                                let _ = write_all_pipe(handle, b"{\"type\":\"shutdown\"}\n");
+                                unsafe {
+                                    DisconnectNamedPipe(handle);
+                                    CloseHandle(handle);
+                                }
+                                return;
+                            }
+                            Err(e) => {
+                                format!("{}\n", serde_json::json!({"type": "error", "error": e}))
+                            }
+                        }
+                    };
+                    if write_all_pipe(handle, resp_line.as_bytes()).is_err() {
+                        unsafe {
+                            DisconnectNamedPipe(handle);
+                            CloseHandle(handle);
+                        }
+                        return;
+                    }
+                }
+                if acc.len() > 32 * 1024 {
+                    acc.clear();
+                }
+            }
+            unsafe {
+                DisconnectNamedPipe(handle);
+                CloseHandle(handle);
+            }
+        });
+    }
+}
+
+#[cfg(not(windows))]
+pub fn run_tsf_pipe_server(_session: Session) -> Result<(), String> {
+    Err("tsf-server is only supported on Windows".into())
+}

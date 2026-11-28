@@ -1,0 +1,594 @@
+//! Zero-copy mmap-friendly Apache-2.0 binary lexicon readers (`KRUKLX01` and `KRUVOC01`).
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+#[cfg(unix)]
+use std::fs::File;
+use std::path::Path;
+
+/// Read-only memory-mapped file (falls back to heap buffer on non-Unix).
+pub struct MmapBlob {
+    #[cfg(unix)]
+    ptr: *mut libc::c_void,
+    #[cfg(unix)]
+    len: usize,
+    #[cfg(not(unix))]
+    buf: Vec<u8>,
+}
+
+// Safety: read-only immutable mapping backed by kernel page cache.
+unsafe impl Send for MmapBlob {}
+unsafe impl Sync for MmapBlob {}
+
+impl MmapBlob {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let file =
+                File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+            let len = file
+                .metadata()
+                .map_err(|e| format!("metadata {}: {e}", path.display()))?
+                .len() as usize;
+            if len == 0 {
+                return Err(format!("empty lexicon file: {}", path.display()));
+            }
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(format!("mmap failed for {}", path.display()));
+            }
+            Ok(Self { ptr, len })
+        }
+        #[cfg(not(unix))]
+        {
+            let buf =
+                std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            if buf.is_empty() {
+                return Err(format!("empty lexicon file: {}", path.display()));
+            }
+            Ok(Self { buf })
+        }
+    }
+
+    pub fn from_vec(data: Vec<u8>) -> Result<Self, String> {
+        #[cfg(unix)]
+        {
+            if data.is_empty() {
+                return Err("empty blob".into());
+            }
+            let len = data.len();
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err("anonymous mmap failed".into());
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, len);
+                libc::mprotect(ptr, len, libc::PROT_READ);
+            }
+            Ok(Self { ptr, len })
+        }
+        #[cfg(not(unix))]
+        {
+            if data.is_empty() {
+                return Err("empty blob".into());
+            }
+            Ok(Self { buf: data })
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        #[cfg(unix)]
+        unsafe {
+            std::slice::from_raw_parts(self.ptr as *const u8, self.len)
+        }
+        #[cfg(not(unix))]
+        {
+            &self.buf
+        }
+    }
+}
+
+impl Drop for MmapBlob {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        unsafe {
+            if !self.ptr.is_null() && self.len > 0 {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+#[inline]
+fn read_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+#[inline]
+fn read_i16(b: &[u8], off: usize) -> i16 {
+    i16::from_le_bytes([b[off], b[off + 1]])
+}
+#[inline]
+fn read_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+#[inline]
+fn read_i32(b: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+/// Apache-2.0 SudachiDict-derived single-kanji & multi-char jukujikun reading table (`KRUKLX01`).
+pub struct KanjiReadingsTable {
+    blob: MmapBlob,
+    num_single: usize,
+    num_multi: usize,
+    single_off: usize,
+    multi_off: usize,
+    pool_off: usize,
+    pool_len: usize,
+}
+
+impl KanjiReadingsTable {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::from_blob(MmapBlob::open(path)?)
+    }
+
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
+        Self::from_blob(MmapBlob::from_vec(data)?)
+    }
+
+    fn from_blob(blob: MmapBlob) -> Result<Self, String> {
+        let b = blob.as_slice();
+        if b.len() < 24 || &b[0..8] != b"KRUKLX01" {
+            return Err("invalid KRUKLX01 magic".into());
+        }
+        let num_single = read_u32(b, 8) as usize;
+        let num_multi = read_u32(b, 12) as usize;
+        let pool_len = read_u32(b, 16) as usize;
+        let single_off = 24;
+        let multi_off = single_off + num_single * 12;
+        let pool_off = multi_off + num_multi * 12;
+        if pool_off + pool_len > b.len() {
+            return Err("truncated KRUKLX01 file".into());
+        }
+        Ok(Self {
+            blob,
+            num_single,
+            num_multi,
+            single_off,
+            multi_off,
+            pool_off,
+            pool_len,
+        })
+    }
+
+    pub fn single_count(&self) -> usize {
+        self.num_single
+    }
+
+    pub fn multi_count(&self) -> usize {
+        self.num_multi
+    }
+
+    /// Visits every `(kanji_char, rank_ordered_readings)` stored in `KRUKLX01`.
+    /// Used by `TankanjiIndex` to construct an O(1) exhaustive `reading -> all single kanji` reverse index.
+    pub fn for_each_single(&self, mut f: impl FnMut(char, usize, &str)) {
+        let b = self.blob.as_slice();
+        for idx in 0..self.num_single {
+            let rec = self.single_off + idx * 12;
+            let cp = read_u32(b, rec);
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let off = read_u32(b, rec + 4) as usize;
+            let len = read_u32(b, rec + 8) as usize;
+            for (rank, rd) in self
+                .pool_str(off, len)
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                f(ch, rank, rd);
+            }
+        }
+    }
+
+    #[inline]
+    fn pool_str(&self, off: usize, len: usize) -> &str {
+        if off + len > self.pool_len {
+            return "";
+        }
+        let slice = &self.blob.as_slice()[self.pool_off + off..self.pool_off + off + len];
+        std::str::from_utf8(slice).unwrap_or("")
+    }
+
+    /// Returns all known hiragana readings for a single kanji character.
+    pub fn single_readings(&self, ch: char) -> Vec<&str> {
+        let target = ch as u32;
+        let b = self.blob.as_slice();
+        let mut lo = 0usize;
+        let mut hi = self.num_single;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let cp = read_u32(b, self.single_off + mid * 12);
+            if cp < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.num_single {
+            let rec = self.single_off + lo * 12;
+            if read_u32(b, rec) == target {
+                let off = read_u32(b, rec + 4) as usize;
+                let len = read_u32(b, rec + 8) as usize;
+                return self
+                    .pool_str(off, len)
+                    .split('\0')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    #[inline]
+    fn multi_surface_bytes(&self, idx: usize) -> &[u8] {
+        let b = self.blob.as_slice();
+        let rec = self.multi_off + idx * 12;
+        let soff = read_u32(b, rec) as usize;
+        let slen = read_u16(b, rec + 4) as usize;
+        if soff + slen > self.pool_len {
+            return &[];
+        }
+        &b[self.pool_off + soff..self.pool_off + soff + slen]
+    }
+
+    /// Returns readings for a multi-char surface (jukujikun, foreign/ASCII brand, compound stem).
+    pub fn multi_readings(&self, surface: &str) -> Vec<&str> {
+        let key = surface.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = self.num_multi;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.multi_surface_bytes(mid) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo < self.num_multi && self.multi_surface_bytes(lo) == key {
+            let b = self.blob.as_slice();
+            let rec = self.multi_off + lo * 12;
+            let rlen = read_u16(b, rec + 6) as usize;
+            let roff = read_u32(b, rec + 8) as usize;
+            return self
+                .pool_str(roff, rlen)
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        Vec::new()
+    }
+
+    /// Returns true if any multi-char entry strictly longer than `prefix` starts with `prefix`.
+    pub fn has_longer_multi_prefix(&self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return false;
+        }
+        let key = prefix.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = self.num_multi;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.multi_surface_bytes(mid) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        for idx in lo..self.num_multi.min(lo + 2) {
+            let sb = self.multi_surface_bytes(idx);
+            if sb.starts_with(key) && sb.len() > key.len() {
+                return true;
+            }
+            if !sb.starts_with(key) {
+                break;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LexiconEntry {
+    pub surface: String,
+    pub cost: i16,
+    pub pos_cat: u8,
+    pub flags: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixEntry {
+    pub reading: String,
+    pub surface: String,
+    pub cost: i16,
+    pub pos_cat: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LatticeEdge {
+    pub start_char: usize,
+    pub end_char: usize,
+    pub surface: String,
+    pub cost: i16,
+    pub pos_cat: u8,
+    pub flags: u8,
+}
+
+pub trait LexiconProvider: Send + Sync {
+    fn exact_lookup(&self, reading: &str, limit: usize) -> Vec<LexiconEntry>;
+    fn prefix_lookup(&self, reading_prefix: &str, limit: usize) -> Vec<PrefixEntry>;
+    fn lattice_edges(&self, reading: &str) -> Vec<LatticeEdge>;
+}
+
+/// Compact mmap-friendly CSR Trie (`KRUVOC01`) derived from Apache-2.0 SudachiDict.
+pub struct VocabTrie {
+    blob: MmapBlob,
+    num_nodes: usize,
+    nodes_off: usize,
+    edges_off: usize,
+    entries_off: usize,
+    pool_off: usize,
+    pool_len: usize,
+}
+
+impl VocabTrie {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::from_blob(MmapBlob::open(path)?)
+    }
+
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
+        Self::from_blob(MmapBlob::from_vec(data)?)
+    }
+
+    fn from_blob(blob: MmapBlob) -> Result<Self, String> {
+        let b = blob.as_slice();
+        if b.len() < 24 || &b[0..8] != b"KRUVOC01" {
+            return Err("invalid KRUVOC01 magic".into());
+        }
+        let num_nodes = read_u32(b, 8) as usize;
+        let num_edges = read_u32(b, 12) as usize;
+        let num_entries = read_u32(b, 16) as usize;
+        let pool_len = read_u32(b, 20) as usize;
+        let nodes_off = 24;
+        let edges_off = nodes_off + num_nodes * 16;
+        let entries_off = edges_off + num_edges * 8;
+        let pool_off = entries_off + num_entries * 12;
+        if pool_off + pool_len > b.len() {
+            return Err("truncated KRUVOC01 file".into());
+        }
+        Ok(Self {
+            blob,
+            num_nodes,
+            nodes_off,
+            edges_off,
+            entries_off,
+            pool_off,
+            pool_len,
+        })
+    }
+
+    #[inline]
+    fn node_fields(&self, node: usize) -> (usize, usize, usize, usize, i32) {
+        let b = self.blob.as_slice();
+        let o = self.nodes_off + node * 16;
+        let edge_start = read_u32(b, o) as usize;
+        let edge_count = read_u16(b, o + 4) as usize;
+        let entry_count = read_u16(b, o + 6) as usize;
+        let entry_start = read_u32(b, o + 8) as usize;
+        let best_cost = read_i32(b, o + 12);
+        (edge_start, edge_count, entry_count, entry_start, best_cost)
+    }
+
+    #[inline]
+    fn step(&self, node: usize, ch: char) -> Option<usize> {
+        let (edge_start, edge_count, _, _, _) = self.node_fields(node);
+        if edge_count == 0 {
+            return None;
+        }
+        let target = ch as u32;
+        let b = self.blob.as_slice();
+        if edge_count <= 8 {
+            for i in 0..edge_count {
+                let eo = self.edges_off + (edge_start + i) * 8;
+                let ec = read_u32(b, eo);
+                if ec == target {
+                    return Some(read_u32(b, eo + 4) as usize);
+                }
+                if ec > target {
+                    return None;
+                }
+            }
+            None
+        } else {
+            let mut lo = 0usize;
+            let mut hi = edge_count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let eo = self.edges_off + (edge_start + mid) * 8;
+                let ec = read_u32(b, eo);
+                if ec < target {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo < edge_count {
+                let eo = self.edges_off + (edge_start + lo) * 8;
+                if read_u32(b, eo) == target {
+                    return Some(read_u32(b, eo + 4) as usize);
+                }
+            }
+            None
+        }
+    }
+
+    #[inline]
+    fn read_entry(&self, idx: usize) -> LexiconEntry {
+        let b = self.blob.as_slice();
+        let o = self.entries_off + idx * 12;
+        let soff = read_u32(b, o) as usize;
+        let slen = read_u16(b, o + 4) as usize;
+        let cost = read_i16(b, o + 6);
+        let pos_cat = b[o + 8];
+        let flags = b[o + 9];
+        let surface = if soff + slen <= self.pool_len {
+            std::str::from_utf8(&b[self.pool_off + soff..self.pool_off + soff + slen])
+                .unwrap_or("")
+                .to_string()
+        } else {
+            String::new()
+        };
+        LexiconEntry {
+            surface,
+            cost,
+            pos_cat,
+            flags,
+        }
+    }
+
+    fn walk(&self, s: &str) -> Option<usize> {
+        if self.num_nodes == 0 {
+            return None;
+        }
+        let mut cur = 0usize;
+        for ch in s.chars() {
+            cur = self.step(cur, ch)?;
+        }
+        Some(cur)
+    }
+}
+
+impl LexiconProvider for VocabTrie {
+    fn exact_lookup(&self, reading: &str, limit: usize) -> Vec<LexiconEntry> {
+        let Some(node) = self.walk(reading) else {
+            return Vec::new();
+        };
+        let (_, _, entry_count, entry_start, _) = self.node_fields(node);
+        let n = entry_count.min(limit);
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(self.read_entry(entry_start + i));
+        }
+        out
+    }
+
+    fn prefix_lookup(&self, reading_prefix: &str, limit: usize) -> Vec<PrefixEntry> {
+        if reading_prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let Some(start_node) = self.walk(reading_prefix) else {
+            return Vec::new();
+        };
+        let (_, _, _, _, bc) = self.node_fields(start_node);
+        let mut heap: BinaryHeap<(Reverse<i32>, usize, String)> = BinaryHeap::new();
+        heap.push((Reverse(bc), start_node, reading_prefix.to_string()));
+
+        let mut results: Vec<PrefixEntry> = Vec::with_capacity(limit * 2);
+        let mut expanded = 0usize;
+        let max_expansions = (limit * 24).clamp(64, 512);
+        let b = self.blob.as_slice();
+
+        while let Some((_, node, path)) = heap.pop() {
+            expanded += 1;
+            let (edge_start, edge_count, entry_count, entry_start, _) = self.node_fields(node);
+            if entry_count > 0 {
+                // Take top-2 surfaces at each reading node for diversity
+                for i in 0..entry_count.min(2) {
+                    let e = self.read_entry(entry_start + i);
+                    if !e.surface.is_empty() && !results.iter().any(|r| r.surface == e.surface) {
+                        results.push(PrefixEntry {
+                            reading: path.clone(),
+                            surface: e.surface,
+                            cost: e.cost,
+                            pos_cat: e.pos_cat,
+                        });
+                    }
+                }
+            }
+            if expanded >= max_expansions || results.len() >= limit * 3 {
+                break;
+            }
+            for i in 0..edge_count {
+                let eo = self.edges_off + (edge_start + i) * 8;
+                let ch_u32 = read_u32(b, eo);
+                let child = read_u32(b, eo + 4) as usize;
+                if let Some(ch) = char::from_u32(ch_u32) {
+                    let (_, _, _, _, cbc) = self.node_fields(child);
+                    let mut next_path = path.clone();
+                    next_path.push(ch);
+                    heap.push((Reverse(cbc), child, next_path));
+                }
+            }
+        }
+        results.sort_by_key(|r| (r.cost, r.reading.len()));
+        results.truncate(limit);
+        results
+    }
+
+    fn lattice_edges(&self, reading: &str) -> Vec<LatticeEdge> {
+        let chars: Vec<char> = reading.chars().collect();
+        let n = chars.len();
+        let mut edges = Vec::new();
+        if n == 0 || self.num_nodes == 0 {
+            return edges;
+        }
+        for start in 0..n {
+            let mut node = 0usize;
+            for (offset, &ch) in chars[start..].iter().enumerate() {
+                let Some(next) = self.step(node, ch) else {
+                    break;
+                };
+                node = next;
+                let (_, _, entry_count, entry_start, _) = self.node_fields(node);
+                if entry_count > 0 {
+                    let end = start + offset + 1;
+                    // Keep top 12 entries per span for rich yet fast lattice search
+                    for i in 0..entry_count.min(12) {
+                        let e = self.read_entry(entry_start + i);
+                        if !e.surface.is_empty() {
+                            edges.push(LatticeEdge {
+                                start_char: start,
+                                end_char: end,
+                                surface: e.surface,
+                                cost: e.cost,
+                                pos_cat: e.pos_cat,
+                                flags: e.flags,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        edges
+    }
+}

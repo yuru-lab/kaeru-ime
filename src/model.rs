@@ -1,4 +1,7 @@
-use crate::{validate_request, Candidate, InputKind, Request};
+use crate::{
+    validate_request, Candidate, CandidateMetadata, EditKind, InputKind, Request, SegmentChoice,
+};
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,6 +10,191 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionTier {
+    #[default]
+    KeepBaseline,
+    SuggestAtSecond,
+    AutoApplyTop1,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct DecisionConfig {
+    pub same_reading_margin: f32,
+    pub no_context_margin: f32,
+    pub typo_auto_apply_margin: f32,
+    pub typo_suggest_margin: f32,
+    pub min_top2_margin: f32,
+    pub mozc_cost_weight: f32,
+    #[serde(default)]
+    pub mozc_rank_weight: f32,
+    pub edit_penalty_scale: f32,
+}
+
+impl Default for DecisionConfig {
+    fn default() -> Self {
+        Self {
+            same_reading_margin: 1.50,
+            no_context_margin: 2.20,
+            typo_auto_apply_margin: 1.50,
+            typo_suggest_margin: -0.25,
+            min_top2_margin: 0.20,
+            mozc_cost_weight: 0.60,
+            mozc_rank_weight: 0.0,
+            edit_penalty_scale: 0.60,
+        }
+    }
+}
+
+pub fn apply_decision_policy(
+    request: &Request,
+    candidates: &[Candidate],
+    metadata: &[CandidateMetadata],
+    raw_scores: &[f32],
+    config: &DecisionConfig,
+) -> (Vec<usize>, DecisionTier, Vec<f32>) {
+    let n = candidates.len();
+    let default_order: Vec<usize> = (0..n).collect();
+    let k = raw_scores.len().min(n);
+    if k <= 1 {
+        return (
+            default_order,
+            DecisionTier::KeepBaseline,
+            raw_scores.to_vec(),
+        );
+    }
+
+    let norm_reading = crate::dictionary::normalize(&request.reading);
+    let base_idx = (0..k)
+        .find(|&i| {
+            metadata
+                .get(i)
+                .map(|m| m.edit_kind == EditKind::Exact)
+                .unwrap_or(candidates[i].source != "typo_correction")
+        })
+        .unwrap_or(0);
+
+    let default_order: Vec<usize> = std::iter::once(base_idx)
+        .chain((0..n).filter(|&i| i != base_idx))
+        .collect();
+
+    let min_exact_cost = (0..k)
+        .filter(|&i| {
+            metadata
+                .get(i)
+                .map(|m| m.edit_kind == EditKind::Exact)
+                .unwrap_or(true)
+        })
+        .filter_map(|i| metadata.get(i).and_then(|m| m.mozc_cost))
+        .min()
+        .unwrap_or(0);
+
+    let mut combined_scores = Vec::with_capacity(k);
+    for i in 0..k {
+        let mut s = raw_scores[i];
+        if let Some(meta) = metadata.get(i) {
+            if let Some(cost) = meta.mozc_cost {
+                let delta_cost = (cost.saturating_sub(min_exact_cost).max(0) as f32) / 1000.0;
+                s -= config.mozc_cost_weight * delta_cost;
+            }
+            if let Some(rank) = meta.mozc_rank {
+                s -= config.mozc_rank_weight * (rank as f32).ln_1p();
+            }
+            s -= config.edit_penalty_scale * meta.edit_kind.default_penalty();
+        } else if candidates[i].source == "typo_correction" {
+            s -= config.edit_penalty_scale * EditKind::Dakuten.default_penalty();
+        }
+        // Demote unconverted hiragana literals unless the reading is a functional particle/word.
+        let is_literal = candidates[i].source == "literal"
+            || (candidates[i].text.trim() == norm_reading
+                && !is_functional_hiragana_word(&norm_reading));
+        if is_literal {
+            s -= 3.0;
+        }
+        combined_scores.push(s);
+    }
+
+    let mut ranked: Vec<usize> = (0..k).collect();
+    ranked.sort_by(|&a, &b| {
+        combined_scores[b]
+            .partial_cmp(&combined_scores[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+
+    let best_idx = ranked[0];
+    if best_idx == base_idx {
+        return (default_order, DecisionTier::KeepBaseline, combined_scores);
+    }
+
+    let second_score = ranked
+        .get(1)
+        .map(|&idx| combined_scores[idx])
+        .unwrap_or(combined_scores[base_idx]);
+    let gain_over_base = combined_scores[best_idx] - combined_scores[base_idx];
+    let top2_margin = combined_scores[best_idx] - second_score;
+
+    let best_edit_kind = metadata.get(best_idx).map(|m| m.edit_kind).unwrap_or(
+        if candidates[best_idx].source == "typo_correction" {
+            EditKind::Dakuten
+        } else {
+            EditKind::Exact
+        },
+    );
+
+    let base_is_broken = candidates[base_idx].source == "literal"
+        || candidates[base_idx].source == "sample_segmentation"
+        || (crate::dictionary::normalize(&candidates[base_idx].text) == norm_reading
+            && !is_functional_hiragana_word(&norm_reading));
+
+    let has_context = !request.context.trim().is_empty();
+    if !best_edit_kind.is_reading_modified() {
+        let required_margin = if has_context {
+            config.same_reading_margin
+        } else {
+            config.no_context_margin
+        };
+        if gain_over_base >= required_margin && top2_margin >= config.min_top2_margin {
+            let mut out = ranked;
+            out.extend(k..n);
+            (out, DecisionTier::AutoApplyTop1, combined_scores)
+        } else {
+            (default_order, DecisionTier::KeepBaseline, combined_scores)
+        }
+    } else {
+        let effective_auto_margin = if base_is_broken {
+            config.same_reading_margin
+        } else {
+            config.typo_auto_apply_margin
+        };
+        if gain_over_base >= effective_auto_margin && top2_margin >= config.min_top2_margin {
+            let mut out = Vec::with_capacity(n);
+            out.push(best_idx);
+            out.push(base_idx);
+            for &idx in &ranked {
+                if idx != best_idx && idx != base_idx {
+                    out.push(idx);
+                }
+            }
+            out.extend(k..n);
+            (out, DecisionTier::AutoApplyTop1, combined_scores)
+        } else if gain_over_base >= config.typo_suggest_margin {
+            let mut out = Vec::with_capacity(n);
+            out.push(base_idx);
+            out.push(best_idx);
+            for i in 0..n {
+                if i != base_idx && i != best_idx {
+                    out.push(i);
+                }
+            }
+            (out, DecisionTier::SuggestAtSecond, combined_scores)
+        } else {
+            (default_order, DecisionTier::KeepBaseline, combined_scores)
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct CancellationToken {
@@ -34,6 +222,31 @@ pub(crate) fn validate_model_scope(request: &Request) -> Result<(), String> {
 }
 
 pub trait Reranker: Send + 'static {
+    fn rerank_with_segments(
+        &mut self,
+        request: &Request,
+        candidates: &[Candidate],
+        metadata: &[CandidateMetadata],
+        _segments: &[SegmentChoice],
+        budget: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<Candidate>, String> {
+        self.rerank_with_metadata(request, candidates, metadata, budget, cancellation)
+    }
+
+    fn rerank_with_metadata(
+        &mut self,
+        request: &Request,
+        candidates: &[Candidate],
+        metadata: &[CandidateMetadata],
+        budget: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<Candidate>, String> {
+        let order = self.rank_with_metadata(request, candidates, metadata, budget, cancellation)?;
+        validate_order(&order, candidates.len())?;
+        Ok(order.into_iter().map(|i| candidates[i].clone()).collect())
+    }
+
     fn name(&self) -> &'static str;
     fn rank(
         &mut self,
@@ -57,6 +270,16 @@ pub trait Reranker: Send + 'static {
         } else {
             result
         }
+    }
+    fn rank_with_metadata(
+        &mut self,
+        request: &Request,
+        candidates: &[Candidate],
+        _metadata: &[CandidateMetadata],
+        budget: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<usize>, String> {
+        self.rank_cancelable(request, candidates, budget, cancellation)
     }
 }
 
@@ -256,9 +479,17 @@ impl Reranker for LlamaCppReranker {
 /// zenz v3.2 uses private-use marker tokens, not a chat/instruction template.
 /// Reference: AzooKeyKanaKanjiConverter/Docs/zenzai.md, v3 prompt format.
 pub fn zenz_prompt(r: &Request) -> String {
-    let effective = crate::dictionary::primary_typo_corrected_reading(&r.reading)
+    let mut legacy = r.clone();
+    legacy.reading = crate::dictionary::primary_typo_corrected_reading(&r.reading)
         .unwrap_or_else(|| r.reading.clone());
-    let reading: String = effective
+    legacy.context = r.context.split(" ||| ").next().unwrap_or("").into();
+    zenz_draft_prompt(&legacy)
+}
+
+/// Free drafts must describe the original reading that will be verified.
+pub fn zenz_draft_prompt(r: &Request) -> String {
+    let reading: String = r
+        .reading
         .chars()
         .map(|c| {
             if ('ぁ'..='ゖ').contains(&c) {
@@ -268,11 +499,16 @@ pub fn zenz_prompt(r: &Request) -> String {
             }
         })
         .collect();
-    if r.context.is_empty() {
-        format!("\u{ee00}{reading}\u{ee01}")
-    } else {
-        format!("\u{ee02}{}\u{ee00}{reading}\u{ee01}", r.context)
+    let (left, right) = r.context.split_once(" ||| ").unwrap_or((&r.context, ""));
+    let mut prompt = String::new();
+    if !left.is_empty() {
+        prompt.push_str(&format!("\u{ee02}{left}"));
     }
+    if !right.is_empty() {
+        prompt.push_str(&format!("\u{ee07}{right}"));
+    }
+    prompt.push_str(&format!("\u{ee00}{reading}\u{ee01}"));
+    prompt
 }
 pub fn is_functional_hiragana_word(reading: &str) -> bool {
     matches!(
@@ -491,6 +727,22 @@ mod tests {
             private: false,
         };
         assert_eq!(zenz_prompt(&r), "\u{ee02}ご飯\u{ee00}ハシ\u{ee01}");
+        let with_right = Request {
+            context: "ご飯 ||| を使う".into(),
+            ..r
+        };
+        assert_eq!(zenz_prompt(&with_right), "\u{ee02}ご飯\u{ee00}ハシ\u{ee01}");
+        assert_eq!(
+            zenz_draft_prompt(&with_right),
+            "\u{ee02}ご飯\u{ee07}を使う\u{ee00}ハシ\u{ee01}"
+        );
+        let exact = Request {
+            reading: "かいきに".into(),
+            context: String::new(),
+            ..with_right
+        };
+        assert_eq!(zenz_draft_prompt(&exact), "\u{ee00}カイキニ\u{ee01}");
+        assert_eq!(zenz_prompt(&exact), "\u{ee00}カイギニ\u{ee01}");
     }
     #[test]
     fn zenz_can_only_choose_existing() {

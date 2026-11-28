@@ -1,0 +1,23 @@
+[package]
+name = "kaeru-settings"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Cross-platform desktop settings app for Kaeru IME"
+
+[lib]
+name = "kaeru_settings_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+kaeru-ime = { path = "../../.." }
