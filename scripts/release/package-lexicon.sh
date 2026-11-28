@@ -52,7 +52,7 @@ downloaded separately via download-model.sh / download-model.ps1.
 Included Assets & Upstream Licenses:
 1. vocab_trie.klex, kanji_readings.klex
    - Compiled from SudachiDict (Apache-2.0, Copyright Works Applications Co., Ltd.)
-     and Kaeru IME data/modern_extra_dict.tsv (BSD-3-Clause).
+     and Kaeru IME data/extra_dict.tsv (BSD-3-Clause).
    - Modification notice: Transformed offline by tools/build_lexicon.py into zero-copy
      mmap binary indexes (KRUVOC01 / KRUKLX01).
    - Includes required upstream notices from SudachiDict LEGAL (UniDic BSD-3-Clause,

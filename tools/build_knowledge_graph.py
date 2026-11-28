@@ -431,7 +431,7 @@ def main() -> None:
     exact_blk, gram_blk = load_v7_eval_blocklist()
     print(f"Loaded strict 4-benchmark anti-leakage blocklist: {len(exact_blk)} exact, {len(gram_blk)} 10-grams", flush=True)
 
-    extra_tsvs = args.extra_tsv if args.extra_tsv else [ROOT / "data/modern_extra_dict.tsv"]
+    extra_tsvs = args.extra_tsv if args.extra_tsv else [ROOT / "data/extra_dict.tsv"]
     curated_readings, curated_edges, curated_nodes = load_curated_entity_tsv(extra_tsvs, exact_blk)
     print(
         f"Loaded curated modern entities: {len(curated_nodes):,} nodes, "

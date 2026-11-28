@@ -65,7 +65,7 @@ fi
 if [[ -f "$LIB_DIR/libllama.so" ]]; then
   cp -a "$LIB_DIR"/libllama.so* "$LIB_DIR"/libggml*.so* "$INSTALL_DIR/lib/"
 fi
-for f in symbols.tsv itaiji_variants.tsv modern_extra_dict.tsv; do
+for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
   [[ -f "$DATA_SRC/$f" ]] && cp -f "$DATA_SRC/$f" "$INSTALL_DIR/data/"
 done
 [[ -d "$LIC_SRC" ]] && cp -f "$LIC_SRC"/* "$INSTALL_DIR/licenses/" 2>/dev/null || true

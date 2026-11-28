@@ -20,7 +20,7 @@ kaeru-ime/
 │       ├── kaeru-tsf/          # Native Windows 11 TSF COM DLL (`kaeru_tsf.dll`, Win+Space, AppContainer-safe)
 │       └── scripts/            # PowerShell install / uninstall / Named Pipe server startup scripts
 ├── apps/kaeru-settings/        # Cross-platform desktop Settings UI (Tauri 2 + TypeScript)
-├── data/                       # BSD-3-Clause runtime tables (`symbols.tsv`, `itaiji_variants.tsv`, `modern_extra_dict.tsv`)
+├── data/                       # BSD-3-Clause runtime tables (`symbols.tsv`, `itaiji_variants.tsv`, `extra_dict.tsv`)
 ├── tools/                      # Offline builders (`build_lexicon.py`, `build_knowledge_graph.py`)
 ├── benchmarks/                 # Frozen evaluation datasets for `kaeru-engine-bench`
 ├── scripts/release/            # Release packagers (Linux / Windows / Lexicon) & Hugging Face model downloader

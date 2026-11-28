@@ -18,7 +18,7 @@ if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
   cp -f "$ROOT/target/release/kaeru-settings" "$PACK_DIR/bin/kaeru-settings"
 fi
 cp -a "$LLAMA_DIR"/libllama.so* "$LLAMA_DIR"/libggml*.so* "$PACK_DIR/lib/"
-cp -f "$ROOT/data/symbols.tsv" "$ROOT/data/itaiji_variants.tsv" "$ROOT/data/modern_extra_dict.tsv" "$PACK_DIR/data/"
+cp -f "$ROOT/data/symbols.tsv" "$ROOT/data/itaiji_variants.tsv" "$ROOT/data/extra_dict.tsv" "$PACK_DIR/data/"
 
 cp -f "$ROOT/platforms/linux/kaeru-ibus.sh" "$PACK_DIR/kaeru-ibus.sh"
 cp -f "$ROOT/platforms/linux/install-ibus.sh" "$PACK_DIR/install.sh"

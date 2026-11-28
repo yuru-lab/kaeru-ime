@@ -42,7 +42,7 @@ Copy-Item -Force (Join-Path $LlamaDir "llama.dll") $Stage
 Copy-Item -Force (Join-Path $LlamaDir "ggml*.dll") $Stage
 
 # 2. Runtime data tables (BSD-3-Clause)
-foreach ($f in @("symbols.tsv", "itaiji_variants.tsv", "modern_extra_dict.tsv")) {
+foreach ($f in @("symbols.tsv", "itaiji_variants.tsv", "extra_dict.tsv")) {
     Copy-Item -Force (Join-Path $Root "data\$f") (Join-Path $Stage "data")
 }
 
@@ -63,7 +63,7 @@ Kaeru IME Windows Installer (Permissive Bundle)
 ===============================================
 Included components:
 - Kaeru IME & data/*.tsv: BSD-3-Clause (see LICENSE)
-- vocab_trie.klex, kanji_readings.klex: Compiled from SudachiDict (Apache-2.0 + LEGAL) and Kaeru IME modern_extra_dict.tsv
+- vocab_trie.klex, kanji_readings.klex: Compiled from SudachiDict (Apache-2.0 + LEGAL) and Kaeru IME extra_dict.tsv
 - knowledge.kgraph: Derived from FineWeb-2 jpn_Jpan (ODC-By 1.0) + SudachiPy (Apache-2.0)
 - english_freq.tsv, english_bigram.tsv: SymSpell (MIT, Copyright (c) 2018 Wolf Garbe)
 - llama.dll & ggml*.dll: llama.cpp (MIT)

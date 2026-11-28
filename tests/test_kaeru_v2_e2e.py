@@ -77,7 +77,7 @@ def run_v2_e2e():
             "theme": "system",
             "suggest_compounds": False,
             "notify_compound_suggestions": False,
-            "extra_dictionaries": [str(ROOT / "data/modern_extra_dict.tsv")],
+            "extra_dictionaries": [str(ROOT / "data/extra_dict.tsv")],
             "active_style_preset": "none",
             "style_rules": [],
             "max_candidates": 16,

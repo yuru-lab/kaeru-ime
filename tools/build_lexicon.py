@@ -3,7 +3,7 @@
 
 Inputs (100% permissive license, zero CC-BY-SA):
   - SudachiDict CSV (Apache-2.0, Works Applications)
-  - data/modern_extra_dict.tsv (BSD-3-Clause, Kaeru IME)
+  - data/extra_dict.tsv (BSD-3-Clause, Kaeru IME)
 
 Outputs:
   - kanji_readings.klex (KRUKLX01): Single-kanji readings + multi-char jukujikun/foreign readings
@@ -225,7 +225,7 @@ def extract_kanji_and_vocab(
                     vocab[reading][surface] = (c16, pcat, 0)
                     notcore_added += 1
 
-    # Extra curated permissive TSVs (BSD-3-Clause modern_extra_dict.tsv, etc.)
+    # Extra curated permissive TSVs (BSD-3-Clause extra_dict.tsv, etc.)
     # Supports 2..4 columns: reading<TAB>surface[<TAB>category[<TAB>graph_hubs]]
     proper_categories = {"game", "anime", "vtuber", "music", "person"}
     extra_count = 0
@@ -589,7 +589,7 @@ def main():
     ap.add_argument("--skip-kanji", action="store_true", help="Only write vocab_trie.klex")
     ap.add_argument("--skip-vocab", action="store_true", help="Only write kanji_readings.klex")
     args = ap.parse_args()
-    extra_tsvs = args.extra_tsv if args.extra_tsv else [Path("data/modern_extra_dict.tsv")]
+    extra_tsvs = args.extra_tsv if args.extra_tsv else [Path("data/extra_dict.tsv")]
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     single_kanji, filtered_multi, pruned_vocab, stats = extract_kanji_and_vocab(

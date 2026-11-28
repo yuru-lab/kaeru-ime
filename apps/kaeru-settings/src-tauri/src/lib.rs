@@ -160,11 +160,13 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
         });
     }
 
-    // 4. Built-in modern/IT/creative TSV dictionary
-    if let Some(mp) = find_first_existing(&data_dirs, "modern_extra_dict.tsv") {
+    // 4. Built-in curated auxiliary dictionary (`extra_dict.tsv`)
+    if let Some(mp) = find_first_existing(&data_dirs, "extra_dict.tsv")
+        .or_else(|| find_first_existing(&data_dirs, "modern_extra_dict.tsv"))
+    {
         let entries = count_tsv_entries(&mp);
         out.push(InstalledAssetInfo {
-            name: "最新語・IT・創作 補助辞書".into(),
+            name: "補助辞書".into(),
             license: "BSD-3-Clause".into(),
             installed: true,
             detail: format!("導入済み ({entries} 語)"),

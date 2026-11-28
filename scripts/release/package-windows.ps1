@@ -27,7 +27,7 @@ Copy-Item -Force (Join-Path $LlamaDir "ggml*.dll") $Stage
 
 Copy-Item -Force (Join-Path $Root "data\symbols.tsv") (Join-Path $Stage "data")
 Copy-Item -Force (Join-Path $Root "data\itaiji_variants.tsv") (Join-Path $Stage "data")
-Copy-Item -Force (Join-Path $Root "data\modern_extra_dict.tsv") (Join-Path $Stage "data")
+Copy-Item -Force (Join-Path $Root "data\extra_dict.tsv") (Join-Path $Stage "data")
 
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\Install-KaeruIME.bat") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\Uninstall-KaeruIME.bat") $Stage

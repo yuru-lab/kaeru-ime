@@ -578,27 +578,9 @@ impl ConversionPipelineFsm {
             }
         }
 
-        // 3. Romaji consonant rescue raw fallback OR Pure-kana Katakana-fallback English/acronym recovery
-        //    Policy (agreed in /grill-me):
-        //      - Valid Japanese words (`負け`, `でも`, `これは`) ALWAYS stay Rank #1.
-        //      - Only unrecognized Katakana fallbacks (`イメ`, `アピ`, `コデ`) of 3-4 ASCII letters
-        //        promote clean English/acronyms (`IME`, `API`, `code`) to `PrimaryExact`.
-        if let Some(raw_fb) = ctx.rescued_raw_fallback.take() {
-            ctx.pool.push(
-                CandidateLayer::ContextualAltsAndRewrites,
-                CandidateItem {
-                    text: raw_fb,
-                    source: "english_ascii".into(),
-                    score: top_score - 0.5,
-                    edit_kind: EditKind::Exact,
-                    reading_verified: true,
-                },
-            );
-        } else {
-            Self::enrich_pure_kana_ascii(engine, ctx, &norm, top_score);
-        }
-
-        // 4. Emergency exact anchor if neural beam returned nothing (keeps typos strictly Rank #2+!)
+        // 3. Emergency exact anchor if neural beam returned nothing (keeps typos strictly Rank #2+!)
+        //    Runs BEFORE `enrich_pure_kana_ascii` so pure-kana short acronyms (`ai` -> `AI`/`ai`)
+        //    are ALWAYS enriched even when neural beam returns empty or AI is disabled!
         let base_score = ctx.pool.last_body_score(-10.0) - 2.0;
         if !ctx.pool.has_layer(CandidateLayer::PrimaryExact)
             && !ctx.pool.has_layer(CandidateLayer::ExplicitDelegate)
@@ -651,6 +633,29 @@ impl ConversionPipelineFsm {
                     );
                 }
             }
+        }
+
+        // 4. Romaji consonant rescue raw fallback OR Pure-kana Katakana-fallback English/acronym recovery
+        //    Policy (agreed in /grill-me):
+        //      - Valid Japanese words (`負け`, `でも`, `これは`, `愛`) ALWAYS stay Rank #1.
+        //      - Only unrecognized Katakana fallbacks (`イメ`, `アピ`, `コデ`) of 3-4 ASCII letters
+        //        promote clean English/acronyms (`IME`, `API`, `code`) to `PrimaryExact`.
+        //      - Short 2-3 letter ASCII inputs (`ai`, `ui`, `it`, `id`, `pc`, `go`) ALWAYS offer
+        //        both UPPERCASE & lowercase forms (`AI`/`ai`, `UI`/`ui`) as clean alternatives!
+        let anchor_score = ctx.pool.primary_exact().map(|c| c.score).unwrap_or(top_score);
+        if let Some(raw_fb) = ctx.rescued_raw_fallback.take() {
+            ctx.pool.push(
+                CandidateLayer::ContextualAltsAndRewrites,
+                CandidateItem {
+                    text: raw_fb,
+                    source: "english_ascii".into(),
+                    score: anchor_score - 0.5,
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                },
+            );
+        } else {
+            Self::enrich_pure_kana_ascii(engine, ctx, &norm, anchor_score);
         }
 
         // 5. Rich Kanji & homophone expansion (full in FullConvert; lightweight top-12 lexicon
@@ -927,9 +932,9 @@ impl ConversionPipelineFsm {
             .any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'));
         let lex_common = engine
             .lexicon
-            .exact_lookup(norm, 1)
-            .first()
-            .is_some_and(|e| e.cost < 6500);
+            .exact_lookup(norm, 4)
+            .iter()
+            .any(|e| e.cost < 6500 && !e.surface.is_ascii());
         // Strictly Katakana-only fallback (`イメ`, `アピ`, `コデ`) indicates unrecognized Japanese;
         // pure Hiragana (`では`, `には`, `これは`, `いい`, `あれ`, `まあ`, `ねえ`) is NEVER promoted!
         let jp_unrecognized_kana = top_cand.edit_kind == EditKind::Exact
@@ -981,15 +986,15 @@ impl ConversionPipelineFsm {
 
         // Japanese IS a valid word -> keep Japanese at Rank #1, offer English/short acronym cleanly as alt
         if ctx.intent == ConvertIntent::FullConvert {
-            let extra_forms = if eng_freq.is_some_and(|lf| lf >= 15.0) {
-                Some(vec![raw_trimmed.to_string()])
-            } else if raw_trimmed.len() <= 3 {
+            let extra_forms = if raw_trimmed.len() <= 3 {
                 Some(
                     ConversionEngine::<L>::build_ascii_case_candidates(raw_trimmed, true)
                         .into_iter()
                         .take(2)
                         .collect(),
                 )
+            } else if eng_freq.is_some_and(|lf| lf >= 15.0) {
+                Some(vec![raw_trimmed.to_string()])
             } else {
                 None
             };
@@ -1052,9 +1057,9 @@ impl ConversionPipelineFsm {
                         || !followed_by_boundary
                         || engine
                             .lexicon
-                            .exact_lookup(&hira_span, 1)
-                            .first()
-                            .is_some_and(|e| e.cost < 6500)
+                            .exact_lookup(&hira_span, 4)
+                            .iter()
+                            .any(|e| e.cost < 6500 && !e.surface.is_ascii())
                     {
                         continue;
                     }

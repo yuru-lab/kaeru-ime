@@ -43,7 +43,7 @@ install -m 0755 "$ROOT/platforms/linux/kaeru-ibus.sh" "$PKG/usr/lib/kaeru-ime/ka
 install -m 0755 "$ROOT/scripts/release/download-model.sh" "$PKG/usr/lib/kaeru-ime/download-model.sh"
 
 # 2. Data tables & permissive lexicon/graph
-for f in symbols.tsv itaiji_variants.tsv modern_extra_dict.tsv; do
+for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
   install -m 0644 "$ROOT/data/$f" "$PKG/usr/share/kaeru-ime/data/$f"
 done
 for f in vocab_trie.klex kanji_readings.klex knowledge.kgraph english_freq.tsv english_bigram.tsv; do

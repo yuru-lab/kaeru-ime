@@ -76,7 +76,7 @@ foreach ($ldir in $LlamaSearchDirs) {
 }
 
 # Copy BSD-3-Clause runtime TSV tables & licenses & helper scripts
-foreach ($tsv in @("symbols.tsv", "itaiji_variants.tsv", "modern_extra_dict.tsv")) {
+foreach ($tsv in @("symbols.tsv", "itaiji_variants.tsv", "extra_dict.tsv")) {
     $src = Join-Path $DataSrc $tsv
     if (Test-Path $src) { Copy-Item -Force $src (Join-Path $InstallDir "data") }
 }

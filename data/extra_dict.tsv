@@ -1,9 +1,162 @@
-# Kaeru IME Modern Entities, Games, Anime, VTubers, Public Figures & Tech Dictionary
+# Kaeru IME Auxiliary Dictionary (補助辞書)
 # License: BSD-3-Clause (Kaeru IME)
 # Format (TSV): reading<TAB>surface<TAB>category[<TAB>graph_hubs]
 #   - Column 0-1 (reading, surface) are consumed by runtime TSV loaders (src/config.rs) & build_lexicon.py (.klex)
 #   - Column 2 (category) controls POS tagging & conflict-safe cost in build_lexicon.py
 #   - Column 3 (comma-separated graph_hubs) injects symmetric contextual co-occurrence edges into knowledge.kgraph
+
+# === 定番英略語・IT／日常略語 (tech) ===
+あい	AI	ai	生成AI,LLM,ChatGPT,Gemini,Claude
+えーあい	AI	ai	生成AI,LLM,ChatGPT,Gemini,Claude
+せいせいあい	生成AI	ai	AI,LLM,ChatGPT,Gemini,Claude
+せいせいえーあい	生成AI	ai	AI,LLM,ChatGPT,Gemini,Claude
+うい	UI	tech	UX,フロントエンド,デザイン,Figma
+ゆーあい	UI	tech	UX,フロントエンド,デザイン,Figma
+ゆーえっくす	UX	tech	UI,デザイン,Figma
+あぴ	API	tech	バックエンド,GraphQL,開発,JSON
+えーぴーあい	API	tech	バックエンド,GraphQL,開発,JSON
+おーえす	OS	tech	Linux,Windows,macOS
+あいてぃー	IT	tech	開発,システム,エンジニア
+ぴーしー	PC	tech	Windows,Linux,CPU,GPU
+しーぴーゆー	CPU	tech	GPU,PC,メモリ
+じーぴーゆー	GPU	tech	CPU,NVIDIA,LLM,PC
+えぬぴーゆー	NPU	tech	AI,CPU,GPU,PC
+らむ	RAM	tech	CPU,PC,SSD
+えすえすでぃー	SSD	tech	PC,RAM,ストレージ
+えすきゅーえる	SQL	tech	PostgreSQL,データベース,開発
+しーえすぶい	CSV	tech	TSV,JSON,データ
+てぃーえすぶい	TSV	tech	CSV,辞書,データ
+じぇいそん	JSON	tech	API,CSV,YAML,開発
+やむる	YAML	tech	JSON,TOML,設定
+とむる	TOML	tech	Rust,Cargo,YAML,設定
+えいちてぃーえむえる	HTML	tech	CSS,フロントエンド,Web
+しーえすえす	CSS	tech	HTML,Tailwind,フロントエンド
+ゆーあーるえる	URL	tech	Web,ブラウザ,リンク
+えすえすえいち	SSH	tech	Linux,サーバー,接続
+てぃーえすえふ	TSF	tech	Windows,IME,Kaeru
+あいえむいー	IME	tech	Kaeru,Mozc,IBus,TSF,変換
+いめ	IME	tech	Kaeru,Mozc,IBus,TSF,変換
+えすでぃーけー	SDK	tech	API,開発
+しーえるあい	CLI	tech	GUI,ターミナル,開発
+じーゆーあい	GUI	tech	CLI,UI,デスクトップ
+えふえすえむ	FSM	tech	状態遷移,設計,Rust
+わすむ	Wasm	tech	WebAssembly,Rust,ブラウザ
+うぇぶあせんぶり	WebAssembly	tech	Wasm,Rust,ブラウザ
+えぬぴーえむ	npm	tech	TypeScript,Next.js,React
+かーご	Cargo	tech	Rust,ビルド,クレート
+あいでぃー	ID	tech	ログイン,アカウント,パスワード
+あいぴー	IP	tech	ネットワーク,VPN,サーバー
+ぴーあーる	PR	tech	GitHub,プルリクエスト,レビュー
+きゅーえー	QA	tech	テスト,品質,開発
+ぶいあーる	VR	tech	AR,ゲーム,ヘッドセット
+えーあーる	AR	tech	VR,スマホ
+えすえぬえす	SNS	tech	X,Instagram,TikTok,投稿
+でぃーえむ	DM	tech	SNS,メッセージ
+きゅーあーるこーど	QRコード	tech	スマホ,決済
+わいふぁい	Wi-Fi	tech	ネットワーク,ルーター
+ぶるーとぅーす	Bluetooth	tech	ワイヤレス,イヤホン
+ゆーえすびー	USB	tech	PC,ケーブル,接続
+えいちでぃーえむあい	HDMI	tech	モニター,ケーブル
+ぶいぴーえぬ	VPN	tech	ネットワーク,セキュリティ
+ぴーでぃーえふ	PDF	tech	文書,資料
+ぴーえぬじー	PNG	tech	画像,JPEG,SVG
+じぇいぺぐ	JPEG	tech	画像,PNG
+えすぶいじー	SVG	tech	画像,アイコン,Web
+ぎふ	GIF	tech	画像,アニメ
+
+# === 生成AI・LLM (ai) ===
+じぇみに	Gemini	ai	Google,DeepMind,生成AI,LLM,AI
+くろーど	Claude	ai	Anthropic,生成AI,LLM,AI
+ちゃっとじーぴーてぃー	ChatGPT	ai	OpenAI,生成AI,LLM,AI
+じーぴーてぃー	GPT	ai	OpenAI,ChatGPT,LLM,AI
+おーぷんえーあい	OpenAI	ai	ChatGPT,GPT,生成AI,LLM
+あんそろぴっく	Anthropic	ai	Claude,生成AI,LLM
+でぃーぷまいんど	DeepMind	ai	Gemini,Google,生成AI
+あんちぐらびてぃ	Antigravity	ai	Gemini,DeepMind,AIエージェント
+こーでっくす	Codex	ai	OpenAI,AIエージェント,開発
+ぱーぷれきしてぃ	Perplexity	ai	生成AI,検索,LLM
+ぐろっく	Grok	ai	X,生成AI,LLM
+でぃーぷしーく	DeepSeek	ai	生成AI,LLM,オープンソース
+かーそる	Cursor	ai	AIエージェント,バイブコーディング,開発
+こぱいろっと	Copilot	ai	GitHub,AIエージェント,開発
+えるえるえむ	LLM	ai	生成AI,AI,ローカルLLM,ファインチューニング
+ろーかるえるえるえむ	ローカルLLM	ai	LLM,GGUF,オンデバイス,Ollama
+えーあいえーじぇんと	AIエージェント	ai	生成AI,LLM,MCP,AI
+ばいぶこーでぃんぐ	バイブコーディング	ai	AIエージェント,LLM,Cursor
+ぷろんぷと	プロンプト	ai	生成AI,LLM,AI
+ふぁいんちゅーにんぐ	ファインチューニング	ai	LLM,LoRA,蒸留
+じょうりゅう	蒸留	ai	LLM,ファインチューニング
+りらんく	リランク	ai	LLM,GraphRAG
+おんえぬえぬえっくす	ONNX	ai	PyTorch,LLM,推論
+ぱいとーち	PyTorch	ai	LLM,ファインチューニング,Python
+じーじーゆーえふ	GGUF	ai	ローカルLLM,llama.cpp,量子化
+ろーら	LoRA	ai	ファインチューニング,LLM
+らぐ	RAG	ai	GraphRAG,LLM,生成AI
+あーるえーじー	RAG	ai	GraphRAG,LLM,生成AI
+ぐらふらぐ	GraphRAG	ai	RAG,LLM,リランク
+えむしーぴー	MCP	ai	AIエージェント,Claude,Gemini
+おんでばいす	オンデバイス	ai	ローカルLLM,AIエージェント
+おらま	Ollama	ai	ローカルLLM,GGUF
+ぶいえるえるえむ	vLLM	ai	LLM,PyTorch,推論
+はぎんぐふぇいす	HuggingFace	ai	LLM,PyTorch,モデル
+
+# === 開発・Linux・サービス・技術 (tech) ===
+らすと	Rust	tech	Tauri,Linux,Cargo,開発
+ぱいそん	Python	tech	PyTorch,開発,LLM
+たいぷすくりぷと	TypeScript	tech	Next.js,React,GraphQL,npm
+ぐらふきゅーえる	GraphQL	tech	TypeScript,API,開発
+ねくすとじぇいえす	Next.js	tech	TypeScript,React,Tailwind
+りあくと	React	tech	TypeScript,Next.js,フロントエンド
+すべると	Svelte	tech	TypeScript,フロントエンド,開発
+てーるうぃんど	Tailwind	tech	React,Next.js,CSS
+くーばねてぃす	Kubernetes	tech	Docker,Linux,インフラ
+ぽすぐれす	PostgreSQL	tech	Supabase,SQL,開発
+すーぱべーす	Supabase	tech	PostgreSQL,Next.js
+たうり	Tauri	tech	Rust,TypeScript,デスクトップ
+ぎっと	Git	tech	GitHub,コミット,開発
+ぎっとはぶ	GitHub	tech	Git,Rust,Python,開発,PR
+どっかー	Docker	tech	Linux,Kubernetes,コンテナ
+りなっくす	Linux	tech	Ubuntu,Wayland,IBus,OS
+うぶんつ	Ubuntu	tech	Linux,IBus,OS
+うぇいらんど	Wayland	tech	Linux,Hyprland
+はいぷらんど	Hyprland	tech	Linux,Wayland
+ねおびむ	Neovim	tech	Linux,Rust,エディタ
+ぶいえすこーど	VS Code	tech	エディタ,開発,TypeScript
+うぃんどうず	Windows	tech	OS,TSF,PC,Microsoft
+まっくおーえす	macOS	tech	OS,Apple,PC
+くろーむ	Chrome	tech	Google,ブラウザ
+ふぁいあふぉっくす	Firefox	tech	ブラウザ
+すらっく	Slack	tech	チャット,仕事,開発
+でぃすこーど	Discord	tech	チャット,通話,ゲーム
+のーしょん	Notion	tech	ドキュメント,メモ,タスク
+ふぃぐま	Figma	tech	UI,UX,デザイン
+ゆーちゅーぶ	YouTube	tech	動画,配信,Google
+いんすたぐらむ	Instagram	tech	SNS,写真
+てぃっくとっく	TikTok	tech	SNS,動画
+らいん	LINE	tech	メッセージ,連絡
+ぐーぐる	Google	tech	Gemini,Chrome,YouTube
+あっぷる	Apple	tech	macOS,iPhone
+まいくろそふと	Microsoft	tech	Windows,Copilot,GitHub
+あまぞん	Amazon	tech	通販,AWS
+えぬびでぃあ	NVIDIA	tech	GPU,AI,CUDA
+あいばす	IBus	tech	Linux,Mozc,Kaeru,IME
+もずく	Mozc	tech	IBus,Kaeru,IME,変換
+かえる	Kaeru	tech	IBus,TSF,Mozc,IME,ローカルLLM
+ぷるりく	プルリク	tech	GitHub,PR,レビュー
+ぷるりくえすと	プルリクエスト	tech	GitHub,PR,レビュー
+りぽじとり	リポジトリ	tech	Git,GitHub,コード
+でぷろい	デプロイ	tech	サーバー,リリース,開発
+りふぁくたりんぐ	リファクタリング	tech	コード,開発,設計
+ばっくえんど	バックエンド	tech	API,フロントエンド,開発
+ふろんとえんど	フロントエンド	tech	UI,React,バックエンド
+
+# === 校正・文章・IME (writing) ===
+もじこう	文字校	writing	校正,表記ゆれ
+ひょうきゆれ	表記ゆれ	writing	校正,文字校
+じょし	助詞	writing	文節,予測変換
+ぶんせつ	文節	writing	助詞,予測変換
+よそくへんかん	予測変換	writing	文節,変換,IME
+らいぶへんかん	ライブ変換	writing	IME,変換,Kaeru
 
 # === 創作・ファンタジー (creative) ===
 せいりゅう	聖竜	creative	ファンタジー,竜
@@ -24,88 +177,91 @@
 てんせい	転生	creative	異世界,ファンタジー
 いせかいてんせい	異世界転生	creative	異世界,転生,ファンタジー
 
-# === 生成AI・LLM (ai) ===
-じぇみに	Gemini	ai	Google,DeepMind,生成AI,LLM
-くろーど	Claude	ai	Anthropic,生成AI,LLM
-ちゃっとじーぴーてぃー	ChatGPT	ai	OpenAI,生成AI,LLM
-おーぷんえーあい	OpenAI	ai	ChatGPT,生成AI,LLM
-あんそろぴっく	Anthropic	ai	Claude,生成AI,LLM
-でぃーぷまいんど	DeepMind	ai	Gemini,Google,生成AI
-あんちぐらびてぃ	Antigravity	ai	Gemini,DeepMind,AIエージェント
-かーそる	Cursor	ai	AIエージェント,バイブコーディング
-こぱいろっと	Copilot	ai	GitHub,AIエージェント
-えるえるえむ	LLM	ai	生成AI,ローカルLLM,ファインチューニング
-ろーかるえるえるえむ	ローカルLLM	ai	LLM,GGUF,オンデバイス
-えーあいえーじぇんと	AIエージェント	ai	生成AI,LLM,MCP
-ばいぶこーでぃんぐ	バイブコーディング	ai	AIエージェント,LLM
-ぷろんぷと	プロンプト	ai	生成AI,LLM
-ふぁいんちゅーにんぐ	ファインチューニング	ai	LLM,LoRA,蒸留
-じょうりゅう	蒸留	ai	LLM,ファインチューニング
-りらんく	リランク	ai	LLM,GraphRAG
-おんえぬえぬえっくす	ONNX	ai	PyTorch,LLM
-ぱいとーち	PyTorch	ai	LLM,ファインチューニング
-じーじーゆーえふ	GGUF	ai	ローカルLLM,llama.cpp
-ろーら	LoRA	ai	ファインチューニング,LLM
-ぐらふらぐ	GraphRAG	ai	LLM,リランク
-えむしーぴー	MCP	ai	AIエージェント,Claude,Gemini
-おんでばいす	オンデバイス	ai	ローカルLLM,AIエージェント
-おらま	Ollama	ai	ローカルLLM,GGUF
-ぶいえるえるえむ	vLLM	ai	LLM,PyTorch
-はぎんぐふぇいす	HuggingFace	ai	LLM,PyTorch
-せいせいあーるえーじー	RAG	ai	GraphRAG,LLM
-
-# === 開発・Linux・技術 (tech) ===
-らすと	Rust	tech	Tauri,Linux,開発
-ぱいそん	Python	tech	PyTorch,開発,LLM
-たいぷすくりぷと	TypeScript	tech	Next.js,React,GraphQL
-ぐらふきゅーえる	GraphQL	tech	TypeScript,API,開発
-ねくすとじぇいえす	Next.js	tech	TypeScript,React
-りあくと	React	tech	TypeScript,Next.js
-すべると	Svelte	tech	TypeScript,開発
-てーるうぃんど	Tailwind	tech	React,Next.js
-くーばねてぃす	Kubernetes	tech	Docker,Linux
-ぽすぐれす	PostgreSQL	tech	Supabase,開発
-すーぱべーす	Supabase	tech	PostgreSQL,Next.js
-たうり	Tauri	tech	Rust,TypeScript
-ぎっとはぶ	GitHub	tech	Rust,Python,開発
-どっかー	Docker	tech	Linux,Kubernetes
-りなっくす	Linux	tech	Ubuntu,Wayland,IBus
-うぶんつ	Ubuntu	tech	Linux,IBus
-うぇいらんど	Wayland	tech	Linux,Hyprland
-はいぷらんど	Hyprland	tech	Linux,Wayland
-ねおびむ	Neovim	tech	Linux,Rust
-あいばす	IBus	tech	Linux,Mozc,Kaeru
-もずく	Mozc	tech	IBus,Kaeru,変換
-かえる	Kaeru	tech	IBus,Mozc,ローカルLLM
-
-# === 校正・文章・IME (writing) ===
-もじこう	文字校	writing	校正,表記ゆれ
-ひょうきゆれ	表記ゆれ	writing	校正,文字校
-じょし	助詞	writing	文節,予測変換
-ぶんせつ	文節	writing	助詞,予測変換
-よそくへんかん	予測変換	writing	文節,変換
-
-# === ゲーム：タイトル・ハード・2024-2026話題作 (game) ===
+# === ゲーム：主要タイトル・ハード・プラットフォーム (game) ===
+すちーむ	Steam	game	PC,ゲーム
+ぴーえすふぁいぶ	PS5	game	PlayStation,ゲーム
+ぷれいすてーしょん	PlayStation	game	PS5,ゲーム
+えっくすぼっくす	Xbox	game	ゲーム,Microsoft
+すいっちつー	Switch2	game	任天堂,ポケモン,ゲーム
+にんてんどーすいっち	Nintendo Switch	game	任天堂,Switch2,ゲーム
+にんてんどーすいっちつー	Nintendo Switch 2	game	任天堂,Switch2,ゲーム
+ゆにてぃ	Unity	game	ゲーム,開発,Unreal Engine
+あんりあるえんじん	Unreal Engine	game	ゲーム,開発,Unity
 もんはん	モンハン	game	モンハンワイルズ,ゲーム
 もんはんわいるず	モンハンワイルズ	game	モンハン,アルシュベルド,ゲーム
 もんすたーはんたーわいるず	モンスターハンターワイルズ	game	モンハン,モンハンワイルズ
+もんはんわーるど	モンハンワールド	game	モンハン,ゲーム
+もんはんらいず	モンハンライズ	game	モンハン,ゲーム
 あるしゅべるど	アルシュベルド	game	モンハンワイルズ,モンハン
 れだう	レダウ	game	モンハンワイルズ,モンハン
 うずとぅな	ウズトゥナ	game	モンハンワイルズ,モンハン
 あるま	アルマ	game	モンハンワイルズ,モンハン
 じぇま	ジェマ	game	モンハンワイルズ,モンハン
-すいっちつー	Switch2	game	任天堂,ポケモン,ゲーム
-にんてんどーすいっちつー	Nintendo Switch 2	game	任天堂,Switch2,ゲーム
 ぽけもんれじぇんずぜっとえー	ポケモンレジェンズZ-A	game	ポケモン,Switch2,任天堂
 ぽけもんえすぶい	ポケモンSV	game	ポケモン,任天堂
-てぃあきん	ティアキン	game	ゼルダの伝説,任天堂
+ぽけぽけ	ポケポケ	game	ポケモン,カード,スマホ
+ぜるだのでんせつ	ゼルダの伝説	game	ブレワイ,ティアキン,任天堂
+ぶれわい	ブレワイ	game	ゼルダの伝説,ティアキン,任天堂
+てぃあきん	ティアキン	game	ゼルダの伝説,ブレワイ,任天堂
 すぷらとぅーん	スプラトゥーン	game	任天堂,Switch2
-えるでんりんぐ	エルデンリング	game	ゲーム,フロム
-ぱるわーるど	パルワールド	game	ゲーム
+まりおかーと	マリオカート	game	任天堂,Switch2,マリカ
+まりか	マリカ	game	マリオカート,任天堂
+すまぶら	スマブラ	game	任天堂,対戦,ゲーム
+あつもり	あつ森	game	どうぶつの森,任天堂
+かーびぃ	カービィ	game	任天堂,ゲーム
+ぴくみん	ピクミン	game	任天堂,ゲーム
+ふぁいあーえむぶれむ	ファイアーエムブレム	game	任天堂,RPG
+ぜのぶれいど	ゼノブレイド	game	任天堂,RPG
+めとろいど	メトロイド	game	任天堂,アクション
+えるでんりんぐ	エルデンリング	game	フロム,ダークソウル,ゲーム
+だーくそうる	ダークソウル	game	フロム,エルデンリング,ゲーム
+ぶらっどぼーん	ブラッドボーン	game	フロム,ゲーム
+あーまーどこあ	アーマードコア	game	フロム,ゲーム
+ぱるわーるど	パルワールド	game	Steam,ゲーム
+ふぁいなるふぁんたじー	ファイナルファンタジー	game	FF14,FF7リバース,RPG
+えふえふじゅうよん	FF14	game	ファイナルファンタジー,MMO,ゲーム
 えふえふせぶんりばーす	FF7リバース	game	ファイナルファンタジー,ゲーム
-ばろらんと	VALORANT	game	ゲーム,FPS
+どらくえ	ドラクエ	game	ドラゴンクエスト,RPG
+どらごんくえすと	ドラゴンクエスト	game	ドラクエ,RPG
+ぺるそな	ペルソナ	game	アトラス,RPG,メタファー
+めたふぁー	メタファー	game	アトラス,ペルソナ,RPG
+りゅうがごとく	龍が如く	game	セガ,アクション,RPG
+ばいおはざーど	バイオハザード	game	カプコン,ホラー,ゲーム
+めたるぎあ	メタルギア	game	ステルス,ゲーム
+きんぐだむはーつ	キングダムハーツ	game	RPG,ゲーム
+にーあおーとまた	ニーアオートマタ	game	RPG,アクション,ゲーム
+ばるだーずげーと	バルダーズゲート	game	RPG,Steam,ゲーム
+えーぺっくす	Apex Legends	game	FPS,ゲーム,エペ
+えぺ	エペ	game	Apex Legends,FPS,ゲーム
+ばろらんと	VALORANT	game	FPS,ゲーム
+ふぉーとないと	フォートナイト	game	FPS,バトルロワイヤル,ゲーム
+ふぉとな	フォトナ	game	フォートナイト,ゲーム
+ろる	LoL	game	リーグオブレジェンズ,ゲーム,対戦
+おーばーうぉっち	オーバーウォッチ	game	FPS,ゲーム
+たるこふ	タルコフ	game	FPS,PC,ゲーム
+すとろく	スト6	game	ストリートファイター,格ゲー,対戦
+すとりーとふぁいたー	ストリートファイター	game	スト6,格ゲー,カプコン
+てっけん	鉄拳	game	格ゲー,対戦,ゲーム
 まいくら	マイクラ	game	マインクラフト,ゲーム
 まいんくらふと	マインクラフト	game	マイクラ,ゲーム
+あんだーてーる	Undertale	game	インディー,RPG,ゲーム
+ほろうないと	ホロウナイト	game	インディー,アクション,ゲーム
+はちばんでぐち	8番出口	game	インディー,ホラー,ゲーム
+すいかげーむ	スイカゲーム	game	パズル,ゲーム
+えふじーおー	FGO	game	Fate,ソシャゲ,ゲーム
+ぐらぶる	グラブル	game	グランブルーファンタジー,ソシャゲ
+ぷりこね	プリコネ	game	ソシャゲ,ゲーム
+あーくないつ	アークナイツ	game	エンドフィールド,ソシャゲ,ゲーム
+えんどふぃーるど	エンドフィールド	game	アークナイツ,ゲーム
+にけ	NIKKE	game	ソシャゲ,ゲーム
+へぶばん	ヘブバン	game	ソシャゲ,RPG
+ぷろせか	プロセカ	game	音ゲー,ボカロ,ゲーム
+じゃんたま	雀魂	game	麻雀,ゲーム
+しゃどば	シャドバ	game	シャドウバース,カード,ゲーム
+ますたーでゅえる	マスターデュエル	game	遊戯王,カード,ゲーム
+もんすと	モンスト	game	ソシャゲ,ゲーム
+ぱずどら	パズドラ	game	ソシャゲ,ゲーム
+にゃんこだいせんそう	にゃんこ大戦争	game	スマホ,ゲーム
 ほよばーす	HoYoverse	game	原神,崩壊：スターレイル,ゼンレスゾーンゼロ
 めいちょう	鳴潮	game	ゲーム,今汐,長離
 こんし	今汐	game	鳴潮

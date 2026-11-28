@@ -219,4 +219,24 @@ fn conversion_fsm_traces_all_routes_intents_and_layer_invariants() {
         "ExplicitDelegate layer must hold calculator result: {:?}",
         res_calc.trace.layer_counts
     );
+
+    // 7. Short 2-3 letter pure-kana ASCII acronyms (`ai` -> `AI`/`ai`, `ui` -> `UI`/`ui`, `id` -> `ID`/`id`)
+    //    MUST always appear cleanly in candidates even when neural beam falls back to lexicon!
+    for (raw, expected_upper) in [("ai", "AI"), ("ui", "UI"), ("id", "ID"), ("it", "IT")] {
+        let res = eng
+            .convert(&ConvertRequest {
+                reading: roman_to_kana(raw, true),
+                raw_ascii: raw.into(),
+                max_candidates: 16,
+                budget_ms: 3000,
+                ..Default::default()
+            })
+            .unwrap();
+        let texts: Vec<&str> = res.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            texts.contains(&expected_upper) && texts.contains(&raw),
+            "`{raw}` must offer both `{expected_upper}` and `{raw}` in top candidates, got {:?}",
+            texts
+        );
+    }
 }
