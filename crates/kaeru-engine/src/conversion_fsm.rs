@@ -551,7 +551,7 @@ impl ConversionPipelineFsm {
         let rewrites = crate::rewriters::run_rewriters(&norm, &engine.config.rewriters);
         let top_score = ctx.pool.primary_exact().map(|c| c.score).unwrap_or(0.0);
         for (idx, mut rw) in rewrites.into_iter().enumerate() {
-            if rw.source == "delegate_calc" {
+            if matches!(rw.source.as_ref(), "delegate_calc" | "delegate_number") {
                 rw.score = top_score + 1.0 - (idx as f32) * 0.05;
                 ctx.pool.push(CandidateLayer::ExplicitDelegate, rw);
             } else if !is_live || ctx.effective_req.max_candidates > 1 {

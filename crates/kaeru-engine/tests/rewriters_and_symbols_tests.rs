@@ -38,6 +38,35 @@ fn rewrites_era_symbols_and_dates() {
     let big_num = special_rewrite_candidates("1250000");
     assert!(big_num.iter().any(|c| c.text == "1,250,000"));
     assert!(big_num.iter().any(|c| c.text == "125万"));
+
+    // Romaji-mode punctuated numeric / version / IP / time / decimal expressions
+    let ver = special_rewrite_candidates("０。１。５");
+    assert_eq!(ver.first().map(|c| c.text.as_str()), Some("0.1.5"));
+    assert!(ver.iter().any(|c| c.text == "０．１．５"));
+
+    let pi = special_rewrite_candidates("３。１４");
+    assert_eq!(pi.first().map(|c| c.text.as_str()), Some("3.14"));
+
+    let ip = special_rewrite_candidates("１９２。１６８。０。１");
+    assert_eq!(ip.first().map(|c| c.text.as_str()), Some("192.168.0.1"));
+
+    let time = special_rewrite_candidates("１０：３０");
+    assert_eq!(time.first().map(|c| c.text.as_str()), Some("10:30"));
+
+    let comma = special_rewrite_candidates("１、０００");
+    assert_eq!(comma.first().map(|c| c.text.as_str()), Some("1,000"));
+
+    let pct = special_rewrite_candidates("５０％");
+    assert_eq!(pct.first().map(|c| c.text.as_str()), Some("50%"));
+
+    // Trailing Japanese period after number must NOT be misparsed as a decimal
+    assert!(special_rewrite_candidates("１０。").is_empty());
+
+    // Romaji-mode explicit date & arithmetic (`１２・２５`, `１２８０＊１。１＝`)
+    let romaji_date = natural_date_candidates("１２・２５", 2026, 11, 25, 9, 10);
+    assert!(romaji_date.contains(&"12月25日(金)".to_string()));
+    let romaji_calc = natural_calc_candidates("１２８０＊１。１＝");
+    assert!(romaji_calc.contains(&"1408".to_string()));
 }
 
 #[test]

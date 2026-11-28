@@ -125,7 +125,33 @@ impl RewriterPlugin for NumberFormatPlugin {
     }
     fn rewrite(&self, norm_reading: &str) -> Vec<CandidateItem> {
         let ascii_digits = to_ascii_digits_and_ops(norm_reading);
-        if ascii_digits.is_empty() || !ascii_digits.chars().all(|c| c.is_ascii_digit()) {
+        if ascii_digits.is_empty() {
+            return Vec::new();
+        }
+        // Structured numeric expressions typed in Japanese romaji mode:
+        // e.g. `０。１。５` -> `0.1.5` / `０．１．５`, `３。１４` -> `3.14`,
+        // `１９２。１６８。０。１` -> `192.168.0.1`, `１０：３０` -> `10:30`,
+        // `１、０００` -> `1,000`, `５０％` -> `50%`, `２０２６ー１１ー２９` -> `2026-11-29`.
+        if !ascii_digits.chars().all(|c| c.is_ascii_digit()) {
+            if norm_reading.is_ascii() {
+                return Vec::new();
+            }
+            if let Some((ascii_expr, is_date_sep)) = parse_structured_numeric_expr(norm_reading) {
+                let mut out = Vec::new();
+                let primary_src = if is_date_sep { "rewriter" } else { "delegate_number" };
+                out.push(make_cand(ascii_expr.clone(), primary_src, -3.55));
+                let fw: String = ascii_expr
+                    .chars()
+                    .map(|c| match c {
+                        '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+                        _ => c,
+                    })
+                    .collect();
+                if fw != ascii_expr {
+                    out.push(make_cand(fw, "rewriter", -4.1));
+                }
+                return out;
+            }
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -437,7 +463,14 @@ fn days_in_month(y: i32, m: u32) -> u32 {
 }
 
 fn parse_explicit_date(norm: &str, default_year: i32) -> Option<(i32, u32, u32, bool)> {
-    let ascii = to_ascii_digits_and_ops(norm);
+    let ascii: String = to_ascii_digits_and_ops(norm)
+        .chars()
+        .map(|c| match c {
+            '・' => '/',
+            'ー' => '-',
+            _ => c,
+        })
+        .collect();
     // 1. `YYYY/M/D` or `YYYY-M-D` or `M/D` or `M-D`
     for sep in ['/', '-'] {
         if ascii.contains(sep) {
@@ -787,8 +820,12 @@ pub fn natural_calc_candidates(norm: &str) -> Vec<String> {
 }
 
 fn to_ascii_digits_and_ops(s: &str) -> String {
-    s.chars()
-        .map(|c| {
+    let chars: Vec<char> = s.chars().collect();
+    let is_digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
             let o = c as u32;
             if (0xFF10..=0xFF19).contains(&o) {
                 char::from_u32(o - 0xFEE0).unwrap_or(c)
@@ -802,11 +839,78 @@ fn to_ascii_digits_and_ops(s: &str) -> String {
                     '）' => ')',
                     '＝' => '=',
                     '．' => '.',
+                    '％' => '%',
+                    '：' => ':',
+                    '。' if i > 0
+                        && i + 1 < chars.len()
+                        && is_digit(chars[i - 1])
+                        && is_digit(chars[i + 1]) =>
+                    {
+                        '.'
+                    }
                     _ => c,
                 }
             }
         })
         .collect()
+}
+
+/// Converts a fullwidth/Japanese-punctuated numeric expression (version `０。１。５`,
+/// decimal `３。１４`, IP `１９２。１６８。０。１`, time `１０：３０`, comma number `１、０００`,
+/// percent `５０％`, hyphen/slash numbers `２０２６ー１１ー２９` / `１２・２５`) into clean ASCII.
+/// Returns `(ascii, is_date_like_slash_or_hyphen)`.
+fn parse_structured_numeric_expr(norm: &str) -> Option<(String, bool)> {
+    let mut out = String::with_capacity(norm.len());
+    let mut has_digit = false;
+    let mut has_sep = false;
+    let mut is_date_sep = false;
+
+    for c in norm.chars() {
+        let o = c as u32;
+        if (0xFF10..=0xFF19).contains(&o) {
+            out.push(char::from_u32(o - 0xFEE0).unwrap_or(c));
+            has_digit = true;
+        } else if c.is_ascii_digit() {
+            out.push(c);
+            has_digit = true;
+        } else {
+            let mapped = match c {
+                '。' | '．' | '.' => '.',
+                '、' | '，' | ',' => ',',
+                '：' | ':' => ':',
+                '％' | '%' => '%',
+                'ー' | '－' | '−' | '-' => {
+                    is_date_sep = true;
+                    '-'
+                }
+                '・' | '／' | '/' => {
+                    is_date_sep = true;
+                    '/'
+                }
+                '＋' | '+' => '+',
+                _ => return None,
+            };
+            out.push(mapped);
+            has_sep = true;
+        }
+    }
+
+    if !has_digit || !has_sep {
+        return None;
+    }
+    let bytes = out.as_bytes();
+    let starts_ok = bytes[0].is_ascii_digit()
+        || (matches!(bytes[0], b'+' | b'-') && bytes.get(1).is_some_and(u8::is_ascii_digit));
+    let ends_ok = bytes[bytes.len() - 1].is_ascii_digit() || bytes[bytes.len() - 1] == b'%';
+    // Reject consecutive separators (e.g. `０。。１`) so accidental punctuation isn't misread
+    let no_double_sep = !bytes
+        .windows(2)
+        .any(|w| !w[0].is_ascii_digit() && !w[1].is_ascii_digit());
+    if starts_ok && ends_ok && no_double_sep {
+        Some((out, is_date_sep))
+    } else {
+        None
+    }
 }
 
 fn parse_jp_weekday_sun0(s: &str) -> Option<usize> {
