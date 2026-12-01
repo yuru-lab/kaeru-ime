@@ -1,5 +1,6 @@
 /target/
 platforms/windows/kaeru-tsf/target/
+platforms/windows/kaeru-tsf/Cargo.lock
 /dist/
 /.toolchain/
 /artifacts/
