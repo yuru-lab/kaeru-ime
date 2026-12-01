@@ -59,7 +59,6 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
             lp_number_of_bytes_written: *mut u32,
             lp_overlapped: *mut c_void,
         ) -> i32;
-        fn FlushFileBuffers(h_file: Handle) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
         fn GetLastError() -> u32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
@@ -99,16 +98,15 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
             }
             data = &data[written as usize..];
         }
-        unsafe {
-            FlushFileBuffers(handle);
-        }
         Ok(())
     }
 
     let bridge = Arc::new(Mutex::new(IbusBridge::new_with_user_config(session)));
     let pipe_name = to_wide_nul(r"\\.\pipe\kaeru-ime-v2");
-    // Allow Everyone (WD) + ALL APPLICATION PACKAGES (AC, Windows 11 Notepad/UWP/Edge) + Low Integrity (LW)
-    let sddl = to_wide_nul("D:(A;;GA;;;WD)(A;;GA;;;AC)S:(ML;;NW;;;LW)");
+    // Allow Everyone (WD) + ALL APPLICATION PACKAGES (AC, Notepad/UWP/Edge)
+    // + ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2, LPAC: SearchHost / StartMenuExperienceHost / TextInputHost)
+    // + Low Integrity (LW)
+    let sddl = to_wide_nul("D:(A;;GA;;;WD)(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)");
 
     eprintln!("[kaeru-tsf-server] listening on \\\\.\\pipe\\kaeru-ime-v2");
 

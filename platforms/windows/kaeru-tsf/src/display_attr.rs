@@ -4,9 +4,11 @@
 //! - Converting focused bunsetsu (注目文節): bold solid underline (`TF_LS_SOLID`, `fBoldLine = true`)
 //! - Converting other bunsetsu (非注目文節): thin solid underline (`TF_LS_SOLID`, `fBoldLine = false`)
 use std::cell::Cell;
-use windows::core::{implement, BSTR, GUID, Result as WinResult, VARIANT};
+use std::ffi::c_void;
+use windows::core::{implement, BSTR, GUID, HRESULT, PCSTR, PCWSTR, Result as WinResult, VARIANT};
 use windows::Win32::Foundation::{BOOL, E_INVALIDARG, S_FALSE, S_OK};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl,
     ITfCategoryMgr, ITfContext, ITfDisplayAttributeInfo, ITfDisplayAttributeInfo_Impl, ITfRange,
@@ -69,6 +71,7 @@ fn all_specs() -> [AttrSpec; 3] {
 struct KaeruDisplayAttributeInfo {
     spec: AttrSpec,
     current: Cell<TF_DISPLAYATTRIBUTE>,
+    _dll_guard: crate::DllObjectGuard,
 }
 
 impl KaeruDisplayAttributeInfo {
@@ -76,6 +79,7 @@ impl KaeruDisplayAttributeInfo {
         Self {
             spec,
             current: Cell::new(spec.da),
+            _dll_guard: crate::DllObjectGuard::new(),
         }
         .into()
     }
@@ -117,12 +121,14 @@ impl ITfDisplayAttributeInfo_Impl for KaeruDisplayAttributeInfo_Impl {
 #[implement(IEnumTfDisplayAttributeInfo)]
 struct KaeruEnumDisplayAttributeInfo {
     index: Cell<usize>,
+    _dll_guard: crate::DllObjectGuard,
 }
 
 impl IEnumTfDisplayAttributeInfo_Impl for KaeruEnumDisplayAttributeInfo_Impl {
     fn Clone(&self) -> WinResult<IEnumTfDisplayAttributeInfo> {
         Ok(KaeruEnumDisplayAttributeInfo {
             index: Cell::new(self.index.get()),
+            _dll_guard: crate::DllObjectGuard::new(),
         }
         .into())
     }
@@ -179,6 +185,7 @@ impl IEnumTfDisplayAttributeInfo_Impl for KaeruEnumDisplayAttributeInfo_Impl {
 pub fn enum_display_attributes() -> IEnumTfDisplayAttributeInfo {
     KaeruEnumDisplayAttributeInfo {
         index: Cell::new(0),
+        _dll_guard: crate::DllObjectGuard::new(),
     }
     .into()
 }
@@ -200,14 +207,29 @@ pub struct DisplayAttrAtoms {
     pub converted: u32,
 }
 
+/// Creates `ITfCategoryMgr` via `msctf.dll!TF_CreateCategoryMgr` (nano-COM, safe under
+/// `TF_TMAE_COMLESS` and AppContainer/SearchHost without triggering `CoCreateInstance`),
+/// falling back to `CoCreateInstance` only if the export is unavailable.
+unsafe fn create_category_mgr() -> Option<ITfCategoryMgr> {
+    let mod_name: Vec<u16> = "msctf.dll\0".encode_utf16().collect();
+    if let Ok(hmod) = GetModuleHandleW(PCWSTR(mod_name.as_ptr())) {
+        if let Some(proc_addr) = GetProcAddress(hmod, PCSTR(b"TF_CreateCategoryMgr\0".as_ptr())) {
+            type CreateCatFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
+            let f: CreateCatFn = std::mem::transmute(proc_addr);
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            if f(&mut raw).is_ok() && !raw.is_null() {
+                // SAFETY: `TF_CreateCategoryMgr` returns an AddRef'd `ITfCategoryMgr` COM pointer.
+                return Some(std::mem::transmute::<*mut c_void, ITfCategoryMgr>(raw));
+            }
+        }
+    }
+    CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER).ok()
+}
+
 impl DisplayAttrAtoms {
     pub fn register() -> Self {
         unsafe {
-            let Ok(cat_mgr) = CoCreateInstance::<_, ITfCategoryMgr>(
-                &CLSID_TF_CategoryMgr,
-                None,
-                CLSCTX_INPROC_SERVER,
-            ) else {
+            let Some(cat_mgr) = create_category_mgr() else {
                 return Self::default();
             };
             Self {

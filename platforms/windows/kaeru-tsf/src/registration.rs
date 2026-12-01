@@ -26,6 +26,15 @@ const CATEGORIES: &[GUID] = &[
     GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
     GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
     GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+    GUID_TFCAT_TIPCAP_SECUREMODE,
+];
+
+/// Full superset (including previously registered categories) removed cleanly on unregister.
+const UNREGISTER_CATEGORIES: &[GUID] = &[
+    GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
     GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
     GUID_TFCAT_TIPCAP_SECUREMODE,
     GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
@@ -109,6 +118,10 @@ pub fn register_server() -> Result<(), windows::core::Error> {
 
             let cat_mgr: ITfCategoryMgr =
                 CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)?;
+            // Clean up any legacy categories no longer advertised (e.g. UIELEMENTENABLED)
+            for cat in UNREGISTER_CATEGORIES {
+                let _ = cat_mgr.UnregisterCategory(&CLSID_KAERU_TSF, cat, &CLSID_KAERU_TSF);
+            }
             for cat in CATEGORIES {
                 cat_mgr.RegisterCategory(&CLSID_KAERU_TSF, cat, &CLSID_KAERU_TSF)?;
             }
@@ -129,7 +142,7 @@ pub fn unregister_server() -> Result<(), windows::core::Error> {
             None,
             CLSCTX_INPROC_SERVER,
         ) {
-            for cat in CATEGORIES {
+            for cat in UNREGISTER_CATEGORIES {
                 let _ = cat_mgr.UnregisterCategory(&CLSID_KAERU_TSF, cat, &CLSID_KAERU_TSF);
             }
         }

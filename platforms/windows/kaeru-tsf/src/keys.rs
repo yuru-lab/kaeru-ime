@@ -89,7 +89,8 @@ pub fn translate_win32_key(wparam: usize, lparam: isize) -> (ImeKey, ImeModifier
         // Clear Ctrl/Alt bits so ToUnicode resolves the actual printable symbol cleanly
         kb_state[VK_CONTROL.0 as usize] = 0;
         kb_state[VK_MENU.0 as usize] = 0;
-        let n = unsafe { ToUnicode(vk.0 as u32, scan_code, Some(&kb_state), &mut utf16, 0) };
+        // wFlags = 0x4 (Win10 1607+): do not modify internal Win32 dead-key keyboard state!
+        let n = unsafe { ToUnicode(vk.0 as u32, scan_code, Some(&kb_state), &mut utf16, 0x4) };
         if n == 1 {
             if let Some(ch) = char::from_u32(utf16[0] as u32) {
                 if ch.is_ascii_graphic() {

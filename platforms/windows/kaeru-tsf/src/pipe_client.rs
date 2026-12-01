@@ -1,16 +1,54 @@
-//! Lightweight Windows Named Pipe client connecting `kaeru_tsf.dll` to `kaeru-ime.exe tsf-server`.
+//! Background-thread-isolated Windows Named Pipe client connecting `kaeru_tsf.dll` to
+//! `kaeru-ime.exe tsf-server`.
 //!
-//! Uses short non-blocking connect timeout so a stopped server NEVER freezes any Windows app.
+//! ## Architectural Deadlock Immunity (Windows 11 `SearchHost.exe` / `StartMenuExperienceHost.exe`)
+//! Windows 11 packaged shell processes with `broadFileSystemAccess` (e.g. `SearchHost.exe`) can
+//! invoke `RoInitialize()` / WinRT file brokers inside `CreateFileW`, triggering a re-entrant TSF
+//! callback on the same UI thread and deadlocking the Start Menu / Search window (the same root
+//! cause as Google Mozc Issue #1076).
+//!
+//! To eliminate this class of freeze structurally:
+//! 1. **Zero file/pipe syscalls on the TSF UI thread**: `CreateFileW`, `WaitNamedPipeW`,
+//!    `ReadFile`, and `WriteFile` run exclusively on a lazily-spawned background worker thread
+//!    that holds no TSF / COM / UI state.
+//! 2. **Bounded wait on the UI thread**: UI calls wait on a channel with an explicit timeout
+//!    (`recv_timeout`) and `OVERLAPPED` I/O cancellation on the worker, so even a stalled server
+//!    or kernel broker can NEVER freeze a host application.
+//! 3. **Fire-and-forget lifecycle events**: `focus_in` / `focus_out` / `reset` use non-blocking
+//!    `try_send` only when already connected (`0µs` on the UI thread).
+//! 4. **Safe DLL lifetime**: the worker thread holds a `DllObjectGuard` until it exits, preventing
+//!    `CoFreeUnusedLibraries` from unloading `kaeru_tsf.dll` while the thread is still running.
 use serde::{Deserialize, Serialize};
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING,
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 const PIPE_NAME: &str = r"\\.\pipe\kaeru-ime-v2";
+const CONNECT_WAIT_MS: u32 = 15;
+/// Generous timeout for key/conversion requests (long-sentence CPU beam conversion can take ~1-2s).
+const DEFAULT_IO_TIMEOUT_MS: u32 = 2200;
+/// Short timeout for lightweight requests (`set_surrounding_text`, `poll`).
+const FAST_IO_TIMEOUT_MS: u32 = 150;
+/// Cooldown after a failed connection attempt so a stopped server never causes repeated connect stalls.
+const CONNECT_RETRY_COOLDOWN_MS: u64 = 1500;
+
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let origin = *EPOCH.get_or_init(Instant::now);
+    Instant::now().saturating_duration_since(origin).as_millis() as u64
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PreeditSpan {
@@ -66,16 +104,281 @@ pub struct IbusAction {
     pub state: kaeru_engine::InputStateSync,
 }
 
-pub struct PipeClient {
+enum WorkerCmd {
+    Request {
+        json_line: String,
+        timeout_ms: u32,
+        connect_if_needed: bool,
+        reply: Option<mpsc::SyncSender<Option<IbusAction>>>,
+    },
+    Disconnect,
+}
+
+struct WorkerState {
     handle: HANDLE,
+    io_event: HANDLE,
     read_buf: Vec<u8>,
+    connected: Arc<AtomicBool>,
+    cooldown_until_ms: Arc<AtomicU64>,
+}
+
+impl Drop for WorkerState {
+    fn drop(&mut self) {
+        self.disconnect();
+        if !self.io_event.is_invalid() && !self.io_event.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.io_event);
+            }
+            self.io_event = HANDLE::default();
+        }
+    }
+}
+
+impl WorkerState {
+    fn new(connected: Arc<AtomicBool>, cooldown_until_ms: Arc<AtomicU64>) -> Self {
+        Self {
+            handle: INVALID_HANDLE_VALUE,
+            io_event: HANDLE::default(),
+            read_buf: Vec::with_capacity(4096),
+            connected,
+            cooldown_until_ms,
+        }
+    }
+
+    fn is_handle_valid(&self) -> bool {
+        self.handle != INVALID_HANDLE_VALUE && !self.handle.is_invalid()
+    }
+
+    fn disconnect(&mut self) {
+        if self.is_handle_valid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = INVALID_HANDLE_VALUE;
+        }
+        self.read_buf.clear();
+        self.connected.store(false, Ordering::Release);
+    }
+
+    fn ensure_io_event(&mut self) -> bool {
+        if !self.io_event.is_invalid() && !self.io_event.0.is_null() {
+            return true;
+        }
+        match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(ev) if !ev.is_invalid() && !ev.0.is_null() => {
+                self.io_event = ev;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn set_cooldown(&self) {
+        let until = monotonic_ms().saturating_add(CONNECT_RETRY_COOLDOWN_MS);
+        self.cooldown_until_ms.store(until, Ordering::Release);
+    }
+
+    fn ensure_connected(&mut self) -> bool {
+        if self.is_handle_valid() {
+            return true;
+        }
+        let until = self.cooldown_until_ms.load(Ordering::Acquire);
+        if until > 0 && monotonic_ms() < until {
+            return false;
+        }
+        if !self.ensure_io_event() {
+            self.set_cooldown();
+            return false;
+        }
+        let wide: Vec<u16> = std::ffi::OsStr::new(PIPE_NAME)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let open = || {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    HANDLE::default(),
+                )
+            };
+            let first = open();
+            let res = match first {
+                Ok(h) if !h.is_invalid() => Ok(h),
+                _ => {
+                    if WaitNamedPipeW(PCWSTR(wide.as_ptr()), CONNECT_WAIT_MS).as_bool() {
+                        open()
+                    } else {
+                        first
+                    }
+                }
+            };
+            match res {
+                Ok(h) if !h.is_invalid() => {
+                    self.handle = h;
+                    self.cooldown_until_ms.store(0, Ordering::Release);
+                    self.connected.store(true, Ordering::Release);
+                    true
+                }
+                _ => {
+                    self.connected.store(false, Ordering::Release);
+                    self.set_cooldown();
+                    false
+                }
+            }
+        }
+    }
+
+    fn remaining_ms(deadline: Instant) -> Option<u32> {
+        let now = Instant::now();
+        if now >= deadline {
+            None
+        } else {
+            let ms = deadline.saturating_duration_since(now).as_millis();
+            Some(ms.min(u32::MAX as u128).max(1) as u32)
+        }
+    }
+
+    unsafe fn wait_overlapped(&self, ov: &mut OVERLAPPED, deadline: Instant) -> Option<u32> {
+        let Some(wait_ms) = Self::remaining_ms(deadline) else {
+            let _ = CancelIoEx(self.handle, Some(ov as *const OVERLAPPED));
+            let mut dummy = 0u32;
+            let _ = GetOverlappedResult(self.handle, ov, &mut dummy, true);
+            return None;
+        };
+        if WaitForSingleObject(self.io_event, wait_ms) == WAIT_OBJECT_0 {
+            let mut transferred = 0u32;
+            if GetOverlappedResult(self.handle, ov, &mut transferred, false).is_ok() {
+                return Some(transferred);
+            }
+            return None;
+        }
+        let _ = CancelIoEx(self.handle, Some(ov as *const OVERLAPPED));
+        let mut dummy = 0u32;
+        let _ = GetOverlappedResult(self.handle, ov, &mut dummy, true);
+        None
+    }
+
+    fn write_all(&mut self, mut data: &[u8], deadline: Instant) -> bool {
+        while !data.is_empty() {
+            if Self::remaining_ms(deadline).is_none() {
+                return false;
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: self.io_event,
+                ..Default::default()
+            };
+            let mut written = 0u32;
+            let transferred = unsafe {
+                let _ = ResetEvent(self.io_event);
+                match WriteFile(self.handle, Some(data), Some(&mut written), Some(&mut ov)) {
+                    Ok(()) => Some(written),
+                    Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                        self.wait_overlapped(&mut ov, deadline)
+                    }
+                    Err(_) => None,
+                }
+            };
+            let Some(n) = transferred else {
+                return false;
+            };
+            if n == 0 {
+                return false;
+            }
+            data = &data[n as usize..];
+        }
+        true
+    }
+
+    fn read_line(&mut self, deadline: Instant) -> Option<String> {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Some(nl) = self.read_buf.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = self.read_buf.drain(..=nl).collect();
+                return String::from_utf8(raw).ok();
+            }
+            if Self::remaining_ms(deadline).is_none() {
+                return None;
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: self.io_event,
+                ..Default::default()
+            };
+            let mut nread = 0u32;
+            let transferred = unsafe {
+                let _ = ResetEvent(self.io_event);
+                match ReadFile(self.handle, Some(&mut tmp), Some(&mut nread), Some(&mut ov)) {
+                    Ok(()) => Some(nread),
+                    Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                        self.wait_overlapped(&mut ov, deadline)
+                    }
+                    Err(_) => None,
+                }
+            };
+            let n = transferred?;
+            if n == 0 {
+                return None;
+            }
+            self.read_buf.extend_from_slice(&tmp[..n as usize]);
+            if self.read_buf.len() > 256 * 1024 {
+                self.read_buf.clear();
+                return None;
+            }
+        }
+    }
+
+    fn execute(&mut self, json_line: &str, timeout_ms: u32, connect_if_needed: bool) -> Option<IbusAction> {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(20) as u64);
+        for attempt in 0..2 {
+            let was_connected = self.is_handle_valid();
+            if !was_connected && !connect_if_needed {
+                return None;
+            }
+            if !self.ensure_connected() {
+                return None;
+            }
+            let mut payload = Vec::with_capacity(json_line.len() + 1);
+            payload.extend_from_slice(json_line.as_bytes());
+            payload.push(b'\n');
+
+            if !self.write_all(&payload, deadline) {
+                self.disconnect();
+                if !was_connected || attempt == 1 || Instant::now() >= deadline {
+                    return None;
+                }
+                continue;
+            }
+            if let Some(line) = self.read_line(deadline) {
+                if let Ok(act) = serde_json::from_str::<IbusAction>(&line) {
+                    return Some(act);
+                }
+                return None;
+            }
+            self.disconnect();
+            if !was_connected || Instant::now() >= deadline {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+pub struct PipeClient {
+    tx: Option<mpsc::SyncSender<WorkerCmd>>,
+    connected: Arc<AtomicBool>,
+    cooldown_until_ms: Arc<AtomicU64>,
 }
 
 impl Default for PipeClient {
     fn default() -> Self {
         Self {
-            handle: INVALID_HANDLE_VALUE,
-            read_buf: Vec::with_capacity(4096),
+            tx: None,
+            connected: Arc::new(AtomicBool::new(false)),
+            cooldown_until_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -87,101 +390,116 @@ impl Drop for PipeClient {
 }
 
 impl PipeClient {
-    pub fn disconnect(&mut self) {
-        if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.handle);
-            }
-            self.handle = INVALID_HANDLE_VALUE;
-        }
-        self.read_buf.clear();
-    }
-
-    fn ensure_connected(&mut self) -> bool {
-        if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_invalid() {
+    /// Zero-I/O check (`<100ns`): returns `true` when already connected or eligible to connect.
+    /// Used inside `OnTestKeyDown` so key testing NEVER touches Win32 file/pipe APIs!
+    pub fn can_attempt_io(&self) -> bool {
+        if self.connected.load(Ordering::Acquire) {
             return true;
         }
-        let wide: Vec<u16> = std::ffi::OsStr::new(PIPE_NAME)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let _ = WaitNamedPipeW(PCWSTR(wide.as_ptr()), 40);
-            match CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                GENERIC_READ.0 | GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                HANDLE::default(),
-            ) {
-                Ok(h) if !h.is_invalid() => {
-                    self.handle = h;
-                    true
-                }
-                _ => false,
-            }
-        }
+        let until = self.cooldown_until_ms.load(Ordering::Acquire);
+        until == 0 || monotonic_ms() >= until
     }
 
-    pub fn is_server_reachable(&mut self) -> bool {
-        self.ensure_connected()
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    fn ensure_worker(&mut self) -> Option<&mpsc::SyncSender<WorkerCmd>> {
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(8);
+            let connected = Arc::clone(&self.connected);
+            let cooldown = Arc::clone(&self.cooldown_until_ms);
+            let dll_guard = crate::DllObjectGuard::new();
+            let spawned = std::thread::Builder::new()
+                .name("kaeru-tsf-ipc".to_string())
+                .spawn(move || {
+                    let _guard = dll_guard;
+                    let mut st = WorkerState::new(connected, cooldown);
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            WorkerCmd::Request {
+                                json_line,
+                                timeout_ms,
+                                connect_if_needed,
+                                reply,
+                            } => {
+                                let res = st.execute(&json_line, timeout_ms, connect_if_needed);
+                                if let Some(rep) = reply {
+                                    let _ = rep.try_send(res);
+                                }
+                            }
+                            WorkerCmd::Disconnect => {
+                                st.disconnect();
+                            }
+                        }
+                    }
+                    st.disconnect();
+                });
+            if spawned.is_ok() {
+                self.tx = Some(tx);
+            } else {
+                return None;
+            }
+        }
+        self.tx.as_ref()
+    }
+
+    pub fn disconnect(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(WorkerCmd::Disconnect);
+        }
+        self.connected.store(false, Ordering::Release);
     }
 
     pub fn send_request(&mut self, json_line: &str) -> Option<IbusAction> {
-        for _attempt in 0..2 {
-            if !self.ensure_connected() {
-                return None;
-            }
-            let mut payload = Vec::with_capacity(json_line.len() + 1);
-            payload.extend_from_slice(json_line.as_bytes());
-            payload.push(b'\n');
-
-            if !self.write_all(&payload) {
-                self.disconnect();
-                continue;
-            }
-            if let Some(line) = self.read_line() {
-                if let Ok(act) = serde_json::from_str::<IbusAction>(&line) {
-                    return Some(act);
-                }
-                return None;
-            }
-            self.disconnect();
-        }
-        None
+        self.send_request_with_timeout(json_line, DEFAULT_IO_TIMEOUT_MS)
     }
 
-    fn write_all(&mut self, mut data: &[u8]) -> bool {
-        while !data.is_empty() {
-            let mut written = 0u32;
-            let ok = unsafe { WriteFile(self.handle, Some(data), Some(&mut written), None).is_ok() };
-            if !ok || written == 0 {
-                return false;
-            }
-            data = &data[written as usize..];
-        }
-        true
+    pub fn send_request_fast(&mut self, json_line: &str) -> Option<IbusAction> {
+        self.send_request_with_timeout(json_line, FAST_IO_TIMEOUT_MS)
     }
 
-    fn read_line(&mut self) -> Option<String> {
-        let mut tmp = [0u8; 4096];
-        loop {
-            if let Some(nl) = self.read_buf.iter().position(|&b| b == b'\n') {
-                let raw: Vec<u8> = self.read_buf.drain(..=nl).collect();
-                return String::from_utf8(raw).ok();
-            }
-            let mut nread = 0u32;
-            let ok = unsafe { ReadFile(self.handle, Some(&mut tmp), Some(&mut nread), None).is_ok() };
-            if !ok || nread == 0 {
-                return None;
-            }
-            self.read_buf.extend_from_slice(&tmp[..nread as usize]);
-            if self.read_buf.len() > 256 * 1024 {
-                self.read_buf.clear();
-                return None;
-            }
+    /// Non-blocking fire-and-forget notification (`0µs` on the UI thread), sent ONLY if the
+    /// background pipe is already connected. Used for `focus_in`, `focus_out`, and `reset`.
+    pub fn send_fire_and_forget_if_connected(&mut self, json_line: &str) {
+        if !self.is_connected() {
+            return;
+        }
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(WorkerCmd::Request {
+                json_line: json_line.to_string(),
+                timeout_ms: FAST_IO_TIMEOUT_MS,
+                connect_if_needed: false,
+                reply: None,
+            });
+        }
+    }
+
+    pub fn send_request_with_timeout(
+        &mut self,
+        json_line: &str,
+        timeout_ms: u32,
+    ) -> Option<IbusAction> {
+        if !self.can_attempt_io() {
+            return None;
+        }
+        let tx = self.ensure_worker()?;
+        let (rep_tx, rep_rx) = mpsc::sync_channel::<Option<IbusAction>>(1);
+        if tx
+            .try_send(WorkerCmd::Request {
+                json_line: json_line.to_string(),
+                timeout_ms,
+                connect_if_needed: true,
+                reply: Some(rep_tx),
+            })
+            .is_err()
+        {
+            // Worker queue is full (previous call still unwinding): never block UI thread!
+            return None;
+        }
+        match rep_rx.recv_timeout(Duration::from_millis(timeout_ms.max(20) as u64 + 25)) {
+            Ok(act) => act,
+            Err(_) => None,
         }
     }
 }

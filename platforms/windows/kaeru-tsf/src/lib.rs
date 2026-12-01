@@ -23,6 +23,30 @@ use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
 static DLL_HMODULE: AtomicIsize = AtomicIsize::new(0);
 static DLL_LOCK_COUNT: AtomicU32 = AtomicU32::new(0);
+static DLL_OBJECT_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// RAII guard tracking live COM objects so `DllCanUnloadNow()` NEVER allows `CoFreeUnusedLibraries`
+/// to unload `kaeru_tsf.dll` while any TSF service, langbar item, edit session, or popup is alive.
+pub struct DllObjectGuard;
+
+impl DllObjectGuard {
+    pub fn new() -> Self {
+        DLL_OBJECT_COUNT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Default for DllObjectGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DllObjectGuard {
+    fn drop(&mut self) {
+        DLL_OBJECT_COUNT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 pub fn dll_hinstance() -> HINSTANCE {
     HINSTANCE(DLL_HMODULE.load(Ordering::Relaxed) as *mut c_void)
@@ -92,7 +116,7 @@ pub unsafe extern "system" fn DllGetClassObject(
 
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if DLL_LOCK_COUNT.load(Ordering::SeqCst) == 0 {
+    if DLL_LOCK_COUNT.load(Ordering::SeqCst) == 0 && DLL_OBJECT_COUNT.load(Ordering::SeqCst) == 0 {
         S_OK
     } else {
         S_FALSE

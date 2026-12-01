@@ -409,4 +409,49 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
             "natural hiragana `{reading}` over-corrected by typo engine: got {c:?}"
         );
     }
+
+    // 10. Counter expressions (`にかい`, `にかいは`, `すぺーすをにかい`, `よんかい`) MUST survive noisy
+    //     `left_context` (previous lines, katakana, English, trailing spaces) without collapsing to `ニカイ`
+    //     or truncated stems like `に書い`!
+    for ctx in [
+        "",
+        "前の行のテキスト\n",
+        "テキストを打ってスペースを押したとき",
+        "Windows ",
+        "ニカイ",
+        "スペースを",
+        "にかい ー＞",
+    ] {
+        let c = conv(&mut eng, ctx, "にかい");
+        assert!(
+            c.len() >= 6,
+            "`にかい` with ctx={ctx:?} must offer rich candidates, got {c:?}"
+        );
+        assert_ne!(
+            c[0], "ニカイ",
+            "`にかい` with ctx={ctx:?} must NOT collapse to katakana ニカイ, got {c:?}"
+        );
+        assert_ne!(
+            c[0], "に書い",
+            "`にかい` with ctx={ctx:?} must NOT collapse to truncated stem に書い, got {c:?}"
+        );
+        for must in ["2回", "２回", "二回"] {
+            assert!(
+                c.iter().take(8).any(|x| x == must),
+                "`にかい` with ctx={ctx:?} missing `{must}` in Top-8, got {c:?}"
+            );
+        }
+    }
+    for ctx in ["", "テキストを打ってスペースを押したとき", "Windows ", "ニカイ", "スペースを"] {
+        let c = conv(&mut eng, ctx, "にかいは");
+        assert!(
+            c.iter().take(8).any(|x| x == "2回は") && c.iter().take(8).any(|x| x == "２回は"),
+            "`にかいは` with ctx={ctx:?} must include `2回は`/`２回は`, got {c:?}"
+        );
+    }
+    let c_phrase = conv(&mut eng, "", "すぺーすをにかい");
+    assert!(
+        c_phrase.iter().any(|x| x == "スペースを2回") && c_phrase.len() >= 6,
+        "`すぺーすをにかい` must offer `スペースを2回` and rich candidates, got {c_phrase:?}"
+    );
 }

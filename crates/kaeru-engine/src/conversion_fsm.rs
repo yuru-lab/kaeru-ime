@@ -451,9 +451,15 @@ impl ConversionPipelineFsm {
 
         let saved_bw = engine.config.beam_width;
         let saved_alpha = engine.config.rescore_alpha;
+        let norm_chars = ctx.norm.chars().count();
         if ctx.intent == ConvertIntent::LivePreview {
             engine.config.beam_width = saved_bw.min(2);
             engine.config.rescore_alpha = 0.0;
+        } else if saved_bw == 1 && norm_chars <= 8 {
+            // For short Space conversions (`<= 8` chars), expand greedy `beam_width=1` to `3`
+            // (using the already-allocated KV sequence pool) so major alternate conversions
+            // (`2回`/`2階`/`二回`, `スペースを2回`, etc.) appear alongside Rank #1!
+            engine.config.beam_width = 3;
         }
 
         let budget = Duration::from_millis(req.budget_ms.max(10) as u64);
@@ -461,10 +467,61 @@ impl ConversionPipelineFsm {
         let decoded = engine.decode_exact_beams(&ctx.norm, &ctx.effective_req);
         engine.llama.clear_deadline();
 
+        let (mut beams, mut blocked, is_chunked) = match decoded {
+            Ok(v) => v,
+            Err(e) => {
+                engine.config.beam_width = saved_bw;
+                engine.config.rescore_alpha = saved_alpha;
+                return Err(e);
+            }
+        };
+
+        // Context-distortion rescue for short FullConvert utterances (`<= 8` chars):
+        // When `left_context` biases zenz into an unrecognized katakana fallback (`ニカイ`),
+        // a truncated particle+verb stem (`に書い`, `に買`, `に描い`), or a kana/mis-split fallback
+        // on a counter expression (`にかい`, `にかいは` -> `に下位は`), decode once with empty
+        // context and promote the clean context-free candidate while keeping context beams as alts!
+        if ctx.intent == ConvertIntent::FullConvert
+            && !is_chunked
+            && norm_chars <= 8
+            && !ctx.effective_req.left_context.is_empty()
+            && !beams.is_empty()
+            && Self::needs_context_free_rescue(engine, &ctx.norm, &beams[0].text)
+        {
+            let mut no_ctx_req = ctx.effective_req.clone();
+            no_ctx_req.left_context.clear();
+            let rescue_budget = Duration::from_millis((req.budget_ms / 2).max(120) as u64);
+            engine.llama.set_deadline(rescue_budget, None);
+            let rescue_res = engine.decode_exact_beams(&ctx.norm, &no_ctx_req);
+            engine.llama.clear_deadline();
+            if let Ok((no_ctx_beams, rblk, _)) = rescue_res {
+                blocked += rblk;
+                if let Some(best_clean) = no_ctx_beams.first() {
+                    if best_clean.text != beams[0].text
+                        && !Self::needs_context_free_rescue(engine, &ctx.norm, &best_clean.text)
+                    {
+                        let anchor = beams[0].score.max(best_clean.score);
+                        let mut merged: Vec<CandidateItem> =
+                            Vec::with_capacity(no_ctx_beams.len() + beams.len());
+                        for (idx, mut c) in no_ctx_beams.into_iter().enumerate() {
+                            c.score = anchor + 0.5 - (idx as f32) * 0.25;
+                            merged.push(c);
+                        }
+                        for mut c in beams {
+                            if !merged.iter().any(|m| m.text == c.text) {
+                                c.score = c.score.min(anchor - 0.5);
+                                merged.push(c);
+                            }
+                        }
+                        beams = merged;
+                    }
+                }
+            }
+        }
+
         engine.config.beam_width = saved_bw;
         engine.config.rescore_alpha = saved_alpha;
 
-        let (beams, blocked, is_chunked) = decoded?;
         ctx.exact_beams = beams;
         ctx.blocked += blocked;
         ctx.is_chunked = is_chunked;
@@ -480,6 +537,72 @@ impl ConversionPipelineFsm {
         } else {
             Ok(PipelineStage::RescoreContext)
         }
+    }
+
+    /// Detects short-utterance Top-1 distortions caused by noisy `left_context` (e.g. `ニカイ`,
+    /// `に書い`, `に買`, `に下位は`) while never triggering on legitimate contextual Kanji words
+    /// (`箸`, `牡蠣`, `橋`, `テスト`, `スペース`).
+    fn needs_context_free_rescue<L: LexiconProvider>(
+        engine: &ConversionEngine<L>,
+        norm: &str,
+        top_text: &str,
+    ) -> bool {
+        if top_text.is_empty() {
+            return false;
+        }
+        let is_kanji = |c: char| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}');
+        let norm_kata = to_katakana(norm);
+
+        // Case 1: Unrecognized Katakana fallback (`ニカイ`, `ニカイハ`, `ニカイメ`) not present as a common lexicon word
+        if top_text == norm_kata && top_text != norm {
+            let is_known_kata = engine
+                .lexicon
+                .exact_lookup(norm, 8)
+                .iter()
+                .any(|e| e.surface == top_text && e.cost < 8000);
+            if !is_known_kata {
+                return true;
+            }
+        }
+
+        // Helper: check if `norm` is a counter (`にかい`) or counter + trailing particle (`にかいは`)
+        let is_counter_expr = engine.config.rewriters.number_format
+            && (!crate::rewriters::japanese_counter_candidates(norm).is_empty()
+                || ["は", "が", "を", "に", "で", "と", "の", "へ", "も", "から", "まで"]
+                    .iter()
+                    .any(|&p| {
+                        norm.strip_suffix(p)
+                            .is_some_and(|st| !crate::rewriters::japanese_counter_candidates(st).is_empty())
+                    }));
+
+        // Case 2: Pure hiragana fallback on a counter expression (`ctx="あ"` + `にかい` -> `にかい`)
+        if top_text == norm && is_counter_expr {
+            return true;
+        }
+
+        // Case 3: Truncated particle + Kanji verb stem (`に書い`, `に描い`, `に買`) or particle-split
+        //         mis-parse of a counter+particle phrase (`にかいは` -> `に下位は`)
+        let chars: Vec<char> = top_text.chars().collect();
+        if chars.len() >= 2
+            && matches!(chars[0], 'に' | 'を' | 'が' | 'は' | 'で' | 'と' | 'の' | 'へ' | 'も')
+            && is_kanji(chars[1])
+        {
+            // Incomplete verb stem ending in `Kanji + い` (e.g. `に書い`, `に描い`) or bare `particle + 1 Kanji` (`に買`)
+            let looks_truncated_stem = (chars.len() == 2 && is_kanji(chars[1]))
+                || (chars.len() == 3 && is_kanji(chars[1]) && chars[2] == 'い');
+            if looks_truncated_stem || is_counter_expr {
+                let is_whole_lexicon_word = engine
+                    .lexicon
+                    .exact_lookup(norm, 8)
+                    .iter()
+                    .any(|e| e.surface == top_text && e.cost < 9000);
+                if !is_whole_lexicon_word {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     fn step_evaluate_typo<L: LexiconProvider>(
@@ -1171,8 +1294,38 @@ impl ConversionPipelineFsm {
             "と", "の", "へ", "も", "：", "、", "。", "？", "！",
         ];
         let mut added_homophones = 0usize;
+        // Direct counter + trailing particle/suffix recovery for whole short phrases
+        // (e.g. `にかいは` -> `2回は`/`２回は`/`二回は`/`2階は`, even if Top-1 mis-segmented as `に下位は` or `ニカイハ`!)
+        if engine.config.rewriters.number_format && norm.chars().count() <= 16 {
+            for &p in TRAIL_SUFFIX {
+                if let Some(stem) = norm.strip_suffix(p) {
+                    if stem.chars().count() >= 2 {
+                        let counters = crate::rewriters::japanese_counter_candidates(stem);
+                        if !counters.is_empty() {
+                            for surf in counters {
+                                let composed = format!("{surf}{p}");
+                                if composed != top_text {
+                                    ctx.pool.push(
+                                        CandidateLayer::ContextualAltsAndRewrites,
+                                        CandidateItem {
+                                            text: composed,
+                                            source: "rewriter".into(),
+                                            score: top_score - 1.2 - (added_homophones as f32) * 0.15,
+                                            edit_kind: EditKind::Exact,
+                                            reading_verified: true,
+                                        },
+                                    );
+                                    added_homophones += 1;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         for (si, (seg_r, seg_s)) in segs.iter().enumerate() {
-            if added_homophones >= 10 {
+            if added_homophones >= 12 {
                 break;
             }
             if seg_r.chars().count() < 2 {
@@ -1198,7 +1351,17 @@ impl ConversionPipelineFsm {
             let stem_s = &seg_s[..seg_s.len() - tail_p.len()];
             let mut seg_alts = 0usize;
             let (t1_kanji, _, _) = engine.ordered_lexicon_homophones(stem_r, 32, 9800);
+            let mut stem_cands: Vec<String> = if engine.config.rewriters.number_format {
+                crate::rewriters::japanese_counter_candidates(stem_r)
+            } else {
+                Vec::new()
+            };
             for surf in t1_kanji {
+                if !stem_cands.contains(&surf) {
+                    stem_cands.push(surf);
+                }
+            }
+            for surf in stem_cands {
                 if surf == stem_s {
                     continue;
                 }
@@ -1224,7 +1387,7 @@ impl ConversionPipelineFsm {
                     );
                     added_homophones += 1;
                     seg_alts += 1;
-                    if seg_alts >= 8 || added_homophones >= 10 {
+                    if seg_alts >= 8 || added_homophones >= 12 {
                         break;
                     }
                 }

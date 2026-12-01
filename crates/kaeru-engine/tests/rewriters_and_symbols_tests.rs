@@ -183,3 +183,31 @@ fn rewriter_plugins_respect_individual_on_off_toggles() {
     assert!(bin.iter().any(|c| c.text == "42"), "got {bin:?}");
     assert!(bin.iter().any(|c| c.text == "0x2A"), "got {bin:?}");
 }
+
+#[test]
+fn japanese_counter_rewriter_covers_common_counters_without_false_positives() {
+    let def = RewriterConfig::default();
+
+    let nikai: Vec<String> = run_rewriters("にかい", &def).into_iter().map(|c| c.text).collect();
+    assert_eq!(nikai, vec!["2回", "２回", "二回", "2階", "２階", "二階"]);
+
+    let ikkai: Vec<String> = run_rewriters("いっかい", &def).into_iter().map(|c| c.text).collect();
+    assert!(ikkai.contains(&"1回".to_string()) && ikkai.contains(&"一回".to_string()) && ikkai.contains(&"1階".to_string()), "got {ikkai:?}");
+
+    let yonkai: Vec<String> = run_rewriters("よんかい", &def).into_iter().map(|c| c.text).collect();
+    assert!(yonkai.contains(&"4回".to_string()) && yonkai.contains(&"四回".to_string()) && yonkai.contains(&"4階".to_string()), "got {yonkai:?}");
+
+    let nikaime: Vec<String> = run_rewriters("にかいめ", &def).into_iter().map(|c| c.text).collect();
+    assert!(nikaime.contains(&"2回目".to_string()) && nikaime.contains(&"２回目".to_string()) && nikaime.contains(&"二回目".to_string()), "got {nikaime:?}");
+
+    let futari: Vec<String> = run_rewriters("ふたり", &def).into_iter().map(|c| c.text).collect();
+    assert_eq!(futari, vec!["2人", "２人", "二人"]);
+
+    let sanbon: Vec<String> = run_rewriters("さんぼん", &def).into_iter().map(|c| c.text).collect();
+    assert_eq!(sanbon, vec!["3本", "３本", "三本"]);
+
+    // Non-counter homophones (`しかい` = 司会/視界, `くかい` = 句会, `きかい` = 機械) must NOT misfire!
+    assert!(run_rewriters("しかい", &def).is_empty());
+    assert!(run_rewriters("くかい", &def).is_empty());
+    assert!(run_rewriters("きかい", &def).is_empty());
+}

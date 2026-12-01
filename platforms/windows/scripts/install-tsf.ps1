@@ -91,8 +91,8 @@ if (Test-Path $DownloadScript) {
     Copy-Item -Force $DownloadScript $InstallDir
 }
 
-# Grant Read+Execute to ALL APPLICATION PACKAGES (S-1-15-2-1) so Win11 Notepad/Edge/Settings load kaeru_tsf.dll
-icacls $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
+# Grant Read+Execute to ALL APPLICATION PACKAGES (S-1-15-2-1) & ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2, LPAC: SearchHost/StartMenu)
+icacls $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)" "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
 
 Write-Host "[3/6] Setting up lexicon & Micro-GraphRAG assets in $LexDst..."
 New-Item -ItemType Directory -Force -Path $LexDst, $ModelDir | Out-Null

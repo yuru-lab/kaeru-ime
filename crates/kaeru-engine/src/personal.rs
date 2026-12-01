@@ -410,9 +410,14 @@ impl PersonalIndex {
                 }
             }
         }
-        // 2. Top compacted session terms (only when left_context is short or empty so we never
-        //    crowd out immediate adjacent prose!)
-        if left_context.chars().count() < 24 && !self.session_terms.is_empty() && hints.len() < 4 {
+        // 2. Top compacted session terms (only for longer readings >= 5 chars when left_context is
+        //    short or empty, so short everyday words like `にかい` / `はし` are NEVER poisoned by
+        //    unrelated katakana/ASCII terms from earlier sentences!)
+        if reading.chars().count() >= 5
+            && left_context.chars().count() < 24
+            && !self.session_terms.is_empty()
+            && hints.len() < 4
+        {
             let mut sorted = self.session_terms.clone();
             sorted.sort_by_key(|t| {
                 std::cmp::Reverse((t.last_seq.saturating_add(u64::from(t.hits) * 2), t.hits))

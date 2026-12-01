@@ -6,16 +6,17 @@ use crate::pipe_client::LookupView;
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
-use windows::core::PCWSTR;
+use windows::core::{HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_NORMAL,
-    FW_SEMIBOLD, HFONT, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, TRANSPARENT,
+    FillRect, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ReleaseDC,
+    RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
+    FW_NORMAL, FW_SEMIBOLD, HFONT, HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer,
     RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DROPSHADOW,
@@ -32,12 +33,24 @@ const PAD_X: i32 = 10;
 const PAD_Y: i32 = 6;
 const FOOTER_HEIGHT: i32 = 22;
 
-#[derive(Default)]
 struct PopupState {
     lookup: LookupView,
-    on_poll: Option<Box<dyn Fn()>>,
-    on_click: Option<Box<dyn Fn(usize)>>,
-    on_page: Option<Box<dyn Fn(isize)>>,
+    dpi: i32,
+    on_poll: Option<Rc<dyn Fn()>>,
+    on_click: Option<Rc<dyn Fn(usize)>>,
+    on_page: Option<Rc<dyn Fn(isize)>>,
+}
+
+impl Default for PopupState {
+    fn default() -> Self {
+        Self {
+            lookup: LookupView::default(),
+            dpi: 96,
+            on_poll: None,
+            on_click: None,
+            on_page: None,
+        }
+    }
 }
 
 pub struct CandidatePopup {
@@ -71,6 +84,50 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+#[inline]
+fn scale_px(px_96: i32, dpi: i32) -> i32 {
+    (px_96 * dpi + 48) / 96
+}
+
+fn resolve_dpi(mon: Option<HMONITOR>, hwnd: HWND) -> i32 {
+    unsafe {
+        if let Some(hmon) = mon {
+            let shcore = to_wide("shcore.dll");
+            if let Ok(hmod) = GetModuleHandleW(PCWSTR(shcore.as_ptr())) {
+                if let Some(p) = GetProcAddress(hmod, PCSTR(b"GetDpiForMonitor\0".as_ptr())) {
+                    type FnDpiMon =
+                        unsafe extern "system" fn(HMONITOR, u32, *mut u32, *mut u32) -> HRESULT;
+                    let f: FnDpiMon = std::mem::transmute(p);
+                    let (mut dx, mut dy) = (0u32, 0u32);
+                    if f(hmon, 0, &mut dx, &mut dy).is_ok() && (96..=384).contains(&dx) {
+                        return dx as i32;
+                    }
+                }
+            }
+        }
+        if !hwnd.0.is_null() {
+            let user32 = to_wide("user32.dll");
+            if let Ok(hmod) = GetModuleHandleW(PCWSTR(user32.as_ptr())) {
+                if let Some(p) = GetProcAddress(hmod, PCSTR(b"GetDpiForWindow\0".as_ptr())) {
+                    type FnDpiWin = unsafe extern "system" fn(HWND) -> u32;
+                    let f: FnDpiWin = std::mem::transmute(p);
+                    let d = f(hwnd);
+                    if (96..=384).contains(&d) {
+                        return d as i32;
+                    }
+                }
+            }
+        }
+        let hdc = GetDC(HWND::default());
+        if !hdc.0.is_null() {
+            let d = GetDeviceCaps(hdc, LOGPIXELSX);
+            let _ = ReleaseDC(HWND::default(), hdc);
+            return d.clamp(96, 384);
+        }
+    }
+    96
 }
 
 impl CandidatePopup {
@@ -110,9 +167,10 @@ impl CandidatePopup {
 
             let state = Rc::new(RefCell::new(PopupState {
                 lookup: LookupView::default(),
-                on_poll: Some(on_poll),
-                on_click: Some(on_click),
-                on_page: Some(on_page),
+                dpi: 96,
+                on_poll: Some(Rc::from(on_poll)),
+                on_click: Some(Rc::from(on_click)),
+                on_page: Some(Rc::from(on_page)),
             }));
             let raw = Rc::into_raw(Rc::clone(&state));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -170,22 +228,35 @@ impl CandidatePopup {
             .max()
             .unwrap_or(6);
 
-        let width = ((max_chars as i32) * 16 + 76).clamp(190, 420);
-        let height = PAD_Y * 2 + (visible_count as i32) * ROW_HEIGHT + FOOTER_HEIGHT;
-
-        if let Ok(mut st) = self.state.try_borrow_mut() {
-            st.lookup = lookup.clone();
-        }
-
-        let (mut x, mut y) = if let Some(rc) = anchor {
-            (rc.left, rc.bottom + 4)
+        let (probe_x, probe_y) = if let Some(rc) = anchor {
+            (rc.left, rc.bottom)
         } else {
             (120, 120)
         };
 
-        // Clamp cleanly inside current monitor work area
+        // Resolve per-monitor DPI and clamp cleanly inside current monitor work area
         unsafe {
-            let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+            let mon = MonitorFromPoint(POINT { x: probe_x, y: probe_y }, MONITOR_DEFAULTTONEAREST);
+            let dpi = resolve_dpi(Some(mon), self.hwnd);
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.lookup = lookup.clone();
+                st.dpi = dpi;
+            }
+
+            let row_h = scale_px(ROW_HEIGHT, dpi);
+            let pad_y = scale_px(PAD_Y, dpi);
+            let footer_h = scale_px(FOOTER_HEIGHT, dpi);
+            let gap = scale_px(4, dpi);
+            let width = ((max_chars as i32) * scale_px(16, dpi) + scale_px(76, dpi))
+                .clamp(scale_px(190, dpi), scale_px(440, dpi));
+            let height = pad_y * 2 + (visible_count as i32) * row_h + footer_h;
+
+            let (mut x, mut y) = if let Some(rc) = anchor {
+                (rc.left, rc.bottom + gap)
+            } else {
+                (120, 120)
+            };
+
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -197,7 +268,7 @@ impl CandidatePopup {
                 }
                 if y + height > work.bottom {
                     if let Some(rc) = anchor {
-                        y = (rc.top - height - 4).max(work.top);
+                        y = (rc.top - height - gap).max(work.top);
                     } else {
                         y = (work.bottom - height).max(work.top);
                     }
@@ -256,11 +327,12 @@ unsafe extern "system" fn popup_wnd_proc(
                 let _ = KillTimer(hwnd, TIMER_POLL_ID);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
                 if !ptr.is_null() {
-                    let cb = (*ptr).try_borrow().ok().and_then(|st| {
-                        st.on_poll.as_ref().map(|f| f as *const dyn Fn())
-                    });
+                    let cb = (*ptr)
+                        .try_borrow()
+                        .ok()
+                        .and_then(|st| st.on_poll.as_ref().map(Rc::clone));
                     if let Some(f) = cb {
-                        (*f)();
+                        f();
                     }
                 }
             }
@@ -268,15 +340,19 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_LBUTTONDOWN => {
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
-            if y >= PAD_Y {
-                let row = ((y - PAD_Y) / ROW_HEIGHT) as usize;
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
-                if !ptr.is_null() {
-                    let cb = (*ptr).try_borrow().ok().and_then(|st| {
-                        st.on_click.as_ref().map(|f| f as *const dyn Fn(usize))
-                    });
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
+            if !ptr.is_null() {
+                let (dpi, cb) = (*ptr)
+                    .try_borrow()
+                    .ok()
+                    .map(|st| (st.dpi, st.on_click.as_ref().map(Rc::clone)))
+                    .unwrap_or((96, None));
+                let pad_y = scale_px(PAD_Y, dpi);
+                let row_h = scale_px(ROW_HEIGHT, dpi).max(1);
+                if y >= pad_y {
+                    let row = ((y - pad_y) / row_h) as usize;
                     if let Some(f) = cb {
-                        (*f)(row);
+                        f(row);
                     }
                 }
             }
@@ -287,11 +363,12 @@ unsafe extern "system" fn popup_wnd_proc(
             let page_delta: isize = if delta < 0 { 1 } else { -1 };
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
             if !ptr.is_null() {
-                let cb = (*ptr).try_borrow().ok().and_then(|st| {
-                    st.on_page.as_ref().map(|f| f as *const dyn Fn(isize))
-                });
+                let cb = (*ptr)
+                    .try_borrow()
+                    .ok()
+                    .and_then(|st| st.on_page.as_ref().map(Rc::clone));
                 if let Some(f) = cb {
-                    (*f)(page_delta);
+                    f(page_delta);
                 }
             }
             LRESULT(0)
@@ -302,23 +379,71 @@ unsafe extern "system" fn popup_wnd_proc(
             let mut rc = RECT::default();
             let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
 
-            // Clean light card background + subtle border
-            let bg_brush = CreateSolidBrush(rgb(252, 253, 252));
-            let border_pen = CreatePen(PS_SOLID, 1, rgb(210, 220, 214));
-            let sel_brush = CreateSolidBrush(rgb(225, 245, 234));
-            let sel_pen = CreatePen(PS_SOLID, 1, rgb(76, 175, 120));
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
+            let dpi = if !ptr.is_null() {
+                (*ptr)
+                    .try_borrow()
+                    .map(|st| st.dpi)
+                    .unwrap_or_else(|_| resolve_dpi(None, hwnd))
+            } else {
+                resolve_dpi(None, hwnd)
+            };
+            let row_h = scale_px(ROW_HEIGHT, dpi);
+            let pad_x = scale_px(PAD_X, dpi);
+            let pad_y = scale_px(PAD_Y, dpi);
+            let footer_h = scale_px(FOOTER_HEIGHT, dpi);
+            let outer_rad = scale_px(10, dpi);
+            let sel_rad = scale_px(6, dpi);
+            let margin_x = scale_px(5, dpi);
+            let row_gap = scale_px(2, dpi);
+            let num_col_w = scale_px(20, dpi);
+            let text_off_x = scale_px(22, dpi);
+            let foot_off_x = scale_px(4, dpi);
+
+            let dark = crate::langbar::is_apps_dark_theme();
+            let (bg_c, border_c, sel_bg_c, sel_border_c, num_sel_c, num_c, text_sel_c, text_c, foot_c) =
+                if dark {
+                    (
+                        rgb(32, 34, 36),
+                        rgb(64, 70, 76),
+                        rgb(34, 68, 52),
+                        rgb(74, 184, 126),
+                        rgb(112, 224, 162),
+                        rgb(142, 152, 160),
+                        rgb(242, 248, 244),
+                        rgb(228, 232, 236),
+                        rgb(148, 156, 164),
+                    )
+                } else {
+                    (
+                        rgb(252, 253, 252),
+                        rgb(210, 220, 214),
+                        rgb(225, 245, 234),
+                        rgb(76, 175, 120),
+                        rgb(22, 128, 72),
+                        rgb(130, 142, 136),
+                        rgb(15, 42, 28),
+                        rgb(30, 36, 33),
+                        rgb(120, 132, 126),
+                    )
+                };
+
+            let bg_brush = CreateSolidBrush(bg_c);
+            let border_pen = CreatePen(PS_SOLID, 1, border_c);
+            let sel_brush = CreateSolidBrush(sel_bg_c);
+            let sel_pen = CreatePen(PS_SOLID, 1, sel_border_c);
 
             FillRect(hdc, &rc, bg_brush);
             let old_pen = SelectObject(hdc, border_pen);
             let old_brush = SelectObject(hdc, bg_brush);
-            let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
+            let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, outer_rad, outer_rad);
             SetBkMode(hdc, TRANSPARENT);
 
-            let main_font = make_font(-16, false);
-            let bold_font = make_font(-16, true);
-            let small_font = make_font(-12, false);
+            let main_font = make_font(-scale_px(16, dpi), false);
+            let bold_font = make_font(-scale_px(16, dpi), true);
+            let small_font = make_font(-scale_px(12, dpi), false);
+            let old_font = SelectObject(hdc, main_font);
 
-            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
             if !ptr.is_null() {
                 if let Ok(st) = (*ptr).try_borrow() {
                     let lk = &st.lookup;
@@ -337,12 +462,12 @@ unsafe extern "system" fn popup_wnd_proc(
                     {
                         let global_idx = page_start + row;
                         let is_sel = lk.cursor_visible && global_idx == cur;
-                        let top = PAD_Y + (row as i32) * ROW_HEIGHT;
+                        let top = pad_y + (row as i32) * row_h;
                         let mut row_rc = RECT {
-                            left: rc.left + 5,
+                            left: rc.left + margin_x,
                             top,
-                            right: rc.right - 5,
-                            bottom: top + ROW_HEIGHT - 2,
+                            right: rc.right - margin_x,
+                            bottom: top + row_h - row_gap,
                         };
                         if is_sel {
                             SelectObject(hdc, sel_pen);
@@ -353,25 +478,18 @@ unsafe extern "system" fn popup_wnd_proc(
                                 row_rc.top,
                                 row_rc.right,
                                 row_rc.bottom,
-                                6,
-                                6,
+                                sel_rad,
+                                sel_rad,
                             );
                         }
                         let mut num_rc = RECT {
-                            left: row_rc.left + PAD_X,
+                            left: row_rc.left + pad_x,
                             top: row_rc.top,
-                            right: row_rc.left + PAD_X + 20,
+                            right: row_rc.left + pad_x + num_col_w,
                             bottom: row_rc.bottom,
                         };
                         SelectObject(hdc, small_font);
-                        SetTextColor(
-                            hdc,
-                            if is_sel {
-                                rgb(22, 128, 72)
-                            } else {
-                                rgb(130, 142, 136)
-                            },
-                        );
+                        SetTextColor(hdc, if is_sel { num_sel_c } else { num_c });
                         let mut num_w = to_wide(&format!("{}", row + 1));
                         let num_len = num_w.len().saturating_sub(1);
                         let _ = DrawTextW(
@@ -381,17 +499,10 @@ unsafe extern "system" fn popup_wnd_proc(
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                         );
 
-                        row_rc.left += PAD_X + 22;
-                        row_rc.right -= PAD_X;
+                        row_rc.left += pad_x + text_off_x;
+                        row_rc.right -= pad_x;
                         SelectObject(hdc, if is_sel { bold_font } else { main_font });
-                        SetTextColor(
-                            hdc,
-                            if is_sel {
-                                rgb(15, 42, 28)
-                            } else {
-                                rgb(30, 36, 33)
-                            },
-                        );
+                        SetTextColor(hdc, if is_sel { text_sel_c } else { text_c });
                         let mut text_w = to_wide(cand);
                         let text_len = text_w.len().saturating_sub(1);
                         if text_len > 0 {
@@ -406,13 +517,13 @@ unsafe extern "system" fn popup_wnd_proc(
 
                     // Footer: page count + brand
                     let mut foot_rc = RECT {
-                        left: rc.left + PAD_X + 4,
-                        top: rc.bottom - FOOTER_HEIGHT,
-                        right: rc.right - PAD_X,
-                        bottom: rc.bottom - 2,
+                        left: rc.left + pad_x + foot_off_x,
+                        top: rc.bottom - footer_h,
+                        right: rc.right - pad_x,
+                        bottom: rc.bottom - row_gap,
                     };
                     SelectObject(hdc, small_font);
-                    SetTextColor(hdc, rgb(120, 132, 126));
+                    SetTextColor(hdc, foot_c);
                     let mut foot_w = to_wide(&format!(
                         "{}/{} ({}件)  Kaeru IME",
                         page_idx + 1,
@@ -429,6 +540,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
             }
 
+            SelectObject(hdc, old_font);
             SelectObject(hdc, old_pen);
             SelectObject(hdc, old_brush);
             let _ = DeleteObject(bg_brush);

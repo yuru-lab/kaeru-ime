@@ -152,7 +152,12 @@ impl RewriterPlugin for NumberFormatPlugin {
                 }
                 return out;
             }
-            return Vec::new();
+            // Spoken Japanese numeral + counter readings (`にかい` -> `2回/２回/二回/2階/２階/二階`)
+            return japanese_counter_candidates(norm_reading)
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| make_cand(s, "rewriter", -4.0 - (i as f32) * 0.1))
+                .collect();
         }
         let mut out = Vec::new();
         let mut push = |s: String| {
@@ -345,6 +350,401 @@ impl RewriterPlugin for BaseConvertPlugin {
 }
 
 /// Runs all enabled `RewriterPlugin`s in deterministic order and deduplicates by surface text.
+fn to_fullwidth_digits_str(n: u32) -> String {
+    n.to_string()
+        .chars()
+        .map(|c| char::from_u32(c as u32 + 0xFEE0).unwrap_or(c))
+        .collect()
+}
+
+fn number_to_kanji_counter(n: u32) -> Option<String> {
+    const DIG: [&str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    match n {
+        0..=9 => Some(DIG[n as usize].to_string()),
+        10 => Some("十".to_string()),
+        11..=19 => Some(format!("十{}", DIG[(n - 10) as usize])),
+        20..=99 => {
+            let tens = (n / 10) as usize;
+            let ones = (n % 10) as usize;
+            if ones == 0 {
+                Some(format!("{}十", DIG[tens]))
+            } else {
+                Some(format!("{}十{}", DIG[tens], DIG[ones]))
+            }
+        }
+        100 => Some("百".to_string()),
+        200 | 300 | 400 | 500 | 600 | 700 | 800 | 900 => {
+            Some(format!("{}百", DIG[(n / 100) as usize]))
+        }
+        1000 => Some("千".to_string()),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumForm {
+    /// Standard reading (`いち`, `に`, `さん`, `よん`, `ご`, `ろく`, `なな`, `はち`, `きゅう`, `じゅう`, ...)
+    Normal,
+    /// Geminated euphonic reading (`いっ`, `ろっ`, `はっ`, `じゅっ`, `じっ`, `ひゃっ`) — only valid before k/s/t/p counters
+    Sokuon,
+    /// `よ` (valid before `にん`, `じ`, `じかん`, `ねん`, `えん`)
+    Yo,
+    /// `し` / `しち` / `く` (valid before `がつ`, `じ`, `じかん`, `ねん`)
+    AltTime,
+}
+
+fn parse_kana_number_prefix(s: &str) -> Option<(u32, NumForm)> {
+    // Simple 1-digit & round numbers
+    let simple = match s {
+        "ぜろ" | "れい" => Some((0, NumForm::Normal)),
+        "いち" => Some((1, NumForm::Normal)),
+        "いっ" => Some((1, NumForm::Sokuon)),
+        "に" => Some((2, NumForm::Normal)),
+        "さん" => Some((3, NumForm::Normal)),
+        "よん" => Some((4, NumForm::Normal)),
+        "よ" => Some((4, NumForm::Yo)),
+        "し" => Some((4, NumForm::AltTime)),
+        "ご" => Some((5, NumForm::Normal)),
+        "ろく" => Some((6, NumForm::Normal)),
+        "ろっ" => Some((6, NumForm::Sokuon)),
+        "なな" => Some((7, NumForm::Normal)),
+        "しち" => Some((7, NumForm::AltTime)),
+        "はち" => Some((8, NumForm::Normal)),
+        "はっ" => Some((8, NumForm::Sokuon)),
+        "きゅう" => Some((9, NumForm::Normal)),
+        "く" => Some((9, NumForm::AltTime)),
+        "じゅう" => Some((10, NumForm::Normal)),
+        "じゅっ" | "じっ" => Some((10, NumForm::Sokuon)),
+        "ひゃく" => Some((100, NumForm::Normal)),
+        "ひゃっ" => Some((100, NumForm::Sokuon)),
+        "にひゃく" => Some((200, NumForm::Normal)),
+        "さんびゃく" => Some((300, NumForm::Normal)),
+        "よんひゃく" => Some((400, NumForm::Normal)),
+        "ごひゃく" => Some((500, NumForm::Normal)),
+        "ろっぴゃく" => Some((600, NumForm::Normal)),
+        "ななひゃく" => Some((700, NumForm::Normal)),
+        "はっぴゃく" => Some((800, NumForm::Normal)),
+        "きゅうひゃく" => Some((900, NumForm::Normal)),
+        "せん" => Some((1000, NumForm::Normal)),
+        _ => None,
+    };
+    if simple.is_some() {
+        return simple;
+    }
+
+    // 11..=99 (`じゅういち`, `にじゅう`, `にじゅうご`, `さんじゅっ`, ...)
+    let (tens, rest) = if let Some(r) = s.strip_prefix("じゅう") {
+        (10u32, r)
+    } else if let Some(r) = s.strip_prefix("にじゅう") {
+        (20, r)
+    } else if let Some(r) = s.strip_prefix("にじゅっ").or_else(|| s.strip_prefix("にじっ")) {
+        return if r.is_empty() {
+            Some((20, NumForm::Sokuon))
+        } else {
+            None
+        };
+    } else if let Some(r) = s.strip_prefix("さんじゅう") {
+        (30, r)
+    } else if let Some(r) = s.strip_prefix("さんじゅっ").or_else(|| s.strip_prefix("さんじっ")) {
+        return if r.is_empty() {
+            Some((30, NumForm::Sokuon))
+        } else {
+            None
+        };
+    } else if let Some(r) = s.strip_prefix("よんじゅう") {
+        (40, r)
+    } else if let Some(r) = s.strip_prefix("よんじゅっ").or_else(|| s.strip_prefix("よんじっ")) {
+        return if r.is_empty() {
+            Some((40, NumForm::Sokuon))
+        } else {
+            None
+        };
+    } else if let Some(r) = s.strip_prefix("ごじゅう") {
+        (50, r)
+    } else if let Some(r) = s.strip_prefix("ごじゅっ").or_else(|| s.strip_prefix("ごじっ")) {
+        return if r.is_empty() {
+            Some((50, NumForm::Sokuon))
+        } else {
+            None
+        };
+    } else if let Some(r) = s.strip_prefix("ろくじゅう") {
+        (60, r)
+    } else if let Some(r) = s.strip_prefix("ななじゅう") {
+        (70, r)
+    } else if let Some(r) = s.strip_prefix("はちじゅう") {
+        (80, r)
+    } else if let Some(r) = s.strip_prefix("きゅうじゅう") {
+        (90, r)
+    } else {
+        return None;
+    };
+
+    if rest.is_empty() {
+        return Some((tens, NumForm::Normal));
+    }
+    let (ones, form) = match rest {
+        "いち" => (1, NumForm::Normal),
+        "いっ" => (1, NumForm::Sokuon),
+        "に" => (2, NumForm::Normal),
+        "さん" => (3, NumForm::Normal),
+        "よん" => (4, NumForm::Normal),
+        "よ" => (4, NumForm::Yo),
+        "ご" => (5, NumForm::Normal),
+        "ろく" => (6, NumForm::Normal),
+        "ろっ" => (6, NumForm::Sokuon),
+        "なな" => (7, NumForm::Normal),
+        "はち" => (8, NumForm::Normal),
+        "はっ" => (8, NumForm::Sokuon),
+        "きゅう" => (9, NumForm::Normal),
+        _ => return None,
+    };
+    Some((tens + ones, form))
+}
+
+/// Deterministic Japanese numeral + counter rewriter (`<0.01ms`, zero hallucination).
+///
+/// SudachiDict splits numeral+counter expressions (`2`+`回`, `二`+`階`) into 2 morphemes, so
+/// single-word lexicon lookup returns 0 common Kanji for `にかい`, `よんかい`, `にまい`, etc.
+/// Providing exact halfwidth/fullwidth/kanji counter candidates guarantees `2回 / ２回 / 二回 / 2階`
+/// are ALWAYS available even when `left_context` biases neural Top-1 elsewhere!
+pub fn japanese_counter_candidates(norm_reading: &str) -> Vec<String> {
+    if norm_reading.is_empty() || norm_reading.chars().count() > 14 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let push_forms = |n: u32, suffixes: &[&str], out: &mut Vec<String>| {
+        let fw = to_fullwidth_digits_str(n);
+        let kanji = number_to_kanji_counter(n);
+        for &suf in suffixes {
+            for cand in [
+                format!("{n}{suf}"),
+                format!("{fw}{suf}"),
+                kanji.as_ref().map(|k| format!("{k}{suf}")).unwrap_or_default(),
+            ] {
+                if !cand.is_empty() && !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        }
+    };
+
+    // 1. Native Japanese (wago) & irregular numeral+counter readings
+    match norm_reading {
+        "ひとり" => {
+            push_forms(1, &["人"], &mut out);
+            return out;
+        }
+        "ふたり" => {
+            push_forms(2, &["人"], &mut out);
+            return out;
+        }
+        "ひとりめ" => {
+            push_forms(1, &["人目"], &mut out);
+            return out;
+        }
+        "ふたりめ" => {
+            push_forms(2, &["人目"], &mut out);
+            return out;
+        }
+        "ひとつ" => {
+            push_forms(1, &["つ"], &mut out);
+            return out;
+        }
+        "ふたつ" => {
+            push_forms(2, &["つ"], &mut out);
+            return out;
+        }
+        "みっつ" => {
+            push_forms(3, &["つ"], &mut out);
+            return out;
+        }
+        "よっつ" => {
+            push_forms(4, &["つ"], &mut out);
+            return out;
+        }
+        "いつつ" => {
+            push_forms(5, &["つ"], &mut out);
+            return out;
+        }
+        "むっつ" => {
+            push_forms(6, &["つ"], &mut out);
+            return out;
+        }
+        "ななつ" => {
+            push_forms(7, &["つ"], &mut out);
+            return out;
+        }
+        "やっつ" => {
+            push_forms(8, &["つ"], &mut out);
+            return out;
+        }
+        "ここのつ" => {
+            push_forms(9, &["つ"], &mut out);
+            return out;
+        }
+        "ついたち" => {
+            push_forms(1, &["日"], &mut out);
+            return out;
+        }
+        "ふつか" => {
+            push_forms(2, &["日"], &mut out);
+            return out;
+        }
+        "みっか" => {
+            push_forms(3, &["日"], &mut out);
+            return out;
+        }
+        "よっか" => {
+            push_forms(4, &["日"], &mut out);
+            return out;
+        }
+        "いつか" => {
+            push_forms(5, &["日"], &mut out);
+            return out;
+        }
+        "むいか" => {
+            push_forms(6, &["日"], &mut out);
+            return out;
+        }
+        "なのか" => {
+            push_forms(7, &["日"], &mut out);
+            return out;
+        }
+        "ようか" => {
+            push_forms(8, &["日"], &mut out);
+            return out;
+        }
+        "ここのか" => {
+            push_forms(9, &["日"], &mut out);
+            return out;
+        }
+        "とおか" => {
+            push_forms(10, &["日"], &mut out);
+            return out;
+        }
+        "はつか" => {
+            push_forms(20, &["日"], &mut out);
+            return out;
+        }
+        "はたち" => {
+            push_forms(20, &["歳"], &mut out);
+            return out;
+        }
+        _ => {}
+    }
+
+    // 2. Sino-Japanese (kango) numeral + counter suffix table (longest suffix first)
+    //    (reading_suffix, display_counters, allows_sokuon, allows_yo, allows_alt_time, min_n, max_n)
+    const COUNTERS: &[(&str, &[&str], bool, bool, bool, u32, u32)] = &[
+        ("ぱーせんと", &["%"], true, false, false, 0, 1000),
+        ("しゅうかん", &["週間"], true, false, false, 1, 100),
+        ("ねんかん", &["年間"], false, true, false, 1, 1000),
+        ("しゅるい", &["種類"], true, false, false, 1, 1000),
+        ("かげつ", &["ヶ月", "か月", "カ月"], true, false, false, 1, 100),
+        ("じかん", &["時間"], false, true, true, 1, 1000),
+        ("ぺーじ", &["ページ"], true, false, false, 1, 1000),
+        ("かいめ", &["回目", "階目"], true, false, false, 1, 1000),
+        ("がいめ", &["階目"], false, false, false, 3, 93),
+        ("にんめ", &["人目"], false, true, false, 3, 1000),
+        ("ばんめ", &["番目"], false, false, false, 1, 1000),
+        ("まいめ", &["枚目"], false, false, false, 1, 1000),
+        ("ねんめ", &["年目"], false, true, false, 1, 1000),
+        ("にちめ", &["日目"], false, false, false, 1, 1000),
+        ("ぎょう", &["行"], false, false, false, 1, 1000),
+        ("びょう", &["秒"], false, false, false, 0, 1000),
+        ("きょく", &["曲"], true, false, false, 1, 1000),
+        ("しょう", &["章", "勝"], true, false, false, 1, 1000),
+        ("かい", &["回", "階"], true, false, false, 0, 1000),
+        ("がい", &["階"], false, false, false, 3, 93),
+        ("こめ", &["個目"], true, false, false, 1, 1000),
+        ("どめ", &["度目"], false, false, false, 1, 1000),
+        ("にん", &["人"], false, true, false, 0, 1000),
+        ("ほん", &["本"], false, false, false, 1, 1000),
+        ("ぼん", &["本"], false, false, false, 3, 93),
+        ("ぽん", &["本"], true, false, false, 1, 1000),
+        ("まい", &["枚"], false, false, false, 0, 1000),
+        ("けん", &["件"], true, false, false, 0, 1000),
+        ("ばん", &["番"], false, false, false, 1, 1000),
+        ("だい", &["台"], false, false, false, 0, 1000),
+        ("さつ", &["冊"], true, false, false, 1, 1000),
+        ("はい", &["杯"], false, false, false, 1, 1000),
+        ("ばい", &["杯"], false, false, false, 3, 93),
+        ("ぱい", &["杯"], true, false, false, 1, 1000),
+        ("ひき", &["匹"], false, false, false, 1, 1000),
+        ("びき", &["匹"], false, false, false, 3, 93),
+        ("ぴき", &["匹"], true, false, false, 1, 1000),
+        ("ふん", &["分"], false, false, false, 0, 1000),
+        ("ぷん", &["分"], true, false, false, 1, 1000),
+        ("にち", &["日"], false, false, false, 1, 1000),
+        ("がつ", &["月"], false, false, true, 1, 12),
+        ("ねん", &["年"], false, true, true, 1, 1000),
+        ("さい", &["歳", "才"], true, false, false, 0, 150),
+        ("えん", &["円"], false, true, false, 0, 1000),
+        ("めい", &["名"], false, false, false, 1, 1000),
+        ("しゃ", &["社"], true, false, false, 1, 1000),
+        ("もじ", &["文字"], false, false, false, 1, 1000),
+        ("てん", &["点"], true, false, false, 0, 1000),
+        ("わり", &["割"], false, false, false, 1, 10),
+        ("こ", &["個"], true, false, false, 0, 1000),
+        ("ど", &["度"], false, false, false, 0, 1000),
+        ("じ", &["時"], false, true, true, 0, 24),
+        ("わ", &["話"], false, false, false, 1, 1000),
+        ("い", &["位"], false, false, false, 1, 10),
+    ];
+
+    for &(suf_r, displays, allow_sokuon, allow_yo, allow_alt_time, min_n, max_n) in COUNTERS {
+        let Some(prefix) = norm_reading.strip_suffix(suf_r) else {
+            continue;
+        };
+        if prefix.is_empty() {
+            continue;
+        }
+        let Some((n, form)) = parse_kana_number_prefix(prefix) else {
+            continue;
+        };
+        if n < min_n || n > max_n {
+            continue;
+        }
+        // Validate euphonic / phonological constraints so non-counter homophones never misfire
+        match form {
+            NumForm::Normal => {}
+            NumForm::Sokuon if allow_sokuon => {}
+            NumForm::Yo if allow_yo => {}
+            NumForm::AltTime if allow_alt_time => {}
+            _ => continue,
+        }
+        // Rendaku-voiced counters (`がい`, `ぼん`, `ばい`, `びき`) require 3 (mod 10 == 3)
+        if matches!(suf_r, "がい" | "がいめ" | "ぼん" | "ばい" | "びき") && n % 10 != 3 {
+            continue;
+        }
+        // `ぱ/ぴ/ぷ/ぽ` counters require 1, 3(for ぷん? no), 6, 8, 10 (sokuon) or 4(よんぷん)
+        if matches!(suf_r, "ぽん" | "ぱい" | "ぴき") && form != NumForm::Sokuon {
+            continue;
+        }
+        if suf_r == "ぷん"
+            && form != NumForm::Sokuon
+            && !matches!(n % 10, 3 | 4)
+        {
+            continue;
+        }
+        // `にん` for 1 & 2 is `ひとり`/`ふたり`, not `いちにん`/`ににん` (except `0人` or >= 3)
+        if matches!(suf_r, "にん" | "にんめ") && matches!(n, 1 | 2) {
+            continue;
+        }
+        // Avoid `0階` / `0階目` when `0回` is expected
+        if n == 0 && matches!(suf_r, "かい" | "かいめ") {
+            let only_kai = if suf_r == "かい" { &["回"][..] } else { &["回目"][..] };
+            push_forms(n, only_kai, &mut out);
+        } else {
+            push_forms(n, displays, &mut out);
+        }
+        break;
+    }
+
+    out.retain(|s| !s.is_empty());
+    out
+}
+
 pub fn run_rewriters(reading: &str, cfg: &RewriterConfig) -> Vec<CandidateItem> {
     let norm = normalize_hiragana(reading);
     if norm.is_empty() {

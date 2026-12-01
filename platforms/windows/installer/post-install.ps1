@@ -7,9 +7,9 @@ $ModelDir = Join-Path $InstallDir "models"
 $ModelDst = Join-Path $ModelDir "ggml-model-Q5_K_M.gguf"
 $LegacyModel = Join-Path $env:LOCALAPPDATA "KaeruIME\models\ggml-model-Q5_K_M.gguf"
 
-# 1. Grant Read+Execute to ALL APPLICATION PACKAGES (S-1-15-2-1) & Users (S-1-5-32-545)
-#    so Windows 11 AppContainer apps (Notepad, Edge, Search, Settings) can load kaeru_tsf.dll!
-& icacls.exe $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
+# 1. Grant Read+Execute to ALL APPLICATION PACKAGES (S-1-15-2-1), LPAC (S-1-15-2-2: SearchHost/StartMenu), & Users (S-1-5-32-545)
+#    so Windows 11 AppContainer / LPAC apps (Notepad, Edge, Search, StartMenu, Settings) can load kaeru_tsf.dll!
+& icacls.exe $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)" "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
 
 # 2. Register COM / Windows 11 TSF Japanese IME profile
 & regsvr32.exe /s $DllPath

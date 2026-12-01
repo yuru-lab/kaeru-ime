@@ -300,15 +300,71 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
     }
 
-    pub fn format_prompt(&self, left_context: &str, reading_hira: &str) -> String {
-        let left_tail: String = left_context
+    /// Extracts a clean single-line left context tail for `ZenzV3` (`\u{ee02}...\u{ee00}`).
+    ///
+    /// - Drops any previous lines before the last `\n` / `\r` so a new line never inherits
+    ///   unrelated text from an earlier paragraph (which caused `前の行\n` + `にかい` -> `に書い`).
+    /// - Strips control characters (`\t`, NUL, U+FFFC) and trailing delimiter/arrow prefixes
+    ///   (`- `, `・`, `→`, `->`, `ー＞`) that poison zenz's clause continuation.
+    pub(crate) fn sanitize_zenz_left_context(left_context: &str, max_chars: usize) -> String {
+        let last_line = left_context
+            .rsplit(['\n', '\r'])
+            .next()
+            .unwrap_or("");
+        let cleaned: String = last_line
             .chars()
+            .filter_map(|c| {
+                if c == '\t' {
+                    Some(' ')
+                } else if c == '\u{FFFC}' || c.is_control() {
+                    None
+                } else {
+                    Some(c)
+                }
+            })
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        // Pure bullet / arrow / colon prompt delimiters carry no Japanese grammatical left context
+        if matches!(
+            trimmed,
+            "-" | "*" | "•" | "・" | "→" | "->" | "=>" | "ー＞" | "＞" | ">" | ":" | "："
+        ) || trimmed.ends_with("->")
+            || trimmed.ends_with("=>")
+            || trimmed.ends_with('→')
+            || trimmed.ends_with("ー＞")
+        {
+            return String::new();
+        }
+        // Strip leading markdown bullet (`- `, `* `) on the current line
+        let body = cleaned
+            .strip_prefix("- ")
+            .or_else(|| cleaned.strip_prefix("* "))
+            .unwrap_or(&cleaned);
+        body.chars()
             .rev()
-            .take(64)
+            .take(max_chars)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
-            .collect();
+            .collect()
+    }
+
+    pub fn format_prompt(&self, left_context: &str, reading_hira: &str) -> String {
+        let left_tail: String = if self.config.prompt_format == PromptFormat::ZenzV3 {
+            Self::sanitize_zenz_left_context(left_context, 64)
+        } else {
+            left_context
+                .chars()
+                .rev()
+                .take(64)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
         match self.config.prompt_format {
             PromptFormat::ZenzV3 => {
                 // Convert fullwidth digits `０-９` -> `0-9` inside the prompt so zenz handles
@@ -1014,10 +1070,28 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         },
                     );
                 }
-                // 2. Clean stem + trailing particle Kanji homophones (`てんきが` -> `天気が / 転記が / 転機が`)
+                // 2. Clean stem + trailing particle Kanji homophones (`てんきが` -> `天気が / 転記が / 転機が`,
+                //    `にかいは` -> `2回は / ２回は / 二回は / 2階は`)
                 for &part in PARTICLES {
                     if let Some(stem) = norm_r.strip_suffix(part) {
                         if !stem.is_empty() {
+                            if self.config.rewriters.number_format {
+                                for (i, surf) in crate::rewriters::japanese_counter_candidates(stem)
+                                    .into_iter()
+                                    .enumerate()
+                                {
+                                    pool.push(
+                                        CandidateLayer::ContextualAltsAndRewrites,
+                                        CandidateItem {
+                                            text: format!("{surf}{part}"),
+                                            source: "rewriter".into(),
+                                            score: -1.5 - (i as f32) * 0.05,
+                                            edit_kind: EditKind::Exact,
+                                            reading_verified: true,
+                                        },
+                                    );
+                                }
+                            }
                             let (st1, st2, _) =
                                 self.ordered_lexicon_homophones(stem, limit.max(48), 11500);
                             for (i, surf) in st1.into_iter().chain(st2).enumerate() {
@@ -1370,14 +1444,18 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             // Do not penalize typo-repaired candidates against the uncorrected typo reading.
             return;
         }
-        let left_tail: String = left_context
-            .chars()
-            .rev()
-            .take(if is_zenz { 48 } else { 80 })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let left_tail: String = if is_zenz {
+            Self::sanitize_zenz_left_context(left_context, 48)
+        } else {
+            left_context
+                .chars()
+                .rev()
+                .take(80)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect()
+        };
         rescorer.set_deadline(Duration::from_millis(budget_ms.max(50) as u64), None);
         let res = (|| -> Result<Vec<f32>, String> {
             if is_zenz {

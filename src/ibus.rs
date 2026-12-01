@@ -177,12 +177,41 @@ struct ContextState {
     mode: ContextMode,
 }
 
+fn sanitize_context_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        if ch == '\r' {
+            out.push('\n');
+            prev_cr = true;
+            continue;
+        }
+        if ch == '\n' {
+            if !prev_cr {
+                out.push('\n');
+            }
+            prev_cr = false;
+            continue;
+        }
+        prev_cr = false;
+        if ch == '\t' {
+            out.push(' ');
+        } else if ch == '\u{FFFC}' || ch.is_control() {
+            continue;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 impl ContextState {
     fn append_context(&mut self, text: &str) {
         if self.purpose_sensitive || self.hint_private {
             return;
         }
-        let mut combined: Vec<char> = self.left_context.chars().chain(text.chars()).collect();
+        let clean = sanitize_context_text(text);
+        let mut combined: Vec<char> = self.left_context.chars().chain(clean.chars()).collect();
         if combined.len() > 256 {
             combined.drain(..combined.len() - 256);
         }
@@ -995,7 +1024,8 @@ impl IbusBridge {
         let chars: Vec<char> = text.chars().collect();
         let end = (cursor_pos as usize).min(chars.len());
         let start = end.saturating_sub(256);
-        let before: String = chars[start..end].iter().collect();
+        let raw_before: String = chars[start..end].iter().collect();
+        let before = sanitize_context_text(&raw_before);
         // Always sync (including empty `""`) so clearing a text box / sending a chat message
         // clears stale context instead of poisoning the next conversion!
         ctx.left_context = before;
@@ -3680,6 +3710,27 @@ mod tests {
             .unwrap();
         assert_eq!(committed.commit_text.as_deref(), Some("KaeruIME"));
         assert!(!committed.lookup.visible);
+    }
+
+    #[test]
+    fn surrounding_text_sanitizes_windows_control_chars_and_allows_conversion() {
+        let mut bridge = make_bridge(false);
+        bridge.focus_in("win-ctrl");
+        // Simulate Windows multiline CRLF + Tab + U+FFFC surrounding text
+        bridge.set_surrounding_text("win-ctrl", "前の行\r\n\tテスト\u{FFFC}\0", 20);
+        let ctx = &bridge.contexts.get("win-ctrl").unwrap().left_context;
+        assert_eq!(ctx, "前の行\n テスト");
+
+        for b in b"hashi" {
+            bridge
+                .process_key_event("win-ctrl", *b as u32, 0, 0)
+                .unwrap();
+        }
+        // Must NOT fail with `control characters are not accepted`!
+        let conv = bridge
+            .process_key_event("win-ctrl", IBUS_KEY_SPACE, 0, 0)
+            .expect("conversion with sanitized CRLF/Tab surrounding text must succeed");
+        assert!(conv.handled);
     }
 
     #[test]

@@ -16,12 +16,13 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, FillRect, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, HBITMAP, HBRUSH,
-    OUT_DEFAULT_PRECIS, TRANSPARENT,
+    DrawTextW, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, HBITMAP, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::TextServices::{
     ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemButton_Impl, ITfLangBarItemSink,
     ITfLangBarItem_Impl, ITfMenu, ITfSource, ITfSource_Impl, TfLBIClick, GUID_LBI_INPUTMODE,
@@ -34,7 +35,6 @@ use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINF
 const MENU_ID_HIRAGANA: u32 = 1;
 const MENU_ID_DIRECT: u32 = 2;
 const MENU_ID_SETTINGS: u32 = 10;
-const SINK_COOKIE: u32 = 1;
 
 /// Launches `kaeru-settings.exe` from the install directory beside `kaeru_tsf.dll`,
 /// falling back to `C:\ProgramData\KaeruIME\kaeru-settings.exe`.
@@ -58,9 +58,50 @@ pub fn launch_kaeru_settings() {
     }
 }
 
-/// Renders a crisp 16x16 white-on-transparent glyph icon (`あ` or `A`) for the Windows 11 taskbar.
+/// Reads a Windows 10/11 Personalize theme DWORD (`SystemUsesLightTheme` / `AppsUseLightTheme`).
+fn read_personalize_dword(value_name: &str) -> Option<u32> {
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let val_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(val_w.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when the Windows taskbar uses Light theme (requiring dark `あ`/`A` glyph).
+pub fn is_taskbar_light_theme() -> bool {
+    read_personalize_dword("SystemUsesLightTheme") == Some(1)
+}
+
+/// Returns `true` when Windows apps use Dark mode (`AppsUseLightTheme == 0`).
+pub fn is_apps_dark_theme() -> bool {
+    read_personalize_dword("AppsUseLightTheme") == Some(0)
+}
+
+/// Renders a crisp 16x16 theme-aware glyph icon (`あ` or `A`) for the Windows 11 taskbar:
+/// white on dark taskbar, charcoal on light taskbar, with premultiplied alpha coverage.
 fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
     const SIZE: i32 = 16;
+    let light_taskbar = is_taskbar_light_theme();
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -78,6 +119,9 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
         let hdc = CreateCompatibleDC(None);
         let hbm_color = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
         let old_bmp = SelectObject(hdc, hbm_color);
+        if !bits.is_null() {
+            std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize).fill(0);
+        }
 
         let rc = RECT {
             left: 0,
@@ -85,7 +129,6 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
             right: SIZE,
             bottom: SIZE,
         };
-        let _ = FillRect(hdc, &rc, HBRUSH::default());
 
         let mut face_buf = [0u16; 32];
         for (i, u) in "Yu Gothic UI".encode_utf16().take(31).enumerate() {
@@ -127,12 +170,14 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
                 let b = (*px & 0xFF) as u8;
                 let g = ((*px >> 8) & 0xFF) as u8;
                 let r = ((*px >> 16) & 0xFF) as u8;
-                let alpha = r.max(g).max(b);
+                let alpha = r.max(g).max(b) as u32;
                 if alpha > 0 {
-                    *px = ((alpha as u32) << 24)
-                        | ((alpha as u32) << 16)
-                        | ((alpha as u32) << 8)
-                        | (alpha as u32);
+                    let fg = if light_taskbar {
+                        (24 * alpha) / 255
+                    } else {
+                        alpha
+                    };
+                    *px = (alpha << 24) | (fg << 16) | (fg << 8) | fg;
                 } else {
                     *px = 0;
                 }
@@ -163,14 +208,16 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
 
 struct LangBarState {
     direct_mode: bool,
-    sink: Option<ITfLangBarItemSink>,
-    on_set_direct: Box<dyn Fn(bool)>,
-    on_toggle_direct: Box<dyn Fn()>,
+    sinks: Vec<(u32, ITfLangBarItemSink)>,
+    next_cookie: u32,
+    on_set_direct: Rc<dyn Fn(bool)>,
+    on_toggle_direct: Rc<dyn Fn()>,
 }
 
 #[implement(ITfLangBarItemButton, ITfSource)]
 pub struct KaeruLangBarButton {
     state: Rc<RefCell<LangBarState>>,
+    _dll_guard: crate::DllObjectGuard,
 }
 
 impl KaeruLangBarButton {
@@ -181,14 +228,19 @@ impl KaeruLangBarButton {
     ) -> (ITfLangBarItem, Rc<RefCell<LangBarStateHandle>>) {
         let state = Rc::new(RefCell::new(LangBarState {
             direct_mode: initial_direct,
-            sink: None,
-            on_set_direct,
-            on_toggle_direct,
+            sinks: Vec::new(),
+            next_cookie: 1,
+            on_set_direct: Rc::from(on_set_direct),
+            on_toggle_direct: Rc::from(on_toggle_direct),
         }));
         let handle = Rc::new(RefCell::new(LangBarStateHandle {
             state: Rc::clone(&state),
         }));
-        let btn: ITfLangBarItemButton = Self { state }.into();
+        let btn: ITfLangBarItemButton = Self {
+            state,
+            _dll_guard: crate::DllObjectGuard::new(),
+        }
+        .into();
         let item: ITfLangBarItem = btn.into();
         (item, handle)
     }
@@ -201,7 +253,7 @@ pub struct LangBarStateHandle {
 
 impl LangBarStateHandle {
     pub fn sync_direct_mode(&self, direct: bool) {
-        let sink = {
+        let sinks: Vec<ITfLangBarItemSink> = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return;
             };
@@ -209,9 +261,9 @@ impl LangBarStateHandle {
                 return;
             }
             st.direct_mode = direct;
-            st.sink.clone()
+            st.sinks.iter().map(|(_, s)| s.clone()).collect()
         };
-        if let Some(sink) = sink {
+        for sink in sinks {
             unsafe {
                 let _ = sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP);
             }
@@ -266,9 +318,9 @@ impl ITfLangBarItemButton_Impl for KaeruLangBarButton_Impl {
                 .state
                 .try_borrow()
                 .ok()
-                .map(|s| s.on_toggle_direct.as_ref() as *const dyn Fn());
+                .map(|s| Rc::clone(&s.on_toggle_direct));
             if let Some(f) = cb {
-                unsafe { (*f)() };
+                f();
             }
         }
         Ok(())
@@ -327,9 +379,9 @@ impl ITfLangBarItemButton_Impl for KaeruLangBarButton_Impl {
                     .state
                     .try_borrow()
                     .ok()
-                    .map(|s| s.on_set_direct.as_ref() as *const dyn Fn(bool));
+                    .map(|s| Rc::clone(&s.on_set_direct));
                 if let Some(f) = cb {
-                    unsafe { (*f)(target_direct) };
+                    f(target_direct);
                 }
             }
             MENU_ID_SETTINGS => {
@@ -364,18 +416,22 @@ impl ITfSource_Impl for KaeruLangBarButton_Impl {
         };
         let sink: ITfLangBarItemSink = unk.cast()?;
         if let Ok(mut st) = self.state.try_borrow_mut() {
-            st.sink = Some(sink);
+            let cookie = st.next_cookie;
+            st.next_cookie = st.next_cookie.wrapping_add(1).max(1);
+            st.sinks.push((cookie, sink));
+            return Ok(cookie);
         }
-        Ok(SINK_COOKIE)
+        Err(E_INVALIDARG.into())
     }
 
     fn UnadviseSink(&self, dwcookie: u32) -> WinResult<()> {
-        if dwcookie != SINK_COOKIE {
-            return Err(E_INVALIDARG.into());
-        }
         if let Ok(mut st) = self.state.try_borrow_mut() {
-            st.sink = None;
+            let before = st.sinks.len();
+            st.sinks.retain(|(c, _)| *c != dwcookie);
+            if st.sinks.len() != before {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(E_INVALIDARG.into())
     }
 }
