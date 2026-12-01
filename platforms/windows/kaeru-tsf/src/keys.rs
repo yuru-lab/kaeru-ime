@@ -5,9 +5,10 @@
 use kaeru_engine::{ImeKey, ImeModifiers, KanaTransform};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, GetKeyboardState, ToUnicode, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_CONVERT,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_KANJI, VK_LEFT,
-    VK_LWIN, VK_MENU, VK_NEXT, VK_NONCONVERT, VK_NUMPAD0, VK_NUMPAD9, VK_OEM_AUTO, VK_OEM_COPY,
-    VK_OEM_ENLW, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F10, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_KANJI,
+    VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_NONCONVERT, VK_NUMPAD0, VK_NUMPAD9, VK_OEM_AUTO,
+    VK_OEM_COPY, VK_OEM_ENLW, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 
 fn is_down(vk: VIRTUAL_KEY) -> bool {
@@ -36,6 +37,7 @@ pub fn translate_win32_key(wparam: usize, lparam: isize) -> (ImeKey, ImeModifier
         VK_SPACE => Some(ImeKey::Space),
         VK_RETURN => Some(ImeKey::Enter),
         VK_BACK => Some(ImeKey::Backspace),
+        VK_DELETE => Some(ImeKey::Delete),
         VK_ESCAPE => Some(ImeKey::Escape),
         VK_TAB => Some(if shift { ImeKey::BackTab } else { ImeKey::Tab }),
         VK_LEFT => Some(ImeKey::Left),

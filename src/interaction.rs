@@ -1480,6 +1480,7 @@ impl Session {
                 .map(|e| (e.reading.clone(), e.surface.clone()))
                 .collect();
             v2.personal.replace_user_entries(&pairs);
+            v2.config.conversion_profile = cfg.conversion_profile.clone();
             v2.config.rewriters = cfg.rewriters.clone();
         }
         self.sync_v2_history(cfg.learning_history_enabled, cfg.history_limit);
@@ -1847,7 +1848,6 @@ impl Session {
         let start = Instant::now();
         // Fast path: 100% Mozc-free Kaeru v2 Neural Reading-Cursor Engine
         if let Some(v2) = self.v2.as_mut() {
-            let left_ctx = request.context.split(" ||| ").next().unwrap_or("");
             let is_live_prediction = include_prefix && !start_ai;
             let reading_chars = request.reading.chars().count();
             let v2_budget_ms = (800 + (reading_chars * 14) as u32).min(2800);
@@ -1872,7 +1872,7 @@ impl Session {
                 };
                 v2.convert(&kaeru_engine::ConvertRequest {
                     reading: request.reading.clone(),
-                    left_context: left_ctx.to_string(),
+                    left_context: request.context.clone(),
                     raw_ascii: raw_ascii.to_string(),
                     private: request.private,
                     max_candidates: conv_max_cands,
@@ -2003,7 +2003,7 @@ impl Session {
                         selected_index: 0,
                         selected_text: selected_text.clone(),
                         total_candidates: seg_cands.len(),
-                        candidates: seg_cands,
+                        candidates: seg_cands.clone(),
                     }]
                 }
             } else {
@@ -2013,7 +2013,7 @@ impl Session {
                     selected_index: 0,
                     selected_text: selected_text.clone(),
                     total_candidates: seg_cands.len(),
-                    candidates: seg_cands,
+                    candidates: seg_cands.clone(),
                 }]
             };
 
@@ -2029,9 +2029,14 @@ impl Session {
                     mozc_cost: None,
                 })
                 .collect();
-            let snapshot =
+            let mut snapshot =
                 self.engine
                     .submit_external_with_metadata(request.clone(), texts, meta)?;
+            for (cand, sc) in snapshot.candidates.iter_mut().zip(seg_cands.iter()) {
+                if cand.text == sc.text && !sc.source.is_empty() {
+                    cand.source = sc.source.clone();
+                }
+            }
             let n_segs = segments.len();
             let seg0_texts: Vec<String> = segments.iter().map(|s| s.selected_text.clone()).collect();
             let seg0_concat: String = seg0_texts.iter().map(|s| s.as_str()).collect();
@@ -3270,6 +3275,65 @@ impl Session {
             }
         }
         Ok(json!({"text": committed_text}))
+    }
+    /// Removes a specific learned `(reading, surface)` entry from both v2 personal index and persisted history.
+    pub fn delete_learning_entry(&mut self, reading: &str, surface: &str) -> bool {
+        let mut removed = self.engine.delete_history_entry(reading, surface);
+        if let Some(v2) = self.v2.as_mut() {
+            if v2.personal.remove_history_entry(reading, surface) {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    /// Resolves a surface string (kanji/katakana/hiragana mix) into a normalized hiragana reading
+    /// for reconversion (`Henkan` while `Idle` with text selected).
+    pub fn reading_for_surface(&self, surface: &str) -> String {
+        let trimmed = surface.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let mut hist = self.engine.history_entries_snapshot();
+        hist.sort_by_key(|e| std::cmp::Reverse((e.2, e.3)));
+        if let Some((r, _, _, _)) = hist.iter().find(|(_, s, _, _)| s == trimmed) {
+            return normalize(r);
+        }
+        if let Some(v2) = self.v2.as_ref() {
+            let chars: Vec<char> = trimmed.chars().collect();
+            let n = chars.len();
+            let mut out = String::with_capacity(trimmed.len() * 2);
+            let mut i = 0;
+            while i < n {
+                let mut matched = false;
+                let max_len = (n - i).min(8);
+                for len in (2..=max_len).rev() {
+                    let sub: String = chars[i..i + len].iter().collect();
+                    if let Some(first_r) = v2.kanji.multi_readings(&sub).into_iter().next() {
+                        out.push_str(first_r);
+                        i += len;
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    continue;
+                }
+                let ch = chars[i];
+                if ('\u{3041}'..='\u{3096}').contains(&ch) || ch == 'ー' {
+                    out.push(ch);
+                } else if ('\u{30A1}'..='\u{30F6}').contains(&ch) {
+                    out.push(char::from_u32(ch as u32 - 0x60).unwrap_or(ch));
+                } else if let Some(first_r) = v2.kanji.single_readings(ch).into_iter().next() {
+                    out.push_str(first_r);
+                } else {
+                    out.push(ch);
+                }
+                i += 1;
+            }
+            return normalize(&out);
+        }
+        normalize(trimmed)
     }
 }
 

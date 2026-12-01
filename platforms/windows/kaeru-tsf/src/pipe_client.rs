@@ -79,6 +79,8 @@ pub struct LookupView {
     #[serde(default)]
     pub candidates: Vec<String>,
     #[serde(default)]
+    pub annotations: Vec<String>,
+    #[serde(default)]
     pub phase: String,
     #[serde(default)]
     pub detail: String,

@@ -1,5 +1,8 @@
 # Start Kaeru IME resident Named Pipe backend (`\\.\pipe\kaeru-ime-v2`) for Windows TSF
 # Supports installed C:\ProgramData\KaeruIME, Release ZIP, and source repository layouts.
+param(
+    [switch]$Watch
+)
 $ErrorActionPreference = "Stop"
 
 $DataHome = Join-Path $env:LOCALAPPDATA "KaeruIME"
@@ -49,8 +52,25 @@ if (Test-Path $CfgFile) {
 Get-Process -Name "kaeru-ime" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 200
 
+$serverArgs = @("tsf-server", "--v2-model", $Model, "--v2-lexicon-dir", $LexDir, "--v2-llama-dylib", $Dylib, "--v2-threads", "$Threads", "--v2-gpu-layers", "$GpuLayers")
+
+if ($Watch) {
+    Write-Host "[WATCH] Starting Kaeru IME tsf-server watchdog on \\.\pipe\kaeru-ime-v2" -ForegroundColor Cyan
+    while ($true) {
+        $proc = Start-Process -FilePath $Exe `
+            -ArgumentList $serverArgs `
+            -WorkingDirectory $WorkDir `
+            -WindowStyle Hidden `
+            -PassThru
+        Write-Host "[OK] Kaeru IME tsf-server started (PID=$($proc.Id)) on \\.\pipe\kaeru-ime-v2"
+        $proc.WaitForExit()
+        Write-Warning "kaeru-ime tsf-server exited (code=$($proc.ExitCode)); restarting in 2s..."
+        Start-Sleep -Seconds 2
+    }
+}
+
 $proc = Start-Process -FilePath $Exe `
-    -ArgumentList @("tsf-server", "--v2-model", $Model, "--v2-lexicon-dir", $LexDir, "--v2-llama-dylib", $Dylib, "--v2-threads", "$Threads", "--v2-gpu-layers", "$GpuLayers") `
+    -ArgumentList $serverArgs `
     -WorkingDirectory $WorkDir `
     -WindowStyle Hidden `
     -PassThru

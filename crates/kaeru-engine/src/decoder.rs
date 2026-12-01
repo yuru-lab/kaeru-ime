@@ -138,6 +138,8 @@ pub struct EngineConfig {
     pub self_rescore_alpha: f32,
     /// Dynamic beam pruning margin (nats): drop active beams more than this far behind best beam.
     pub beam_prune_margin: f32,
+    /// Optional `zenz-v3.2` conversion profile/topic tag (`\u{ee03}{profile}`, e.g. `プログラミング`, `医療`).
+    pub conversion_profile: String,
     /// Per-plugin ON/OFF flags for deterministic rewriters (date/weekday, calc, symbols, epoch, uuid, base).
     pub rewriters: crate::rewriters::RewriterConfig,
 }
@@ -156,6 +158,7 @@ impl Default for EngineConfig {
             rescore_skip_margin: 3.5,
             self_rescore_alpha: 0.0,
             beam_prune_margin: 3.0,
+            conversion_profile: String::new(),
             rewriters: crate::rewriters::RewriterConfig::default(),
         }
     }
@@ -307,7 +310,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
     /// - Strips control characters (`\t`, NUL, U+FFFC) and trailing delimiter/arrow prefixes
     ///   (`- `, `・`, `→`, `->`, `ー＞`) that poison zenz's clause continuation.
     pub(crate) fn sanitize_zenz_left_context(left_context: &str, max_chars: usize) -> String {
-        let last_line = left_context
+        let raw_left = left_context.split(" ||| ").next().unwrap_or("");
+        let last_line = raw_left
             .rsplit(['\n', '\r'])
             .next()
             .unwrap_or("");
@@ -352,11 +356,78 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             .collect()
     }
 
+    /// Extracts a clean single-line right context head after the cursor for `ZenzV3` (`\u{ee07}...`).
+    pub fn sanitize_zenz_right_context(context: &str, max_chars: usize) -> String {
+        let Some((_, raw_right)) = context.split_once(" ||| ") else {
+            return String::new();
+        };
+        let first_line = raw_right.split(['\n', '\r']).next().unwrap_or("");
+        let cleaned: String = first_line
+            .chars()
+            .filter_map(|c| {
+                if c == '\t' {
+                    Some(' ')
+                } else if c == '\u{FFFC}' || c.is_control() {
+                    None
+                } else {
+                    Some(c)
+                }
+            })
+            .collect();
+        if cleaned.trim().is_empty() {
+            return String::new();
+        }
+        cleaned.chars().take(max_chars).collect()
+    }
+
+    fn format_zenz_v3_prompt(
+        context: &str,
+        reading_hira: &str,
+        profile: &str,
+        max_left_chars: usize,
+        max_right_chars: usize,
+    ) -> String {
+        let left_tail = Self::sanitize_zenz_left_context(context, max_left_chars);
+        let right_head = Self::sanitize_zenz_right_context(context, max_right_chars);
+        // Convert fullwidth digits `０-９` -> `0-9` inside the prompt so zenz handles
+        // mixed numeric dates/times (`８がつ１にち` -> `8月1日`, `３じ` -> `3時`) cleanly.
+        let kata: String = to_katakana(reading_hira)
+            .chars()
+            .map(|c| {
+                let o = c as u32;
+                if (0xFF10..=0xFF19).contains(&o) {
+                    char::from_u32(o - 0xFEE0).unwrap_or(c)
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let mut p = String::new();
+        let trimmed_profile = profile.trim();
+        if !trimmed_profile.is_empty() {
+            p.push('\u{ee03}');
+            p.push_str(trimmed_profile);
+        }
+        if !left_tail.is_empty() {
+            p.push('\u{ee02}');
+            p.push_str(&left_tail);
+        }
+        if !right_head.is_empty() {
+            p.push('\u{ee07}');
+            p.push_str(&right_head);
+        }
+        p.push('\u{ee00}');
+        p.push_str(&kata);
+        p.push('\u{ee01}');
+        p
+    }
+
     pub fn format_prompt(&self, left_context: &str, reading_hira: &str) -> String {
+        let raw_left = left_context.split(" ||| ").next().unwrap_or("");
         let left_tail: String = if self.config.prompt_format == PromptFormat::ZenzV3 {
             Self::sanitize_zenz_left_context(left_context, 64)
         } else {
-            left_context
+            raw_left
                 .chars()
                 .rev()
                 .take(64)
@@ -366,30 +437,13 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 .collect()
         };
         match self.config.prompt_format {
-            PromptFormat::ZenzV3 => {
-                // Convert fullwidth digits `０-９` -> `0-9` inside the prompt so zenz handles
-                // mixed numeric dates/times (`８がつ１にち` -> `8月1日`, `３じ` -> `3時`) cleanly.
-                let kata: String = to_katakana(reading_hira)
-                    .chars()
-                    .map(|c| {
-                        let o = c as u32;
-                        if (0xFF10..=0xFF19).contains(&o) {
-                            char::from_u32(o - 0xFEE0).unwrap_or(c)
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-                let mut p = String::new();
-                if !left_tail.is_empty() {
-                    p.push('\u{ee02}');
-                    p.push_str(&left_tail);
-                }
-                p.push('\u{ee00}');
-                p.push_str(&kata);
-                p.push('\u{ee01}');
-                p
-            }
+            PromptFormat::ZenzV3 => Self::format_zenz_v3_prompt(
+                left_context,
+                reading_hira,
+                &self.config.conversion_profile,
+                64,
+                32,
+            ),
             PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 => {
                 if left_tail.is_empty() {
                     format!("読:{reading_hira}\n→")
@@ -1444,10 +1498,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             // Do not penalize typo-repaired candidates against the uncorrected typo reading.
             return;
         }
+        let raw_left = left_context.split(" ||| ").next().unwrap_or("");
         let left_tail: String = if is_zenz {
             Self::sanitize_zenz_left_context(left_context, 48)
         } else {
-            left_context
+            raw_left
                 .chars()
                 .rev()
                 .take(80)
@@ -1456,30 +1511,19 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 .rev()
                 .collect()
         };
+        let conversion_profile = self.config.conversion_profile.clone();
         rescorer.set_deadline(Duration::from_millis(budget_ms.max(50) as u64), None);
         let res = (|| -> Result<Vec<f32>, String> {
             if is_zenz {
-                // Native zenz PUA Prefill-Only Reranking: scores exact P_rescorer(cand + EOS | \uee02ctx\uee00reading\uee01)
+                // Native zenz PUA Prefill-Only Reranking: scores exact P_rescorer(cand + EOS | \uee03profile\uee02left\uee07right\uee00reading\uee01)
                 // in ONE batched prefill pass (no autoregressive generation!).
-                let kata: String = to_katakana(reading_hira)
-                    .chars()
-                    .map(|c| {
-                        let o = c as u32;
-                        if (0xFF10..=0xFF19).contains(&o) {
-                            char::from_u32(o - 0xFEE0).unwrap_or(c)
-                        } else {
-                            c
-                        }
-                    })
-                    .collect();
-                let mut prompt = String::new();
-                if !left_tail.is_empty() {
-                    prompt.push('\u{ee02}');
-                    prompt.push_str(&left_tail.replace('\n', ""));
-                }
-                prompt.push('\u{ee00}');
-                prompt.push_str(&kata);
-                prompt.push('\u{ee01}');
+                let prompt = Self::format_zenz_v3_prompt(
+                    left_context,
+                    reading_hira,
+                    &conversion_profile,
+                    48,
+                    32,
+                );
                 let pref = rescorer.tokenize(&prompt, true, true)?;
                 let mut sufs = Vec::with_capacity(cands.len());
                 for c in cands.iter() {

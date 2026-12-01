@@ -488,6 +488,23 @@ impl History {
             std::cmp::Reverse((count, ts))
         });
     }
+
+    pub fn delete_entry(&mut self, reading: &str, surface: &str) -> bool {
+        let mut removed = self
+            .counts
+            .remove(&(reading.to_string(), surface.to_string()))
+            .is_some();
+        if !removed {
+            let hira = crate::dictionary::normalize(reading);
+            if hira != reading {
+                removed = self.counts.remove(&(hira, surface.to_string())).is_some();
+            }
+        }
+        if removed {
+            self.save_to_disk();
+        }
+        removed
+    }
 }
 
 #[cfg(test)]

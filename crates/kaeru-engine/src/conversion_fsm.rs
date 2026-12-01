@@ -437,9 +437,10 @@ impl ConversionPipelineFsm {
     ) -> Result<PipelineStage, String> {
         // Inject compact Kaeru-Duplex user-dict & topic hints into `left_context` (non-private only)
         if !req.private {
+            let raw_left_only = req.left_context.split(" ||| ").next().unwrap_or("");
             let hint = engine
                 .personal
-                .build_context_hint_prefix(&ctx.norm, &req.left_context);
+                .build_context_hint_prefix(&ctx.norm, raw_left_only);
             if !hint.is_empty() {
                 ctx.effective_req.left_context = if req.left_context.is_empty() {
                     hint
@@ -883,7 +884,13 @@ impl ConversionPipelineFsm {
         let Some(ref g) = engine.graph else {
             return;
         };
-        if ctx.effective_req.left_context.is_empty()
+        let raw_left_only = ctx
+            .effective_req
+            .left_context
+            .split(" ||| ")
+            .next()
+            .unwrap_or("");
+        if raw_left_only.is_empty()
             || ctx.pool.has_layer(CandidateLayer::ExplicitDelegate)
         {
             return;
@@ -897,7 +904,7 @@ impl ConversionPipelineFsm {
         ) {
             return;
         }
-        let ctx_anchors = g.extract_context_anchors(&ctx.effective_req.left_context, 16);
+        let ctx_anchors = g.extract_context_anchors(raw_left_only, 16);
         if ctx_anchors.is_empty() {
             return;
         }
@@ -1069,6 +1076,33 @@ impl ConversionPipelineFsm {
             .english
             .as_ref()
             .and_then(|e| e.word_log_freq(raw_trimmed));
+        let upper_count = raw_trimmed
+            .bytes()
+            .filter(|b| b.is_ascii_uppercase())
+            .count();
+        // Intentional capitalization (`Shift+Letter` in Hiragana mode: `Apple`, `React`, `GitHub`,
+        // `KaeruIME`): promote the user's exact casing to Rank #1 when recognized or multi-cap,
+        // keeping Japanese right behind at Rank #2.
+        if upper_count >= 1
+            && raw_trimmed.len() >= 2
+            && (upper_count >= 2 || eng_freq.is_some() || jp_unrecognized_kana)
+        {
+            let promoted: Vec<CandidateItem> =
+                ConversionEngine::<L>::build_ascii_case_candidates(raw_trimmed, false)
+                    .into_iter()
+                    .take(2)
+                    .enumerate()
+                    .map(|(idx, form)| CandidateItem {
+                        text: form,
+                        source: "english_ascii".into(),
+                        score: top_score + 0.6 - (idx as f32) * 0.1,
+                        edit_kind: EditKind::Exact,
+                        reading_verified: true,
+                    })
+                    .collect();
+            ctx.pool.promote_to_primary(promoted);
+            return;
+        }
 
         if jp_unrecognized_kana && raw_trimmed.len() >= 3 {
             let forms = if eng_freq.is_some_and(|lf| lf >= 14.4) {

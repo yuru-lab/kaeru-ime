@@ -163,6 +163,7 @@ pub fn apply_kana_transform(tf: KanaTransform, reading: &str, raw_ascii: &str) -
 pub struct PreeditBuffer {
     kana_prefix: String,
     roman_tail: String,
+    after_cursor: String,
     raw_ascii: String,
     raw_ascii_broken: bool,
 }
@@ -172,6 +173,7 @@ impl PreeditBuffer {
         Self {
             kana_prefix: kana,
             roman_tail: String::new(),
+            after_cursor: String::new(),
             raw_ascii: String::new(),
             raw_ascii_broken: true,
         }
@@ -193,7 +195,10 @@ impl PreeditBuffer {
             self.raw_ascii.clear();
             self.raw_ascii_broken = false;
         }
-        if !self.raw_ascii_broken {
+        if !self.after_cursor.is_empty() {
+            self.raw_ascii.clear();
+            self.raw_ascii_broken = true;
+        } else if !self.raw_ascii_broken {
             self.raw_ascii.push(ch);
         }
         self.roman_tail.push(ch);
@@ -211,7 +216,10 @@ impl PreeditBuffer {
     pub fn backspace(&mut self) -> bool {
         if !self.roman_tail.is_empty() {
             let popped = self.roman_tail.pop();
-            if popped.is_some_and(|c| c.is_ascii()) && !self.raw_ascii_broken {
+            if self.after_cursor.is_empty()
+                && popped.is_some_and(|c| c.is_ascii())
+                && !self.raw_ascii_broken
+            {
                 self.raw_ascii.pop();
             } else {
                 self.raw_ascii.clear();
@@ -228,14 +236,112 @@ impl PreeditBuffer {
             self.raw_ascii_broken = !self.is_empty();
             true
         } else {
-            self.raw_ascii.clear();
-            self.raw_ascii_broken = false;
+            if self.is_empty() {
+                self.raw_ascii.clear();
+                self.raw_ascii_broken = false;
+            }
             false
         }
     }
 
+    /// Deletes the character immediately after the inline cursor (`Delete` key).
+    pub fn delete(&mut self) -> bool {
+        let mut chars = self.after_cursor.chars();
+        if chars.next().is_some() {
+            self.after_cursor = chars.as_str().to_string();
+            self.raw_ascii.clear();
+            self.raw_ascii_broken = !self.is_empty();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn flush_tail_for_cursor(&mut self) {
+        if !self.roman_tail.is_empty() {
+            let converted = roman_to_kana(&self.roman_tail, false);
+            self.kana_prefix.push_str(&converted);
+            self.roman_tail.clear();
+        }
+    }
+
+    /// Moves the inline cursor left (`delta < 0`) or right (`delta > 0`) by 1 char steps.
+    pub fn move_cursor(&mut self, delta: isize) -> bool {
+        if delta < 0 {
+            self.flush_tail_for_cursor();
+            let mut moved = false;
+            for _ in 0..delta.unsigned_abs() {
+                if let Some(ch) = self.kana_prefix.pop() {
+                    self.after_cursor.insert(0, ch);
+                    moved = true;
+                } else {
+                    break;
+                }
+            }
+            if moved {
+                self.raw_ascii.clear();
+                self.raw_ascii_broken = true;
+            }
+            moved
+        } else if delta > 0 {
+            if self.after_cursor.is_empty() {
+                return false;
+            }
+            self.flush_tail_for_cursor();
+            let mut moved = false;
+            for _ in 0..delta.unsigned_abs() {
+                let mut chars = self.after_cursor.chars();
+                if let Some(ch) = chars.next() {
+                    self.kana_prefix.push(ch);
+                    self.after_cursor = chars.as_str().to_string();
+                    moved = true;
+                } else {
+                    break;
+                }
+            }
+            if moved {
+                self.raw_ascii.clear();
+                self.raw_ascii_broken = true;
+            }
+            moved
+        } else {
+            false
+        }
+    }
+
+    pub fn move_home(&mut self) -> bool {
+        self.flush_tail_for_cursor();
+        if self.kana_prefix.is_empty() {
+            return false;
+        }
+        let mut combined = std::mem::take(&mut self.kana_prefix);
+        combined.push_str(&self.after_cursor);
+        self.after_cursor = combined;
+        self.raw_ascii.clear();
+        self.raw_ascii_broken = true;
+        true
+    }
+
+    pub fn move_end(&mut self) -> bool {
+        if self.after_cursor.is_empty() {
+            return false;
+        }
+        self.flush_tail_for_cursor();
+        self.kana_prefix.push_str(&self.after_cursor);
+        self.after_cursor.clear();
+        self.raw_ascii.clear();
+        self.raw_ascii_broken = true;
+        true
+    }
+
+    /// Cursor offset in Unicode scalar characters within `display_text()`.
+    pub fn cursor_char_pos(&self) -> usize {
+        self.kana_prefix.chars().count()
+            + roman_to_kana(&self.roman_tail, false).chars().count()
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.kana_prefix.is_empty() && self.roman_tail.is_empty()
+        self.kana_prefix.is_empty() && self.roman_tail.is_empty() && self.after_cursor.is_empty()
     }
 
     pub fn kana_prefix(&self) -> &str {
@@ -255,13 +361,16 @@ impl PreeditBuffer {
                 .unwrap_or(tail.len());
             s.push_str(&tail[..split_byte]);
         }
+        if !self.after_cursor.is_empty() {
+            s.push_str(&self.after_cursor);
+        }
         s
     }
 
     /// Returns any unconverted trailing ASCII letters (e.g. `"k"` in `kyouhak`) so live conversion
     /// preedit never hides unfinished romaji keystrokes, without duplicating interior ASCII+kana (`tyぽ`).
     pub fn pending_ascii_tail(&self, finish_trailing_n: bool) -> String {
-        if self.roman_tail.is_empty() {
+        if !self.after_cursor.is_empty() || self.roman_tail.is_empty() {
             return String::new();
         }
         let tail = roman_to_kana(&self.roman_tail, finish_trailing_n);
@@ -293,6 +402,7 @@ impl PreeditBuffer {
     pub fn display_text(&self) -> String {
         let mut s = self.kana_prefix.clone();
         s.push_str(&roman_to_kana(&self.roman_tail, false));
+        s.push_str(&self.after_cursor);
         s
     }
 
@@ -301,6 +411,10 @@ impl PreeditBuffer {
             let tail = roman_to_kana(&self.roman_tail, true);
             self.kana_prefix.push_str(&tail);
             self.roman_tail.clear();
+        }
+        if !self.after_cursor.is_empty() {
+            self.kana_prefix.push_str(&self.after_cursor);
+            self.after_cursor.clear();
         }
         self.kana_prefix.clone()
     }
@@ -357,6 +471,7 @@ pub enum ImeKey {
     Space,
     Enter,
     Backspace,
+    Delete,
     Escape,
     Tab,
     BackTab,
@@ -405,12 +520,24 @@ pub enum InputCommand {
     SetDirectMode(bool),
     /// Trigger one-key post-commit retroactive context fix (`Alt+Z` or `Ctrl+Shift+R`) if pending.
     ApplyRetroFix,
+    /// `Idle`: commit a literal string directly (e.g. `Shift+Space` -> `"　"`).
+    CommitLiteral(&'static str),
+    /// `Idle`: reconvert currently selected text in host application (`Henkan` / `Convert`).
+    IdleReconvert,
     /// `Idle -> Composing`: start a new composition with `ch`.
     StartComposing(char),
     /// `Composing`: cancel prediction selection or cancel entire composition (`Idle`).
     ComposingEscape,
     /// `Composing`: clear prediction selection or backspace preedit (returning to `Idle` if empty).
     ComposingBackspace,
+    /// `Composing`: forward-delete character after inline cursor (`Delete`).
+    ComposingDelete,
+    /// `Composing`: move inline cursor left (`-1`) or right (`+1`).
+    ComposingMoveCursor(isize),
+    /// `Composing`: move inline cursor to start of preedit (`Home`).
+    ComposingHome,
+    /// `Composing`: move inline cursor to end of preedit (`End`).
+    ComposingEnd,
     /// `Composing -> Idle`: commit selected prediction / live conversion / raw reading.
     ComposingEnter,
     /// `Composing`: cycle inline predictions (`Tab` / `Shift+Tab`).
@@ -419,13 +546,13 @@ pub enum InputCommand {
     ComposingStepPredUp,
     /// `Composing`: step prediction cursor down (`Down` when predictions exist).
     ComposingStepPredDown,
-    /// `Composing`: apply kana/ASCII width transform (`Ctrl+U/I/O/P/T`).
+    /// `Composing`: apply kana/ASCII width transform (`F6..=F10` or `Ctrl+U/I/O/P/T`).
     ComposingTransform(KanaTransform),
     /// `Composing -> Converting`: open conversion candidate menu (`Space` / `Henkan`).
     ComposingStartConvert,
     /// `Composing`: append printable ASCII char (committing selected prediction first if any).
     ComposingAppendChar(char),
-    /// `Composing`: swallow navigation keys (`Left/Right/Home/End/PgUp/PgDn`) without passing through.
+    /// `Composing`: swallow navigation keys (`PgUp/PgDn`) without passing through.
     ComposingKeep,
     /// `Converting -> Composing`: revert conversion back to editable kana preedit.
     ConvertingCancelToComposing,
@@ -439,7 +566,9 @@ pub enum InputCommand {
     ConvertingSegmentResize(isize),
     /// `Converting`: select and commit 0-based candidate index on current page (`1`..`8`).
     ConvertingSelectNumber(usize),
-    /// `Converting -> Composing`: transform reading (`Ctrl+U/I/O/P/T`).
+    /// `Converting`: delete currently selected learned candidate from history (`Shift+Delete` / `Ctrl+Delete`).
+    ConvertingDeleteHistory,
+    /// `Converting`: transform reading or focused segment (`F6..=F10` or `Ctrl+U/I/O/P/T`).
     ConvertingTransform(KanaTransform),
     /// `Converting -> Idle`: commit selected candidate.
     ConvertingCommit,
@@ -531,6 +660,7 @@ impl InputKeyFsm {
                 ImeKey::Char('o' | 'O') => ImeKey::FnKana(KanaTransform::HalfwidthKatakana),
                 ImeKey::Char('p' | 'P') => ImeKey::FnKana(KanaTransform::FullwidthAscii),
                 ImeKey::Char('t' | 'T') => ImeKey::FnKana(KanaTransform::HalfwidthAscii),
+                ImeKey::Delete => ImeKey::Delete,
                 _ => {
                     return InputCommand::PassThrough {
                         clear_idle_context: false,
@@ -538,23 +668,20 @@ impl InputKeyFsm {
                 }
             }
         } else {
-            // Bare F6-F10 keys pass straight through to host apps (only Ctrl+U/I/O/P/T transform kana)
-            if matches!(key, ImeKey::FnKana(_)) {
-                return InputCommand::PassThrough {
-                    clear_idle_context: false,
-                };
-            }
             key
         };
 
         // 5. State-specific transition table (`Idle` / `Composing` / `Converting`)
         match mode {
             InputModeKind::Idle => match effective_key {
+                ImeKey::Space if mods.shift => InputCommand::CommitLiteral("　"),
+                ImeKey::Convert => InputCommand::IdleReconvert,
                 ImeKey::Char(ch) | ImeKey::DigitSelect(_, ch) if ch.is_ascii_graphic() => {
                     InputCommand::StartComposing(ch)
                 }
                 ImeKey::Enter
                 | ImeKey::Backspace
+                | ImeKey::Delete
                 | ImeKey::Escape
                 | ImeKey::Left
                 | ImeKey::Right
@@ -571,6 +698,7 @@ impl InputKeyFsm {
             InputModeKind::Composing { has_predictions } => match effective_key {
                 ImeKey::Escape => InputCommand::ComposingEscape,
                 ImeKey::Backspace => InputCommand::ComposingBackspace,
+                ImeKey::Delete => InputCommand::ComposingDelete,
                 ImeKey::Enter => InputCommand::ComposingEnter,
                 ImeKey::Tab => InputCommand::ComposingCyclePred {
                     reverse: mods.shift,
@@ -585,18 +713,18 @@ impl InputKeyFsm {
                 ImeKey::Char(ch) | ImeKey::DigitSelect(_, ch) if ch.is_ascii_graphic() => {
                     InputCommand::ComposingAppendChar(ch)
                 }
-                ImeKey::Left
-                | ImeKey::Right
-                | ImeKey::Home
-                | ImeKey::End
-                | ImeKey::PageUp
-                | ImeKey::PageDown => InputCommand::ComposingKeep,
+                ImeKey::Left => InputCommand::ComposingMoveCursor(-1),
+                ImeKey::Right => InputCommand::ComposingMoveCursor(1),
+                ImeKey::Home => InputCommand::ComposingHome,
+                ImeKey::End => InputCommand::ComposingEnd,
+                ImeKey::PageUp | ImeKey::PageDown => InputCommand::ComposingKeep,
                 _ => InputCommand::PassThrough {
                     clear_idle_context: false,
                 },
             },
             InputModeKind::Converting => match effective_key {
                 ImeKey::Escape | ImeKey::Backspace => InputCommand::ConvertingCancelToComposing,
+                ImeKey::Delete if mods.ctrl || mods.shift => InputCommand::ConvertingDeleteHistory,
                 ImeKey::Space | ImeKey::Down => InputCommand::ConvertingCursorStep(1),
                 ImeKey::Tab => InputCommand::ConvertingCursorStep(if mods.shift { -1 } else { 1 }),
                 ImeKey::BackTab | ImeKey::Up => InputCommand::ConvertingCursorStep(-1),
@@ -707,7 +835,21 @@ mod tests {
             ),
             InputCommand::ApplyRetroFix
         );
-        // Bare F7 passes through; Ctrl+I transforms to Katakana while Composing
+        // Bare F7 passes through while Idle, and transforms to Katakana while Composing/Converting;
+        // Ctrl+I also transforms to Katakana while Composing.
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Idle,
+                ImeKey::FnKana(KanaTransform::Katakana),
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::PassThrough {
+                clear_idle_context: false
+            }
+        );
         assert_eq!(
             InputKeyFsm::decide(
                 InputModeKind::Composing {
@@ -719,9 +861,43 @@ mod tests {
                 false,
                 true
             ),
-            InputCommand::PassThrough {
-                clear_idle_context: false
-            }
+            InputCommand::ComposingTransform(KanaTransform::Katakana)
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Converting,
+                ImeKey::FnKana(KanaTransform::Katakana),
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ConvertingTransform(KanaTransform::Katakana)
+        );
+        // Shift+Space commits fullwidth space in Idle; Henkan reconverts in Idle; Ctrl+Delete deletes history
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Idle, ImeKey::Space, shift, false, false, true),
+            InputCommand::CommitLiteral("　")
+        );
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Idle, ImeKey::Convert, none, false, false, true),
+            InputCommand::IdleReconvert
+        );
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Converting, ImeKey::Delete, ctrl, false, false, true),
+            InputCommand::ConvertingDeleteHistory
+        );
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Converting, ImeKey::Delete, shift, false, false, true),
+            InputCommand::ConvertingDeleteHistory
+        );
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Composing { has_predictions: false }, ImeKey::Left, none, false, false, true),
+            InputCommand::ComposingMoveCursor(-1)
+        );
+        assert_eq!(
+            InputKeyFsm::decide(InputModeKind::Composing { has_predictions: false }, ImeKey::Delete, none, false, false, true),
+            InputCommand::ComposingDelete
         );
         assert_eq!(
             InputKeyFsm::decide(
@@ -834,5 +1010,31 @@ mod tests {
             }
             assert_eq!(buf.finish(), expected, "failed for {romaji}");
         }
+    }
+
+    #[test]
+    fn preedit_buffer_inline_cursor_edit_and_delete() {
+        let mut buf = PreeditBuffer::default();
+        for ch in "kasa".chars() {
+            assert!(buf.push_char(ch));
+        }
+        assert_eq!(buf.display_text(), "かさ");
+        assert_eq!(buf.cursor_char_pos(), 2);
+
+        assert!(buf.move_cursor(-1));
+        assert_eq!(buf.cursor_char_pos(), 1);
+        for ch in "na".chars() {
+            assert!(buf.push_char(ch));
+        }
+        assert_eq!(buf.display_text(), "かなさ");
+        assert_eq!(buf.cursor_char_pos(), 2);
+
+        assert!(buf.delete());
+        assert_eq!(buf.display_text(), "かな");
+        assert!(buf.move_home());
+        assert_eq!(buf.cursor_char_pos(), 0);
+        assert!(buf.move_end());
+        assert_eq!(buf.cursor_char_pos(), 2);
+        assert_eq!(buf.finish(), "かな");
     }
 }

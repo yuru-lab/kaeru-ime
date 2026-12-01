@@ -12,9 +12,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ReleaseDC,
     RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
-    FW_NORMAL, FW_SEMIBOLD, HFONT, HMONITOR, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HFONT, HMONITOR, LOGPIXELSX, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -243,12 +243,19 @@ impl CandidatePopup {
                 st.dpi = dpi;
             }
 
+            let has_ann = lookup
+                .annotations
+                .iter()
+                .skip(page_start)
+                .take(visible_count)
+                .any(|a| !a.is_empty());
+            let ann_extra_w = if has_ann { scale_px(44, dpi) } else { 0 };
             let row_h = scale_px(ROW_HEIGHT, dpi);
             let pad_y = scale_px(PAD_Y, dpi);
             let footer_h = scale_px(FOOTER_HEIGHT, dpi);
             let gap = scale_px(4, dpi);
-            let width = ((max_chars as i32) * scale_px(16, dpi) + scale_px(76, dpi))
-                .clamp(scale_px(190, dpi), scale_px(440, dpi));
+            let width = ((max_chars as i32) * scale_px(16, dpi) + scale_px(76, dpi) + ann_extra_w)
+                .clamp(scale_px(190, dpi), scale_px(480, dpi));
             let height = pad_y * 2 + (visible_count as i32) * row_h + footer_h;
 
             let (mut x, mut y) = if let Some(rc) = anchor {
@@ -501,6 +508,33 @@ unsafe extern "system" fn popup_wnd_proc(
 
                         row_rc.left += pad_x + text_off_x;
                         row_rc.right -= pad_x;
+                        let ann_opt = lk
+                            .annotations
+                            .get(global_idx)
+                            .map(String::as_str)
+                            .filter(|s| !s.is_empty());
+                        if let Some(ann) = ann_opt {
+                            let ann_col_w = scale_px(42, dpi);
+                            let mut ann_rc = RECT {
+                                left: (row_rc.right - ann_col_w).max(row_rc.left),
+                                top: row_rc.top,
+                                right: row_rc.right,
+                                bottom: row_rc.bottom,
+                            };
+                            SelectObject(hdc, small_font);
+                            SetTextColor(hdc, if is_sel { num_sel_c } else { foot_c });
+                            let mut ann_w = to_wide(ann);
+                            let ann_len = ann_w.len().saturating_sub(1);
+                            if ann_len > 0 {
+                                let _ = DrawTextW(
+                                    hdc,
+                                    &mut ann_w[..ann_len],
+                                    &mut ann_rc,
+                                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                );
+                            }
+                            row_rc.right -= ann_col_w + scale_px(4, dpi);
+                        }
                         SelectObject(hdc, if is_sel { bold_font } else { main_font });
                         SetTextColor(hdc, if is_sel { text_sel_c } else { text_c });
                         let mut text_w = to_wide(cand);

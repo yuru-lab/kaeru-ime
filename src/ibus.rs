@@ -51,6 +51,7 @@ pub const IBUS_KEY_F9: u32 = 0xffc6;
 pub const IBUS_KEY_F10: u32 = 0xffc7;
 pub const IBUS_KEY_SPACE: u32 = 0x0020;
 pub const IBUS_KEY_GRAVE: u32 = 0x0060;
+pub const IBUS_KEY_DELETE: u32 = 0xffff;
 
 pub const IBUS_INPUT_PURPOSE_PASSWORD: u32 = 8;
 pub const IBUS_INPUT_PURPOSE_PIN: u32 = 9;
@@ -94,6 +95,8 @@ pub struct LookupView {
     #[serde(default = "default_true")]
     pub cursor_visible: bool,
     pub candidates: Vec<String>,
+    #[serde(default)]
+    pub annotations: Vec<String>,
     pub phase: String,
     pub detail: String,
 }
@@ -132,6 +135,7 @@ struct ComposingState {
 #[derive(Clone, Debug)]
 struct ConvertingState {
     reading: String,
+    raw_ascii: String,
     revision: u64,
     snapshot: Value,
     selected: usize,
@@ -171,6 +175,7 @@ struct ContextState {
     hint_private: bool,
     direct_mode: bool,
     left_context: String,
+    right_context: String,
     last_commit: Option<(String, String, std::time::Instant)>,
     last_conv_record: Option<LastConvRecord>,
     pending_retro_fix: Option<PendingRetroFix>,
@@ -206,6 +211,14 @@ fn sanitize_context_text(text: &str) -> String {
 }
 
 impl ContextState {
+    fn combined_context(&self) -> String {
+        if self.right_context.is_empty() {
+            self.left_context.clone()
+        } else {
+            format!("{} ||| {}", self.left_context, self.right_context)
+        }
+    }
+
     fn append_context(&mut self, text: &str) {
         if self.purpose_sensitive || self.hint_private {
             return;
@@ -241,6 +254,7 @@ fn ibus_event_to_ime_key(keyval: u32, state: u32) -> (ImeKey, ImeModifiers) {
         IBUS_KEY_SPACE => ImeKey::Space,
         IBUS_KEY_RETURN | IBUS_KEY_KP_ENTER => ImeKey::Enter,
         IBUS_KEY_BACKSPACE => ImeKey::Backspace,
+        IBUS_KEY_DELETE => ImeKey::Delete,
         IBUS_KEY_ESCAPE => ImeKey::Escape,
         IBUS_KEY_TAB => ImeKey::Tab,
         IBUS_KEY_ISO_LEFT_TAB => ImeKey::BackTab,
@@ -623,11 +637,12 @@ impl IbusBridge {
             comp.live_converted_text = None;
         }
         let left_context = ctx.left_context.clone();
+        let combined_context = ctx.combined_context();
         let private = ctx.hint_private;
         comp.pred_reading = kana.clone();
         let req = Request {
             reading: kana.clone(),
-            context: left_context.clone(),
+            context: combined_context,
             kind: InputKind::Normal,
             private,
         };
@@ -745,20 +760,104 @@ impl IbusBridge {
         }
     }
 
+    fn candidate_source_annotation(source: &str) -> &'static str {
+        match source {
+            "user_dictionary" => "辞書",
+            "personal_history" | "personal_bigram" | "history" => "履歴",
+            "delegate_calc" | "delegate_date" | "rewriter" => "変換",
+            "english_ascii" => "英字",
+            "symbol" => "記号",
+            "tankanji" => "単漢字",
+            _ => "",
+        }
+    }
+
+    fn converting_display_candidates_and_annotations(
+        conv: &ConvertingState,
+    ) -> (Vec<String>, Vec<String>) {
+        let detail = conv.snapshot["detail"].as_str().unwrap_or("");
+        let focused_seg = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
+        if detail == "segment_editing" {
+            if let Some(seg_cands) = conv.snapshot["segments"]
+                .as_array()
+                .and_then(|segs| segs.get(focused_seg))
+                .and_then(|s| s["candidates"].as_array())
+                .filter(|c| !c.is_empty())
+            {
+                let mut texts = Vec::with_capacity(seg_cands.len());
+                let mut anns = Vec::with_capacity(seg_cands.len());
+                for c in seg_cands.iter().take(64) {
+                    if let Some(t) = c["text"].as_str() {
+                        texts.push(t.to_string());
+                        anns.push(
+                            Self::candidate_source_annotation(c["source"].as_str().unwrap_or(""))
+                                .to_string(),
+                        );
+                    }
+                }
+                return (texts, anns);
+            }
+        }
+        let arr = conv.snapshot["candidates"].as_array();
+        let mut texts = Vec::with_capacity(arr.map_or(0, |a| a.len()));
+        let mut anns = Vec::with_capacity(arr.map_or(0, |a| a.len()));
+        if let Some(arr) = arr {
+            for c in arr {
+                if let Some(t) = c["text"].as_str() {
+                    texts.push(t.to_string());
+                    anns.push(
+                        Self::candidate_source_annotation(c["source"].as_str().unwrap_or(""))
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        (texts, anns)
+    }
+
+    fn converting_candidate_count(conv: &ConvertingState) -> usize {
+        Self::converting_display_candidates_and_annotations(conv).0.len()
+    }
+
+    fn converting_selected_full_text(conv: &ConvertingState, idx: usize) -> String {
+        let detail = conv.snapshot["detail"].as_str().unwrap_or("");
+        let focused_seg = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
+        if detail == "segment_editing" {
+            if let Some(segs) = conv.snapshot["segments"].as_array() {
+                let mut out = String::new();
+                for (i, seg) in segs.iter().enumerate() {
+                    let t = if i == focused_seg {
+                        seg["candidates"]
+                            .as_array()
+                            .and_then(|c| c.get(idx))
+                            .and_then(|c| c["text"].as_str())
+                            .or_else(|| seg["selected_text"].as_str())
+                            .unwrap_or("")
+                    } else {
+                        seg["selected_text"].as_str().unwrap_or("")
+                    };
+                    out.push_str(t);
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+        conv.snapshot["candidates"]
+            .as_array()
+            .and_then(|a| a.get(idx).or_else(|| a.first()))
+            .and_then(|c| c["text"].as_str())
+            .unwrap_or(&conv.reading)
+            .to_string()
+    }
+
     fn build_converting_action(
         context_id: &str,
         composition_id: u64,
         conv: &ConvertingState,
         commit_text: Option<String>,
     ) -> IbusAction {
-        let candidates: Vec<String> = conv.snapshot["candidates"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|c| c["text"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (candidates, annotations) = Self::converting_display_candidates_and_annotations(conv);
         let selected = conv.selected.min(candidates.len().saturating_sub(1));
         let phase = conv.snapshot["phase"]
             .as_str()
@@ -784,13 +883,11 @@ impl IbusBridge {
             let mut cursor_set = false;
             for (i, seg) in seg_arr.iter().enumerate() {
                 let text = if i == focused_seg && detail == "segment_editing" {
-                    seg["candidates"]
-                        .as_array()
-                        .and_then(|c| c.get(selected))
-                        .and_then(|c| c["text"].as_str())
-                        .or_else(|| seg["selected_text"].as_str())
-                        .unwrap_or("")
-                        .to_string()
+                    candidates
+                        .get(selected)
+                        .cloned()
+                        .or_else(|| seg["selected_text"].as_str().map(str::to_owned))
+                        .unwrap_or_default()
                 } else if selected_segments.is_some() {
                     seg["selected_text"].as_str().unwrap_or("").to_string()
                 } else if detail != "segment_editing" {
@@ -861,6 +958,7 @@ impl IbusBridge {
                 cursor_pos: selected as u32,
                 cursor_visible: true,
                 candidates,
+                annotations,
                 phase,
                 detail,
             },
@@ -879,6 +977,7 @@ impl IbusBridge {
         commit_text: Option<String>,
         debounce_ms: u32,
     ) -> IbusAction {
+        let showing_raw = comp.selected_pred.is_none() && comp.live_converted_text.is_none();
         let text = comp
             .selected_pred
             .and_then(|idx| comp.predictions.get(idx))
@@ -896,6 +995,11 @@ impl IbusBridge {
             })
             .unwrap_or_else(|| comp.buf.display_text());
         let len = text.chars().count() as u32;
+        let cursor_chars = if showing_raw {
+            (comp.buf.cursor_char_pos() as u32).min(len)
+        } else {
+            len
+        };
         let has_preds = !comp.predictions.is_empty();
         let poll_after_ms = if comp.selected_pred.is_none() {
             if comp.live_conv_debounce {
@@ -919,7 +1023,7 @@ impl IbusBridge {
             preedit: PreeditView {
                 visible: !text.is_empty(),
                 text: text.clone(),
-                cursor_chars: len,
+                cursor_chars,
                 spans: if text.is_empty() {
                     Vec::new()
                 } else {
@@ -935,6 +1039,7 @@ impl IbusBridge {
                 cursor_pos: comp.selected_pred.unwrap_or(0) as u32,
                 cursor_visible: comp.selected_pred.is_some(),
                 candidates: comp.predictions.clone(),
+                annotations: Vec::new(),
                 phase: if comp.live_converted_text.is_some() {
                     "live_conversion".to_string()
                 } else if has_preds {
@@ -991,6 +1096,7 @@ impl IbusBridge {
             ctx.mode = ContextMode::Idle;
             ctx.last_commit = None;
             ctx.left_context.clear();
+            ctx.right_context.clear();
         }
         if self.active_context.as_deref() == Some(context_id) {
             self.active_context = None;
@@ -1015,6 +1121,7 @@ impl IbusBridge {
         let ctx = self.contexts.entry(context_id.to_string()).or_default();
         if ctx.purpose_sensitive || ctx.hint_private {
             ctx.left_context.clear();
+            ctx.right_context.clear();
             return;
         }
         // Only sync surrounding text while Idle so we don't overwrite active composition state.
@@ -1025,10 +1132,12 @@ impl IbusBridge {
         let end = (cursor_pos as usize).min(chars.len());
         let start = end.saturating_sub(256);
         let raw_before: String = chars[start..end].iter().collect();
-        let before = sanitize_context_text(&raw_before);
+        let after_end = (end + 64).min(chars.len());
+        let raw_after: String = chars[end..after_end].iter().collect();
         // Always sync (including empty `""`) so clearing a text box / sending a chat message
         // clears stale context instead of poisoning the next conversion!
-        ctx.left_context = before;
+        ctx.left_context = sanitize_context_text(&raw_before);
+        ctx.right_context = sanitize_context_text(&raw_after);
     }
 
     pub fn set_content_type(&mut self, context_id: &str, purpose: u32, hints: u32) -> IbusAction {
@@ -1041,6 +1150,7 @@ impl IbusBridge {
         if sensitive {
             self.session.cancel();
             ctx.left_context.clear();
+            ctx.right_context.clear();
             ctx.composition_id = ctx.composition_id.wrapping_add(1);
             ctx.mode = ContextMode::Idle;
         }
@@ -1057,6 +1167,7 @@ impl IbusBridge {
         };
         let comp_id = ctx.composition_id;
         let left_context = ctx.left_context.clone();
+        let combined_context = ctx.combined_context();
         let purpose_sensitive = ctx.purpose_sensitive;
         let private = ctx.hint_private;
         match &mut ctx.mode {
@@ -1111,7 +1222,7 @@ impl IbusBridge {
                             let live_cands = self.session.live_convert_v2_with_raw_ascii(
                                 &comp.pred_reading,
                                 raw_for_live,
-                                &left_context,
+                                &combined_context,
                                 private,
                                 &cfg.user_dictionary,
                             );
@@ -1179,7 +1290,7 @@ impl IbusBridge {
                     let raw_ascii = comp.buf.raw_ascii().to_string();
                     let req = Request {
                         reading: comp.pred_reading.clone(),
-                        context: left_context,
+                        context: combined_context,
                         kind: InputKind::Normal,
                         private,
                     };
@@ -1274,21 +1385,25 @@ impl IbusBridge {
         let ContextMode::Converting(conv) = &ctx.mode else {
             return Ok(self.empty_action(context_id, false, None));
         };
-        let page = conv.selected / PAGE_SIZE;
-        let idx = page * PAGE_SIZE + page_index;
-        let Some(text) = conv.snapshot["candidates"]
-            .as_array()
-            .and_then(|a| a.get(idx))
-            .and_then(|c| c["text"].as_str())
-            .map(str::to_owned)
-        else {
+        let total = Self::converting_candidate_count(conv);
+        if total == 0 {
             return Ok(self.empty_action(context_id, false, None));
-        };
+        }
+        let selected = conv.selected.min(total - 1);
+        let page = selected / PAGE_SIZE;
+        let idx = page * PAGE_SIZE + page_index;
+        if idx >= total {
+            return Ok(self.empty_action(context_id, false, None));
+        }
+        let text = Self::converting_selected_full_text(conv, idx);
         let rev = conv.revision;
-        let committed = self.session.commit(rev, &text)?["text"]
-            .as_str()
-            .unwrap_or(&text)
-            .to_string();
+        let committed = match self.session.commit(rev, &text) {
+            Ok(val) => val["text"].as_str().unwrap_or(&text).to_string(),
+            Err(_) => {
+                self.session.cancel();
+                text.clone()
+            }
+        };
         let ctx = self.contexts.get_mut(context_id).unwrap();
         ctx.append_context(&committed);
         ctx.mode = ContextMode::Idle;
@@ -1305,9 +1420,7 @@ impl IbusBridge {
         let ContextMode::Converting(conv) = &mut ctx.mode else {
             return self.empty_action(context_id, false, None);
         };
-        let total = conv.snapshot["candidates"]
-            .as_array()
-            .map_or(0, |a| a.len());
+        let total = Self::converting_candidate_count(conv);
         if total == 0 {
             return self.empty_action(context_id, false, None);
         }
@@ -1329,9 +1442,7 @@ impl IbusBridge {
         let ContextMode::Converting(conv) = &mut ctx.mode else {
             return self.empty_action(context_id, false, None);
         };
-        let total = conv.snapshot["candidates"]
-            .as_array()
-            .map_or(0, |a| a.len());
+        let total = Self::converting_candidate_count(conv);
         if total == 0 {
             return self.empty_action(context_id, false, None);
         }
@@ -1352,12 +1463,7 @@ impl IbusBridge {
         else {
             return Ok(self.empty_action(context_id, false, None));
         };
-        let selected_text = conv.snapshot["candidates"]
-            .as_array()
-            .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
-            .and_then(|c| c["text"].as_str())
-            .unwrap_or(&conv.reading)
-            .to_string();
+        let selected_text = Self::converting_selected_full_text(&conv, conv.selected);
         let committed = match self.session.commit(conv.revision, &selected_text) {
             Ok(val) => val["text"]
                 .as_str()
@@ -1405,11 +1511,9 @@ impl IbusBridge {
                 let s = comp.buf.finish();
                 (!s.is_empty()).then_some(s)
             }
-            ContextMode::Converting(conv) => conv.snapshot["candidates"]
-                .as_array()
-                .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
-                .and_then(|c| c["text"].as_str())
-                .map(str::to_owned),
+            ContextMode::Converting(conv) => {
+                Some(Self::converting_selected_full_text(conv, conv.selected))
+            }
             ContextMode::Idle => None,
         };
         if let Some(ref c) = committed {
@@ -1497,6 +1601,7 @@ impl IbusBridge {
                 if clear_idle_context {
                     if let Some(ctx) = self.contexts.get_mut(context_id) {
                         ctx.left_context.clear();
+                        ctx.right_context.clear();
                         ctx.last_conv_record = None;
                         ctx.pending_retro_fix = None;
                     }
@@ -1509,6 +1614,13 @@ impl IbusBridge {
             InputCommand::ApplyRetroFix => Ok(self
                 .apply_pending_retro_fix(context_id)
                 .unwrap_or_else(|| self.empty_action(context_id, false, None))),
+            InputCommand::CommitLiteral(lit) => {
+                if let Some(ctx) = self.contexts.get_mut(context_id) {
+                    ctx.append_context(lit);
+                }
+                Ok(self.empty_action(context_id, true, Some(lit.to_string())))
+            }
+            InputCommand::IdleReconvert => Ok(self.empty_action(context_id, false, None)),
             InputCommand::StartComposing(ch) => {
                 let comp_id = {
                     let ctx = self.contexts.get_mut(context_id).unwrap();
@@ -1568,6 +1680,79 @@ impl IbusBridge {
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                     Ok(action)
                 }
+            }
+            InputCommand::ComposingDelete => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                self.session.engine.cancel_current();
+                comp.selected_pred = None;
+                comp.live_converted_text = None;
+                comp.live_converted_reading.clear();
+                let deleted = comp.buf.delete();
+                if comp.buf.is_empty() {
+                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Idle;
+                    Ok(self.empty_action(context_id, true, None))
+                } else {
+                    if deleted {
+                        self.refresh_predictions(context_id, &mut comp);
+                    }
+                    let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                    let action =
+                        Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                    Ok(action)
+                }
+            }
+            InputCommand::ComposingMoveCursor(delta) => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                comp.selected_pred = None;
+                comp.live_converted_text = None;
+                comp.live_converted_reading.clear();
+                comp.buf.move_cursor(delta);
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ComposingHome => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                comp.selected_pred = None;
+                comp.live_converted_text = None;
+                comp.live_converted_reading.clear();
+                comp.buf.move_home();
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ComposingEnd => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                comp.selected_pred = None;
+                comp.live_converted_text = None;
+                comp.live_converted_reading.clear();
+                comp.buf.move_end();
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
             }
             InputCommand::ComposingEnter => {
                 let ContextMode::Composing(mut comp) =
@@ -1732,10 +1917,10 @@ impl IbusBridge {
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Idle;
                     return Ok(self.empty_action(context_id, true, None));
                 }
-                let (left_context, private, comp_id) = {
+                let (combined_context, private, comp_id) = {
                     let ctx = self.contexts.get(context_id).unwrap();
                     (
-                        ctx.left_context.clone(),
+                        ctx.combined_context(),
                         ctx.hint_private,
                         ctx.composition_id,
                     )
@@ -1752,7 +1937,7 @@ impl IbusBridge {
                     let snap = self.session.submit_unified_with_raw_ascii(
                         Request {
                             reading: reading.clone(),
-                            context: left_context,
+                            context: combined_context,
                             kind: InputKind::Normal,
                             private,
                         },
@@ -1778,6 +1963,7 @@ impl IbusBridge {
                 }
                 let conv = ConvertingState {
                     reading,
+                    raw_ascii,
                     revision,
                     snapshot,
                     selected: if self.session.is_v2() {
@@ -1884,14 +2070,149 @@ impl IbusBridge {
                     self.converting_commit_and_start(context_id, ch, debounce_ms)
                 }
             }
-            InputCommand::ConvertingTransform(tf) => {
-                let ContextMode::Converting(conv) =
+            InputCommand::ConvertingDeleteHistory => {
+                let ContextMode::Converting(mut conv) =
                     self.contexts.get(context_id).unwrap().mode.clone()
                 else {
                     return Ok(self.empty_action(context_id, false, None));
                 };
+                let detail = conv.snapshot["detail"].as_str().unwrap_or("").to_string();
+                let focused_seg = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
+                let total = Self::converting_candidate_count(&conv);
+                let idx = conv.selected.min(total.saturating_sub(1));
+                let (del_reading, del_surface) = if detail == "segment_editing" {
+                    if let Some(seg) = conv.snapshot["segments"]
+                        .as_array()
+                        .and_then(|s| s.get(focused_seg))
+                    {
+                        let r = seg["reading"].as_str().unwrap_or(&conv.reading).to_string();
+                        let s = seg["candidates"]
+                            .as_array()
+                            .and_then(|c| c.get(idx))
+                            .and_then(|c| c["text"].as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        (r, s)
+                    } else {
+                        (
+                            conv.reading.clone(),
+                            Self::converting_selected_full_text(&conv, idx),
+                        )
+                    }
+                } else {
+                    (
+                        conv.reading.clone(),
+                        Self::converting_selected_full_text(&conv, idx),
+                    )
+                };
+                if !del_surface.is_empty() {
+                    let _ = self.session.delete_learning_entry(&del_reading, &del_surface);
+                }
+                if detail == "segment_editing" {
+                    if let Some(segs) = conv.snapshot["segments"].as_array_mut() {
+                        if let Some(seg) = segs.get_mut(focused_seg) {
+                            if let Some(cands) = seg["candidates"].as_array_mut() {
+                                if cands.len() > 1 && idx < cands.len() {
+                                    cands.remove(idx);
+                                    let next_idx = idx.min(cands.len() - 1);
+                                    let next_text = cands[next_idx]["text"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    seg["selected_index"] = json!(next_idx);
+                                    seg["selected_text"] = json!(next_text);
+                                    conv.selected = next_idx;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(top_cands) = conv.snapshot["candidates"].as_array_mut() {
+                    if top_cands.len() > 1 && idx < top_cands.len() {
+                        top_cands.remove(idx);
+                        conv.selected = conv.selected.min(top_cands.len() - 1);
+                    }
+                }
+                conv.navigating = true;
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action = Self::build_converting_action(context_id, comp_id, &conv, None);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);
+                Ok(action)
+            }
+            InputCommand::ConvertingTransform(tf) => {
+                let ContextMode::Converting(mut conv) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                let detail = conv.snapshot["detail"].as_str().unwrap_or("").to_string();
+                let focused_seg = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
+                let is_multi_seg_edit = detail == "segment_editing"
+                    && conv.snapshot["segments"]
+                        .as_array()
+                        .is_some_and(|a| a.len() > 1 && focused_seg < a.len());
+                if is_multi_seg_edit {
+                    let seg_reading = conv.snapshot["segments"][focused_seg]["reading"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    let transformed = apply_kana_transform(tf, &seg_reading, "");
+                    if !transformed.is_empty() {
+                        if let Some(seg) = conv
+                            .snapshot
+                            .get_mut("segments")
+                            .and_then(|s| s.as_array_mut())
+                            .and_then(|a| a.get_mut(focused_seg))
+                        {
+                            seg["selected_text"] = json!(transformed);
+                            seg["selected_index"] = json!(0);
+                            if let Some(cands) = seg["candidates"].as_array_mut() {
+                                cands.retain(|c| c["text"].as_str() != Some(&transformed));
+                                cands.insert(
+                                    0,
+                                    json!({ "text": transformed, "source": "literal" }),
+                                );
+                            }
+                        }
+                        if let Some(segs) = conv.snapshot["segments"].as_array().cloned() {
+                            let prefix: String = segs[..focused_seg]
+                                .iter()
+                                .filter_map(|s| s["selected_text"].as_str())
+                                .collect();
+                            let suffix: String = segs[focused_seg + 1..]
+                                .iter()
+                                .filter_map(|s| s["selected_text"].as_str())
+                                .collect();
+                            let rebuilt: Vec<Value> = segs[focused_seg]["candidates"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|c| {
+                                            let t = c["text"].as_str()?;
+                                            Some(json!({
+                                                "text": format!("{prefix}{t}{suffix}"),
+                                                "source": c["source"].as_str().unwrap_or("literal"),
+                                            }))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !rebuilt.is_empty() {
+                                conv.snapshot["candidates"] = json!(rebuilt);
+                            }
+                        }
+                        conv.selected = 0;
+                        conv.navigating = true;
+                        let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                        let action =
+                            Self::build_converting_action(context_id, comp_id, &conv, None);
+                        self.contexts.get_mut(context_id).unwrap().mode =
+                            ContextMode::Converting(conv);
+                        return Ok(action);
+                    }
+                }
                 self.session.cancel();
-                let transformed = apply_kana_transform(tf, &conv.reading, "");
+                let transformed = apply_kana_transform(tf, &conv.reading, &conv.raw_ascii);
                 let mut comp = ComposingState {
                     buf: PreeditBuffer::from_kana(conv.reading),
                     predictions: vec![transformed],
@@ -1927,6 +2248,7 @@ impl IbusBridge {
                 let selected = next_snap["selected_index"].as_u64().unwrap_or(0) as usize;
                 let new_conv = ConvertingState {
                     reading: conv.reading,
+                    raw_ascii: conv.raw_ascii,
                     revision: next_rev,
                     snapshot: next_snap,
                     selected,
@@ -1966,6 +2288,7 @@ impl IbusBridge {
                 let selected = next_snap["selected_index"].as_u64().unwrap_or(0) as usize;
                 let new_conv = ConvertingState {
                     reading: conv.reading,
+                    raw_ascii: conv.raw_ascii,
                     revision: next_rev,
                     snapshot: next_snap,
                     selected,
@@ -1982,12 +2305,7 @@ impl IbusBridge {
                 else {
                     return Ok(self.empty_action(context_id, false, None));
                 };
-                let selected_text = conv.snapshot["candidates"]
-                    .as_array()
-                    .and_then(|a| a.get(conv.selected).or_else(|| a.first()))
-                    .and_then(|c| c["text"].as_str())
-                    .unwrap_or(&conv.reading)
-                    .to_string();
+                let selected_text = Self::converting_selected_full_text(&conv, conv.selected);
                 let committed = match self.session.commit(conv.revision, &selected_text) {
                     Ok(val) => val["text"]
                         .as_str()
@@ -2041,6 +2359,57 @@ impl IbusBridge {
                 ))
             }
         }
+    }
+
+    /// Re-converts previously committed / selected text back into a conversion candidate menu.
+    pub fn reconvert(&mut self, context_id: &str, selected_text: &str) -> Result<IbusAction, String> {
+        self.ensure_active_context(context_id);
+        let trimmed = selected_text.trim();
+        if trimmed.is_empty() {
+            return Ok(self.empty_action(context_id, false, None));
+        }
+        let purpose_sensitive = self
+            .contexts
+            .get(context_id)
+            .is_some_and(|c| c.purpose_sensitive);
+        if purpose_sensitive {
+            return Ok(self.empty_action(context_id, false, None));
+        }
+        let reading = self.session.reading_for_surface(trimmed);
+        if reading.trim().is_empty() {
+            return Ok(self.empty_action(context_id, false, None));
+        }
+        let (combined_context, private, comp_id) = {
+            let ctx = self.contexts.get_mut(context_id).unwrap();
+            ctx.composition_id = ctx.composition_id.wrapping_add(1);
+            (ctx.combined_context(), ctx.hint_private, ctx.composition_id)
+        };
+        let cfg = self.config.get().clone();
+        let snap = self.session.submit_unified_with_raw_ascii(
+            Request {
+                reading: reading.clone(),
+                context: combined_context,
+                kind: InputKind::Normal,
+                private,
+            },
+            "",
+            &cfg.user_dictionary,
+            false,
+            true,
+        )?;
+        let rev = snap["revision"].as_u64().unwrap_or(0);
+        let conv = ConvertingState {
+            reading,
+            raw_ascii: String::new(),
+            revision: rev,
+            snapshot: snap,
+            selected: 0,
+            navigating: false,
+            lookup_visible: true,
+        };
+        let action = Self::build_converting_action(context_id, comp_id, &conv, None);
+        self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);
+        Ok(action)
     }
 }
 
@@ -2115,6 +2484,11 @@ enum StdioCommand {
     CursorDown {
         #[serde(default = "default_context_id")]
         context_id: String,
+    },
+    Reconvert {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        text: String,
     },
     History {
         enabled: bool,
@@ -2193,6 +2567,9 @@ pub fn handle_stdio_command_json(
         }
         StdioCommand::CursorDown { context_id } => {
             serde_json::to_value(bridge.cursor_step(&context_id, 1)).unwrap()
+        }
+        StdioCommand::Reconvert { context_id, text } => {
+            serde_json::to_value(bridge.reconvert(&context_id, &text)?).unwrap()
         }
         StdioCommand::History { enabled } => {
             bridge.session.engine.set_history(enabled);
@@ -3779,14 +4156,19 @@ mod tests {
             .unwrap();
         assert!(!bridge.is_direct_mode("win-1"));
 
-        // Bare F-keys pass through to apps (not intercepted)
-        let _ = type_ascii(&mut bridge, "win-1", "ame");
+        // Bare F7 passes through while Idle, and transforms to Katakana while Composing
         assert!(
             !bridge
                 .process_key_event("win-1", IBUS_KEY_F7, 0, 0)
                 .unwrap()
                 .handled
         );
+        let _ = type_ascii(&mut bridge, "win-1", "ame");
+        let f7 = bridge
+            .process_key_event("win-1", IBUS_KEY_F7, 0, 0)
+            .unwrap();
+        assert!(f7.handled);
+        assert_eq!(f7.preedit.text, "アメ");
 
         // Ctrl+I (Katakana) + Ctrl+M (Commit)
         let ci = bridge
@@ -3828,5 +4210,103 @@ mod tests {
         assert!(!IbusBridge::is_noun_compound_part("たべる", "食べる"));
         assert!(!IbusBridge::is_noun_compound_part("はしった", "走った"));
         assert!(!IbusBridge::is_noun_compound_part("きょう、", "今日、"));
+    }
+
+    #[test]
+    fn shift_space_inline_cursor_surrounding_and_reconvert() {
+        let mut bridge = make_bridge(false);
+
+        // Shift+Space commits fullwidth space while Idle
+        let sp = bridge
+            .process_key_event("win-p", IBUS_KEY_SPACE, 0, IBUS_SHIFT_MASK)
+            .unwrap();
+        assert!(sp.handled);
+        assert_eq!(sp.commit_text.as_deref(), Some("　"));
+
+        // Surrounding text captures both left_context and right_context
+        bridge.set_surrounding_text("win-p", "前文。後文。", 3);
+        {
+            let ctx = bridge.contexts.get("win-p").unwrap();
+            assert_eq!(ctx.left_context, "前文。");
+            assert_eq!(ctx.right_context, "後文。");
+            assert_eq!(ctx.combined_context(), "前文。 ||| 後文。");
+        }
+
+        // Inline cursor movement + Delete in Composing
+        let _ = type_ascii(&mut bridge, "win-p", "kasa");
+        let l1 = bridge
+            .process_key_event("win-p", IBUS_KEY_LEFT, 0, 0)
+            .unwrap();
+        assert!(l1.handled);
+        assert_eq!(l1.preedit.text, "かさ");
+        assert_eq!(l1.preedit.cursor_chars, 1);
+        let ins = type_ascii(&mut bridge, "win-p", "na");
+        assert_eq!(ins.preedit.text, "かなさ");
+        assert_eq!(ins.preedit.cursor_chars, 2);
+        let del = bridge
+            .process_key_event("win-p", IBUS_KEY_DELETE, 0, 0)
+            .unwrap();
+        assert_eq!(del.preedit.text, "かな");
+        let _ = bridge
+            .process_key_event("win-p", IBUS_KEY_ESCAPE, 0, 0)
+            .unwrap();
+
+        // Reconvert opens popup for selected text
+        let rec_json = handle_stdio_command_json(
+            &mut bridge,
+            &serde_json::json!({
+                "type": "reconvert",
+                "context_id": "win-p",
+                "text": "アメ"
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rec_json["lookup"]["visible"], serde_json::json!(true));
+        let _ = bridge
+            .process_key_event("win-p", IBUS_KEY_ESCAPE, 0, 0)
+            .unwrap();
+    }
+
+    #[test]
+    fn segment_editing_shows_focused_segment_only_and_deletes_history() {
+        let mut bridge = make_bridge(false);
+        let _ = type_ascii(&mut bridge, "win-s", "kyouhahare");
+        let conv = bridge
+            .process_key_event("win-s", IBUS_KEY_SPACE, 0, 0)
+            .unwrap();
+        assert_eq!(conv.preedit.spans.len(), 2);
+
+        // Focus segment 1 ("はれ") -> segment_editing popup must show segment-only candidates ("晴れ"/"はれ"), not full sentence!
+        let _seg1 = bridge
+            .process_key_event("win-s", IBUS_KEY_RIGHT, 0, 0)
+            .unwrap();
+        let down = bridge
+            .process_key_event("win-s", IBUS_KEY_DOWN, 0, 0)
+            .unwrap();
+        assert!(down.lookup.visible);
+        assert!(
+            down.lookup
+                .candidates
+                .iter()
+                .all(|c| !c.contains("今日は")),
+            "segment_editing candidates must belong only to focused segment: {:?}",
+            down.lookup.candidates
+        );
+
+        // Bare F7 transforms ONLY focused segment ("はれ" -> "ハレ"), keeping segment 0 ("今日は") intact!
+        let f7 = bridge
+            .process_key_event("win-s", IBUS_KEY_F7, 0, 0)
+            .unwrap();
+        assert_eq!(f7.preedit.text, "今日はハレ");
+        assert_eq!(f7.preedit.spans.len(), 2);
+        assert_eq!(f7.preedit.spans[1].text, "ハレ");
+
+        // Ctrl+Delete removes selected history entry without crashing
+        let del_hist = bridge
+            .process_key_event("win-s", IBUS_KEY_DELETE, 0, IBUS_CONTROL_MASK)
+            .unwrap();
+        assert!(del_hist.handled);
     }
 }

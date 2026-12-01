@@ -589,4 +589,21 @@ impl PersonalIndex {
         }
         spans
     }
+
+    /// Removes a specific `(reading, surface)` entry from personal history and bigram predictions.
+    /// Returns `true` if any entry was removed.
+    pub fn remove_history_entry(&mut self, reading: &str, surface: &str) -> bool {
+        let r = normalize_hiragana(reading);
+        let removed_hist = self.history.remove(&(r.clone(), surface.to_string())).is_some();
+        let mut removed_bg = false;
+        self.bigrams.retain(|_, entries| {
+            let before = entries.len();
+            entries.retain(|e| !(e.reading == r && e.surface == surface));
+            if entries.len() != before {
+                removed_bg = true;
+            }
+            !entries.is_empty()
+        });
+        removed_hist || removed_bg
+    }
 }

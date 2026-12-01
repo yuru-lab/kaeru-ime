@@ -16,7 +16,7 @@ use kaeru_engine::{ImeKey, ImeModifiers, InputCommand, InputKeyFsm, InputModeKin
 use serde_json::json;
 use std::cell::RefCell;
 use std::rc::Rc;
-use windows::core::{implement, BSTR, GUID, IUnknown, Interface, Result as WinResult};
+use windows::core::{implement, BSTR, GUID, IUnknown, Interface, Result as WinResult, VARIANT};
 use windows::Win32::Foundation::{
     BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
@@ -24,8 +24,10 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
 use windows::Win32::UI::TextServices::{
-    IEnumTfDisplayAttributeInfo, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl,
-    ITfContext, ITfContextComposition, ITfDisplayAttributeInfo, ITfDisplayAttributeProvider,
+    GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, IEnumTfDisplayAttributeInfo, ITfCompartmentMgr,
+    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
+    ITfContextComposition, ITfDisplayAttributeInfo, ITfDisplayAttributeProvider,
     ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfEditSession, ITfEditSession_Impl,
     ITfFnConfigure, ITfFnConfigure_Impl, ITfFunctionProvider, ITfFunctionProvider_Impl,
     ITfFunction_Impl, ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl,
@@ -93,6 +95,7 @@ struct InnerState {
     pending_focus_in: bool,
     pending_clear_idle_context: bool,
     last_preedit: String,
+    last_cursor_chars: u32,
     last_anchor: Option<RECT>,
 }
 
@@ -119,6 +122,7 @@ impl Default for InnerState {
             pending_focus_in: false,
             pending_clear_idle_context: false,
             last_preedit: String::new(),
+            last_cursor_chars: 0,
             last_anchor: None,
         }
     }
@@ -215,13 +219,61 @@ impl KaeruTextService {
         }
     }
 
+    fn compartment_bool(mgr: &ITfCompartmentMgr, guid: &GUID) -> bool {
+        unsafe {
+            let Ok(comp) = mgr.GetCompartment(guid) else {
+                return false;
+            };
+            let Ok(val) = comp.GetValue() else {
+                return false;
+            };
+            i32::try_from(&val).unwrap_or(0) != 0
+        }
+    }
+
+    fn is_context_disabled(thread_mgr: Option<&ITfThreadMgr>, context: Option<&ITfContext>) -> bool {
+        if let Some(ctx) = context {
+            if let Ok(mgr) = ctx.cast::<ITfCompartmentMgr>() {
+                if Self::compartment_bool(&mgr, &GUID_COMPARTMENT_KEYBOARD_DISABLED)
+                    || Self::compartment_bool(&mgr, &GUID_COMPARTMENT_EMPTYCONTEXT)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(tm) = thread_mgr {
+            if let Ok(mgr) = tm.cast::<ITfCompartmentMgr>() {
+                if Self::compartment_bool(&mgr, &GUID_COMPARTMENT_KEYBOARD_DISABLED)
+                    || Self::compartment_bool(&mgr, &GUID_COMPARTMENT_EMPTYCONTEXT)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn sync_openclose_compartment(thread_mgr: Option<&ITfThreadMgr>, tid: u32, open: bool) {
+        let Some(tm) = thread_mgr else {
+            return;
+        };
+        if let Ok(mgr) = tm.cast::<ITfCompartmentMgr>() {
+            unsafe {
+                if let Ok(comp) = mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE) {
+                    let v = VARIANT::from(if open { 1i32 } else { 0i32 });
+                    let _ = comp.SetValue(tid, &v);
+                }
+            }
+        }
+    }
+
     fn apply_action_with_context(
         inner: &Rc<RefCell<InnerState>>,
         comp_sink: &ITfCompositionSink,
         context: &ITfContext,
         action: &IbusAction,
     ) {
-        let (client_id, langbar_handle, direct_mode) = {
+        let (client_id, langbar_handle, direct_mode, tm_opt) = {
             let Ok(mut st) = inner.try_borrow_mut() else {
                 return;
             };
@@ -229,8 +281,14 @@ impl KaeruTextService {
             // shared core bridge (zero client-side mode guessing or Linux/Windows drift!).
             st.mode_kind = action.state.mode;
             st.direct_mode = action.state.direct_mode;
-            (st.client_id, st.langbar_handle.clone(), st.direct_mode)
+            (
+                st.client_id,
+                st.langbar_handle.clone(),
+                st.direct_mode,
+                st.thread_mgr.clone(),
+            )
         };
+        Self::sync_openclose_compartment(tm_opt.as_ref(), client_id, !direct_mode);
         if let Some(ref lb) = langbar_handle {
             if let Ok(h) = lb.try_borrow() {
                 h.sync_direct_mode(direct_mode);
@@ -554,10 +612,11 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
         _pdimprevfocus: Option<&ITfDocumentMgr>,
     ) -> WinResult<()> {
         let new_ctx = pdimfocus.and_then(|dm| unsafe { dm.GetTop().ok() });
-        let (lb_opt, direct_mode) = if let Ok(mut st) = self.inner.try_borrow_mut() {
+        let (lb_opt, direct_mode, tm_opt, client_id) = if let Ok(mut st) = self.inner.try_borrow_mut() {
             st.active_context = new_ctx.clone();
             st.composition = None;
             st.last_preedit.clear();
+            st.last_cursor_chars = 0;
             st.mode_kind = InputModeKind::Idle;
             st.pending_clear_idle_context = false;
             if let Some(ref popup) = st.popup {
@@ -579,10 +638,18 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
                     st.pending_focus_in = new_ctx.is_some();
                 }
             }
-            (st.langbar_handle.clone(), st.direct_mode)
+            (
+                st.langbar_handle.clone(),
+                st.direct_mode,
+                st.thread_mgr.clone(),
+                st.client_id,
+            )
         } else {
-            (None, false)
+            (None, false, None, 0)
         };
+        if new_ctx.is_some() {
+            KaeruTextService::sync_openclose_compartment(tm_opt.as_ref(), client_id, !direct_mode);
+        }
         if let Some(ref lb) = lb_opt {
             if let Ok(h) = lb.try_borrow() {
                 h.sync_direct_mode(direct_mode);
@@ -608,7 +675,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
 
     fn OnTestKeyDown(
         &self,
-        _pic: Option<&ITfContext>,
+        pic: Option<&ITfContext>,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> WinResult<BOOL> {
@@ -616,7 +683,9 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
         let Ok(mut st) = self.inner.try_borrow_mut() else {
             return Ok(false.into());
         };
-        if st.secure_mode {
+        if st.secure_mode
+            || KaeruTextService::is_context_disabled(st.thread_mgr.as_ref(), pic)
+        {
             return Ok(false.into());
         }
         // Fast `<1µs` zero-IPC key acceptance query using the shared core `InputKeyFsm`
@@ -668,27 +737,40 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
         let Some(context) = pic else {
             return Ok(false.into());
         };
-        let (secure_mode, is_idle_start, client_id_for_read, pending_clear, pending_focus_in, cid, pipe_rc) =
-            match self.inner.try_borrow_mut() {
-                Ok(mut st) => {
-                    st.active_context = Some(context.clone());
-                    let p_focus = st.pending_focus_in;
-                    st.pending_focus_in = false;
-                    let p_clear = st.pending_clear_idle_context;
-                    st.pending_clear_idle_context = false;
-                    (
-                        st.secure_mode,
-                        st.mode_kind == InputModeKind::Idle,
-                        st.client_id,
-                        p_clear,
-                        p_focus,
-                        st.context_id.clone(),
-                        Rc::clone(&st.pipe),
-                    )
-                }
-                Err(_) => return Ok(false.into()),
-            };
-        if secure_mode {
+        let (
+            secure_mode,
+            direct_mode_cached,
+            tm_opt,
+            is_idle_start,
+            client_id_for_read,
+            pending_clear,
+            pending_focus_in,
+            cid,
+            pipe_rc,
+        ) = match self.inner.try_borrow_mut() {
+            Ok(mut st) => {
+                st.active_context = Some(context.clone());
+                let p_focus = st.pending_focus_in;
+                st.pending_focus_in = false;
+                let p_clear = st.pending_clear_idle_context;
+                st.pending_clear_idle_context = false;
+                (
+                    st.secure_mode,
+                    st.direct_mode,
+                    st.thread_mgr.clone(),
+                    st.mode_kind == InputModeKind::Idle,
+                    st.client_id,
+                    p_clear,
+                    p_focus,
+                    st.context_id.clone(),
+                    Rc::clone(&st.pipe),
+                )
+            }
+            Err(_) => return Ok(false.into()),
+        };
+        if secure_mode
+            || KaeruTextService::is_context_disabled(tm_opt.as_ref(), Some(context))
+        {
             return Ok(false.into());
         }
         let (key, mods) = translate_win32_key(wparam.0, lparam.0);
@@ -703,10 +785,10 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             }
         }
 
-        // OS responsibility #1: read surrounding text (`left_context`, up to 128 UTF-16 units)
+        // OS responsibility #1: read surrounding text (both `left_context` and `right_context`)
         // from the focused Windows app when starting a new composition from `Idle`.
         if is_idle_start {
-            let captured = Rc::new(RefCell::new(None::<String>));
+            let captured = Rc::new(RefCell::new(None::<(String, String)>));
             let reader: ITfEditSession = ReadSurroundingSession {
                 context: context.clone(),
                 out: Rc::clone(&captured),
@@ -717,25 +799,74 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                 let _ =
                     context.RequestEditSession(client_id_for_read, &reader, TF_ES_SYNC | TF_ES_READ);
             }
-            let before_opt = captured.borrow_mut().take();
-            let sync_text = match before_opt {
-                Some(raw) => Some(sanitize_surrounding_text(&raw)),
+            let pair_opt = captured.borrow_mut().take();
+            let sync_pair = match pair_opt {
+                Some((raw_l, raw_r)) => {
+                    let l = sanitize_surrounding_text(&raw_l);
+                    let r = sanitize_surrounding_text(&raw_r);
+                    let cursor_pos = l.chars().count() as u32;
+                    Some((format!("{l}{r}"), cursor_pos))
+                }
                 // If app didn't supply surrounding text after Enter/Arrow/Backspace, clear stale context!
-                None if pending_clear => Some(String::new()),
+                None if pending_clear => Some((String::new(), 0)),
                 None => None,
             };
-            if let Some(before) = sync_text {
-                let char_len = before.chars().count() as u32;
+            if let Some((text_all, cursor_pos)) = sync_pair {
                 if let Ok(mut pipe) = pipe_rc.try_borrow_mut() {
                     let _ = pipe.send_request_fast(
                         &json!({
                             "type": "set_surrounding_text",
                             "context_id": cid,
-                            "text": before,
-                            "cursor_pos": char_len,
+                            "text": text_all,
+                            "cursor_pos": cursor_pos,
                         })
                         .to_string(),
                     );
+                }
+            }
+
+            // Reconvert currently selected text when Henkan/Convert is pressed while Idle
+            if !direct_mode_cached && !mods.ctrl && !mods.alt && key == ImeKey::Convert {
+                let sel_cap = Rc::new(RefCell::new(None::<String>));
+                let sel_reader: ITfEditSession = ReadSelectionSession {
+                    context: context.clone(),
+                    out: Rc::clone(&sel_cap),
+                    _dll_guard: crate::DllObjectGuard::new(),
+                }
+                .into();
+                unsafe {
+                    let _ = context.RequestEditSession(
+                        client_id_for_read,
+                        &sel_reader,
+                        TF_ES_SYNC | TF_ES_READ,
+                    );
+                }
+                let sel_taken = sel_cap.borrow_mut().take();
+                if let Some(sel_text) = sel_taken {
+                    let trimmed = sanitize_surrounding_text(&sel_text).trim().to_string();
+                    if !trimmed.is_empty() {
+                        let act_opt = pipe_rc.try_borrow_mut().ok().and_then(|mut pipe| {
+                            pipe.send_request(
+                                &json!({
+                                    "type": "reconvert",
+                                    "context_id": cid,
+                                    "text": trimmed,
+                                })
+                                .to_string(),
+                            )
+                        });
+                        if let Some(act) = act_opt {
+                            if act.handled {
+                                KaeruTextService::apply_action_with_context(
+                                    &self.inner,
+                                    &comp_sink,
+                                    context,
+                                    &act,
+                                );
+                                return Ok(true.into());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -801,6 +932,7 @@ impl ITfCompositionSink_Impl for KaeruTextService_Impl {
         if let Ok(mut st) = self.inner.try_borrow_mut() {
             st.composition = None;
             st.last_preedit.clear();
+            st.last_cursor_chars = 0;
             st.mode_kind = InputModeKind::Idle;
             if let Some(ref popup) = st.popup {
                 popup.set_poll_timer(None);
@@ -869,18 +1001,21 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
         // 2. Handle visible preedit (start or update inline composition + query screen caret RECT)
         if self.action.preedit.visible && !self.action.preedit.text.is_empty() {
             let utf16: Vec<u16> = self.action.preedit.text.encode_utf16().collect();
-            let (existing_comp, last_preedit, display_atoms) = {
+            let (existing_comp, last_preedit, last_cursor_chars, display_atoms) = {
                 let Ok(st) = self.inner.try_borrow() else {
                     return Ok(());
                 };
                 (
                     st.composition.clone(),
                     st.last_preedit.clone(),
+                    st.last_cursor_chars,
                     st.display_atoms,
                 )
             };
             let had_comp = existing_comp.is_some();
             let text_changed = !had_comp || last_preedit != self.action.preedit.text;
+            let cursor_changed =
+                text_changed || last_cursor_chars != self.action.preedit.cursor_chars;
             let comp_opt = if let Some(c) = existing_comp {
                 Some(c)
             } else {
@@ -923,9 +1058,37 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                             if let Ok(mut st) = self.inner.try_borrow_mut() {
                                 st.last_preedit.clone_from(&self.action.preedit.text);
                             }
-                            // Position caret at end of preedit
+                        }
+                        if cursor_changed {
+                            if let Ok(mut st) = self.inner.try_borrow_mut() {
+                                st.last_cursor_chars = self.action.preedit.cursor_chars;
+                            }
                             if let Ok(caret_range) = range.Clone() {
-                                let _ = caret_range.Collapse(ec, TF_ANCHOR_END);
+                                let total_chars = self.action.preedit.text.chars().count();
+                                let cur_chars = self.action.preedit.cursor_chars as usize;
+                                if cur_chars >= total_chars {
+                                    let _ = caret_range.Collapse(ec, TF_ANCHOR_END);
+                                } else {
+                                    let utf16_off: i32 = self
+                                        .action
+                                        .preedit
+                                        .text
+                                        .chars()
+                                        .take(cur_chars)
+                                        .map(|c| c.len_utf16() as i32)
+                                        .sum();
+                                    let _ = caret_range.Collapse(ec, TF_ANCHOR_START);
+                                    if utf16_off > 0 {
+                                        let mut shifted = 0i32;
+                                        let _ = caret_range.ShiftStart(
+                                            ec,
+                                            utf16_off,
+                                            &mut shifted,
+                                            std::ptr::null(),
+                                        );
+                                        let _ = caret_range.Collapse(ec, TF_ANCHOR_START);
+                                    }
+                                }
                                 let mut sel = TF_SELECTION {
                                     range: std::mem::ManuallyDrop::new(Some(caret_range)),
                                     style: TF_SELECTIONSTYLE {
@@ -1016,11 +1179,11 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
 }
 
 /// Lightweight read-only `ITfEditSession` reading up to 128 UTF-16 code units before the caret
-/// so Windows apps (Notepad, Chrome, VS Code, etc.) supply accurate `left_context`!
+/// and 64 UTF-16 code units after the caret so Windows apps supply `left_context` and `right_context`!
 #[implement(ITfEditSession)]
 struct ReadSurroundingSession {
     context: ITfContext,
-    out: Rc<RefCell<Option<String>>>,
+    out: Rc<RefCell<Option<(String, String)>>>,
     _dll_guard: crate::DllObjectGuard,
 }
 
@@ -1036,6 +1199,9 @@ impl ITfEditSession_Impl for ReadSurroundingSession_Impl {
                 && fetched > 0
             {
                 if let Some(sel_range) = std::mem::ManuallyDrop::take(&mut sels[0].range) {
+                    let mut left = String::new();
+                    let mut right = String::new();
+                    let mut got_any = false;
                     if let Ok(r) = sel_range.Clone() {
                         if r.Collapse(ec, TF_ANCHOR_START).is_ok() {
                             let mut shifted = 0i32;
@@ -1043,10 +1209,58 @@ impl ITfEditSession_Impl for ReadSurroundingSession_Impl {
                             let mut buf = [0u16; 128];
                             let mut got = 0u32;
                             if r.GetText(ec, 0, &mut buf, &mut got).is_ok() {
-                                let text = String::from_utf16_lossy(&buf[..got as usize]);
-                                *self.out.borrow_mut() = Some(text);
+                                left = String::from_utf16_lossy(&buf[..got as usize]);
+                                got_any = true;
                             }
                         }
+                    }
+                    if let Ok(r) = sel_range.Clone() {
+                        if r.Collapse(ec, TF_ANCHOR_END).is_ok() {
+                            let mut shifted = 0i32;
+                            let _ = r.ShiftEnd(ec, 64, &mut shifted, std::ptr::null());
+                            let mut buf = [0u16; 64];
+                            let mut got = 0u32;
+                            if r.GetText(ec, 0, &mut buf, &mut got).is_ok() {
+                                right = String::from_utf16_lossy(&buf[..got as usize]);
+                                got_any = true;
+                            }
+                        }
+                    }
+                    if got_any {
+                        *self.out.borrow_mut() = Some((left, right));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lightweight read-only `ITfEditSession` reading currently selected text for `Henkan` reconversion.
+#[implement(ITfEditSession)]
+struct ReadSelectionSession {
+    context: ITfContext,
+    out: Rc<RefCell<Option<String>>>,
+    _dll_guard: crate::DllObjectGuard,
+}
+
+impl ITfEditSession_Impl for ReadSelectionSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> WinResult<()> {
+        unsafe {
+            let mut sels = [TF_SELECTION::default()];
+            let mut fetched = 0u32;
+            if self
+                .context
+                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sels, &mut fetched)
+                .is_ok()
+                && fetched > 0
+            {
+                if let Some(sel_range) = std::mem::ManuallyDrop::take(&mut sels[0].range) {
+                    let mut buf = [0u16; 128];
+                    let mut got = 0u32;
+                    if sel_range.GetText(ec, 0, &mut buf, &mut got).is_ok() && got > 0 {
+                        let text = String::from_utf16_lossy(&buf[..got as usize]);
+                        *self.out.borrow_mut() = Some(text);
                     }
                 }
             }

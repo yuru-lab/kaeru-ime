@@ -108,8 +108,31 @@ Type: dirifempty; Name: "{app}"
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  DllPath, OldDllPath: String;
+  FindRec: TFindRec;
 begin
   Result := '';
   // Stop any running kaeru-ime / kaeru-settings before replacing binaries
   Exec('powershell.exe', '-NoProfile -WindowStyle Hidden -Command "Get-Process -Name kaeru-ime,kaeru-settings -ErrorAction SilentlyContinue | Stop-Process -Force"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  // Best-effort cleanup of stale hot-swapped DLL backups from previous installs
+  if FindFirst(ExpandConstant('{app}\kaeru_tsf.dll.old*'), FindRec) then
+  begin
+    try
+      repeat
+        DeleteFile(ExpandConstant('{app}\') + FindRec.Name);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+
+  // Rename locked in-use kaeru_tsf.dll before copying the new DLL so Inno Setup never demands a reboot.
+  // Windows allows renaming loaded DLLs; processes pick up the new DLL on next launch without restart.
+  DllPath := ExpandConstant('{app}\kaeru_tsf.dll');
+  if FileExists(DllPath) then
+  begin
+    OldDllPath := DllPath + '.old.' + IntToStr(GetTickCount);
+    RenameFile(DllPath, OldDllPath);
+  end;
 end;

@@ -103,6 +103,9 @@ pub struct UserConfig {
     pub max_candidates: usize,
     /// Custom user dictionary entries (applied to both live prediction and conversion).
     pub user_dictionary: Vec<UserDictEntry>,
+    /// Optional `zenz-v3.2` conversion profile/domain tag (`\u{ee03}{profile}`, e.g. `プログラミング`).
+    #[serde(default)]
+    pub conversion_profile: String,
     /// Per-plugin ON/OFF flags for deterministic rewriters (date/weekday, calc, symbols, epoch, uuid, base).
     #[serde(default)]
     pub rewriters: kaeru_engine::RewriterConfig,
@@ -137,6 +140,7 @@ impl Default for UserConfig {
             candidate_cost_cutoff: 3800,
             max_candidates: 48,
             user_dictionary: Vec::new(),
+            conversion_profile: String::new(),
             rewriters: kaeru_engine::RewriterConfig::default(),
         }
     }
@@ -184,6 +188,13 @@ impl UserConfig {
         }
         self.user_dictionary
             .retain(|e| !e.reading.trim().is_empty() && !e.surface.trim().is_empty());
+        self.conversion_profile = self
+            .conversion_profile
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(24)
+            .collect();
         self.style_rules
             .retain(|r| !r.from.trim().is_empty() && !r.to.trim().is_empty() && r.from != r.to);
         self.extra_dictionaries.retain(|p| !p.trim().is_empty());

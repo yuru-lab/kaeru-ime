@@ -475,6 +475,9 @@ impl Engine {
     pub fn record_segment_history(&mut self, request: &Request, text: &str) {
         self.history.commit(request, text);
     }
+    pub fn delete_history_entry(&mut self, reading: &str, surface: &str) -> bool {
+        self.history.delete_entry(reading, surface)
+    }
 }
 
 impl Drop for Engine {

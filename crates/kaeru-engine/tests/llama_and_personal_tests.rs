@@ -127,3 +127,16 @@ fn zenz_prefill_rescore_real_model_probe() {
         "箸を使う must beat 橋/端: {scores:?}"
     );
 }
+
+#[test]
+fn personal_index_remove_history_entry_erases_history_and_bigrams() {
+    let mut idx = kaeru_engine::PersonalIndex::new(200);
+    idx.record_commit_with_prev(Some("私は"), "かえる", "カエル", false);
+    assert!(idx.exact_matches("かえる").iter().any(|h| h.surface == "カエル"));
+    assert!(!idx.bigram_predictions("私は", "かえる", 4).is_empty());
+
+    assert!(idx.remove_history_entry("カエル", "カエル"));
+    assert!(!idx.exact_matches("かえる").iter().any(|h| h.surface == "カエル"));
+    assert!(idx.bigram_predictions("私は", "かえる", 4).is_empty());
+    assert!(!idx.remove_history_entry("かえる", "カエル"));
+}

@@ -220,6 +220,17 @@ fn build_romaji_map() -> HashMap<String, String> {
         ("\"", "”"),
         ("`", "｀"),
         ("'", "’"),
+        // Standard Mozc / azooKey z-symbol shortcuts
+        ("zh", "←"),
+        ("zj", "↓"),
+        ("zk", "↑"),
+        ("zl", "→"),
+        ("z-", "〜"),
+        ("z.", "…"),
+        ("z,", "‥"),
+        ("z/", "・"),
+        ("z[", "『"),
+        ("z]", "』"),
     ];
     for (k, v) in base {
         map.insert(k.to_string(), v.to_string());
@@ -385,4 +396,24 @@ pub fn roman_to_kana(input: &str, finish: bool) -> String {
         out.push_str(&t.kana);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::roman_to_kana;
+
+    #[test]
+    fn z_symbol_shortcuts_work_like_standard_ime() {
+        assert_eq!(roman_to_kana("zh", false), "←");
+        assert_eq!(roman_to_kana("zj", false), "↓");
+        assert_eq!(roman_to_kana("zk", false), "↑");
+        assert_eq!(roman_to_kana("zl", false), "→");
+        assert_eq!(roman_to_kana("z-", false), "〜");
+        assert_eq!(roman_to_kana("z.", false), "…");
+        assert_eq!(roman_to_kana("z,", false), "‥");
+        assert_eq!(roman_to_kana("z/", false), "・");
+        assert_eq!(roman_to_kana("z[", false), "『");
+        assert_eq!(roman_to_kana("z]", false), "』");
+        assert_eq!(roman_to_kana("z[kokoro]z]", false), "『こころ」』");
+    }
 }
