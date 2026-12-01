@@ -8,16 +8,52 @@
 
 ---
 
+## Quick Commands (Start Here)
+
+Use the unified root entrypoint (`./kaeru.sh` on Linux, `.\kaeru.ps1` on Windows) — no need to hunt through subfolders:
+
+```powershell
+# Windows (PowerShell): build -> create GUI installer -> run (zero reboot)
+.\kaeru.ps1 installer -Run
+
+# Or hot-swap directly into C:\ProgramData\KaeruIME (Administrator PowerShell):
+.\kaeru.ps1 install
+```
+
+```bash
+# Linux (bash): build -> install IBus + Settings app
+./kaeru.sh install
+
+# Linux: build .deb & .tar.gz release packages into dist/
+./kaeru.sh package
+```
+
+## Installer & Artifact Locations
+
+| Purpose | File / Path |
+| :--- | :--- |
+| **Unified CLI (Windows / Linux)** | [`kaeru.ps1`](kaeru.ps1) / [`kaeru.sh`](kaeru.sh) |
+| **Windows Setup EXE (built output)** | `dist/KaeruIME-Setup-0.1.0-x64.exe` |
+| **Windows Installer Source (Inno Setup)** | [`platforms/windows/installer/kaeru-ime.iss`](platforms/windows/installer/kaeru-ime.iss) & [`scripts/release/build-windows-installer.ps1`](scripts/release/build-windows-installer.ps1) |
+| **Windows Installed Runtime** | `C:\ProgramData\KaeruIME\` (`kaeru_tsf.dll`, `kaeru-ime.exe`, `kaeru-settings.exe`) + `%LOCALAPPDATA%\KaeruIME\` |
+| **Linux `.deb` / `.tar.gz` (built output)** | `dist/kaeru-ime_0.1.0_amd64.deb` / `dist/kaeru-ime-linux-x64.tar.gz` |
+| **Linux Installer / Packager Source** | [`platforms/linux/install-ibus.sh`](platforms/linux/install-ibus.sh) / [`scripts/release/build-linux-deb.sh`](scripts/release/build-linux-deb.sh) |
+| **Linux Installed Runtime** | `~/.local/share/kaeru-ime/` (source install) or `/usr/share/kaeru-ime/` (`.deb`) |
+
+---
+
 ## Architecture
 
 ```text
 kaeru-ime/
+├── kaeru.sh / kaeru.ps1        # Unified build / install / installer / test entrypoints
 ├── crates/kaeru-engine/        # OS-agnostic Pure Rust core FSMs, mmap lexicons, GraphRAG, EnglishAssist, llama FFI
 ├── src/                        # Resident IME bridge (`ibus`, `ibus-stdio`, `tsf-server`), config, history, stats
 ├── platforms/
 │   ├── linux/                  # Native Linux IBus launcher & GNOME install/uninstall scripts
 │   └── windows/
 │       ├── kaeru-tsf/          # Native Windows 11 TSF COM DLL (`kaeru_tsf.dll`, Win+Space, AppContainer-safe)
+│       ├── installer/          # Inno Setup (`kaeru-ime.iss`) & post-install/pre-uninstall hooks
 │       └── scripts/            # PowerShell install / uninstall / Named Pipe server startup scripts
 ├── apps/kaeru-settings/        # Cross-platform desktop Settings UI (Tauri 2 + TypeScript)
 ├── data/                       # BSD-3-Clause runtime tables (`symbols.tsv`, `itaiji_variants.tsv`, `extra_dict.tsv`)

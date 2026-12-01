@@ -9,10 +9,28 @@ $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if ([string]::IsNullOrEmpty($LlamaDir)) {
-    $LlamaDir = Join-Path $Root ".experiments\llama-build-v2\bin\Release"
+    $expLlama = Join-Path $Root ".experiments\llama-build-v2\bin\Release"
+    if (Test-Path (Join-Path $expLlama "llama.dll")) {
+        $LlamaDir = $expLlama
+    } elseif (Test-Path "C:\ProgramData\KaeruIME\llama.dll") {
+        $LlamaDir = "C:\ProgramData\KaeruIME"
+    } else {
+        $LlamaDir = $expLlama
+    }
 }
 if ([string]::IsNullOrEmpty($LexDir)) {
-    $LexDir = Join-Path $Root ".experiments\v2-assets\lexicon"
+    $expLex = Join-Path $Root ".experiments\v2-assets\lexicon"
+    $progLex = "C:\ProgramData\KaeruIME\lexicon"
+    $localLex = Join-Path $env:LOCALAPPDATA "KaeruIME\lexicon"
+    if (Test-Path (Join-Path $expLex "vocab_trie.klex")) {
+        $LexDir = $expLex
+    } elseif (Test-Path (Join-Path $progLex "vocab_trie.klex")) {
+        $LexDir = $progLex
+    } elseif (Test-Path (Join-Path $localLex "vocab_trie.klex")) {
+        $LexDir = $localLex
+    } else {
+        $LexDir = $expLex
+    }
 }
 
 $IsccCandidates = @(
