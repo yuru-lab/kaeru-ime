@@ -132,7 +132,7 @@ begin
   DllPath := ExpandConstant('{app}\kaeru_tsf.dll');
   if FileExists(DllPath) then
   begin
-    OldDllPath := DllPath + '.old.' + GetDateTimeString('yyyymmddhhnnss', '', '');
+    OldDllPath := DllPath + '.old.' + GetDateTimeString('yyyymmddhhnnss', '-', '-');
     RenameFile(DllPath, OldDllPath);
   end;
 end;
