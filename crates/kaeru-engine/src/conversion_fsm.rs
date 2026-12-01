@@ -1141,7 +1141,8 @@ impl ConversionPipelineFsm {
             return;
         }
 
-        // Japanese IS a valid word -> keep Japanese at Rank #1, offer English/short acronym cleanly as alt
+        // Japanese IS a valid word -> keep Japanese & Kanji homophones (`要`, `用`, `様`, `負け`, ...) ahead of English/ASCII,
+        // offering English/acronym forms in `KanaAndProperTail` after Kanji candidates.
         if ctx.intent == ConvertIntent::FullConvert {
             let extra_forms = if raw_trimmed.len() <= 3 {
                 Some(
@@ -1156,9 +1157,14 @@ impl ConversionPipelineFsm {
                 None
             };
             if let Some(forms) = extra_forms {
+                let target_layer = if raw_trimmed.len() == 2 || top_cand.text.is_ascii() {
+                    CandidateLayer::ContextualAltsAndRewrites
+                } else {
+                    CandidateLayer::KanaAndProperTail
+                };
                 for (idx, form) in forms.into_iter().enumerate() {
                     ctx.pool.push(
-                        CandidateLayer::ContextualAltsAndRewrites,
+                        target_layer,
                         CandidateItem {
                             text: form,
                             source: "english_ascii".into(),

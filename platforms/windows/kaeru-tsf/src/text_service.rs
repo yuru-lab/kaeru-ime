@@ -291,7 +291,7 @@ impl KaeruTextService {
         Self::sync_openclose_compartment(tm_opt.as_ref(), client_id, !direct_mode);
         if let Some(ref lb) = langbar_handle {
             if let Ok(h) = lb.try_borrow() {
-                h.sync_direct_mode(direct_mode);
+                h.sync_status(direct_mode, false);
             }
         }
 
@@ -403,6 +403,15 @@ impl KaeruTextService {
             key_mgr.AdviseKeyEventSink(tid, &key_sink, true)?;
         }
 
+        let focused_ctx = unsafe {
+            thread_mgr
+                .GetFocus()
+                .ok()
+                .and_then(|dm| dm.GetTop().ok())
+        };
+        let initial_disabled = focused_ctx.is_none()
+            || Self::is_context_disabled(Some(thread_mgr), focused_ctx.as_ref());
+
         // Register Windows 11 taskbar IME indicator (`あ`/`A` + right-click "Kaeru IME 設定...").
         // Skip under SECUREMODE, UIELEMENTENABLEDONLY, or COMLESS (e.g. SearchHost / StartMenu
         // shell threads where taskbar LRPC callbacks during Activate can stall the Start flyout!).
@@ -413,6 +422,7 @@ impl KaeruTextService {
             let sink_tog = comp_sink.clone();
             let (lb_item, lb_handle) = KaeruLangBarButton::create(
                 false,
+                initial_disabled,
                 Box::new(move |direct| {
                     let cid = inner_set
                         .try_borrow()
@@ -449,13 +459,6 @@ impl KaeruTextService {
             (reg, Some(lb_handle))
         } else {
             (None, None)
-        };
-
-        let focused_ctx = unsafe {
-            thread_mgr
-                .GetFocus()
-                .ok()
-                .and_then(|dm| dm.GetTop().ok())
         };
 
         let atoms = DisplayAttrAtoms::register();
@@ -647,12 +650,14 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
         } else {
             (None, false, None, 0)
         };
+        let disabled = new_ctx.is_none()
+            || KaeruTextService::is_context_disabled(tm_opt.as_ref(), new_ctx.as_ref());
         if new_ctx.is_some() {
             KaeruTextService::sync_openclose_compartment(tm_opt.as_ref(), client_id, !direct_mode);
         }
         if let Some(ref lb) = lb_opt {
             if let Ok(h) = lb.try_borrow() {
-                h.sync_direct_mode(direct_mode);
+                h.sync_status(direct_mode, disabled);
             }
         }
         Ok(())

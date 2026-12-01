@@ -26,9 +26,9 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_R
 use windows::Win32::UI::TextServices::{
     ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemButton_Impl, ITfLangBarItemSink,
     ITfLangBarItem_Impl, ITfMenu, ITfSource, ITfSource_Impl, TfLBIClick, GUID_LBI_INPUTMODE,
-    TF_LANGBARITEMINFO, TF_LBI_CLK_LEFT, TF_LBI_ICON, TF_LBI_STYLE_BTN_BUTTON,
-    TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_LBMENUF_RADIOCHECKED,
-    TF_LBMENUF_SEPARATOR,
+    TF_LANGBARITEMINFO, TF_LBI_CLK_LEFT, TF_LBI_ICON, TF_LBI_STATUS, TF_LBI_STATUS_DISABLED,
+    TF_LBI_STYLE_BTN_BUTTON, TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP,
+    TF_LBMENUF_RADIOCHECKED, TF_LBMENUF_SEPARATOR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, SM_CXSMICON,
@@ -223,6 +223,7 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
 
 struct LangBarState {
     direct_mode: bool,
+    disabled: bool,
     sinks: Vec<(u32, ITfLangBarItemSink)>,
     next_cookie: u32,
     on_set_direct: Rc<dyn Fn(bool)>,
@@ -238,11 +239,13 @@ pub struct KaeruLangBarButton {
 impl KaeruLangBarButton {
     pub fn create(
         initial_direct: bool,
+        initial_disabled: bool,
         on_set_direct: Box<dyn Fn(bool)>,
         on_toggle_direct: Box<dyn Fn()>,
     ) -> (ITfLangBarItem, Rc<RefCell<LangBarStateHandle>>) {
         let state = Rc::new(RefCell::new(LangBarState {
             direct_mode: initial_direct,
+            disabled: initial_disabled,
             sinks: Vec::new(),
             next_cookie: 1,
             on_set_direct: Rc::from(on_set_direct),
@@ -261,28 +264,34 @@ impl KaeruLangBarButton {
     }
 }
 
-/// Handle held by `KaeruTextService` to push authoritative `direct_mode` updates to the taskbar icon.
+/// Handle held by `KaeruTextService` to push authoritative mode & enabled status updates to the taskbar icon.
 pub struct LangBarStateHandle {
     state: Rc<RefCell<LangBarState>>,
 }
 
 impl LangBarStateHandle {
-    pub fn sync_direct_mode(&self, direct: bool) {
+    pub fn sync_status(&self, direct: bool, disabled: bool) {
         let sinks: Vec<ITfLangBarItemSink> = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return;
             };
-            if st.direct_mode == direct {
+            if st.direct_mode == direct && st.disabled == disabled {
                 return;
             }
             st.direct_mode = direct;
+            st.disabled = disabled;
             st.sinks.iter().map(|(_, s)| s.clone()).collect()
         };
         for sink in sinks {
             unsafe {
-                let _ = sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP);
+                let _ = sink.OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP | TF_LBI_STATUS);
             }
         }
+    }
+
+    pub fn sync_direct_mode(&self, direct: bool) {
+        let cur_disabled = self.state.try_borrow().map(|s| s.disabled).unwrap_or(false);
+        self.sync_status(direct, cur_disabled);
     }
 }
 
@@ -308,7 +317,8 @@ impl ITfLangBarItem_Impl for KaeruLangBarButton_Impl {
     }
 
     fn GetStatus(&self) -> WinResult<u32> {
-        Ok(0)
+        let disabled = self.state.try_borrow().map(|s| s.disabled).unwrap_or(false);
+        Ok(if disabled { TF_LBI_STATUS_DISABLED } else { 0 })
     }
 
     fn Show(&self, _fshow: BOOL) -> WinResult<()> {

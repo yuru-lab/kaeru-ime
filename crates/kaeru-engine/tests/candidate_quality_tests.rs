@@ -243,13 +243,27 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
     let c_api_en = conv_raw(&mut eng, "あぴ", "api");
     assert_eq!(c_api_en[0], "API", "`api` should promote `API` over `アピ`, got {c_api_en:?}");
 
-    // Valid Japanese words MUST remain Rank 1 while offering English cleanly in Top-5
+    // Valid Japanese words MUST remain Rank 1 while offering English cleanly after Kanji homophones
     let c_make = conv_raw(&mut eng, "まけ", "make");
     assert!(has_kanji(&c_make[0]), "`まけ` must keep Japanese at Rank 1, got {c_make:?}");
     assert!(
-        c_make.iter().take(5).any(|x| x == "make"),
-        "`まけ` (`make`) should offer `make` in Top-5, got {c_make:?}"
+        c_make.iter().take(6).any(|x| x == "make"),
+        "`まけ` (`make`) should offer `make` in Top-6, got {c_make:?}"
     );
+
+    // `よう` (`you`) must rank Kanji (`要`/`用`/`様`) strictly before `YOU`/`you`
+    let c_you = conv_raw(&mut eng, "よう", "you");
+    let pos_you_ascii = c_you
+        .iter()
+        .position(|x| x == "YOU" || x == "you")
+        .unwrap_or(c_you.len());
+    for target in ["要", "用", "様"] {
+        let pos_k = c_you.iter().position(|x| x == target);
+        assert!(
+            pos_k.is_some_and(|p| p < pos_you_ascii),
+            "`よう` (`you`) must rank `{target}` before `YOU`/`you`, got {c_you:?}"
+        );
+    }
 
     // Stranded romaji consonant typo rescue (`arigtou` -> `ありgとう` -> `ありがとう`)
     let c_arig = conv_raw(&mut eng, "ありgとう", "arigtou");
