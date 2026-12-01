@@ -16,10 +16,10 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, HBITMAP, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
+    DrawTextW, GdiFlush, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_BOLD, HBITMAP,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -30,7 +30,9 @@ use windows::Win32::UI::TextServices::{
     TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TEXT, TF_LBI_TOOLTIP, TF_LBMENUF_RADIOCHECKED,
     TF_LBMENUF_SEPARATOR,
 };
-use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, SM_CXSMICON,
+};
 
 const MENU_ID_HIRAGANA: u32 = 1;
 const MENU_ID_DIRECT: u32 = 2;
@@ -97,17 +99,19 @@ pub fn is_apps_dark_theme() -> bool {
     read_personalize_dword("AppsUseLightTheme") == Some(0)
 }
 
-/// Renders a crisp 16x16 theme-aware glyph icon (`あ` or `A`) for the Windows 11 taskbar:
-/// white on dark taskbar, charcoal on light taskbar, with premultiplied alpha coverage.
+/// Renders a crisp theme-aware glyph icon (`あ` or `A`) for the Windows 11 taskbar:
+/// white on dark taskbar, charcoal on light taskbar, with premultiplied alpha coverage
+/// and an accurate 1bpp AND-mask so Win11 InputIndicator never turns it into a solid white box.
 fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
-    const SIZE: i32 = 16;
     let light_taskbar = is_taskbar_light_theme();
     unsafe {
+        let size: i32 = GetSystemMetrics(SM_CXSMICON).clamp(16, 48);
+        let size_usize = size as usize;
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: SIZE,
-                biHeight: -SIZE,
+                biWidth: size,
+                biHeight: -size,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -120,22 +124,23 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
         let hbm_color = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
         let old_bmp = SelectObject(hdc, hbm_color);
         if !bits.is_null() {
-            std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize).fill(0);
+            std::slice::from_raw_parts_mut(bits as *mut u32, size_usize * size_usize).fill(0);
         }
 
         let rc = RECT {
             left: 0,
             top: 0,
-            right: SIZE,
-            bottom: SIZE,
+            right: size,
+            bottom: size,
         };
 
         let mut face_buf = [0u16; 32];
         for (i, u) in "Yu Gothic UI".encode_utf16().take(31).enumerate() {
             face_buf[i] = u;
         }
+        let font_h = -((size * 7) / 8).max(12);
         let hfont = CreateFontW(
-            -14,
+            font_h,
             0,
             0,
             0,
@@ -146,7 +151,7 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
             DEFAULT_CHARSET.0 as u32,
             OUT_DEFAULT_PRECIS.0 as u32,
             CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
+            ANTIALIASED_QUALITY.0 as u32,
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             PCWSTR(face_buf.as_ptr()),
         );
@@ -162,24 +167,35 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
             &mut draw_rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
+        let _ = GdiFlush();
 
-        // Convert non-zero RGB coverage into crisp premultiplied alpha so dark/light taskbar renders cleanly
+        // 1bpp AND-mask: WORD-aligned rows; bit=1 means transparent, bit=0 means opaque stroke.
+        let mask_row_bytes = (size_usize + 15) / 16 * 2;
+        let mut mask_bits = vec![0xFFu8; mask_row_bytes * size_usize];
+
+        // Convert RGB coverage into crisp premultiplied alpha + stroke AND-mask.
         if !bits.is_null() {
-            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize);
-            for px in pixels.iter_mut() {
-                let b = (*px & 0xFF) as u8;
-                let g = ((*px >> 8) & 0xFF) as u8;
-                let r = ((*px >> 16) & 0xFF) as u8;
-                let alpha = r.max(g).max(b) as u32;
-                if alpha > 0 {
-                    let fg = if light_taskbar {
-                        (24 * alpha) / 255
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, size_usize * size_usize);
+            for y in 0..size_usize {
+                for x in 0..size_usize {
+                    let px = &mut pixels[y * size_usize + x];
+                    let b = (*px & 0xFF) as u8;
+                    let g = ((*px >> 8) & 0xFF) as u8;
+                    let r = ((*px >> 16) & 0xFF) as u8;
+                    let alpha = r.max(g).max(b) as u32;
+                    if alpha > 0 {
+                        let fg = if light_taskbar {
+                            (24 * alpha) / 255
+                        } else {
+                            alpha
+                        };
+                        *px = (alpha << 24) | (fg << 16) | (fg << 8) | fg;
+                        if alpha >= 64 {
+                            mask_bits[y * mask_row_bytes + (x / 8)] &= !(0x80u8 >> (x % 8));
+                        }
                     } else {
-                        alpha
-                    };
-                    *px = (alpha << 24) | (fg << 16) | (fg << 8) | fg;
-                } else {
-                    *px = 0;
+                        *px = 0;
+                    }
                 }
             }
         }
@@ -189,8 +205,7 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
         SelectObject(hdc, old_bmp);
         let _ = DeleteDC(hdc);
 
-        let mask_bits = [0u8; 64];
-        let hbm_mask = CreateBitmap(SIZE, SIZE, 1, 1, Some(mask_bits.as_ptr() as *const _));
+        let hbm_mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr() as *const _));
 
         let info = ICONINFO {
             fIcon: BOOL(1),
