@@ -24,24 +24,50 @@ All measurements below were run on **local CPU (4 threads)** with `kaeru-engine-
 | **`kaeru-amagaeru` Q4_K_M** ★Fast Mid | アマガエル ★★☆ | 47.6M | **28.3 MiB** | **83.5%** | **2.02%** | **92.3 / 87.0%** | **26.0ms** | **90%** / 1 | 95.0% | 87.0% | **75.6%** | **80.0%** |
 | **`kaeru-otama` Q5_K_M** ★Ultra-Light | オタマジャクシ ★☆☆ | 29.4M | **20.5 MiB** | **80.0%** | **2.83%** | 89.7 / 85.0% | 26.2ms | **90% / 0** | 90.0% | 84.0% | 74.4% | 78.1% |
 | **`kaeru-otama` Q4_K_M** ★Smallest | オタマジャクシ ★☆☆ | 29.4M | **17.9 MiB** | **79.0%** | 3.67% | **90.7 / 85.0%** | **20.6ms** | **90% / 0** | 90.0% | **85.0%** | 75.0% | **78.8%** |
-| *`sweet-zenz-v1.2-small` Q8_0* | *(Reference)* | ~90M | 94.4 MiB | 88.5% | 1.62% | 94.0 / 88.7% | 57.5ms | 80% / 1 | 95.0% | 89.0% | 74.4% | 80.0% |
+| *`sweet-zenz-v1.2-small` Q8_0* ★Rec | *(Reference)* | ~90M | 94.4 MiB | 88.5% | 1.62% | 94.0 / 88.7% | 57.5ms | 80% / 1 | 95.0% | 89.0% | 74.4% | 80.0% |
 | *`sweet-zenz-v1.2-small` Q5_K_M* | *(Reference)* | ~90M | 66.1 MiB | 87.0% | 1.94% | 94.0 / 89.0% | 57.6ms | 80% / 1 | 95.0% | 88.0% | 74.4% | 79.6% |
 | *`zenz-v3.2-small` Q5_K_M* | *(Reference)* | ~90M | 70.4 MiB | 85.5% | 1.79% | 93.7 / 88.7% | 65.1ms | 80% / 0 | 100.0% | 86.0% | 74.4% | 78.8% |
-| *`sweet-zenz-v1.2-xsmall` Q5_K_M* | *(Reference)* | ~25M | 17.6 MiB | 73.0% | 4.44% | 90.7 / 83.7% | 20.0ms | 80% / 1 | 80.0% | 85.0% | 74.4% | 78.5% |
-| *`zenz-v3.2-xsmall` Q5_K_M* | *(Reference)* | ~25M | 20.0 MiB | 72.0% | 5.29% | 91.0 / 84.0% | 20.6ms | 80% / 0 | 90.0% | 82.0% | 74.4% | 77.3% |
+| *`sweet-zenz-v1.2-xsmall` Q8_0* ★Rec | *(Reference)* | ~22.5M | 24.6 MiB | 73.5% | 3.92% | 90.3 / 84.0% | 18.3ms | 80% / 1 | 80.0% | 85.0% | 74.4% | 78.5% |
+| *`sweet-zenz-v1.2-xsmall` Q5_K_M* | *(Reference)* | ~22.5M | 17.6 MiB | 73.0% | 4.44% | 90.7 / 83.7% | 20.0ms | 80% / 1 | 80.0% | 85.0% | 74.4% | 78.5% |
+| *`zenz-v3.2-xsmall` Q5_K_M* | *(Reference)* | ~22.5M | 20.0 MiB | 72.0% | 5.29% | 91.0 / 84.0% | 20.6ms | 80% / 0 | 90.0% | 82.0% | 74.4% | 77.3% |
 
 ---
 
-## 2. Key Takeaways
+## 2. Pure-Model Greedy (`raw-greedy`) AJIMEE-Bench Comparison vs Official Published Values
 
-- **Flagship (`kaeru-tonosama` / トノサマガエル)**: At **60.8 MiB (`Q5_K_M`)**, beats 94.4 MiB `sweet-zenz-v1.2-small Q8_0` on **Unseen JP (`90.0%` vs `89.0%`)**, **Unseen 260 Total (`80.4%` vs `80.0%`)**, **AJIMEE MinCER (`1.45%` vs `1.62%`)**, **`sweet_plus` Exact (`90.0%` vs `88.7%`)**, and **Hallucination Violations (`0` vs `1`)**.
-- **Balanced (`kaeru-amagaeru` / アマガエル)**: At **28.3 MiB (`Q4_K_M`)** and **26.0 ms p50** (2.2× faster), ties 94.4 MiB `sweet-zenz-v1.2-small Q8_0` on the **260-case unseen holdout (`80.0%`)** and outperforms 70.4 MiB `zenz-v3.2-small` on Unseen JP (`87.0%` vs `86.0%`).
-- **Ultra-Light (`kaeru-otama` / オタマジャクシ)**: At **17.9–20.5 MiB**, outperforms `sweet-zenz-v1.2-xsmall` and `zenz-v3.2-xsmall` by **+6.0 to +8.0 pt on AJIMEE** (`79.0–80.0%` vs `72.0–73.0%`), **-1.6 to -2.5 pt on MinCER**, and **+25 to +30 pt on Rank20 (`85.0%`)**, with **`raw-greedy` p50 down to 13.7 ms**.
+To enable direct apples-to-apples comparison against upstream model cards (which report unconstrained greedy decoding on `AJIMEE-Bench` without an IME decoder), the table below reports **`raw-greedy` (pure model greedy decoding, no reading-cursor / beam / lexicon assistance)** alongside official published `sweet-zenz` numbers.
+Both our dataset (`benchmarks/ajimee_bench_v1.json`) and our `MinCER` macro-average formula match upstream `azooKey/AJIMEE-Bench` (`JWTD_v2/v1/evaluation_items.json` and `utils.py`) identically.
+
+| Model / Quant | File Size | `raw-greedy` AJIMEE Top-1 | `raw-greedy` MinCER ↓ | `raw-greedy` p50 | Official Published (Greedy)<br>AJIMEE / MinCER | `cursor-beam` (Engine)<br>AJIMEE / MinCER |
+| :--- |---:|---:|---:|---:| :---: | :---: |
+| **`kaeru-tonosama` Q8_0** | 90.3 MiB | 86.5% | 2.06% | 46.9ms | — | **88.5% / 1.29%** |
+| **`kaeru-tonosama` Q5_K_M** ★Default | **60.8 MiB** | **87.5%** | **1.76%** | 41.1ms | — | **88.0% / 1.45%** |
+| **`kaeru-tonosama` Q4_K_M** | 52.4 MiB | 85.5% | 2.37% | 34.6ms | — | 86.5% / 1.65% |
+| **`kaeru-amagaeru` Q5_K_M** | 32.7 MiB | 82.5% | 2.50% | 19.9ms | — | 84.0% / 2.04% |
+| **`kaeru-amagaeru` Q4_K_M** ★Fast Mid | **28.3 MiB** | **82.5%** | **2.37%** | **16.8ms** | — | **83.5% / 2.02%** |
+| **`kaeru-otama` Q5_K_M** ★Ultra-Light | **20.5 MiB** | **79.0%** | **3.06%** | 15.5ms | — | **80.0% / 2.83%** |
+| **`kaeru-otama` Q4_K_M** ★Smallest | **17.9 MiB** | **77.0%** | **3.15%** | **12.7ms** | — | 79.0% / 3.67% |
+| *`sweet-zenz-v1.2-small` Q8_0* ★Rec | 94.4 MiB | 88.5% | 2.33% *(note)* | 51.4ms | **88.5% / 1.60%** | 88.5% / 1.62% |
+| *`sweet-zenz-v1.2-small` Q5_K_M* | 66.1 MiB | 86.5% | 2.24% *(note)* | 45.2ms | 86.0% / 1.89% | 87.0% / 1.94% |
+| *`zenz-v3.2-small` Q5_K_M* | 70.4 MiB | 85.5% | 2.57% *(note)* | 45.4ms | *(N/A on HF)* | 85.5% / 1.79% |
+| *`sweet-zenz-v1.2-xsmall` Q8_0* ★Rec | 24.6 MiB | 72.5% | 5.39% *(note)* | 12.7ms | **72.0% / 4.05%** | 73.5% / 3.92% |
+| *`sweet-zenz-v1.2-xsmall` Q5_K_M* | 17.6 MiB | 70.5% | 4.37% | 12.2ms | 71.5% / 4.30% | 73.0% / 4.44% |
+| *`zenz-v3.2-xsmall` Q5_K_M* | 20.0 MiB | 69.0% | 8.37% *(note)* | 12.5ms | *(N/A on HF)* | 72.0% / 5.29% |
+
+> **Note on `raw-greedy` MinCER for GPT-2 `zenz` / `sweet-zenz` models**: On the single ultra-long AJIMEE case `idx=1405` (67-char left context + 90-char reading, for which upstream `AJIMEE-Bench` provides `splitted_input_for_limited_input_length`), unconstrained unchunked `raw-greedy` exceeds GPT-2's positional context limit and loops until `max_steps`, inflating MinCER by ~0.7–1.3 pt on that item alone. Under `cursor-beam` (which chunks long readings cleanly), `sweet-zenz-v1.2-small` (`1.62%` / `1.94%`) and `sweet-zenz-v1.2-xsmall` (`3.92%` / `4.44%`) closely match upstream official MinCER (`1.60%` / `1.89%` / `4.05%` / `4.30%`), while all Kaeru Qwen3 (RoPE) models handle long inputs without looping even in unconstrained `raw-greedy`.
+
+---
+
+## 3. Key Takeaways
+
+- **Flagship (`kaeru-tonosama` / トノサマガエル)**: At **60.8 MiB (`Q5_K_M`)**, beats 94.4 MiB `sweet-zenz-v1.2-small Q8_0` on **Unseen JP (`90.0%` vs `89.0%`)**, **Unseen 260 Total (`80.4%` vs `80.0%`)**, **AJIMEE MinCER (`1.45%` vs `1.62%`)**, **`sweet_plus` Exact (`90.0%` vs `88.7%`)**, and **Hallucination Violations (`0` vs `1`)** — and beats `sweet-zenz-v1.2-small Q5_K_M` even in pure `raw-greedy` (`87.5% / 1.76%` vs `86.0% / 1.89%` official).
+- **Balanced (`kaeru-amagaeru` / アマガエル)**: At **28.3 MiB (`Q4_K_M`)** and **26.0 ms p50** (2.2× faster, `16.8 ms` `raw-greedy`), ties 94.4 MiB `sweet-zenz-v1.2-small Q8_0` on the **260-case unseen holdout (`80.0%`)** and outperforms 70.4 MiB `zenz-v3.2-small` on Unseen JP (`87.0%` vs `86.0%`).
+- **Ultra-Light (`kaeru-otama` / オタマジャクシ)**: At **17.9–20.5 MiB** (smaller than 24.6 MiB `sweet-zenz-v1.2-xsmall Q8_0`), outperforms `sweet-zenz-v1.2-xsmall` (both `Q8_0` and `Q5_K_M`) and `zenz-v3.2-xsmall` by **+6.5 to +8.0 pt on AJIMEE** (`79.0–80.0%` vs `72.0–73.5%`, and `+7.0 pt` in pure `raw-greedy`), **-1.09 to -2.46 pt on MinCER**, and **+30 pt on Rank20 (`85.0%` vs `55.0%`)**, with **`raw-greedy` p50 down to 12.7 ms**.
 - **Hybrid English (`<BOTAG>en` × `EnglishAssist`)**: Achieves **100.0%** on `cases_v7_bilingual` `en_spell`, **92.0%** across unseen 1-word, 2-word, and 3–4-word real human misspellings, and **100.0%** on the 25-case clean-English non-overcorrection guard.
 
 ---
 
-## 3. Reproducing Benchmarks
+## 4. Reproducing Benchmarks
 
 ```bash
 cargo build --release -p kaeru-engine --bin kaeru-engine-bench
