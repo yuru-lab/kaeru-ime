@@ -1,4 +1,4 @@
-# Start Kaeru IME resident Named Pipe backend (`\\.\pipe\kaeru-ime-v2`) for Windows TSF
+﻿# Start Kaeru IME resident Named Pipe backend (`\\.\pipe\kaeru-ime-v2`) for Windows TSF
 # Supports installed C:\ProgramData\KaeruIME, Release ZIP, and source repository layouts.
 param(
     [switch]$Watch
@@ -8,35 +8,65 @@ $ErrorActionPreference = "Stop"
 $DataHome = Join-Path $env:LOCALAPPDATA "KaeruIME"
 $Here = $PSScriptRoot
 
+$ActiveModel = "kaeru_tonosama"
+$Threads = 4
+$GpuLayers = 0
+$CfgFile = Join-Path $env:APPDATA "kaeru-ime\config.json"
+if (Test-Path $CfgFile) {
+    try {
+        $cfg = Get-Content $CfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($cfg.active_model) { $ActiveModel = [string]$cfg.active_model }
+        if ($cfg.v2_threads) { $Threads = [Math]::Max(1, [Math]::Min(8, [int]$cfg.v2_threads)) }
+        if ($cfg.gpu_offload -eq $true) { $GpuLayers = 99 }
+    } catch {}
+}
+
+# Preferred GGUF priority order for the selected frog tier (トノサマガエル / アマガエル / オタマジャクシ)
+$TierFiles = switch ($ActiveModel) {
+    "kaeru_amagaeru" {
+        @(
+            "kaeru-amagaeru-Q4_K_M.gguf", "kaeru-amagaeru-Q5_K_M.gguf",
+            "kaeru-tonosama-Q5_K_M.gguf", "kaeru-tonosama-Q4_K_M.gguf",
+            "kaeru-otama-Q5_K_M.gguf",    "kaeru-otama-Q4_K_M.gguf"
+        )
+    }
+    "kaeru_otama" {
+        @(
+            "kaeru-otama-Q5_K_M.gguf",    "kaeru-otama-Q4_K_M.gguf",
+            "kaeru-amagaeru-Q4_K_M.gguf", "kaeru-amagaeru-Q5_K_M.gguf",
+            "kaeru-tonosama-Q5_K_M.gguf", "kaeru-tonosama-Q4_K_M.gguf"
+        )
+    }
+    default {
+        @(
+            "kaeru-tonosama-Q5_K_M.gguf", "kaeru-tonosama-Q4_K_M.gguf",
+            "kaeru-amagaeru-Q4_K_M.gguf", "kaeru-amagaeru-Q5_K_M.gguf",
+            "kaeru-otama-Q5_K_M.gguf",    "kaeru-otama-Q4_K_M.gguf"
+        )
+    }
+}
+$TierFiles += @("ggml-model-Q5_K_M.gguf", "zenz-v3.2-small-Q5_K_M.gguf")
+
+function Find-FirstModel([string[]]$Dirs) {
+    foreach ($f in $TierFiles) {
+        foreach ($d in $Dirs) {
+            if ($d) {
+                $cand = Join-Path $d $f
+                if (Test-Path $cand) { return $cand }
+            }
+        }
+    }
+    return $null
+}
+
 if (Test-Path (Join-Path $Here "kaeru-ime.exe")) {
     # Installed (C:\ProgramData\KaeruIME) or Release ZIP layout
     $WorkDir = $Here
     $Exe = Join-Path $Here "kaeru-ime.exe"
     $Dylib = Join-Path $Here "llama.dll"
     $LexDir = if (Test-Path (Join-Path $Here "lexicon\vocab_trie.klex")) { Join-Path $Here "lexicon" } else { Join-Path $DataHome "lexicon" }
-    $Model = @(
-        (Join-Path $Here "models\kaeru-tonosama-v2.2-Q5_K_M.gguf"),
-        (Join-Path $DataHome "models\kaeru-tonosama-v2.2-Q5_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-tonosama-v2.2-Q4_K_M.gguf"),
-        (Join-Path $DataHome "models\kaeru-tonosama-v2.2-Q4_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-tonosama-v2.1-Q5_K_M.gguf"),
-        (Join-Path $DataHome "models\kaeru-tonosama-v2.1-Q5_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-tonosama-v2.1-Q4_K_M.gguf"),
-        (Join-Path $DataHome "models\kaeru-tonosama-v2.1-Q4_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-v2.1-6l-Q5_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-v2.1-6l-Q4_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-otama-v2-Q5_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-otama-v2-Q4_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-tonosama-v2-Q5_K_M.gguf"),
-        (Join-Path $DataHome "models\kaeru-tonosama-v2-Q5_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-tonosama-v2-Q4_K_M.gguf"),
-        (Join-Path $DataHome "models\kaeru-tonosama-v2-Q4_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-v2-6l-Q5_K_M.gguf"),
-        (Join-Path $Here "models\kaeru-v2-6l-Q4_K_M.gguf"),
-        (Join-Path $Here "models\ggml-model-Q5_K_M.gguf"),
-        (Join-Path $DataHome "models\ggml-model-Q5_K_M.gguf")
-    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $Model) { $Model = Join-Path $DataHome "models\ggml-model-Q5_K_M.gguf" }
+    $Model = Find-FirstModel @((Join-Path $Here "models"), (Join-Path $DataHome "models"))
+    if (-not $Model) { $Model = Join-Path $DataHome "models\kaeru-tonosama-Q5_K_M.gguf" }
 } else {
     # Source repository layout
     $RepoRoot = (Resolve-Path (Join-Path $Here "..\..\..")).Path
@@ -44,23 +74,12 @@ if (Test-Path (Join-Path $Here "kaeru-ime.exe")) {
     $Exe = Join-Path $RepoRoot "target\release\kaeru-ime.exe"
     $Dylib = Join-Path $RepoRoot ".experiments\llama-build-v2\bin\Release\llama.dll"
     $LexDir = Join-Path $RepoRoot ".experiments\v2-assets\lexicon"
-    $Model = @(
-        (Join-Path $RepoRoot "models\kaeru-tonosama-v2.2-Q5_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-tonosama-v2.2-Q4_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-tonosama-v2.1-Q5_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-tonosama-v2.1-Q4_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-v2.1-6l-Q5_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-v2.1-6l-Q4_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-otama-v2-Q5_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-otama-v2-Q4_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-tonosama-v2-Q5_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-tonosama-v2-Q4_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-v2-6l-Q5_K_M.gguf"),
-        (Join-Path $RepoRoot "models\kaeru-v2-6l-Q4_K_M.gguf"),
-        (Join-Path $RepoRoot ".experiments\v2-assets\models\zenz-v3.2-small-gguf\ggml-model-Q5_K_M.gguf"),
-        (Join-Path $RepoRoot "models\zenz-v3.2-small-Q5_K_M.gguf")
-    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $Model) { $Model = Join-Path $RepoRoot "models\kaeru-tonosama-v2.2-Q5_K_M.gguf" }
+    $Model = Find-FirstModel @(
+        (Join-Path $RepoRoot "models"),
+        (Join-Path $DataHome "models"),
+        (Join-Path $RepoRoot ".experiments\v2-assets\models\zenz-v3.2-small-gguf")
+    )
+    if (-not $Model) { $Model = Join-Path $RepoRoot "models\kaeru-tonosama-Q5_K_M.gguf" }
 }
 
 if (-not (Test-Path $Exe)) { throw "kaeru-ime.exe not found at $Exe" }
@@ -69,18 +88,7 @@ if (-not (Test-Path (Join-Path $LexDir "vocab_trie.klex"))) {
     throw "Lexicon assets not found in $LexDir"
 }
 if (-not (Test-Path $Model)) {
-    throw "Model GGUF not found at $Model (run download-model.ps1 first)"
-}
-
-$Threads = 4
-$GpuLayers = 0
-$CfgFile = Join-Path $env:APPDATA "kaeru-ime\config.json"
-if (Test-Path $CfgFile) {
-    try {
-        $cfg = Get-Content $CfgFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($cfg.v2_threads) { $Threads = [Math]::Max(1, [Math]::Min(8, [int]$cfg.v2_threads)) }
-        if ($cfg.gpu_offload -eq $true) { $GpuLayers = 99 }
-    } catch {}
+    throw "Model GGUF not found at $Model (run scripts\release\download-model.ps1 first)"
 }
 
 Get-Process -Name "kaeru-ime" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

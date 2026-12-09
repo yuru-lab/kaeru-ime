@@ -1,16 +1,30 @@
 # Kaeru IME
 
-**Local-first, Mozc-free Japanese / Bilingual AI IME written in Pure Rust** — running natively on **Linux (IBus)** and **Windows 11 (TSF)** with a single shared Finite State Machine (FSM) core.
+**Local-first, Mozc-free Japanese / Bilingual AI IME written in Pure Rust** — running natively on **Linux (IBus)** and **Windows 11 (TSF)** with a single shared Finite State Machine (FSM) core and custom 3-tier Kaeru neural models.
 
-- **100% Local & Private**: Zero cloud calls, zero telemetry; neural conversion, context disambiguation, typo recovery, and personal learning run entirely on-device (~210 MiB RSS).
-- **Zero Mozc / Zero ONNX**: Powered by `kaeru-engine` (Pure Rust FSM pipeline + zero-copy mmap SudachiDict `.klex` + Micro-GraphRAG `.kgraph` + Pure-Rust `EnglishAssist` + `llama.cpp` FFI).
-- **OS-Agnostic Shared Core**: All romaji (`PreeditBuffer`), key state transitions (`InputKeyFsm`), routing (`ConversionRouteFsm`), candidate ranking (`CandidatePool`), and conversion stages (`ConversionPipelineFsm`) live inside `crates/kaeru-engine`. Each OS frontend only translates native keys, reads surrounding text, and renders preedit/candidates.
+- **100% Local & Private**: Zero cloud calls, zero telemetry; neural conversion, context disambiguation, typo recovery, bilingual English assistance, and personal learning run entirely on-device (~140–210 MiB RSS).
+- **Zero Mozc / Zero ONNX**: Powered by `kaeru-engine` (Pure Rust FSM pipeline + zero-copy mmap SudachiDict `.klex` + Micro-GraphRAG `.kgraph` + Hybrid `<BOTAG>en` × `EnglishAssist` + `llama.cpp` FFI).
+- **Custom 3-Tier Frog Models (100% Pure K-Quant)**: Choose between **トノサマガエル** (Flagship 89M), **アマガエル** (Fast Mid 48M), and **オタマジャクシ** (Ultra-Light 29M) directly from the Settings dropdown.
+
+---
+
+## Model Lineup (Choose Your Frog 🐸)
+
+All models are evaluated on CPU (4 threads, `cursor-beam` v2 + Hybrid English) across **1,000 test cases** (740 existing + 260 strictly unseen holdout). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete comparison table against existing Japanese IME models.
+
+| Model | Japanese Name | Smartness | Params | GGUF Size | AJIMEE Top-1 | MinCER ↓ | `sweet_plus` 9cat | p50 Latency | **Unseen 260** | Best For |
+| :--- | :--- | :---: |---:|---:|---:|---:|---:|---:|---:| :--- |
+| **`kaeru-tonosama`** *(Default)* | **トノサマガエル** | ★★★ | 88.9M | **60.8 MiB** (`Q5_K_M`) | **88.0%** | **1.45%** | **94.3 / 90.0%** | 57.1ms | **80.4%** *(JP 90%)* | Flagship accuracy (long sentences, context, bilingual) |
+| **`kaeru-amagaeru`** | **アマガエル** | ★★☆ | 47.6M | **28.3 MiB** (`Q4_K_M`) | **83.5%** | **2.02%** | **92.3 / 87.0%** | **26.0ms** | **80.0%** *(JP 87%)* | Balanced & 2.2× faster everyday typing |
+| **`kaeru-otama`** | **オタマジャクシ** | ★☆☆ | 29.4M | **17.9–20.5 MiB** (`Q4/Q5`) | **79.0–80.0%** | **2.83%** | **90.7 / 85.0%** | **20.6ms** *(raw 13.7ms)* | **78.8%** *(JP 85%)* | Ultra-lightweight laptops & minimal RAM |
+
+> Switch models anytime in **Kaeru IME 設定 → 変換・AI → 変換 AI モデル** (or via `KAERU_MODEL=/path/to/model.gguf`).
 
 ---
 
 ## Quick Commands (Start Here)
 
-Use the unified root entrypoint (`./kaeru.sh` on Linux, `.\kaeru.ps1` on Windows) — no need to hunt through subfolders:
+Use the unified root entrypoint (`./kaeru.sh` on Linux, `.\kaeru.ps1` on Windows):
 
 ```powershell
 # Windows (PowerShell): build -> create GUI installer -> run (zero reboot)
@@ -47,7 +61,7 @@ Use the unified root entrypoint (`./kaeru.sh` on Linux, `.\kaeru.ps1` on Windows
 ```text
 kaeru-ime/
 ├── kaeru.sh / kaeru.ps1        # Unified build / install / installer / test entrypoints
-├── crates/kaeru-engine/        # OS-agnostic Pure Rust core FSMs, mmap lexicons, GraphRAG, EnglishAssist, llama FFI
+├── crates/kaeru-engine/        # OS-agnostic Pure Rust core FSMs, mmap lexicons, GraphRAG, Hybrid EnglishAssist, llama FFI
 ├── src/                        # Resident IME bridge (`ibus`, `ibus-stdio`, `tsf-server`), config, history, stats
 ├── platforms/
 │   ├── linux/                  # Native Linux IBus launcher & GNOME install/uninstall scripts
@@ -58,38 +72,24 @@ kaeru-ime/
 ├── apps/kaeru-settings/        # Cross-platform desktop Settings UI (Tauri 2 + TypeScript)
 ├── data/                       # BSD-3-Clause runtime tables (`symbols.tsv`, `itaiji_variants.tsv`, `extra_dict.tsv`)
 ├── tools/                      # Offline builders (`build_lexicon.py`, `build_knowledge_graph.py`)
-├── benchmarks/                 # Frozen evaluation datasets for `kaeru-engine-bench`
-├── scripts/release/            # Release packagers (Linux / Windows / Lexicon) & Hugging Face model downloader
+├── benchmarks/                 # 6 frozen evaluation suites (1,000 cases incl. 260 unseen holdout)
+├── training/                   # Reproducible custom model pretrain / KD / DPO / WiSE-FT / GGUF export pipeline
+├── docs/                       # Benchmark reports (`BENCHMARKS.md`)
+├── scripts/release/            # Release packagers (Linux / Windows / Lexicon) & model downloader
 ├── licenses/                   # Full upstream LICENSE & LEGAL texts bundled into release archives
-└── tests/                      # Rust integration tests + 19-scenario live IBus E2E suite
+└── tests/                      # Rust integration tests + live IBus E2E suite
 ```
 
 ---
 
 ## Key Features
 
-- **Context-Aware Conversion**: Reads surrounding text (`left_context`) from host apps on both Linux (IBus) and Windows (TSF `ITfContext`) and disambiguates homophones via neural scoring + Micro-GraphRAG (`ご飯を食べるときに` + `はし` → `箸`, `川の` + `はし` → `橋`).
-- **Bilingual Mixed Sentences**: Seamlessly converts mixed Japanese/English/acronym inputs without switching modes (`rustdetypowotyekku` → `Rustでtypoをチェック`, `kaeruimewotsukattatesutodesu` → `変えるIMEを使ったテストです`).
-- **Strict Rank-2+ Typo Guard**: Recovers accidental typos algorithmically while guaranteeing Rank #1 always respects exact readings (`CandidatePool`).
+- **Context-Aware Conversion**: Reads surrounding text (`left_context`) on both Linux (IBus) and Windows (TSF `ITfContext`) to disambiguate homophones via neural scoring + Micro-GraphRAG (`ご飯を食べるときに` + `はし` → `箸`, `川の` + `はし` → `橋`).
+- **Hybrid Bilingual English Assistance**: Combines Kaeru's native `<BOTAG>en` neural pass with a `<0.2ms` Pure-Rust SymSpell + 30k real-human-typo + 220k bigram engine (**100%** on `en_spell`, **92%** on unseen 1–4-word typos, **100%** clean-English guard).
+- **Strict Rank-2+ Typo Guard**: Recovers accidental Japanese typos via confidence-gated `<BOTAG>TYPO` neural repair while guaranteeing Rank #1 always respects exact readings (`CandidatePool`).
+- **Inline Prediction & Zero-Query Bigrams**: Tab-completes phrases inline (`chip` or `ghost` mode), learns personal bigrams locally, and auto-detects temporary ASCII input seamlessly.
 - **Standard Japanese IME Keybindings**: JIS X 4063 / Mozc-compatible romaji (`nn` / `xn` / `n'` → `ん`), `Space` conversion, `Shift+Left/Right` bunsetsu resizing, `Ctrl+U/I/O/P/T` & `F6–F10` kana/width transforms, `Alt+Z` / `Ctrl+Shift+R` retroactive context fix.
-- **Native Settings App**: Manage live conversion, user dictionary (TSV/CSV import/export), proofreading style profiles, learning history, and local statistics via `kaeru-settings`.
-
----
-
-## Install (End Users — Native Installers)
-
-### Windows 11 (`KaeruIME-Setup-0.1.0-x64.exe`)
-1. Download **`KaeruIME-Setup-0.1.0-x64.exe`** from GitHub Releases and double-click it.
-2. Follow the standard Windows Setup Wizard (automatically registers TSF + `Win+Space`, sets up lexicons, downloads the default `zenz-v3.2-small` model from Hugging Face, and starts the engine).
-3. Press **`Win + Space`** → select **Kaeru IME**! Right-click the taskbar **`あ` / `A`** icon → **`Kaeru IME 設定...`** to open Settings.
-4. Uninstall anytime from **Windows Settings → Apps → Installed apps → Kaeru IME**.
-
-### Ubuntu / Debian Linux (`kaeru-ime_0.1.0_amd64.deb`)
-```bash
-sudo apt install ./kaeru-ime_0.1.0_amd64.deb
-ibus restart
-```
-Then add **Kaeru IME** in GNOME Settings → Keyboard → Input Sources (or open **Kaeru IME 設定** from the app launcher). Uninstall anytime with `sudo apt remove kaeru-ime`.
+- **Native Settings App**: Switch AI models (トノサマガエル / アマガエル / オタマジャクシ), toggle live conversion & GPU offload, manage user dictionaries (TSV/CSV), proofreading profiles, and local stats via `kaeru-settings`.
 
 ---
 
@@ -109,16 +109,16 @@ On Windows, also build the native TSF COM DLL:
 cargo build --release --manifest-path platforms\windows\kaeru-tsf\Cargo.toml
 ```
 
-### 2. Download Default Model (`zenz-v3.2-small`, CC-BY-SA 4.0)
+### 2. Download a Model (CC-BY-SA 4.0)
 
 ```bash
-# Linux / macOS
-./scripts/release/download-model.sh
+# Linux / macOS — choose tonosama (default), amagaeru, otama, or zenz
+./scripts/release/download-model.sh tonosama
 ```
 
 ```powershell
-# Windows
-.\scripts\release\download-model.ps1
+# Windows — choose tonosama (default), amagaeru, otama, or zenz
+.\scripts\release\download-model.ps1 -Tier tonosama
 ```
 
 ### 3. Install & Run
@@ -162,6 +162,6 @@ All release packages produced by `scripts/release/` contain **only permissive-li
 - **Kaeru IME Source Code & `data/*.tsv`**: [BSD-3-Clause](LICENSE).
 - **Lexicon Pack (`kaeru-lexicon-v2`)**: Permissive — Apache-2.0 + SudachiDict `LEGAL` (UniDic BSD-3-Clause, NEologd attributions), ODC-By 1.0 (FineWeb-2), and MIT (SymSpell).
 - **Inference Runtime (`llama.cpp`)**: MIT.
-- **Default Neural Model (`Miwa-Keita/zenz-v3.2-small-gguf`)**: **CC-BY-SA 4.0** — NOT redistributed in this repository or in release archives; downloaded separately from Hugging Face.
+- **Neural Models (`kaeru-tonosama` / `kaeru-amagaeru` / `kaeru-otama` & upstream `zenz-v3.2-small`)**: **CC-BY-SA 4.0** — NOT redistributed in this repository or in release archives; downloaded separately from Hugging Face.
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [`licenses/`](licenses/) for full attribution and license texts.

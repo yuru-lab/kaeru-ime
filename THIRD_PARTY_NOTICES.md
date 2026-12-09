@@ -35,7 +35,11 @@ All binary release archives produced by `scripts/release/` bundle **only permiss
 
 ## External Model Weights (Downloaded Separately — Not Redistributed)
 
-- **zenz-v3.2-small-gguf** (`Miwa-Keita/zenz-v3.2-small-gguf`)
+- **Kaeru Models (`kaeru-tonosama` / `kaeru-amagaeru` / `kaeru-otama`)**
+  - **License**: **CC-BY-SA 4.0**
+  - **Training Data & Attributions**: Trained from scratch on Japanese Wikipedia (CC-BY-SA 4.0), `HuggingFaceFW/fineweb-2` & `fineweb-edu` (ODC-By 1.0), `Miwa-Keita/zenz-v2.5-dataset` (CC-BY-SA 4.0, Keita Miwa), Japanese Wikipedia Typo Dataset v2 (CC-BY-SA 3.0, Kyoto University), `nu-dialogue/real-persona-chat` (CC-BY-SA 4.0), Tatoeba (CC-BY 2.0), `OpenAssistant/oasst1` (Apache-2.0), StackExchange (CC-BY-SA 4.0), Wikipedia Common Misspellings (CC-BY-SA 4.0), and Birkbeck/Aspell spelling error corpora (Roger Mitton).
+  - **Usage**: Downloaded directly from Hugging Face via `scripts/release/download-model.sh` or `scripts/release/download-model.ps1`. Kaeru IME source code and lexicon archives remain strictly separate under their respective permissive licenses.
+
+- **zenz-v3.2-small-gguf** (`Miwa-Keita/zenz-v3.2-small-gguf`, optional fallback)
   - **License**: **CC-BY-SA 4.0** (derived from `ku-nlp/gpt2-small-japanese-char` CC-BY-SA 4.0 and `Miwa-Keita/zenz-v2.5-dataset`).
   - **Attribution**: Keita Miwa (`Miwa-Keita/zenz-*`), Kyoto University Kurohashi-Chu-Murawaki Lab (`ku-nlp/gpt2-small-japanese-char`).
-  - **Usage**: Downloaded directly from Hugging Face via `scripts/release/download-model.sh` or `scripts/release/download-model.ps1`. Kaeru IME source code and lexicon archives remain strictly separate under their respective permissive licenses.

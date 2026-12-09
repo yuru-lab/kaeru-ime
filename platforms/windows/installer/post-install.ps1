@@ -4,8 +4,8 @@ $ErrorActionPreference = "Stop"
 $InstallDir = $PSScriptRoot
 $DllPath = Join-Path $InstallDir "kaeru_tsf.dll"
 $ModelDir = Join-Path $InstallDir "models"
-$ModelDst = Join-Path $ModelDir "ggml-model-Q5_K_M.gguf"
-$LegacyModel = Join-Path $env:LOCALAPPDATA "KaeruIME\models\ggml-model-Q5_K_M.gguf"
+$ModelDst = Join-Path $ModelDir "kaeru-tonosama-Q5_K_M.gguf"
+$LegacyModel = Join-Path $env:LOCALAPPDATA "KaeruIME\models\kaeru-tonosama-Q5_K_M.gguf"
 
 # 1. Grant Read+Execute to ALL APPLICATION PACKAGES (S-1-15-2-1), LPAC (S-1-15-2-2: SearchHost/StartMenu), & Users (S-1-5-32-545)
 #    so Windows 11 AppContainer / LPAC apps (Notepad, Edge, Search, StartMenu, Settings) can load kaeru_tsf.dll!
@@ -28,7 +28,7 @@ try {
     }
 } catch {}
 
-# 4. Ensure zenz-v3.2-small (CC-BY-SA 4.0) model is present (reuse existing or download from Hugging Face)
+# 4. Ensure default Kaeru Tonosama (CC-BY-SA 4.0) model is present (reuse existing or download from Hugging Face)
 New-Item -ItemType Directory -Force -Path $ModelDir | Out-Null
 if (-not (Test-Path $ModelDst)) {
     if (Test-Path $LegacyModel) {
@@ -36,7 +36,7 @@ if (-not (Test-Path $ModelDst)) {
     } else {
         $DlScript = Join-Path $InstallDir "download-model.ps1"
         if (Test-Path $DlScript) {
-            & $DlScript -Dest $ModelDst
+            & $DlScript -Tier tonosama -Dest $ModelDst
         }
     }
 }

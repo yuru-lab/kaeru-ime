@@ -156,10 +156,33 @@ function showToast(msg: string) {
 }
 
 function modelDescription(id: string): string {
-  if (id === "none") {
-    return "AI オフ（辞書変換のみ）";
+  switch (id) {
+    case "kaeru_tonosama":
+      return "トノサマガエル ★★★（最高精度・標準 / 約61MB）";
+    case "kaeru_amagaeru":
+      return "アマガエル ★★☆（高速バランス / 約28–33MB）";
+    case "kaeru_otama":
+      return "オタマジャクシ ★☆☆（超軽量・最速 / 約18–21MB）";
+    case "none":
+      return "AI オフ（辞書変換のみ）";
+    default:
+      return "トノサマガエル ★★★（最高精度・標準 / 約61MB）";
   }
-  return "Kaeru AI（標準）";
+}
+
+function modelShortName(id: string): string {
+  switch (id) {
+    case "kaeru_tonosama":
+      return "トノサマガエル";
+    case "kaeru_amagaeru":
+      return "アマガエル";
+    case "kaeru_otama":
+      return "オタマジャクシ";
+    case "none":
+      return "AI オフ（辞書変換のみ）";
+    default:
+      return "トノサマガエル";
+  }
 }
 
 function cutoffLabel(val: number): string {
@@ -252,9 +275,11 @@ function renderTabContent(s: AppState): string {
       <h1>変換・AI</h1>
       <div class="card">
         <div class="toggle-row" style="padding-top:0;">
-          <div class="t">変換エンジン</div>
-          <select id="active_model" style="min-width: 220px;">
-            <option value="kaeru_v2" ${c.active_model !== "none" ? "selected" : ""}>${modelDescription("kaeru_v2")}</option>
+          <div class="t">変換 AI モデル</div>
+          <select id="active_model" style="min-width: 300px;">
+            <option value="kaeru_tonosama" ${c.active_model === "kaeru_tonosama" || c.active_model === "kaeru_v2" ? "selected" : ""}>${modelDescription("kaeru_tonosama")}</option>
+            <option value="kaeru_amagaeru" ${c.active_model === "kaeru_amagaeru" ? "selected" : ""}>${modelDescription("kaeru_amagaeru")}</option>
+            <option value="kaeru_otama" ${c.active_model === "kaeru_otama" ? "selected" : ""}>${modelDescription("kaeru_otama")}</option>
             <option value="none" ${c.active_model === "none" ? "selected" : ""}>${modelDescription("none")}</option>
           </select>
         </div>
@@ -870,7 +895,7 @@ function render() {
     if (!state) return;
     state.config.gpu_offload = (ev.target as HTMLInputElement).checked;
     await saveConfig("GPU 設定を保存しました");
-    if (state.config.active_model.startsWith("kaeru_v2")) {
+    if (state.config.active_model !== "none") {
       await invoke("restart_ibus_engine");
       showToast(state.config.gpu_offload ? "GPU オフロードを有効化しました" : "CPU モードに切り替えました");
     }
@@ -880,7 +905,7 @@ function render() {
     const t = Number((ev.target as HTMLSelectElement).value) || 4;
     state.config.v2_threads = t;
     await saveConfig(`CPU スレッド数を ${t} コアに保存しました`);
-    if (state.config.active_model.startsWith("kaeru_v2")) {
+    if (state.config.active_model !== "none") {
       await invoke("restart_ibus_engine");
       showToast(`エンジンを ${t} コアで再起動しました`);
     }
@@ -932,7 +957,9 @@ function render() {
     await saveConfig("変換エンジンを保存しました");
     await invoke("restart_ibus_engine");
     showToast(
-      aiOn ? "Kaeru AI に切り替えました" : "AI オフ（辞書変換のみ）に切り替えました"
+      aiOn
+        ? `AI モデルを「${modelShortName(val)}」に切り替えました`
+        : "AI オフ（辞書変換のみ）に切り替えました"
     );
   });
 

@@ -63,7 +63,8 @@ pub struct UserConfig {
     pub history_limit: usize,
     /// Enable AI contextual reranking during Space conversion.
     pub ai_rerank_enabled: bool,
-    /// Active model profile ("kaeru_v2" unified flagship AI, or "none" to disable AI).
+    /// Active AI model tier: `"kaeru_tonosama"` (flagship 89M), `"kaeru_amagaeru"` (balanced 48M),
+    /// `"kaeru_otama"` (ultra-light 29M), or `"none"` (dictionary-only).
     pub active_model: String,
     /// Live conversion ON/OFF (disabled by default for predictable manual Space conversion).
     pub live_conversion_enabled: bool,
@@ -133,7 +134,7 @@ impl Default for UserConfig {
             learning_history_enabled: true,
             history_limit: 1000,
             ai_rerank_enabled: true,
-            active_model: "kaeru_v2".to_string(),
+            active_model: "kaeru_tonosama".to_string(),
             live_conversion_enabled: false,
             inline_prediction_enabled: true,
             inline_prediction_style: "chip".to_string(),
@@ -177,10 +178,13 @@ impl UserConfig {
         if self.candidate_cost_cutoff < 0 {
             self.candidate_cost_cutoff = 0;
         }
-        // Unify all legacy/retired model IDs cleanly to the single flagship `"kaeru_v2"` engine.
+        // Normalize model tier IDs cleanly (`kaeru_tonosama` / `kaeru_amagaeru` / `kaeru_otama` / `none`),
+        // migrating legacy `"kaeru_v2"` and retired IDs seamlessly to `"kaeru_tonosama"`.
         self.active_model = match self.active_model.as_str() {
             "none" => "none".to_string(),
-            _ => "kaeru_v2".to_string(),
+            "kaeru_amagaeru" | "amagaeru" => "kaeru_amagaeru".to_string(),
+            "kaeru_otama" | "otama" | "otamajakushi" => "kaeru_otama".to_string(),
+            _ => "kaeru_tonosama".to_string(),
         };
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".to_string();
@@ -767,7 +771,7 @@ mod tests {
         });
         cfg.active_style_preset = "blog".into();
         let cfg = cfg.sanitized();
-        assert_eq!(cfg.active_model, "kaeru_v2");
+        assert_eq!(cfg.active_model, "kaeru_tonosama");
         assert_eq!(
             UserConfig {
                 active_model: "kaeru_v1_70m".into(),
@@ -775,7 +779,7 @@ mod tests {
             }
             .sanitized()
             .active_model,
-            "kaeru_v2"
+            "kaeru_tonosama"
         );
         assert_eq!(
             UserConfig {
@@ -784,7 +788,25 @@ mod tests {
             }
             .sanitized()
             .active_model,
-            "kaeru_v2"
+            "kaeru_tonosama"
+        );
+        assert_eq!(
+            UserConfig {
+                active_model: "kaeru_amagaeru".into(),
+                ..UserConfig::default()
+            }
+            .sanitized()
+            .active_model,
+            "kaeru_amagaeru"
+        );
+        assert_eq!(
+            UserConfig {
+                active_model: "kaeru_otama".into(),
+                ..UserConfig::default()
+            }
+            .sanitized()
+            .active_model,
+            "kaeru_otama"
         );
         assert_eq!(
             UserConfig {

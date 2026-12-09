@@ -187,41 +187,54 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
         });
     }
 
-    // 6. Neural conversion model (kaeru-tonosama-v2.2 / v2.1 / v2.1-6l / otama-v2 preferred, fallback to zenz-v3.2-small)
-    let kaeru_model = find_first_existing(&model_dirs, "kaeru-tonosama-v2.2-Q5_K_M.gguf")
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2.2-Q4_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2.1-Q5_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2.1-Q4_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-v2.1-6l-Q5_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-v2.1-6l-Q4_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-otama-v2-Q5_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-otama-v2-Q4_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2-Q5_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2-Q4_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-v2-6l-Q5_K_M.gguf"))
-        .or_else(|| find_first_existing(&model_dirs, "kaeru-v2-6l-Q4_K_M.gguf"));
-    if let Some(mp) = kaeru_model {
-        let sz = mp.metadata().map(|m| m.len()).unwrap_or(0);
-        let label = mp
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("kaeru-tonosama-v2.2");
-        out.push(InstalledAssetInfo {
-            name: format!("AI 変換モデル ({label})"),
-            license: "Kaeru Custom (CC-BY-SA 4.0)".into(),
-            installed: true,
-            detail: format!("導入済み ({})", format_bytes(sz)),
-        });
-    } else if let Some(mp) = find_first_existing(&model_dirs, "ggml-model-Q5_K_M.gguf")
-        .or_else(|| find_first_existing(&model_dirs, "zenz-v3.2-small-Q5_K_M.gguf"))
-    {
-        let sz = mp.metadata().map(|m| m.len()).unwrap_or(0);
-        out.push(InstalledAssetInfo {
-            name: "AI 変換モデル (zenz-v3.2-small)".into(),
-            license: "CC-BY-SA 4.0".into(),
-            installed: true,
-            detail: format!("導入済み ({})", format_bytes(sz)),
-        });
+    // 6. Neural conversion models (トノサマガエル / アマガエル / オタマジャクシ, fallback to zenz-v3.2-small)
+    let official_tiers: &[(&str, &[&str])] = &[
+        (
+            "トノサマガエル ★★★ (89M)",
+            &["kaeru-tonosama-Q5_K_M.gguf", "kaeru-tonosama-Q4_K_M.gguf"],
+        ),
+        (
+            "アマガエル ★★☆ (48M)",
+            &["kaeru-amagaeru-Q4_K_M.gguf", "kaeru-amagaeru-Q5_K_M.gguf"],
+        ),
+        (
+            "オタマジャクシ ★☆☆ (29M)",
+            &["kaeru-otama-Q5_K_M.gguf", "kaeru-otama-Q4_K_M.gguf"],
+        ),
+    ];
+    let mut found_official = false;
+    for (display_name, candidates) in official_tiers {
+        if let Some(mp) = candidates.iter().find_map(|f| find_first_existing(&model_dirs, f)) {
+            found_official = true;
+            let sz = mp.metadata().map(|m| m.len()).unwrap_or(0);
+            let fname = mp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            out.push(InstalledAssetInfo {
+                name: format!("AI モデル: {display_name}"),
+                license: "Kaeru Custom (CC-BY-SA 4.0)".into(),
+                installed: true,
+                detail: format!("導入済み ({fname}, {})", format_bytes(sz)),
+            });
+        }
+    }
+    if !found_official {
+        if let Some(mp) = find_first_existing(&model_dirs, "ggml-model-Q5_K_M.gguf")
+            .or_else(|| find_first_existing(&model_dirs, "zenz-v3.2-small-Q5_K_M.gguf"))
+        {
+            let sz = mp.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(InstalledAssetInfo {
+                name: "AI 変換モデル (zenz-v3.2-small)".into(),
+                license: "CC-BY-SA 4.0 (Keita Miwa)".into(),
+                installed: true,
+                detail: format!("導入済み ({})", format_bytes(sz)),
+            });
+        } else {
+            out.push(InstalledAssetInfo {
+                name: "AI モデル: トノサマガエル ★★★ (89M)".into(),
+                license: "Kaeru Custom (CC-BY-SA 4.0)".into(),
+                installed: false,
+                detail: "未導入 (scripts/release/download-model を実行)".into(),
+            });
+        }
     }
 
     out
@@ -618,7 +631,7 @@ mod tests {
         std::env::set_var("KAERU_IME_CONFIG", &cfg_file);
 
         let initial = get_state();
-        assert_eq!(initial.config.active_model, "kaeru_v2");
+        assert_eq!(initial.config.active_model, "kaeru_tonosama");
         assert!(!initial.config.style_profiles.is_empty());
 
         // Save updated config
