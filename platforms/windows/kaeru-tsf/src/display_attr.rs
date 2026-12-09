@@ -6,26 +6,37 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use windows::core::{implement, BSTR, GUID, HRESULT, PCSTR, PCWSTR, Result as WinResult, VARIANT};
-use windows::Win32::Foundation::{BOOL, E_INVALIDARG, S_FALSE, S_OK};
+use windows::Win32::Foundation::{BOOL, COLORREF, E_INVALIDARG, S_FALSE, S_OK};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::TextServices::{
     CLSID_TF_CategoryMgr, IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl,
     ITfCategoryMgr, ITfContext, ITfDisplayAttributeInfo, ITfDisplayAttributeInfo_Impl, ITfRange,
     GUID_PROP_ATTRIBUTE, TF_ANCHOR_END, TF_ANCHOR_START, TF_ATTR_CONVERTED, TF_ATTR_INPUT,
-    TF_ATTR_TARGET_CONVERTED, TF_CT_NONE, TF_DA_ATTR_INFO, TF_DA_COLOR, TF_DA_LINESTYLE,
-    TF_DISPLAYATTRIBUTE, TF_LS_DOT, TF_LS_SOLID,
+    TF_ATTR_OTHER, TF_ATTR_TARGET_CONVERTED, TF_CT_COLORREF, TF_CT_NONE, TF_DA_ATTR_INFO,
+    TF_DA_COLOR, TF_DA_COLOR_0, TF_DA_LINESTYLE, TF_DISPLAYATTRIBUTE, TF_LS_DOT, TF_LS_NONE,
+    TF_LS_SOLID,
 };
 
 pub const GUID_ATTR_INPUT: GUID = GUID::from_u128(0x7e4a_1b82_0001_4f61_b2a5_3c8e_7f10_29a1);
 pub const GUID_ATTR_TARGET_CONVERTED: GUID =
     GUID::from_u128(0x7e4a_1b82_0002_4f61_b2a5_3c8e_7f10_29a1);
 pub const GUID_ATTR_CONVERTED: GUID = GUID::from_u128(0x7e4a_1b82_0003_4f61_b2a5_3c8e_7f10_29a1);
+pub const GUID_ATTR_GHOST: GUID = GUID::from_u128(0x7e4a_1b82_0004_4f61_b2a5_3c8e_7f10_29a1);
 
 fn color_none() -> TF_DA_COLOR {
     TF_DA_COLOR {
         r#type: TF_CT_NONE,
         ..Default::default()
+    }
+}
+
+fn color_rgb(rgb_ref: u32) -> TF_DA_COLOR {
+    TF_DA_COLOR {
+        r#type: TF_CT_COLORREF,
+        Anonymous: TF_DA_COLOR_0 {
+            cr: COLORREF(rgb_ref),
+        },
     }
 }
 
@@ -47,7 +58,7 @@ struct AttrSpec {
     da: TF_DISPLAYATTRIBUTE,
 }
 
-fn all_specs() -> [AttrSpec; 3] {
+fn all_specs() -> [AttrSpec; 4] {
     [
         AttrSpec {
             guid: GUID_ATTR_INPUT,
@@ -63,6 +74,18 @@ fn all_specs() -> [AttrSpec; 3] {
             guid: GUID_ATTR_CONVERTED,
             desc: "Kaeru IME Converted",
             da: make_attr(TF_LS_SOLID, false, TF_ATTR_CONVERTED),
+        },
+        AttrSpec {
+            guid: GUID_ATTR_GHOST,
+            desc: "Kaeru IME Ghost Prediction",
+            da: TF_DISPLAYATTRIBUTE {
+                crText: color_rgb(0x0088_8888),
+                crBk: color_none(),
+                lsStyle: TF_LS_NONE,
+                fBoldLine: BOOL(0),
+                crLine: color_none(),
+                bAttr: TF_ATTR_OTHER,
+            },
         },
     ]
 }
@@ -205,6 +228,7 @@ pub struct DisplayAttrAtoms {
     pub input: u32,
     pub target_converted: u32,
     pub converted: u32,
+    pub ghost: u32,
 }
 
 /// Creates `ITfCategoryMgr` via `msctf.dll!TF_CreateCategoryMgr` (nano-COM, safe under
@@ -238,6 +262,7 @@ impl DisplayAttrAtoms {
                     .RegisterGUID(&GUID_ATTR_TARGET_CONVERTED)
                     .unwrap_or(0),
                 converted: cat_mgr.RegisterGUID(&GUID_ATTR_CONVERTED).unwrap_or(0),
+                ghost: cat_mgr.RegisterGUID(&GUID_ATTR_GHOST).unwrap_or(0),
             }
         }
     }
@@ -258,7 +283,7 @@ impl DisplayAttrAtoms {
         is_converting: bool,
         spans: &[crate::pipe_client::PreeditSpan],
     ) {
-        if self.input == 0 && self.target_converted == 0 {
+        if self.input == 0 && self.target_converted == 0 && self.ghost == 0 {
             return;
         }
         unsafe {
@@ -266,14 +291,15 @@ impl DisplayAttrAtoms {
                 return;
             };
             let _ = prop.Clear(ec, comp_range);
-            if !is_converting || spans.is_empty() {
+            let has_ghost = spans.iter().any(|s| s.ghost);
+            if (!is_converting && !has_ghost) || spans.is_empty() {
                 if self.input != 0 {
                     let var = VARIANT::from(self.input as i32);
                     let _ = prop.SetValue(ec, comp_range, &var);
                 }
                 return;
             }
-            // Tag each bunsetsu span individually (bold underline on focused segment, thin solid on others)
+            // Tag each span individually (ghost grey prediction, bold underline on focused bunsetsu, etc.)
             let Ok(span_range) = comp_range.Clone() else {
                 return;
             };
@@ -287,10 +313,16 @@ impl DisplayAttrAtoms {
                 }
                 let mut shifted = 0i32;
                 let _ = span_range.ShiftEnd(ec, utf16_len, &mut shifted, std::ptr::null());
-                let atom = if sp.focused {
-                    self.target_converted
+                let atom = if sp.ghost {
+                    self.ghost
+                } else if is_converting {
+                    if sp.focused {
+                        self.target_converted
+                    } else {
+                        self.converted
+                    }
                 } else {
-                    self.converted
+                    self.input
                 };
                 if atom != 0 {
                     let var = VARIANT::from(atom as i32);

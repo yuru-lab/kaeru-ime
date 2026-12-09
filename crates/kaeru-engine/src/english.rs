@@ -82,17 +82,62 @@ pub struct EnglishAssist {
     del1_index: Vec<(u64, u32)>,
     /// `(prev_word_idx, next_word_idx) -> log_count` bigram table.
     bigrams: HashMap<(u32, u32), f32>,
+    /// Optional real human misspelling direct lookup (`typo_lower -> correct_lower`) loaded from
+    /// `english_typos.tsv` (only consulted when `typo_lower` is NOT in `word_to_idx`).
+    human_typos: HashMap<String, String>,
 }
 
 impl EnglishAssist {
-    /// Loads `english_freq.tsv` (and optional `english_bigram.tsv`) from `lexicon_dir`.
+    /// Loads `english_freq.tsv` (plus optional `english_bigram.tsv`, `english_extra_freq.tsv`,
+    /// `english_extra_bigram.tsv`, and `english_typos.tsv`) from `lexicon_dir`.
     pub fn load_from_dir(lexicon_dir: &Path) -> Result<Self, String> {
         let freq_path = lexicon_dir.join("english_freq.tsv");
-        let uni_raw = std::fs::read_to_string(&freq_path)
+        let mut uni_raw = std::fs::read_to_string(&freq_path)
             .map_err(|e| format!("failed to read {}: {e}", freq_path.display()))?;
-        let bi_path = lexicon_dir.join("english_bigram.tsv");
-        let bi_raw = std::fs::read_to_string(&bi_path).ok();
-        Self::from_tsv(&uni_raw, bi_raw.as_deref())
+        if let Ok(extra_uni) = std::fs::read_to_string(lexicon_dir.join("english_extra_freq.tsv")) {
+            uni_raw.push('\n');
+            uni_raw.push_str(&extra_uni);
+        }
+        let mut bi_raw = std::fs::read_to_string(lexicon_dir.join("english_bigram.tsv")).ok();
+        if let Ok(extra_bi) = std::fs::read_to_string(lexicon_dir.join("english_extra_bigram.tsv")) {
+            let s = bi_raw.get_or_insert_with(String::new);
+            s.push('\n');
+            s.push_str(&extra_bi);
+        }
+        let mut eng = Self::from_tsv(&uni_raw, bi_raw.as_deref())?;
+        if let Ok(typo_raw) = std::fs::read_to_string(lexicon_dir.join("english_typos.tsv")) {
+            for line in typo_raw.lines() {
+                let mut it = line.split('\t');
+                let (Some(t), Some(c)) = (it.next(), it.next()) else {
+                    continue;
+                };
+                let tl = t.trim().to_ascii_lowercase();
+                let cl = c.trim().to_ascii_lowercase();
+                if tl.is_empty() || cl.is_empty() || tl == cl {
+                    continue;
+                }
+                let Some(&corr_idx) = eng.word_to_idx.get(&cl) else {
+                    continue;
+                };
+                // Even if a notorious web misspelling (`seperate`, `occurence`, `recieve`, `definately`)
+                // crept into the web unigram table, treat it as a typo when it is >=25x rarer than the
+                // canonical spelling (`ln(25) ~= 3.22`)!
+                let is_noisy_web_typo = match eng.word_to_idx.get(&tl) {
+                    None => true,
+                    Some(&t_idx) => {
+                        let t_lf = eng.words_alpha[t_idx as usize].1;
+                        let c_lf = eng.words_alpha[corr_idx as usize].1;
+                        (c_lf - t_lf) >= 3.22
+                    }
+                };
+                if is_noisy_web_typo {
+                    eng.word_to_idx.remove(&tl);
+                    eng.human_typos.entry(tl).or_insert(cl);
+                }
+            }
+            eng.human_typos.shrink_to_fit();
+        }
+        Ok(eng)
     }
 
     /// Builds `EnglishAssist` directly from unigram TSV (`word\tcount`) and optional bigram TSV (`w1 w2\tcount`).
@@ -153,7 +198,7 @@ impl EnglishAssist {
 
         let mut bigrams: HashMap<(u32, u32), f32> = HashMap::new();
         if let Some(btxt) = bigram_tsv {
-            for line in btxt.lines().take(80_000) {
+            for line in btxt.lines().take(250_000) {
                 let mut it = line.split('\t');
                 let Some(pair) = it.next() else {
                     continue;
@@ -170,7 +215,15 @@ impl EnglishAssist {
                     .and_then(|s| s.trim().parse::<f64>().ok())
                     .unwrap_or(1.0)
                     .max(1.0);
-                bigrams.insert((i1, i2), cnt.ln() as f32);
+                let lf = cnt.ln() as f32;
+                bigrams
+                    .entry((i1, i2))
+                    .and_modify(|v| {
+                        if lf > *v {
+                            *v = lf;
+                        }
+                    })
+                    .or_insert(lf);
             }
             bigrams.shrink_to_fit();
         }
@@ -180,6 +233,7 @@ impl EnglishAssist {
             word_to_idx,
             del1_index,
             bigrams,
+            human_typos: HashMap::new(),
         })
     }
 
@@ -222,6 +276,9 @@ impl EnglishAssist {
         let low = word.to_ascii_lowercase();
         if self.word_to_idx.contains_key(&low) {
             return word.to_string();
+        }
+        if let Some(corr) = self.human_typos.get(&low) {
+            return apply_case_like(word, corr);
         }
         let prev_idx = prev_word.and_then(|pw| self.word_to_idx.get(pw).copied());
         let qb = low.as_bytes();
@@ -338,8 +395,40 @@ impl EnglishAssist {
         out
     }
 
-    /// Contextually completes an English word prefix using bigram continuation + unigram frequency.
-    pub fn predict_words(&self, left_context: &str, prefix: &str, limit: usize) -> Vec<String> {
+    /// Returns true if any non-acronym alphabetic word in `text` is unknown (OOV).
+    pub fn has_unknown_alpha_word(&self, text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let touched_digit = (start > 0 && bytes[start - 1].is_ascii_digit())
+                    || (i < bytes.len() && bytes[i].is_ascii_digit());
+                let tok = &text[start..i];
+                if !touched_digit
+                    && tok.len() > 1
+                    && !(tok.len() <= 5 && tok.bytes().all(|b| b.is_ascii_uppercase()))
+                    && !self.contains_exact(tok)
+                {
+                    return true;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        false
+    }
+
+    /// Contextually completes an English word prefix and returns `(word, score, matched_bigram)`.
+    pub fn predict_words_scored(
+        &self,
+        left_context: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<(String, f32, bool)> {
         let p_low = prefix.trim().to_ascii_lowercase();
         if p_low.is_empty() || limit == 0 {
             return Vec::new();
@@ -350,7 +439,7 @@ impl EnglishAssist {
         let start = self
             .words_alpha
             .partition_point(|(w, _)| w.as_str() < p_low.as_str());
-        let mut scored: Vec<(f32, usize)> = Vec::new();
+        let mut scored: Vec<(f32, usize, bool)> = Vec::new();
         let min_len = if p_low.len() <= 3 {
             p_low.len() + 1
         } else {
@@ -365,19 +454,23 @@ impl EnglishAssist {
                 continue;
             }
             let bg = self.bigram_bonus(prev_idx, idx as u32);
-            let sc = if bg > 0.0 {
+            let has_bg = bg > 0.0;
+            let sc = if has_bg {
                 // Smoothed PMI-weighted bigram continuation so true collocations (`pull request`,
                 // `memory usage`, `let me know`, `very much`) beat generic function words.
                 20.0 + bg * 1.4 - lf * 0.10
             } else {
                 lf
             };
-            scored.push((sc, idx));
+            scored.push((sc, idx, has_bg));
         }
         if scored.is_empty() {
-            // Fallback: allow exact prefix match if no longer completion exists
             if let Some(&idx) = self.word_to_idx.get(&p_low) {
-                return vec![apply_case_like(prefix, &self.words_alpha[idx as usize].0)];
+                return vec![(
+                    apply_case_like(prefix, &self.words_alpha[idx as usize].0),
+                    self.words_alpha[idx as usize].1,
+                    false,
+                )];
             }
             return Vec::new();
         }
@@ -385,7 +478,15 @@ impl EnglishAssist {
         scored
             .into_iter()
             .take(limit)
-            .map(|(_, idx)| apply_case_like(prefix, &self.words_alpha[idx].0))
+            .map(|(sc, idx, has_bg)| (apply_case_like(prefix, &self.words_alpha[idx].0), sc, has_bg))
+            .collect()
+    }
+
+    /// Contextually completes an English word prefix using bigram continuation + unigram frequency.
+    pub fn predict_words(&self, left_context: &str, prefix: &str, limit: usize) -> Vec<String> {
+        self.predict_words_scored(left_context, prefix, limit)
+            .into_iter()
+            .map(|(w, _, _)| w)
             .collect()
     }
 }

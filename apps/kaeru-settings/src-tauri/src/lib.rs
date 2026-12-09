@@ -187,10 +187,34 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
         });
     }
 
-    // 6. Neural conversion model (zenz-v3.2-small)
-    let model = find_first_existing(&model_dirs, "ggml-model-Q5_K_M.gguf")
-        .or_else(|| find_first_existing(&model_dirs, "zenz-v3.2-small-Q5_K_M.gguf"));
-    if let Some(mp) = model {
+    // 6. Neural conversion model (kaeru-tonosama-v2.2 / v2.1 / v2.1-6l / otama-v2 preferred, fallback to zenz-v3.2-small)
+    let kaeru_model = find_first_existing(&model_dirs, "kaeru-tonosama-v2.2-Q5_K_M.gguf")
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2.2-Q4_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2.1-Q5_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2.1-Q4_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-v2.1-6l-Q5_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-v2.1-6l-Q4_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-otama-v2-Q5_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-otama-v2-Q4_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2-Q5_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-tonosama-v2-Q4_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-v2-6l-Q5_K_M.gguf"))
+        .or_else(|| find_first_existing(&model_dirs, "kaeru-v2-6l-Q4_K_M.gguf"));
+    if let Some(mp) = kaeru_model {
+        let sz = mp.metadata().map(|m| m.len()).unwrap_or(0);
+        let label = mp
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("kaeru-tonosama-v2.2");
+        out.push(InstalledAssetInfo {
+            name: format!("AI 変換モデル ({label})"),
+            license: "Kaeru Custom (CC-BY-SA 4.0)".into(),
+            installed: true,
+            detail: format!("導入済み ({})", format_bytes(sz)),
+        });
+    } else if let Some(mp) = find_first_existing(&model_dirs, "ggml-model-Q5_K_M.gguf")
+        .or_else(|| find_first_existing(&model_dirs, "zenz-v3.2-small-Q5_K_M.gguf"))
+    {
         let sz = mp.metadata().map(|m| m.len()).unwrap_or(0);
         out.push(InstalledAssetInfo {
             name: "AI 変換モデル (zenz-v3.2-small)".into(),
@@ -648,6 +672,7 @@ mod tests {
                         last_used_unix: 1_700_000_001,
                     },
                 ],
+                bigrams: Vec::new(),
             },
         )
         .unwrap();

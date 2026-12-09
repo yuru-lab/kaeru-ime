@@ -82,6 +82,10 @@ interface UserConfig {
   ai_rerank_enabled: boolean;
   active_model: string;
   live_conversion_enabled: boolean;
+  inline_prediction_enabled?: boolean;
+  inline_prediction_style?: "chip" | "ghost" | string;
+  zero_query_prediction_enabled?: boolean;
+  auto_ascii_enabled?: boolean;
   show_candidates_on_second_space?: boolean;
   gpu_offload: boolean;
   v2_threads: number;
@@ -284,6 +288,28 @@ function renderTabContent(s: AppState): string {
         <div class="toggle-row">
           <div class="t">予測変換</div>
           ${toggleSwitch('data-bool="prediction_enabled"', c.prediction_enabled)}
+        </div>
+        <div class="toggle-row">
+          <div class="t">Tab インライン予測（Tab一発で予測確定）</div>
+          ${toggleSwitch('data-bool="inline_prediction_enabled"', c.inline_prediction_enabled !== false)}
+        </div>
+        <div class="toggle-row">
+          <div class="t">確定直後の次語句予測（ゼロクエリ）</div>
+          ${toggleSwitch('data-bool="zero_query_prediction_enabled"', c.zero_query_prediction_enabled !== false)}
+        </div>
+        <div class="toggle-row">
+          <div class="t">大文字・URL入力時の自動一時英数（Shift+英字 / https:// / ./ 等）</div>
+          ${toggleSwitch('data-bool="auto_ascii_enabled"', c.auto_ascii_enabled !== false)}
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div class="t">インライン予測の表示スタイル</div>
+            <div class="desc">※ Preedit グレー表示は、アプリやエディタにより文字色が反映されない場合があります</div>
+          </div>
+          <select id="selInlinePredStyle" style="min-width: 240px;">
+            <option value="chip" ${c.inline_prediction_style !== "ghost" ? "selected" : ""}>1行ミニマルチップ（標準・推奨）</option>
+            <option value="ghost" ${c.inline_prediction_style === "ghost" ? "selected" : ""}>Preedit グレー表示（実験的・一部アプリ非対応）</option>
+          </select>
         </div>
         <div class="toggle-row">
           <div class="t">辞書登録の自動提案</div>
@@ -882,6 +908,17 @@ function render() {
     state.config.show_candidates_on_second_space = second;
     void saveConfig(
       second ? "2回目の変換で候補を表示します" : "1回目の変換で候補を表示します"
+    );
+  });
+
+  document.getElementById("selInlinePredStyle")?.addEventListener("change", (ev) => {
+    if (!state) return;
+    const style = (ev.target as HTMLSelectElement).value === "ghost" ? "ghost" : "chip";
+    state.config.inline_prediction_style = style;
+    void saveConfig(
+      style === "ghost"
+        ? "実験的 Preedit グレー表示に切り替えました"
+        : "1行ミニマルチップ表示（標準）に切り替えました"
     );
   });
 

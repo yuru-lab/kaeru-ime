@@ -14,11 +14,29 @@ if (Test-Path (Join-Path $Here "kaeru-ime.exe")) {
     $Exe = Join-Path $Here "kaeru-ime.exe"
     $Dylib = Join-Path $Here "llama.dll"
     $LexDir = if (Test-Path (Join-Path $Here "lexicon\vocab_trie.klex")) { Join-Path $Here "lexicon" } else { Join-Path $DataHome "lexicon" }
-    $Model = if (Test-Path (Join-Path $Here "models\ggml-model-Q5_K_M.gguf")) {
-        Join-Path $Here "models\ggml-model-Q5_K_M.gguf"
-    } else {
-        Join-Path $DataHome "models\ggml-model-Q5_K_M.gguf"
-    }
+    $Model = @(
+        (Join-Path $Here "models\kaeru-tonosama-v2.2-Q5_K_M.gguf"),
+        (Join-Path $DataHome "models\kaeru-tonosama-v2.2-Q5_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-tonosama-v2.2-Q4_K_M.gguf"),
+        (Join-Path $DataHome "models\kaeru-tonosama-v2.2-Q4_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-tonosama-v2.1-Q5_K_M.gguf"),
+        (Join-Path $DataHome "models\kaeru-tonosama-v2.1-Q5_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-tonosama-v2.1-Q4_K_M.gguf"),
+        (Join-Path $DataHome "models\kaeru-tonosama-v2.1-Q4_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-v2.1-6l-Q5_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-v2.1-6l-Q4_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-otama-v2-Q5_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-otama-v2-Q4_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-tonosama-v2-Q5_K_M.gguf"),
+        (Join-Path $DataHome "models\kaeru-tonosama-v2-Q5_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-tonosama-v2-Q4_K_M.gguf"),
+        (Join-Path $DataHome "models\kaeru-tonosama-v2-Q4_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-v2-6l-Q5_K_M.gguf"),
+        (Join-Path $Here "models\kaeru-v2-6l-Q4_K_M.gguf"),
+        (Join-Path $Here "models\ggml-model-Q5_K_M.gguf"),
+        (Join-Path $DataHome "models\ggml-model-Q5_K_M.gguf")
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $Model) { $Model = Join-Path $DataHome "models\ggml-model-Q5_K_M.gguf" }
 } else {
     # Source repository layout
     $RepoRoot = (Resolve-Path (Join-Path $Here "..\..\..")).Path
@@ -26,7 +44,23 @@ if (Test-Path (Join-Path $Here "kaeru-ime.exe")) {
     $Exe = Join-Path $RepoRoot "target\release\kaeru-ime.exe"
     $Dylib = Join-Path $RepoRoot ".experiments\llama-build-v2\bin\Release\llama.dll"
     $LexDir = Join-Path $RepoRoot ".experiments\v2-assets\lexicon"
-    $Model = Join-Path $RepoRoot ".experiments\v2-assets\models\zenz-v3.2-small-gguf\ggml-model-Q5_K_M.gguf"
+    $Model = @(
+        (Join-Path $RepoRoot "models\kaeru-tonosama-v2.2-Q5_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-tonosama-v2.2-Q4_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-tonosama-v2.1-Q5_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-tonosama-v2.1-Q4_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-v2.1-6l-Q5_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-v2.1-6l-Q4_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-otama-v2-Q5_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-otama-v2-Q4_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-tonosama-v2-Q5_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-tonosama-v2-Q4_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-v2-6l-Q5_K_M.gguf"),
+        (Join-Path $RepoRoot "models\kaeru-v2-6l-Q4_K_M.gguf"),
+        (Join-Path $RepoRoot ".experiments\v2-assets\models\zenz-v3.2-small-gguf\ggml-model-Q5_K_M.gguf"),
+        (Join-Path $RepoRoot "models\zenz-v3.2-small-Q5_K_M.gguf")
+    ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $Model) { $Model = Join-Path $RepoRoot "models\kaeru-tonosama-v2.2-Q5_K_M.gguf" }
 }
 
 if (-not (Test-Path $Exe)) { throw "kaeru-ime.exe not found at $Exe" }

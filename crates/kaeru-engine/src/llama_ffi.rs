@@ -363,6 +363,7 @@ pub struct LlamaRuntime {
     vocab_is_eog: Vec<bool>,
     vocab_is_zenz_marker: Vec<bool>,
     cached_prefix: Vec<i32>,
+    kaeru_v2_model: bool,
 }
 
 // Safety: LlamaRuntime owns its exclusive llama_context & model and is used via `&mut self`.
@@ -383,7 +384,19 @@ impl LlamaRuntime {
         mp.n_gpu_layers = cfg.n_gpu_layers;
 
         let mut overrides = [LlamaModelKvOverride::default(); 2];
-        if cfg.gpt2_pretokenizer_compat {
+        let kaeru_v2_model = std::fs::File::open(model_path)
+            .ok()
+            .and_then(|mut f| {
+                use std::io::Read;
+                let mut buf = vec![0u8; 4096];
+                let n = f.read(&mut buf).ok()?;
+                buf.truncate(n);
+                let has = |needle: &[u8]| buf.windows(needle.len()).any(|w| w == needle);
+                Some(has(b"sarvam-moe") || has(b"qwen3"))
+            })
+            .unwrap_or(false);
+        let skip_gpt2_override = cfg.gpt2_pretokenizer_compat && kaeru_v2_model;
+        if cfg.gpt2_pretokenizer_compat && !skip_gpt2_override {
             overrides[0].tag = 3; // LLAMA_KV_OVERRIDE_TYPE_STR
             for (i, &b) in b"tokenizer.ggml.pre".iter().enumerate() {
                 overrides[0].key[i] = b as c_char;
@@ -528,7 +541,15 @@ impl LlamaRuntime {
             vocab_is_eog,
             vocab_is_zenz_marker,
             cached_prefix: Vec::new(),
+            kaeru_v2_model,
         })
+    }
+
+    /// True when the loaded GGUF is a native Kaeru v2 Qwen3 model (`sarvam-moe` / `qwen3`
+    /// architecture trained with `<BOTAG>TYPO` and bilingual tasks).
+    #[inline]
+    pub fn is_kaeru_v2(&self) -> bool {
+        self.kaeru_v2_model
     }
 
     #[inline]

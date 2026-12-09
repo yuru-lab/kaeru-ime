@@ -553,9 +553,54 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         Ok(ids)
     }
 
-    /// Bilingual English spell-correction & phrase completion.
-    /// Uses Pure-Rust `EnglishAssist` (`< 0.2ms`) when loaded (always active for `ZenzV3`!),
-    /// falling back to neural `英:{input}\n→` generation for `KaeruCoreV3`.
+    /// Runs a single fast greedy pass with the native Kaeru v2 `<BOTAG>en` (`\u{ee03}en`)
+    /// bilingual prompt tag for English spell-correction or contextual word completion.
+    fn run_kaeru_en_greedy(
+        &mut self,
+        left_context: &str,
+        input: &str,
+        max_tokens: usize,
+        budget_ms: u32,
+    ) -> Result<String, String> {
+        let prompt = Self::format_zenz_v3_prompt(left_context, input, "en", 64, 32);
+        self.llama
+            .set_deadline(Duration::from_millis(budget_ms.max(20) as u64), None);
+        let res = (|| -> Result<String, String> {
+            let prefix = self.tokenize_prompt(&prompt)?;
+            let mut idx = self.llama.eval_prefix_cached(&prefix)?;
+            let mut out = String::new();
+            for pos in (prefix.len() as i32..).take(max_tokens.clamp(1, 48)) {
+                if self.llama.is_aborted() {
+                    break;
+                }
+                let top = top_k_log_probs(self.llama.logits_slice(idx)?, 1);
+                let Some(&(tok, _)) = top.first() else {
+                    break;
+                };
+                if self.llama.is_stop_token(tok) {
+                    break;
+                }
+                let piece = self.llama.token_piece(tok);
+                if piece.contains('\n') {
+                    break;
+                }
+                out.push_str(piece);
+                idx = self.llama.decode_step_multi(&[(0, tok, pos)])?[0];
+            }
+            Ok(out.trim().to_string())
+        })();
+        self.llama.clear_deadline();
+        res
+    }
+
+    /// Bilingual English spell-correction & contextual prefix completion.
+    ///
+    /// Uses Hybrid Neural (`<BOTAG>en` on Kaeru v2) × Pure-Rust `EnglishAssist` (`< 0.2ms`
+    /// SymSpell + real human typo table + bigram PMI):
+    /// - Prefix completion fuses full-sentence Kaeru v2 `<BOTAG>en` context with `EnglishAssist`
+    ///   collocation bigrams (dominant bigrams stay fast & accurate; multi-word context uses neural).
+    /// - Spell correction runs `<0.2ms` `EnglishAssist` first (preserving valid words with near-100%
+    ///   guard precision), and invokes Kaeru v2 `<BOTAG>en` only when an OOV typo remains unfixed.
     pub fn assist_english(
         &mut self,
         left_context: &str,
@@ -563,15 +608,96 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         max_tokens: usize,
         budget_ms: u32,
     ) -> Result<String, String> {
-        if let Some(ref eng) = self.english {
-            let trimmed = input.trim();
+        let trimmed = input.trim();
+        let is_kaeru_v2 = self.llama.is_kaeru_v2();
+
+        if self.english.is_some() {
+            // 1. Contextual single-word prefix completion (`en_predict`)
             if !trimmed.contains(' ') && max_tokens <= 8 {
-                if let Some(pred) = eng.predict_words(left_context, trimmed, 1).into_iter().next() {
+                let scored = self
+                    .english
+                    .as_ref()
+                    .unwrap()
+                    .predict_words_scored(left_context, trimmed, 12);
+                if is_kaeru_v2 && !trimmed.is_empty() {
+                    if let Ok(nn_raw) = self.run_kaeru_en_greedy(left_context, trimmed, 8, budget_ms) {
+                        let nn_first = nn_raw
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_matches(|c: char| !c.is_ascii_alphabetic());
+                        let low_pfx = trimmed.to_ascii_lowercase();
+                        let low_nn = nn_first.to_ascii_lowercase();
+                        let eng = self.english.as_ref().unwrap();
+                        if !low_nn.is_empty()
+                            && low_nn.starts_with(&low_pfx)
+                            && low_nn.len() > low_pfx.len()
+                            && eng.contains_exact(&low_nn)
+                        {
+                            let nn_bg_score = scored
+                                .iter()
+                                .find(|(w, _, bg)| *bg && w.eq_ignore_ascii_case(&low_nn))
+                                .map(|(_, sc, _)| *sc);
+                            let top_bg_score = scored
+                                .first()
+                                .filter(|(_, _, bg)| *bg)
+                                .map(|(_, sc, _)| *sc);
+                            // Promote Kaeru v2 full-context neural word when:
+                            // (a) `EnglishAssist` has no bigram match, OR
+                            // (b) Neural word is itself a valid bigram within 5.5 log-score of top bigram
+                            //     (resolves full-sentence context like `Looking forward to` + `he` -> `hearing`
+                            //      without overriding strong collocations like `merge request` / `unit tests`!).
+                            let allow_neural = match (top_bg_score, nn_bg_score) {
+                                (None, _) => true,
+                                (Some(t_sc), Some(n_sc)) => (t_sc - n_sc) <= 5.5,
+                                (Some(_), None) => false,
+                            };
+                            if allow_neural {
+                                // Match input capitalization
+                                let formatted = if trimmed.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                                    let mut chs = low_nn.chars();
+                                    match chs.next() {
+                                        Some(f) => format!("{}{}", f.to_ascii_uppercase(), chs.as_str()),
+                                        None => low_nn,
+                                    }
+                                } else {
+                                    low_nn
+                                };
+                                return Ok(formatted);
+                            }
+                        }
+                    }
+                }
+                if let Some((pred, _, _)) = scored.into_iter().next() {
                     return Ok(pred);
                 }
             }
-            return Ok(eng.correct_text(left_context, trimmed));
+
+            // 2. Spell correction (`en_spell`): fast <0.2ms `EnglishAssist` + Kaeru v2 OOV rescue
+            let (eng_fixed, has_oov) = {
+                let eng = self.english.as_ref().unwrap();
+                let fixed = eng.correct_text(left_context, trimmed);
+                let oov = eng.has_unknown_alpha_word(&fixed);
+                (fixed, oov)
+            };
+            if is_kaeru_v2 && has_oov {
+                let cap = max_tokens.max(trimmed.len() + 8).min(48);
+                if let Ok(nn_out) = self.run_kaeru_en_greedy(left_context, trimmed, cap, budget_ms) {
+                    let eng = self.english.as_ref().unwrap();
+                    let same_words =
+                        nn_out.split_whitespace().count() == trimmed.split_whitespace().count();
+                    if !nn_out.is_empty() && same_words && !eng.has_unknown_alpha_word(&nn_out) {
+                        return Ok(nn_out);
+                    }
+                }
+            }
+            return Ok(eng_fixed);
         }
+
+        if is_kaeru_v2 {
+            return self.run_kaeru_en_greedy(left_context, trimmed, max_tokens, budget_ms);
+        }
+
         let left_tail: String = left_context
             .chars()
             .rev()
@@ -829,6 +955,71 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         let mut total_blocked = 0usize;
         let mut ranked_typos: Vec<(f32, CandidateItem)> = Vec::new();
+
+        // Native Kaeru v2 `<BOTAG>TYPO` neural typo-repair pass (strictly destined for Rank #2+
+        // `VerifiedTypoRepair`, preserving `typo_cannot_hijack_primary_exact` invariant!).
+        // Confidence-gated so high-confidence clean inputs incur 0 ms extra latency.
+        let norm_chars = norm.chars().count().max(1) as f32;
+        let exact_low_conf = exact_top.is_none_or(|e| {
+            e.text == norm
+                || e.edit_kind != EditKind::Exact
+                || (e.score / norm_chars) < -0.22
+        });
+        let has_typo_cue = norm.ends_with('わ')
+            || norm.ends_with("しまし")
+            || norm.ends_with("てす")
+            || norm.contains("すいません")
+            || norm.contains("ふいんき")
+            || norm.contains("おたべ")
+            || norm.contains("えいく")
+            || norm.contains("えいって")
+            || norm.contains("きよう")
+            || norm.contains("しりよう")
+            || norm.contains("かいしや")
+            || norm.contains("じようぶ")
+            || norm.contains("げにん");
+        if self.llama.is_kaeru_v2()
+            && self.config.prompt_format == PromptFormat::ZenzV3
+            && !self.llama.is_aborted()
+            && (exact_is_kata_fallback || exact_low_conf || has_typo_cue)
+        {
+            if let Ok(mut neural_text) = self.run_kaeru_typo_tag_greedy(&req.left_context, norm) {
+                if !norm.ends_with('。') && neural_text.ends_with('。') {
+                    neural_text.pop();
+                }
+                let rchars_len = norm.chars().count().max(1);
+                let nchars_len = neural_text.chars().count();
+                let sane_len = nchars_len >= 1 && nchars_len <= rchars_len * 2 + 4;
+                if sane_len && !Self::has_tail_kata_corruption(&neural_text) {
+                    let differs = exact_top.is_none_or(|e| e.text != neural_text);
+                    if differs {
+                        let lm_delta = exact_top.and_then(|best_exact| {
+                            self.compare_naturalness_delta(
+                                &req.left_context,
+                                &best_exact.text,
+                                &neural_text,
+                            )
+                        });
+                        let natural_ok =
+                            exact_is_kata_fallback || lm_delta.is_none_or(|d| d >= -0.75);
+                        if natural_ok {
+                            let rank_key = lm_delta.unwrap_or(0.5) + 0.35;
+                            ranked_typos.push((
+                                rank_key,
+                                CandidateItem {
+                                    text: neural_text,
+                                    source: "kaeru_neural_typo".into(),
+                                    score: exact_top.map(|c| c.score - 0.20).unwrap_or(-5.0),
+                                    edit_kind: EditKind::CommonSlip,
+                                    reading_verified: true,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         for (v_idx, (vread, kind, _pen)) in variants.into_iter().take(2).enumerate() {
             if self.llama.is_aborted() || (v_idx > 0 && typo_t0.elapsed() >= half_budget) {
                 break;
@@ -878,6 +1069,42 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             })
             .collect();
         (out, total_blocked)
+    }
+
+    /// Runs a single fast greedy pass with the native Kaeru v2 `<BOTAG>TYPO` (`\u{ee03}TYPO`)
+    /// prompt tag to recover Japanese typos (e.g. `こんにちわ -> こんにちは`, `げにん -> 原因`,
+    /// `きようは -> 今日は`, `よろしくおねがいしまし -> よろしくお願いします`).
+    fn run_kaeru_typo_tag_greedy(
+        &mut self,
+        left_context: &str,
+        reading_hira: &str,
+    ) -> Result<String, String> {
+        let prompt = Self::format_zenz_v3_prompt(left_context, reading_hira, "TYPO", 64, 32);
+        let prefix = self.tokenize_prompt(&prompt)?;
+        let last_idx = self.llama.eval_prefix_cached(&prefix)?;
+        let max_steps = (reading_hira.chars().count() * 2 + 6).min(128);
+        let mut text = String::new();
+        let mut cur_logits_idx = last_idx;
+        for pos in (prefix.len() as i32..).take(max_steps) {
+            if self.llama.is_aborted() {
+                break;
+            }
+            let logits = self.llama.logits_slice(cur_logits_idx)?;
+            let top = top_k_log_probs(logits, 1);
+            let Some(&(tok, _lp)) = top.first() else {
+                break;
+            };
+            if self.llama.is_stop_token(tok) {
+                break;
+            }
+            text.push_str(self.llama.token_piece(tok));
+            let idxs = match self.llama.decode_step_multi(&[(0, tok, pos)]) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            cur_logits_idx = idxs[0];
+        }
+        Ok(text)
     }
 
     /// Runs adaptive Stage-2 Pro/Self rescoring strictly across exact beam candidates
@@ -3378,5 +3605,121 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         self.llama.clear_deadline();
         let (text, forwards, toks, acc) = result?;
         Ok((text, t0.elapsed().as_micros() as u64, forwards, toks, acc))
+    }
+
+    /// Fast `<0.2ms` contextual English word completion using loaded `EnglishAssist`.
+    pub fn predict_english_word(
+        &self,
+        left_context: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<String> {
+        self.english
+            .as_ref()
+            .map(|e| e.predict_words(left_context, prefix, limit))
+            .unwrap_or_default()
+    }
+
+    /// Converts an uppercase-started mixed ASCII+Japanese string (`AtoB` -> `AとB`, `Cgengo` -> `C言語`,
+    /// `Rustwotsukau` -> `Rustを使う`) using `ConversionRouteFsm::decompose_uppercase_mixed_segments`.
+    pub fn convert_uppercase_mixed(
+        &mut self,
+        raw: &str,
+        left_context: &str,
+        private: bool,
+    ) -> Vec<String> {
+        let Some(segments) = crate::route_fsm::ConversionRouteFsm::decompose_uppercase_mixed_segments(
+            raw,
+            self.english.as_ref(),
+        ) else {
+            return Vec::new();
+        };
+        let req = ConvertRequest {
+            reading: raw.to_string(),
+            left_context: left_context.to_string(),
+            raw_ascii: raw.to_string(),
+            private,
+            max_candidates: 4,
+            budget_ms: 140,
+            allow_typos: false,
+        };
+        let saved_bw = self.config.beam_width;
+        let saved_alpha = self.config.rescore_alpha;
+        self.config.beam_width = saved_bw.min(2);
+        self.config.rescore_alpha = 0.0;
+
+        let mut running_ctx = left_context.to_string();
+        let mut per_seg: Vec<(bool, Vec<String>)> = Vec::with_capacity(segments.len());
+        let mut failed = false;
+        for (i, seg) in segments.iter().enumerate() {
+            match seg {
+                crate::route_fsm::MixedSegment::Ascii { raw_span, .. } => {
+                    running_ctx.push_str(raw_span);
+                    per_seg.push((true, vec![raw_span.clone()]));
+                }
+                crate::route_fsm::MixedSegment::Japanese { kana, .. } => {
+                    let after_ascii = i > 0
+                        && matches!(segments[i - 1], crate::route_fsm::MixedSegment::Ascii { .. });
+                    match self.decode_pure_japanese_segment(
+                        &running_ctx,
+                        kana,
+                        &req,
+                        after_ascii,
+                        ConvertIntent::LivePreview,
+                    ) {
+                        Ok((cands, _)) if !cands.is_empty() => {
+                            running_ctx.push_str(&cands[0]);
+                            per_seg.push((false, cands));
+                        }
+                        Ok(_) => {
+                            running_ctx.push_str(kana);
+                            per_seg.push((false, vec![kana.clone()]));
+                        }
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.config.beam_width = saved_bw;
+        self.config.rescore_alpha = saved_alpha;
+        if failed || per_seg.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        let primary: String = per_seg
+            .iter()
+            .filter_map(|(_, c)| c.first().map(String::as_str))
+            .collect();
+        if !primary.is_empty() {
+            out.push(primary);
+        }
+        if let Some((alt_idx, (_, alt_choices))) = per_seg
+            .iter()
+            .enumerate()
+            .find(|(_, (is_ascii, c))| !is_ascii && c.len() > 1)
+        {
+            for alt in alt_choices.iter().skip(1).take(3) {
+                let composed: String = per_seg
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (_, c))| {
+                        if idx == alt_idx {
+                            alt.as_str()
+                        } else {
+                            c.first().map(String::as_str).unwrap_or("")
+                        }
+                    })
+                    .collect();
+                if !composed.is_empty() && !out.contains(&composed) {
+                    out.push(composed);
+                }
+            }
+        }
+        out
     }
 }

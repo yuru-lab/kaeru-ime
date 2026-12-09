@@ -448,6 +448,22 @@ impl Engine {
     pub fn history_entries_snapshot(&self) -> Vec<(String, String, u32, u64)> {
         self.history.entries_snapshot()
     }
+    pub fn history_bigrams_snapshot(&self) -> Vec<crate::history::BigramHistoryEntry> {
+        self.history.bigrams_snapshot()
+    }
+    pub fn record_history_bigram(&mut self, prev_surface: &str, reading: &str, surface: &str) {
+        self.history.record_bigram(prev_surface, reading, surface);
+    }
+    pub fn record_segment_chain_history(
+        &mut self,
+        prev_surface: Option<&str>,
+        segments: &[(String, String)],
+    ) {
+        self.history.record_segment_chain(prev_surface, segments);
+    }
+    pub fn history_zero_query_bigrams(&self, left_context: &str, limit: usize) -> Vec<String> {
+        self.history.zero_query_bigrams(left_context, limit)
+    }
     pub fn clear_history(&mut self) {
         self.history.clear();
     }

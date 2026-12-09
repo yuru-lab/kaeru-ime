@@ -32,15 +32,17 @@ pub use decoder::{
 pub use english::EnglishAssist;
 pub use graph::{GraphHint, KnowledgeGraph};
 pub use input_fsm::{
-    apply_kana_transform, compose_sticky_live_preview, to_fullwidth_ascii, to_halfwidth_katakana,
-    ImeKey, ImeModifiers, InputCommand, InputKeyFsm, InputModeKind, InputStateSync, KanaTransform,
-    PreeditBuffer,
+    apply_kana_transform, apply_word_case, compose_sticky_live_preview, is_auto_ascii_trigger,
+    is_url_or_path_token, to_fullwidth_ascii, to_halfwidth_katakana, ImeKey, ImeModifiers,
+    InputCommand, InputKeyFsm, InputModeKind, InputStateSync, KanaTransform, PreeditBuffer,
 };
 pub use lexicon::{
     KanjiReadingsTable, LatticeEdge, LexiconEntry, LexiconProvider, PrefixEntry, VocabTrie,
 };
 pub use llama_ffi::{LlamaConfig, LlamaRuntime};
-pub use personal::PersonalIndex;
+pub use personal::{
+    builtin_followup_predictions, frecency_score, should_break_chain, BigramRecord, PersonalIndex,
+};
 pub use reading_cursor::{AlignmentReport, CursorState, ReadingAligner};
 pub use rewriters::{run_rewriters, RewriterConfig, RewriterPlugin};
 pub use route_fsm::{ConversionRoute, ConversionRouteFsm, MixedSegment};

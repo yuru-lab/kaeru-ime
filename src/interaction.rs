@@ -1295,11 +1295,18 @@ impl Session {
             self.last_v2_commit_surface = None;
             return;
         }
+        if let Some(prev) = prev_surface {
+            self.engine.record_history_bigram(prev, reading, surface);
+        }
         if let Some(v2) = self.v2.as_mut() {
             v2.personal
                 .record_commit_with_prev(prev_surface, reading, surface, false);
         }
-        self.last_v2_commit_surface = Some(surface.to_string());
+        self.last_v2_commit_surface = if kaeru_engine::should_break_chain(surface) {
+            None
+        } else {
+            Some(surface.to_string())
+        };
     }
     /// Post-commit retroactive context verification (`before + candidate + right_context`) for Kaeru v2.
     pub fn check_retroactive_fix_v2(
@@ -1498,7 +1505,151 @@ impl Session {
         }
         let snap = self.engine.history_entries_snapshot();
         v2.personal.replace_history_entries(&snap, limit);
+        let bg_snap = self.engine.history_bigrams_snapshot();
+        v2.personal.replace_bigram_entries(&bg_snap);
     }
+
+    /// Zero-query next-phrase predictions immediately after committing a word/clause.
+    /// Ranks personal Frecency-weighted bigram chains first, falling back to lightweight
+    /// built-in Japanese follow-ups when slots remain.
+    pub fn zero_query_predictions(
+        &self,
+        left_context: &str,
+        private: bool,
+        limit: usize,
+    ) -> Vec<String> {
+        if private || limit == 0 {
+            return Vec::new();
+        }
+        if let Some(v2) = self.v2.as_ref() {
+            let mut out = Vec::new();
+            for hit in v2.personal.zero_query_predictions(left_context, limit) {
+                if !out.contains(&hit.surface) {
+                    out.push(hit.surface);
+                }
+            }
+            return out;
+        }
+        let mut out = self.engine.history_zero_query_bigrams(left_context, limit);
+        if out.len() < limit {
+            for surf in kaeru_engine::builtin_followup_predictions(left_context) {
+                if out.len() >= limit {
+                    break;
+                }
+                if !out.iter().any(|s| s == surf) {
+                    out.push(surf.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Context-aware English word completion for temporary ASCII mode, combining ASCII
+    /// `user_dictionary` entries and `EnglishAssist` while preserving input casing.
+    pub fn predict_english_word(
+        &self,
+        left_context: &str,
+        prefix: &str,
+        limit: usize,
+        user_dict: &[crate::config::UserDictEntry],
+    ) -> Vec<String> {
+        if prefix.len() < 2
+            || limit == 0
+            || kaeru_engine::is_url_or_path_token(prefix)
+            || !prefix.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return Vec::new();
+        }
+        let p_low = prefix.to_ascii_lowercase();
+        let mut out = Vec::new();
+        for entry in user_dict {
+            if !entry.surface.is_ascii() {
+                continue;
+            }
+            let surf_low = entry.surface.to_ascii_lowercase();
+            let read_low = entry.reading.to_ascii_lowercase();
+            if surf_low.starts_with(&p_low)
+                || (!read_low.is_empty()
+                    && read_low.is_ascii()
+                    && read_low.starts_with(&p_low))
+            {
+                let cased = kaeru_engine::apply_word_case(prefix, &entry.surface);
+                if cased != prefix && !out.contains(&cased) {
+                    out.push(cased);
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        if let Some(v2) = self.v2.as_ref() {
+            for w in v2.predict_english_word(left_context, prefix, limit) {
+                let cased = kaeru_engine::apply_word_case(prefix, &w);
+                if cased != prefix && !out.contains(&cased) {
+                    out.push(cased);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Converts an uppercase-started mixed ASCII+Japanese token (`AtoB`, `Cgengo`, `Rustwotsukau`)
+    /// into natural mixed candidates (`["AとB"]`, `["C言語", "Cげんご"]`).
+    pub fn convert_uppercase_mixed(
+        &mut self,
+        raw: &str,
+        left_context: &str,
+        private: bool,
+        user_dict: &[crate::config::UserDictEntry],
+    ) -> Vec<String> {
+        if let Some(v2) = self.v2.as_mut() {
+            return v2.convert_uppercase_mixed(raw, left_context, private);
+        }
+        let Some(segments) =
+            kaeru_engine::ConversionRouteFsm::decompose_uppercase_mixed_segments(raw, None)
+        else {
+            return Vec::new();
+        };
+        let mut primary = String::new();
+        let mut hira_fallback = String::new();
+        for seg in &segments {
+            match seg {
+                kaeru_engine::MixedSegment::Ascii { raw_span, .. } => {
+                    primary.push_str(raw_span);
+                    hira_fallback.push_str(raw_span);
+                }
+                kaeru_engine::MixedSegment::Japanese { kana, .. } => {
+                    hira_fallback.push_str(kana);
+                    let dict_hit = user_dict
+                        .iter()
+                        .find(|e| normalize(&e.reading) == *kana)
+                        .map(|e| e.surface.clone())
+                        .or_else(|| {
+                            self.engine
+                                .dictionary()
+                                .lookup(kana)
+                                .into_iter()
+                                .next()
+                                .map(|c| c.text)
+                        })
+                        .unwrap_or_else(|| kana.clone());
+                    primary.push_str(&dict_hit);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if !primary.is_empty() {
+            out.push(primary);
+        }
+        if !hira_fallback.is_empty() && !out.contains(&hira_fallback) {
+            out.push(hira_fallback);
+        }
+        out
+    }
+
     pub fn predict(
         &mut self,
         reading: &str,
@@ -1572,7 +1723,29 @@ impl Session {
             }
             return out;
         }
-        // 3. Fallback sample dictionary lookup (for tests / demo mode)
+        // 3. Fallback history + sample dictionary lookup (for tests / demo / no-AI mode)
+        if !private && self.engine.history_enabled() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut hist_hits: Vec<(String, f32)> = self
+                .engine
+                .history_entries_snapshot()
+                .into_iter()
+                .filter(|(r, _, _, _)| normalize(r).starts_with(&norm_reading))
+                .map(|(_, s, c, ts)| (s, kaeru_engine::frecency_score(c, ts, now)))
+                .collect();
+            hist_hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (s, _) in hist_hits {
+                if seen.insert(s.clone()) {
+                    out.push(s);
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
         for cand in self.engine.dictionary().lookup(trimmed) {
             if seen.insert(cand.text.clone()) {
                 out.push(cand.text);
@@ -3236,41 +3409,58 @@ impl Session {
         if let Some(active) = self.active.as_mut().filter(|a| a.revision == revision) {
             if !active.committed {
                 active.committed = true;
-                if let Some(v2) = self.v2.as_mut() {
-                    if !active.request.private && active.request.kind == InputKind::Normal {
-                        v2.personal.record_commit_with_prev(
-                            self.last_v2_commit_surface.as_deref(),
-                            &active.request.reading,
-                            &committed_text,
-                            active.request.private,
-                        );
-                        self.last_v2_commit_surface = Some(committed_text.clone());
-                    } else {
-                        self.last_v2_commit_surface = None;
+                let prev_surface = self.last_v2_commit_surface.clone();
+                let reading = active.request.reading.clone();
+                let is_normal_public =
+                    !active.request.private && active.request.kind == InputKind::Normal;
+                if is_normal_public {
+                    if let Some(prev) = prev_surface.as_deref() {
+                        self.engine
+                            .record_history_bigram(prev, &reading, &committed_text);
                     }
-                }
-                if active.segments.len() > 1
-                    && !active.request.private
-                    && active.request.kind == InputKind::Normal
-                {
-                    if let Some(choice) =
-                        active.candidates.iter().find(|c| c.text == committed_text)
-                    {
-                        for seg in choice_segment_states(&active.segments, choice) {
-                            if let Some(v2) = self.v2.as_mut() {
-                                v2.personal.record_commit(&seg.reading, &seg.selected_text, false);
+                    if let Some(v2) = self.v2.as_mut() {
+                        v2.personal.record_commit_with_prev(
+                            prev_surface.as_deref(),
+                            &reading,
+                            &committed_text,
+                            false,
+                        );
+                    }
+                    let mut chain_tail = committed_text.clone();
+                    if active.segments.len() > 1 {
+                        if let Some(choice) =
+                            active.candidates.iter().find(|c| c.text == committed_text)
+                        {
+                            let seg_pairs: Vec<(String, String)> =
+                                choice_segment_states(&active.segments, choice)
+                                    .into_iter()
+                                    .map(|seg| (seg.reading, seg.selected_text))
+                                    .collect();
+                            if !seg_pairs.is_empty() {
+                                if let Some(v2) = self.v2.as_mut() {
+                                    v2.personal.record_segment_chain(
+                                        prev_surface.as_deref(),
+                                        &seg_pairs,
+                                        false,
+                                    );
+                                }
+                                self.engine.record_segment_chain_history(
+                                    prev_surface.as_deref(),
+                                    &seg_pairs,
+                                );
+                                if let Some((_, last_seg)) = seg_pairs.last() {
+                                    chain_tail = last_seg.clone();
+                                }
                             }
-                            self.engine.record_segment_history(
-                                &Request {
-                                    reading: seg.reading.clone(),
-                                    context: String::new(),
-                                    kind: InputKind::Normal,
-                                    private: false,
-                                },
-                                &seg.selected_text,
-                            );
                         }
                     }
+                    self.last_v2_commit_surface = if kaeru_engine::should_break_chain(&chain_tail) {
+                        None
+                    } else {
+                        Some(chain_tail)
+                    };
+                } else {
+                    self.last_v2_commit_surface = None;
                 }
             }
         }

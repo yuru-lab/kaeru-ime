@@ -65,8 +65,20 @@ pub struct UserConfig {
     pub ai_rerank_enabled: bool,
     /// Active model profile ("kaeru_v2" unified flagship AI, or "none" to disable AI).
     pub active_model: String,
-    /// Enable Kaeru v2 live conversion (convert automatically while typing after a short pause).
+    /// Live conversion ON/OFF (disabled by default for predictable manual Space conversion).
     pub live_conversion_enabled: bool,
+    /// Enable Tab one-key inline prediction acceptance (while typing and post-commit zero-query).
+    #[serde(default = "default_true")]
+    pub inline_prediction_enabled: bool,
+    /// Inline prediction presentation style: `"chip"` (1-line minimal chip, default) or `"ghost"` (experimental preedit grey text).
+    #[serde(default = "default_inline_prediction_style")]
+    pub inline_prediction_style: String,
+    /// Enable post-commit zero-query next-phrase prediction before any new keystrokes.
+    #[serde(default = "default_true")]
+    pub zero_query_prediction_enabled: bool,
+    /// Enable automatic temporary ASCII input on uppercase starts (`Shift+A..Z`) and URLs/paths (`https://`, `./`, `~/`, `/cmd`, `@user`).
+    #[serde(default = "default_true")]
+    pub auto_ascii_enabled: bool,
     /// Show the candidate popup window on the 2nd Space/Convert press (MS-IME / Mozc style)
     /// instead of opening it immediately on the 1st Space press.
     pub show_candidates_on_second_space: bool,
@@ -123,6 +135,10 @@ impl Default for UserConfig {
             ai_rerank_enabled: true,
             active_model: "kaeru_v2".to_string(),
             live_conversion_enabled: false,
+            inline_prediction_enabled: true,
+            inline_prediction_style: "chip".to_string(),
+            zero_query_prediction_enabled: true,
+            auto_ascii_enabled: true,
             show_candidates_on_second_space: true,
             gpu_offload: false,
             v2_threads: 4,
@@ -198,6 +214,11 @@ impl UserConfig {
         self.style_rules
             .retain(|r| !r.from.trim().is_empty() && !r.to.trim().is_empty() && r.from != r.to);
         self.extra_dictionaries.retain(|p| !p.trim().is_empty());
+        self.inline_prediction_style = if self.inline_prediction_style == "ghost" {
+            "ghost".to_string()
+        } else {
+            "chip".to_string()
+        };
         self
     }
 
@@ -237,6 +258,14 @@ impl UserConfig {
         }
         set
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_inline_prediction_style() -> String {
+    "chip".to_string()
 }
 
 pub fn default_style_profiles() -> Vec<StyleProfile> {

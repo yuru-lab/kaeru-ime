@@ -194,3 +194,121 @@ fn route_fsm_enforces_provenance_and_mutually_exclusive_routes() {
         }
     );
 }
+
+#[test]
+fn uppercase_mixed_decomposition_handles_symbols_words_and_guards_english() {
+    let eng = EnglishAssist::from_tsv(
+        "typo\t2000000\nrust\t4000000\ncode\t250000000\napple\t3000000\natom\t1000000\nat\t50000000\ntype\t4000000\nscript\t2000000\ngit\t3000000\nhub\t3000000\n",
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        ConversionRouteFsm::decompose_uppercase_mixed_segments("AtoB", Some(&eng)),
+        Some(vec![
+            MixedSegment::Ascii {
+                raw_span: "A".into(),
+                resolved_word: "A".into(),
+                is_english_dict: false,
+            },
+            MixedSegment::Japanese {
+                kana: "と".into(),
+                raw: "to".into(),
+            },
+            MixedSegment::Ascii {
+                raw_span: "B".into(),
+                resolved_word: "B".into(),
+                is_english_dict: false,
+            },
+        ])
+    );
+    assert_eq!(
+        ConversionRouteFsm::decompose_uppercase_mixed_segments("Cgengo", Some(&eng)),
+        Some(vec![
+            MixedSegment::Ascii {
+                raw_span: "C".into(),
+                resolved_word: "C".into(),
+                is_english_dict: false,
+            },
+            MixedSegment::Japanese {
+                kana: "げんご".into(),
+                raw: "gengo".into(),
+            },
+        ])
+    );
+    assert_eq!(
+        ConversionRouteFsm::decompose_uppercase_mixed_segments("Asan", Some(&eng)),
+        Some(vec![
+            MixedSegment::Ascii {
+                raw_span: "A".into(),
+                resolved_word: "A".into(),
+                is_english_dict: false,
+            },
+            MixedSegment::Japanese {
+                kana: "さん".into(),
+                raw: "san".into(),
+            },
+        ])
+    );
+    assert_eq!(
+        ConversionRouteFsm::decompose_uppercase_mixed_segments("Ssaizu", Some(&eng)),
+        Some(vec![
+            MixedSegment::Ascii {
+                raw_span: "S".into(),
+                resolved_word: "S".into(),
+                is_english_dict: false,
+            },
+            MixedSegment::Japanese {
+                kana: "さいず".into(),
+                raw: "saizu".into(),
+            },
+        ])
+    );
+    assert_eq!(
+        ConversionRouteFsm::decompose_uppercase_mixed_segments("AIwotsukau", Some(&eng)),
+        Some(vec![
+            MixedSegment::Ascii {
+                raw_span: "AI".into(),
+                resolved_word: "AI".into(),
+                is_english_dict: false,
+            },
+            MixedSegment::Japanese {
+                kana: "をつかう".into(),
+                raw: "wotsukau".into(),
+            },
+        ])
+    );
+    assert_eq!(
+        ConversionRouteFsm::decompose_uppercase_mixed_segments("Rustwotsukau", Some(&eng)),
+        Some(vec![
+            MixedSegment::Ascii {
+                raw_span: "Rust".into(),
+                resolved_word: "Rust".into(),
+                is_english_dict: true,
+            },
+            MixedSegment::Japanese {
+                kana: "をつかう".into(),
+                raw: "wotsukau".into(),
+            },
+        ])
+    );
+
+    // Must NOT misclassify real English words, prefixes, acronyms, CamelCase, or URLs
+    for keep_ascii in [
+        "Apple",
+        "Rust",
+        "Typ",
+        "At",
+        "Ato",
+        "API",
+        "TypeScript",
+        "GitHub",
+        "https://example.com",
+    ] {
+        assert_eq!(
+            ConversionRouteFsm::decompose_uppercase_mixed_segments(keep_ascii, Some(&eng)),
+            None,
+            "must NOT split {keep_ascii}"
+        );
+    }
+}

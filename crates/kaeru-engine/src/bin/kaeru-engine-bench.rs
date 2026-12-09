@@ -90,6 +90,46 @@ struct BilingualBench {
 }
 
 #[derive(Deserialize)]
+struct SweetPlusCase {
+    id: String,
+    #[serde(default)]
+    context: String,
+    reading: String,
+    expected: Vec<String>,
+    #[serde(default)]
+    relaxed: Vec<String>,
+    #[serde(default)]
+    allow_typos: bool,
+}
+
+#[derive(Deserialize)]
+struct SweetPlusBench {
+    categories: std::collections::BTreeMap<String, Vec<SweetPlusCase>>,
+}
+
+/// Relaxed surface normalization matching sweet-zenz variant tolerance
+/// (fullwidth/halfwidth ASCII & digits, ASCII case, whitespace/punctuation/hyphens).
+fn normalize_relaxed(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let mapped = match ch {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            '\u{3000}' => ' ',
+            other => other,
+        };
+        let lower = mapped.to_ascii_lowercase();
+        if matches!(
+            lower,
+            ' ' | '\t' | '・' | '-' | '‐' | '‑' | '–' | '—' | '。' | '、' | '.' | ',' | '!' | '?'
+        ) {
+            continue;
+        }
+        out.push(lower);
+    }
+    out
+}
+
+#[derive(Deserialize)]
 struct BatchRow {
     id: String,
     #[serde(default)]
@@ -222,7 +262,8 @@ fn main() -> Result<(), String> {
         "plain" => PromptFormat::PlainJapaneseLm,
         other => return Err(format!("unknown prompt-format: {other}")),
     };
-    let compat = args.iter().any(|a| a == "--gpt2-compat") || prompt_format == PromptFormat::ZenzV3;
+    let compat = !args.iter().any(|a| a == "--no-gpt2-compat")
+        && (args.iter().any(|a| a == "--gpt2-compat") || prompt_format == PromptFormat::ZenzV3);
     let threads = val(&args, "--threads")
         .unwrap_or("4")
         .parse::<i32>()
@@ -555,8 +596,10 @@ fn main() -> Result<(), String> {
     let run_ajimee = !args.iter().any(|a| a == "--skip-ajimee");
     let run_ext = !args.iter().any(|a| a == "--skip-extended");
     let run_rank20 = !args.iter().any(|a| a == "--skip-rank20");
+    let run_sweet_plus = !args.iter().any(|a| a == "--skip-sweet-plus");
+    let run_unseen = !args.iter().any(|a| a == "--skip-unseen");
 
-    // 1. AJIMEE 200 evaluation (with fine-grained CER, Kanji F1, length buckets, & full per-case log)
+    // 1. AJIMEE 200 evaluation (with fine-grained CER, MinCER, Kanji F1, length buckets, & full per-case log)
     let mut ajimee_hits = 0usize;
     let mut ajimee_ctx_hits = 0usize;
     let mut ajimee_ctx_tot = 0usize;
@@ -571,6 +614,7 @@ fn main() -> Result<(), String> {
     let mut ajimee_all_cases: Vec<serde_json::Value> = Vec::new();
     let mut ajimee_ed_sum = 0usize;
     let mut ajimee_ref_chars = 0usize;
+    let mut ajimee_macro_cer_sum = 0.0f64;
     let mut ajimee_t3_ed_sum = 0usize;
     let mut ajimee_t3_ref_chars = 0usize;
     let mut ajimee_kanji_match = 0usize;
@@ -628,6 +672,7 @@ fn main() -> Result<(), String> {
             let (ed1, ref1, best_gold) = best_cer_against(top1, &item.expected_output);
             ajimee_ed_sum += ed1;
             ajimee_ref_chars += ref1;
+            ajimee_macro_cer_sum += (ed1 as f64 * 100.0) / ref1.max(1) as f64;
             let (km, kp, kg) = kanji_lcs_counts(top1, best_gold);
             ajimee_kanji_match += km;
             ajimee_kanji_pred += kp;
@@ -970,6 +1015,243 @@ fn main() -> Result<(), String> {
         });
     }
 
+    // 5. Sweet-zenz aligned + Kaeru-alpha practical suite (330 cases, exact & relaxed scoring)
+    let mut sweet_plus_report = json!({});
+    if run_sweet_plus && Path::new("benchmarks/cases_v8_sweet_plus.json").is_file() {
+        let sp: SweetPlusBench = serde_json::from_str(
+            &std::fs::read_to_string("benchmarks/cases_v8_sweet_plus.json")
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut cat_json = serde_json::Map::new();
+        let mut tot_n = 0usize;
+        let mut tot_exact = 0usize;
+        let mut tot_relaxed = 0usize;
+        let mut tot_ed = 0usize;
+        let mut tot_ref = 0usize;
+        let mut sw_n = 0usize;
+        let mut sw_exact = 0usize;
+        let mut sw_relaxed = 0usize;
+        let mut sw_ed = 0usize;
+        let mut sw_ref = 0usize;
+        let mut all_times: Vec<u64> = Vec::new();
+
+        for (cname, cases) in &sp.categories {
+            let mut exact_hits = 0usize;
+            let mut relaxed_hits = 0usize;
+            let mut top3_exact = 0usize;
+            let mut ed_sum = 0usize;
+            let mut ref_sum = 0usize;
+            let mut times = Vec::with_capacity(cases.len());
+            let mut misses = Vec::new();
+
+            for c in cases {
+                let res = engine.convert(&ConvertRequest {
+                    reading: c.reading.clone(),
+                    left_context: c.context.clone(),
+                    private: false,
+                    max_candidates: 8,
+                    budget_ms,
+                    allow_typos: c.allow_typos,
+                    ..Default::default()
+                })?;
+                times.push(res.elapsed_us);
+                all_times.push(res.elapsed_us);
+                let top1 = res.candidates.first().map(|x| x.text.as_str()).unwrap_or("");
+                let (ed, rlen, _) = best_cer_against(top1, &c.expected);
+                ed_sum += ed;
+                ref_sum += rlen;
+                let h_exact = c.expected.iter().any(|e| e == top1);
+                let top1_norm = normalize_relaxed(top1);
+                let h_relaxed = h_exact
+                    || c.expected
+                        .iter()
+                        .chain(c.relaxed.iter())
+                        .any(|e| normalize_relaxed(e) == top1_norm);
+                let h3 = res
+                    .candidates
+                    .iter()
+                    .take(3)
+                    .any(|x| c.expected.iter().any(|e| e == &x.text));
+                if h_exact {
+                    exact_hits += 1;
+                }
+                if h_relaxed {
+                    relaxed_hits += 1;
+                } else if misses.len() < 6 {
+                    misses.push(json!({"id": c.id, "reading": c.reading, "pred": top1, "gold": c.expected[0]}));
+                }
+                if h3 {
+                    top3_exact += 1;
+                }
+            }
+            let n = cases.len().max(1);
+            let cer = if ref_sum > 0 { (ed_sum as f64 * 100.0) / ref_sum as f64 } else { 0.0 };
+            cat_json.insert(
+                cname.clone(),
+                json!({
+                    "n": cases.len(),
+                    "exact_pct": ((exact_hits as f64 * 100.0) / n as f64 * 100.0).round() / 100.0,
+                    "relaxed_pct": ((relaxed_hits as f64 * 100.0) / n as f64 * 100.0).round() / 100.0,
+                    "top3_exact_pct": ((top3_exact as f64 * 100.0) / n as f64 * 100.0).round() / 100.0,
+                    "cer_pct": (cer * 100.0).round() / 100.0,
+                    "char_acc_pct": ((100.0 - cer).max(0.0) * 100.0).round() / 100.0,
+                    "p50_ms": percentile_ms(times.clone(), 50),
+                    "p95_ms": percentile_ms(times, 95),
+                    "misses": misses,
+                }),
+            );
+            tot_n += cases.len();
+            tot_exact += exact_hits;
+            tot_relaxed += relaxed_hits;
+            tot_ed += ed_sum;
+            tot_ref += ref_sum;
+            if cname != "kaeru_alpha_stress" {
+                sw_n += cases.len();
+                sw_exact += exact_hits;
+                sw_relaxed += relaxed_hits;
+                sw_ed += ed_sum;
+                sw_ref += ref_sum;
+            }
+        }
+        let tot_cer = if tot_ref > 0 { (tot_ed as f64 * 100.0) / tot_ref as f64 } else { 0.0 };
+        let sw_cer = if sw_ref > 0 { (sw_ed as f64 * 100.0) / sw_ref as f64 } else { 0.0 };
+        sweet_plus_report = json!({
+            "categories": cat_json,
+            "sweet_aligned_9cat": {
+                "n": sw_n,
+                "exact_pct": ((sw_exact as f64 * 100.0) / sw_n.max(1) as f64 * 100.0).round() / 100.0,
+                "relaxed_pct": ((sw_relaxed as f64 * 100.0) / sw_n.max(1) as f64 * 100.0).round() / 100.0,
+                "cer_pct": (sw_cer * 100.0).round() / 100.0,
+                "char_acc_pct": ((100.0 - sw_cer).max(0.0) * 100.0).round() / 100.0,
+            },
+            "overall": {
+                "n": tot_n,
+                "exact_pct": ((tot_exact as f64 * 100.0) / tot_n.max(1) as f64 * 100.0).round() / 100.0,
+                "relaxed_pct": ((tot_relaxed as f64 * 100.0) / tot_n.max(1) as f64 * 100.0).round() / 100.0,
+                "cer_pct": (tot_cer * 100.0).round() / 100.0,
+                "char_acc_pct": ((100.0 - tot_cer).max(0.0) * 100.0).round() / 100.0,
+                "p50_ms": percentile_ms(all_times.clone(), 50),
+                "p95_ms": percentile_ms(all_times, 95),
+            }
+        });
+    }
+
+    // 6. Optional 260-case Unseen Generalization Holdout (`benchmarks/cases_v9_unseen_holdout.json`)
+    let mut unseen_report = json!({});
+    let unseen_path = Path::new("benchmarks/cases_v9_unseen_holdout.json");
+    if run_unseen && unseen_path.exists() {
+        let uh: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(unseen_path).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut cat_map = serde_json::Map::new();
+        let (mut es_hits, mut es_n) = (0usize, 0usize);
+        let (mut eg_hits, mut eg_n) = (0usize, 0usize);
+        let (mut ep_hits, mut ep_n) = (0usize, 0usize);
+        let (mut jp_hits, mut jp_n) = (0usize, 0usize);
+        if let Some(cats) = uh.get("categories").and_then(|v| v.as_object()) {
+            for (cat, arr_val) in cats {
+                let Some(arr) = arr_val.as_array() else {
+                    continue;
+                };
+                let mut hits = 0usize;
+                let mut misses = Vec::new();
+                for item in arr {
+                    let ctx = item.get("context").and_then(|v| v.as_str()).unwrap_or("");
+                    let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if cat.starts_with("en_spell") {
+                        let inp = item.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                        let exps: Vec<&str> = item
+                            .get("expected")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                            .unwrap_or_default();
+                        let pred = engine.assist_english(ctx, inp, 24, budget_ms)?;
+                        let ok = exps.iter().any(|e| e.eq_ignore_ascii_case(pred.trim()));
+                        if ok {
+                            hits += 1;
+                        } else if misses.len() < 5 {
+                            misses.push(json!({"id": id, "in": inp, "pred": pred, "gold": exps.first().copied().unwrap_or("")}));
+                        }
+                    } else if cat.starts_with("en_predict") {
+                        let pfx = item.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+                        let exps: Vec<&str> = item
+                            .get("expected_any")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                            .unwrap_or_default();
+                        let pred = engine.assist_english(ctx, pfx, 6, budget_ms)?;
+                        let fw = pred.split_whitespace().next().unwrap_or("");
+                        let ok = exps.iter().any(|e| e.eq_ignore_ascii_case(fw));
+                        if ok {
+                            hits += 1;
+                        } else if misses.len() < 5 {
+                            misses.push(json!({"id": id, "ctx": ctx, "pfx": pfx, "pred": pred, "exp": exps}));
+                        }
+                    } else if cat.starts_with("jp_") {
+                        let reading = item.get("reading").and_then(|v| v.as_str()).unwrap_or("");
+                        let exps: Vec<&str> = item
+                            .get("expected")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                            .unwrap_or_default();
+                        let req = ConvertRequest {
+                            reading: reading.to_string(),
+                            left_context: ctx.to_string(),
+                            max_candidates: 5,
+                            budget_ms,
+                            allow_typos: false,
+                            ..Default::default()
+                        };
+                        let res = engine.convert(&req)?;
+                        let top1 = res.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
+                        let ok = exps.iter().any(|e| *e == top1);
+                        if ok {
+                            hits += 1;
+                        } else if misses.len() < 5 {
+                            misses.push(json!({"id": id, "reading": reading, "pred": top1, "gold": exps.first().copied().unwrap_or("")}));
+                        }
+                    }
+                }
+                let n = arr.len();
+                if cat == "en_spell_guard" {
+                    eg_hits += hits;
+                    eg_n += n;
+                } else if cat.starts_with("en_spell") {
+                    es_hits += hits;
+                    es_n += n;
+                } else if cat.starts_with("en_predict") {
+                    ep_hits += hits;
+                    ep_n += n;
+                } else if cat.starts_with("jp_") {
+                    jp_hits += hits;
+                    jp_n += n;
+                }
+                cat_map.insert(
+                    cat.clone(),
+                    json!({
+                        "n": n,
+                        "hits": hits,
+                        "pct": ((hits as f64 * 100.0) / n.max(1) as f64 * 100.0).round() / 100.0,
+                        "misses": misses,
+                    }),
+                );
+            }
+        }
+        let en_tot_n = es_n + eg_n + ep_n;
+        let en_tot_h = es_hits + eg_hits + ep_hits;
+        unseen_report = json!({
+            "en_spell_typo_pct": ((es_hits as f64 * 100.0) / es_n.max(1) as f64 * 100.0).round() / 100.0,
+            "en_spell_guard_pct": ((eg_hits as f64 * 100.0) / eg_n.max(1) as f64 * 100.0).round() / 100.0,
+            "en_predict_pct": ((ep_hits as f64 * 100.0) / ep_n.max(1) as f64 * 100.0).round() / 100.0,
+            "en_all_pct": ((en_tot_h as f64 * 100.0) / en_tot_n.max(1) as f64 * 100.0).round() / 100.0,
+            "jp_all_pct": ((jp_hits as f64 * 100.0) / jp_n.max(1) as f64 * 100.0).round() / 100.0,
+            "overall_pct": (((en_tot_h + jp_hits) as f64 * 100.0) / (en_tot_n + jp_n).max(1) as f64 * 100.0).round() / 100.0,
+            "categories": cat_map,
+        });
+    }
+
     if let Some(dp) = dump_beams_path {
         std::fs::write(
             &dp,
@@ -980,6 +1262,11 @@ fn main() -> Result<(), String> {
     let (rss, anon, file) = read_rss_mib();
     let aj_cer = if ajimee_ref_chars > 0 {
         (ajimee_ed_sum as f64 * 100.0) / ajimee_ref_chars as f64
+    } else {
+        0.0
+    };
+    let aj_min_cer = if ajimee_total > 0 {
+        ajimee_macro_cer_sum / ajimee_total as f64
     } else {
         0.0
     };
@@ -1032,6 +1319,7 @@ fn main() -> Result<(), String> {
             "top3_pct": if ajimee_total > 0 { (ajimee_top3 as f64 * 100.0) / ajimee_total as f64 } else { 0.0 },
             "top5_pct": if ajimee_total > 0 { (ajimee_top5 as f64 * 100.0) / ajimee_total as f64 } else { 0.0 },
             "cer_pct": (aj_cer * 100.0).round() / 100.0,
+            "min_cer_pct": (aj_min_cer * 100.0).round() / 100.0,
             "char_acc_pct": (aj_char_acc * 100.0).round() / 100.0,
             "top3_char_acc_pct": (aj_t3_char_acc * 100.0).round() / 100.0,
             "kanji_prec_pct": (kanji_prec * 100.0).round() / 100.0,
@@ -1053,6 +1341,8 @@ fn main() -> Result<(), String> {
         "extended": ext_report,
         "rank20": rank20_report,
         "bilingual": bilingual_report,
+        "sweet_plus": sweet_plus_report,
+        "unseen_holdout": unseen_report,
     });
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     Ok(())

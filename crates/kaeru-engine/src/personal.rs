@@ -1,9 +1,204 @@
 //! Fast <0.5ms personalization & predictive index (100% local, strict secret exclusion).
 use crate::typo::normalize_hiragana;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_ENTRY_CHARS: usize = 64;
+const MAX_BIGRAM_KEYS: usize = 512;
+const MAX_BIGRAMS_PER_KEY: usize = 16;
+const FRECENCY_HALF_LIFE_SECS: f32 = 1_209_600.0; // 14 days
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BigramRecord {
+    pub prev_surface: String,
+    pub reading: String,
+    pub surface: String,
+    pub count: u32,
+    #[serde(default)]
+    pub last_used_unix: u64,
+}
+
+fn current_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Computes a time-decayed Frecency score (`ln(1 + count) * recency_weight`).
+/// Higher values indicate more frequent and/or more recently used entries.
+pub fn frecency_score(count: u32, last_used_unix: u64, now_unix: u64) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let recency_weight = if last_used_unix == 0 {
+        0.25
+    } else {
+        let age_secs = now_unix.saturating_sub(last_used_unix) as f32;
+        let decay = 0.5_f32.powf(age_secs / FRECENCY_HALF_LIFE_SECS);
+        0.35 + 0.65 * decay
+    };
+    (count as f32).ln_1p() * recency_weight
+}
+
+/// Returns `true` when `surface` ends a sentence or contains a line break,
+/// meaning consecutive bigram chains and zero-query predictions should reset.
+pub fn should_break_chain(surface: &str) -> bool {
+    let trimmed = surface.trim_end();
+    if trimmed.is_empty() || surface.contains('\n') || surface.contains('\r') {
+        return true;
+    }
+    trimmed.ends_with(['。', '！', '？', '!', '?', '.', '．', '…'])
+}
+
+fn can_trigger_zero_query(left_context: &str) -> bool {
+    let Some(last) = left_context.chars().next_back() else {
+        return false;
+    };
+    if last.is_whitespace()
+        || matches!(
+            last,
+            '「' | '『' | '（' | '(' | '[' | '{' | '【' | '〈' | '《'
+        )
+    {
+        return false;
+    }
+    !should_break_chain(left_context)
+}
+
+const BUILTIN_FOLLOWUPS: &[(&str, &[&str])] = &[
+    (
+        "お世話になっております",
+        &[
+            "ご連絡ありがとうございます",
+            "確認いたしました",
+            "よろしくお願いいたします",
+        ],
+    ),
+    (
+        "お疲れ様です",
+        &[
+            "よろしくお願いいたします",
+            "確認しました",
+            "ありがとうございます",
+        ],
+    ),
+    (
+        "お疲れさまです",
+        &[
+            "よろしくお願いいたします",
+            "確認しました",
+            "ありがとうございます",
+        ],
+    ),
+    (
+        "おつかれさまです",
+        &[
+            "よろしくお願いいたします",
+            "確認しました",
+            "ありがとうございます",
+        ],
+    ),
+    (
+        "ありがとうございました",
+        &["引き続きよろしくお願いいたします", "またよろしくお願いいたします"],
+    ),
+    (
+        "ありがとうございます",
+        &["よろしくお願いいたします", "確認いたします", "助かります"],
+    ),
+    ("ありがとう", &["ございます", "ございました"]),
+    ("よろしく", &["お願いいたします", "お願いします"]),
+    ("承知", &["いたしました", "しました"]),
+    ("かしこまり", &["ました"]),
+    ("了解", &["しました", "いたしました", "です"]),
+    ("ご確認", &["ありがとうございます", "よろしくお願いいたします", "いたしました"]),
+    ("確認", &["しました", "いたしました", "お願いします"]),
+    (
+        "ご連絡",
+        &["ありがとうございます", "いたします", "お待ちしております"],
+    ),
+    (
+        "ご対応",
+        &[
+            "ありがとうございます",
+            "お願いいたします",
+            "いただきありがとうございました",
+        ],
+    ),
+    ("ご協力", &["ありがとうございます", "よろしくお願いいたします"]),
+    ("ご検討", &["よろしくお願いいたします", "いただけますと幸いです"]),
+    ("ご教示", &["いただけますと幸いです", "よろしくお願いいたします"]),
+    ("ご案内", &["ありがとうございます", "いたします"]),
+    ("ご了承", &["くださいませ", "ください", "のほどよろしくお願いいたします"]),
+    ("申し訳", &["ございません", "ありません"]),
+    ("すみませんが", &["よろしくお願いいたします", "ご確認いただけますか"]),
+    ("すみません", &["ありがとうございます", "よろしくお願いいたします", "確認します"]),
+    ("失礼", &["いたします", "しました"]),
+    ("恐れ入りますが", &["よろしくお願いいたします", "ご確認をお願いいたします"]),
+    ("恐れ入り", &["ますが", "ます"]),
+    (
+        "お忙しいところ",
+        &["恐れ入りますが", "ありがとうございます", "申し訳ございません"],
+    ),
+    ("お手数ですが", &["よろしくお願いいたします", "ご確認をお願いいたします"]),
+    ("お手数", &["をおかけしますが", "ですがよろしくお願いいたします"]),
+    ("お待たせ", &["しました", "いたしました"]),
+    (
+        "お時間",
+        &["いただきありがとうございました", "のあるときにご確認ください"],
+    ),
+    ("引き続き", &["よろしくお願いいたします", "よろしくお願いします"]),
+    ("以上", &["よろしくお願いいたします", "よろしくお願いします", "です"]),
+    ("お願い", &["いたします", "します"]),
+    ("問題", &["ありません", "ございません", "ないと思います"]),
+    ("大丈夫", &["です", "でしょうか", "だと思います"]),
+    ("念のため", &["確認します", "共有します", "確認いたしました"]),
+    ("取り急ぎ", &["ご連絡いたします", "共有します", "ご報告まで"]),
+    ("本日", &["もよろしくお願いいたします", "はありがとうございます", "中に確認します"]),
+    ("明日", &["よろしくお願いします", "もよろしくお願いします", "確認します"]),
+    ("今週", &["もよろしくお願いいたします", "中に確認します"]),
+    ("来週", &["よろしくお願いいたします", "予定を確認します"]),
+    ("また", &["よろしくお願いします", "ご連絡いたします"]),
+    ("それでは", &["よろしくお願いいたします", "失礼いたします"]),
+    ("では", &["よろしくお願いします", "また"]),
+    ("いつも", &["ありがとうございます", "お世話になっております"]),
+    ("こちら", &["こそよろしくお願いいたします", "で確認します", "で対応します"]),
+    ("そちら", &["で確認いただけますか", "でよろしくお願いいたします"]),
+    ("ちなみに", &["ですが", "その件ですが"]),
+    ("なお", &["今回の件ですが", "詳細は"]),
+    ("ただ", &["いま確認中です", "一点だけ"]),
+    ("現在", &["確認中です", "対応中です"]),
+    ("すでに", &["対応済みです", "確認済みです"]),
+    ("一旦", &["確認します", "共有します", "これで進めます"]),
+    ("まずは", &["確認します", "試してみます"]),
+    ("これから", &["確認します", "対応します"]),
+    ("そろそろ", &["始めましょうか", "失礼します"]),
+    ("なるほど", &["そういうことですね", "理解しました"]),
+    ("たしかに", &["そうですね", "その通りです"]),
+    ("もし", &["よろしければ", "可能でしたら", "問題なければ"]),
+    ("おそらく", &["大丈夫だと思います", "問題ないと思います"]),
+    ("おっしゃる", &["通りです"]),
+];
+
+/// Returns lightweight built-in Japanese follow-up suggestions matching the longest suffix of
+/// `left_context` (used as a Day-1 fallback below personal learned bigrams).
+pub fn builtin_followup_predictions(left_context: &str) -> Vec<&'static str> {
+    if !can_trigger_zero_query(left_context) {
+        return Vec::new();
+    }
+    let mut best: Option<(usize, &'static [&'static str])> = None;
+    for &(trigger, replies) in BUILTIN_FOLLOWUPS {
+        if left_context.ends_with(trigger) {
+            let len = trigger.chars().count();
+            if best.is_none_or(|(best_len, _)| len > best_len) {
+                best = Some((len, replies));
+            }
+        }
+    }
+    best.map(|(_, replies)| replies.to_vec()).unwrap_or_default()
+}
 
 /// Strict secret / password / PIN / API-key / email / URL filter (never learned).
 pub fn is_secret_like_string(s: &str) -> bool {
@@ -226,11 +421,16 @@ impl PersonalIndex {
             entry.0 = entry.0.saturating_add(*count);
             entry.1 = entry.1.max(*ts);
         }
+        let now = current_unix();
         while self.history.len() > self.max_history {
             if let Some(evict) = self
                 .history
                 .iter()
-                .min_by_key(|(_, &(c, ts))| (c, ts))
+                .min_by(|(_, &(ca, tsa)), (_, &(cb, tsb))| {
+                    frecency_score(ca, tsa, now)
+                        .total_cmp(&frecency_score(cb, tsb, now))
+                        .then_with(|| (ca, tsa).cmp(&(cb, tsb)))
+                })
                 .map(|(k, _)| k.clone())
             {
                 self.history.remove(&evict);
@@ -238,6 +438,101 @@ impl PersonalIndex {
                 break;
             }
         }
+    }
+
+    /// Replaces personal 2-word bigram chains from persistent storage, rejecting secrets and
+    /// sentence-ending triggers.
+    pub fn replace_bigram_entries(&mut self, records: &[BigramRecord]) {
+        self.bigrams.clear();
+        let now = current_unix();
+        for rec in records {
+            if rec.count == 0
+                || is_secret_like_string(&rec.prev_surface)
+                || is_secret_like_string(&rec.reading)
+                || is_secret_like_string(&rec.surface)
+            {
+                continue;
+            }
+            let prev = rec.prev_surface.trim();
+            let r = normalize_hiragana(&rec.reading);
+            let s = rec.surface.trim();
+            if prev.is_empty()
+                || prev.chars().count() > 24
+                || should_break_chain(prev)
+                || r.is_empty()
+                || s.is_empty()
+                || prev == s
+            {
+                continue;
+            }
+            let list = self.bigrams.entry(prev.to_string()).or_default();
+            if let Some(ex) = list.iter_mut().find(|e| e.reading == r && e.surface == s) {
+                ex.count = ex.count.saturating_add(rec.count);
+                ex.last_used_unix = ex.last_used_unix.max(rec.last_used_unix);
+            } else {
+                list.push(BigramEntry {
+                    reading: r,
+                    surface: s.to_string(),
+                    count: rec.count,
+                    last_used_unix: rec.last_used_unix,
+                });
+            }
+        }
+        for list in self.bigrams.values_mut() {
+            list.sort_by(|a, b| {
+                frecency_score(b.count, b.last_used_unix, now)
+                    .total_cmp(&frecency_score(a.count, a.last_used_unix, now))
+                    .then_with(|| (b.count, b.last_used_unix).cmp(&(a.count, a.last_used_unix)))
+            });
+            list.truncate(MAX_BIGRAMS_PER_KEY);
+        }
+        while self.bigrams.len() > MAX_BIGRAM_KEYS {
+            if let Some(evict_k) = self
+                .bigrams
+                .iter()
+                .min_by(|(_, la), (_, lb)| {
+                    let fa = la
+                        .iter()
+                        .map(|e| frecency_score(e.count, e.last_used_unix, now))
+                        .fold(0.0_f32, f32::max);
+                    let fb = lb
+                        .iter()
+                        .map(|e| frecency_score(e.count, e.last_used_unix, now))
+                        .fold(0.0_f32, f32::max);
+                    fa.total_cmp(&fb)
+                })
+                .map(|(k, _)| k.clone())
+            {
+                self.bigrams.remove(&evict_k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Exports all learned 2-word chains sorted by Frecency descending for persistence.
+    pub fn bigram_entries_snapshot(&self) -> Vec<BigramRecord> {
+        let now = current_unix();
+        let mut out = Vec::new();
+        for (prev, entries) in &self.bigrams {
+            for e in entries {
+                out.push(BigramRecord {
+                    prev_surface: prev.clone(),
+                    reading: e.reading.clone(),
+                    surface: e.surface.clone(),
+                    count: e.count,
+                    last_used_unix: e.last_used_unix,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            frecency_score(b.count, b.last_used_unix, now)
+                .total_cmp(&frecency_score(a.count, a.last_used_unix, now))
+                .then_with(|| (b.count, b.last_used_unix).cmp(&(a.count, a.last_used_unix)))
+                .then_with(|| a.prev_surface.cmp(&b.prev_surface))
+                .then_with(|| a.surface.cmp(&b.surface))
+        });
+        out
     }
 
     pub fn record_commit(&mut self, reading: &str, surface: &str, private: bool) -> bool {
@@ -262,16 +557,17 @@ impl PersonalIndex {
         if r.is_empty() || s.is_empty() {
             return false;
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = current_unix();
         let key = (r.clone(), s.clone());
         if self.history.len() >= self.max_history && !self.history.contains_key(&key) {
             if let Some(evict) = self
                 .history
                 .iter()
-                .min_by_key(|(_, &(c, ts))| (c, ts))
+                .min_by(|(_, &(ca, tsa)), (_, &(cb, tsb))| {
+                    frecency_score(ca, tsa, now)
+                        .total_cmp(&frecency_score(cb, tsb, now))
+                        .then_with(|| (ca, tsa).cmp(&(cb, tsb)))
+                })
                 .map(|(k, _)| k.clone())
             {
                 self.history.remove(&evict);
@@ -283,20 +579,29 @@ impl PersonalIndex {
 
         self.update_session_memory(&s);
 
-        // Learn personal bigram transition (`prev_surface` -> `(r, s)`)
+        // Learn personal bigram transition (`prev_surface` -> `(r, s)`) unless sentence boundary
         if let Some(prev_raw) = prev_surface {
             let prev = prev_raw.trim();
             if !prev.is_empty()
                 && prev.chars().count() <= 24
+                && !should_break_chain(prev)
                 && !is_secret_like_string(prev)
                 && prev != s
             {
-                if self.bigrams.len() >= 512 && !self.bigrams.contains_key(prev) {
+                if self.bigrams.len() >= MAX_BIGRAM_KEYS && !self.bigrams.contains_key(prev) {
                     if let Some(evict_k) = self
                         .bigrams
                         .iter()
-                        .min_by_key(|(_, list)| {
-                            list.iter().map(|e| e.last_used_unix).max().unwrap_or(0)
+                        .min_by(|(_, la), (_, lb)| {
+                            let fa = la
+                                .iter()
+                                .map(|e| frecency_score(e.count, e.last_used_unix, now))
+                                .fold(0.0_f32, f32::max);
+                            let fb = lb
+                                .iter()
+                                .map(|e| frecency_score(e.count, e.last_used_unix, now))
+                                .fold(0.0_f32, f32::max);
+                            fa.total_cmp(&fb)
                         })
                         .map(|(k, _)| k.clone())
                     {
@@ -314,14 +619,49 @@ impl PersonalIndex {
                         count: 1,
                         last_used_unix: now,
                     });
-                    if list.len() > 16 {
-                        list.sort_by_key(|e| std::cmp::Reverse((e.count, e.last_used_unix)));
-                        list.truncate(16);
+                    if list.len() > MAX_BIGRAMS_PER_KEY {
+                        list.sort_by(|a, b| {
+                            frecency_score(b.count, b.last_used_unix, now)
+                                .total_cmp(&frecency_score(a.count, a.last_used_unix, now))
+                                .then_with(|| {
+                                    (b.count, b.last_used_unix).cmp(&(a.count, a.last_used_unix))
+                                })
+                        });
+                        list.truncate(MAX_BIGRAMS_PER_KEY);
                     }
                 }
             }
         }
         true
+    }
+
+    /// Learns each segment in a multi-segment commit plus adjacent segment-to-segment bigrams
+    /// (`prev_surface -> seg[0] -> seg[1] -> ...`), resetting across sentence boundaries.
+    pub fn record_segment_chain(
+        &mut self,
+        prev_surface: Option<&str>,
+        segments: &[(String, String)],
+        private: bool,
+    ) {
+        if private || segments.is_empty() {
+            return;
+        }
+        let mut cur_prev = prev_surface
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !should_break_chain(p))
+            .map(str::to_string);
+        for (seg_reading, seg_surface) in segments {
+            let trimmed_surf = seg_surface.trim();
+            if trimmed_surf.is_empty() {
+                continue;
+            }
+            self.record_commit_with_prev(cur_prev.as_deref(), seg_reading, trimmed_surf, false);
+            cur_prev = if should_break_chain(trimmed_surf) {
+                None
+            } else {
+                Some(trimmed_surf.to_string())
+            };
+        }
     }
 
     /// Shizuku-Duplex Rolling Auto-Compaction: extracts salient multi-char Kanji/Katakana/Latin
@@ -464,16 +804,18 @@ impl PersonalIndex {
         if p.is_empty() || ctx.is_empty() || limit == 0 || self.bigrams.is_empty() {
             return Vec::new();
         }
+        let now = current_unix();
         let mut out: Vec<PersonalHit> = Vec::new();
         for (prev, entries) in &self.bigrams {
-            if ctx.ends_with(prev.as_str()) {
+            if !should_break_chain(prev) && ctx.ends_with(prev.as_str()) {
                 for e in entries {
                     if e.reading.starts_with(&p) && !out.iter().any(|h| h.surface == e.surface) {
+                        let f = frecency_score(e.count, e.last_used_unix, now);
                         out.push(PersonalHit {
                             reading: e.reading.clone(),
                             surface: e.surface.clone(),
                             source: "personal_bigram",
-                            boost: (4.6 + (e.count as f32).ln_1p() * 0.5).min(6.0),
+                            boost: (4.2 + f * 0.55).min(6.0),
                         });
                     }
                 }
@@ -482,6 +824,61 @@ impl PersonalIndex {
         out.sort_by(|a, b| b.boost.total_cmp(&a.boost));
         out.truncate(limit);
         out
+    }
+
+    /// Zero-query next-phrase predictions immediately after committing a word/clause (`<0.1ms`).
+    /// Ranks personal Frecency-weighted bigram chains first, then falls back to lightweight
+    /// built-in Japanese follow-ups when slots remain.
+    pub fn zero_query_predictions(&self, left_context: &str, limit: usize) -> Vec<PersonalHit> {
+        if limit == 0 || !can_trigger_zero_query(left_context) {
+            return Vec::new();
+        }
+        let now = current_unix();
+        let mut candidates: Vec<PersonalHit> = Vec::new();
+        for (prev, entries) in &self.bigrams {
+            if !should_break_chain(prev) && left_context.ends_with(prev.as_str()) {
+                let match_bonus = (prev.chars().count().min(12) as f32) * 0.25;
+                for e in entries {
+                    let freq = frecency_score(e.count, e.last_used_unix, now);
+                    let boost = (4.8 + match_bonus + freq * 0.55).min(7.5);
+                    if let Some(ex) = candidates.iter_mut().find(|h| h.surface == e.surface) {
+                        if boost > ex.boost {
+                            ex.boost = boost;
+                            ex.reading = e.reading.clone();
+                        }
+                    } else {
+                        candidates.push(PersonalHit {
+                            reading: e.reading.clone(),
+                            surface: e.surface.clone(),
+                            source: "personal_zero_query",
+                            boost,
+                        });
+                    }
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.boost.total_cmp(&a.boost));
+        candidates.truncate(limit);
+
+        if candidates.len() < limit {
+            for (idx, surf) in builtin_followup_predictions(left_context)
+                .into_iter()
+                .enumerate()
+            {
+                if candidates.len() >= limit {
+                    break;
+                }
+                if !candidates.iter().any(|h| h.surface == surf) {
+                    candidates.push(PersonalHit {
+                        reading: String::new(),
+                        surface: surf.to_string(),
+                        source: "builtin_followup",
+                        boost: (3.0 - (idx as f32) * 0.1).max(1.0),
+                    });
+                }
+            }
+        }
+        candidates
     }
 
     /// Returns true if `(reading, surface)` is explicitly authorized by user dictionary or learned history.
@@ -509,20 +906,26 @@ impl PersonalIndex {
                 });
             }
         }
+        let now = current_unix();
         let mut hist_hits: Vec<(&String, u32, u64)> = self
             .history
             .iter()
             .filter(|((hr, _), _)| hr == &r)
             .map(|((_, hs), &(cnt, ts))| (hs, cnt, ts))
             .collect();
-        hist_hits.sort_by_key(|&(_, cnt, ts)| std::cmp::Reverse((cnt, ts)));
-        for (surf, cnt, _) in hist_hits {
+        hist_hits.sort_by(|&(_, ca, tsa), &(_, cb, tsb)| {
+            frecency_score(cb, tsb, now)
+                .total_cmp(&frecency_score(ca, tsa, now))
+                .then_with(|| (cb, tsb).cmp(&(ca, tsa)))
+        });
+        for (surf, cnt, ts) in hist_hits {
             if !out.iter().any(|h| &h.surface == surf) {
+                let f = frecency_score(cnt, ts, now);
                 out.push(PersonalHit {
                     reading: r.clone(),
                     surface: surf.clone(),
                     source: "personal_history",
-                    boost: (1.5 + (cnt as f32).ln_1p()).min(4.0),
+                    boost: (1.4 + f * 0.85).min(4.0),
                 });
             }
         }
@@ -535,6 +938,7 @@ impl PersonalIndex {
         if p.is_empty() || limit == 0 {
             return Vec::new();
         }
+        let now = current_unix();
         let mut out = Vec::new();
         for (r, surfaces) in &self.user_dict {
             if r.starts_with(&p) {
@@ -554,14 +958,19 @@ impl PersonalIndex {
             .filter(|((r, _), _)| r.starts_with(&p))
             .map(|((r, s), &(c, ts))| (r, s, c, ts))
             .collect();
-        hist.sort_by_key(|&(_, _, c, ts)| std::cmp::Reverse((c, ts)));
-        for (r, s, c, _) in hist {
+        hist.sort_by(|&(_, _, ca, tsa), &(_, _, cb, tsb)| {
+            frecency_score(cb, tsb, now)
+                .total_cmp(&frecency_score(ca, tsa, now))
+                .then_with(|| (cb, tsb).cmp(&(ca, tsa)))
+        });
+        for (r, s, c, ts) in hist {
             if !out.iter().any(|h| &h.surface == s) {
+                let f = frecency_score(c, ts, now);
                 out.push(PersonalHit {
                     reading: r.clone(),
                     surface: s.clone(),
                     source: "personal_history",
-                    boost: (2.0 + (c as f32).ln_1p()).min(4.2),
+                    boost: (1.8 + f * 0.85).min(4.2),
                 });
             }
         }
@@ -596,7 +1005,11 @@ impl PersonalIndex {
         let r = normalize_hiragana(reading);
         let removed_hist = self.history.remove(&(r.clone(), surface.to_string())).is_some();
         let mut removed_bg = false;
-        self.bigrams.retain(|_, entries| {
+        self.bigrams.retain(|prev, entries| {
+            if prev == surface {
+                removed_bg = true;
+                return false;
+            }
             let before = entries.len();
             entries.retain(|e| !(e.reading == r && e.surface == surface));
             if entries.len() != before {
@@ -605,5 +1018,124 @@ impl PersonalIndex {
             !entries.is_empty()
         });
         removed_hist || removed_bg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frecency_prioritizes_recent_entries_over_stale_ones() {
+        let now = 1_800_000_000u64;
+        let fresh = frecency_score(2, now - 60, now);
+        let stale = frecency_score(5, now - 60 * 86_400, now);
+        assert!(fresh > stale, "fresh={fresh} should beat stale={stale}");
+
+        let mut idx = PersonalIndex::new(200);
+        idx.replace_history_entries(
+            &[
+                ("きしゃ".into(), "貴社".into(), 6, now - 90 * 86_400),
+                ("きしゃ".into(), "記者".into(), 2, now - 120),
+            ],
+            200,
+        );
+        let hits = idx.exact_matches("きしゃ");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].surface, "記者");
+    }
+
+    #[test]
+    fn bigram_snapshot_replace_roundtrip_and_secret_filter() {
+        let mut idx = PersonalIndex::new(200);
+        idx.record_commit_with_prev(Some("お疲れ様です"), "かくにん", "確認", false);
+        idx.record_commit_with_prev(Some("終わりました。"), "つぎ", "次", false);
+        idx.record_commit_with_prev(Some("P@ssw0rd!"), "ひみつ", "秘密", false);
+
+        let snap = idx.bigram_entries_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].prev_surface, "お疲れ様です");
+        assert_eq!(snap[0].surface, "確認");
+
+        let mut restored = PersonalIndex::new(200);
+        let mut records = snap.clone();
+        records.push(BigramRecord {
+            prev_surface: "sk-secret123".into(),
+            reading: "てすと".into(),
+            surface: "テスト".into(),
+            count: 5,
+            last_used_unix: current_unix(),
+        });
+        records.push(BigramRecord {
+            prev_surface: "改行\nあり".into(),
+            reading: "てすと".into(),
+            surface: "テスト".into(),
+            count: 5,
+            last_used_unix: current_unix(),
+        });
+        restored.replace_bigram_entries(&records);
+        let restored_snap = restored.bigram_entries_snapshot();
+        assert_eq!(restored_snap.len(), 1);
+        assert_eq!(restored_snap[0].surface, "確認");
+    }
+
+    #[test]
+    fn segment_chain_learns_adjacent_pairs_and_breaks_at_sentence_end() {
+        let mut idx = PersonalIndex::new(200);
+        let segs = vec![
+            ("きょう".into(), "今日".into()),
+            ("は".into(), "は".into()),
+            ("はれ".into(), "晴れ。".into()),
+            ("あした".into(), "明日".into()),
+            ("も".into(), "も".into()),
+        ];
+        idx.record_segment_chain(Some("おはよう"), &segs, false);
+
+        let z0 = idx.zero_query_predictions("おはよう", 4);
+        assert_eq!(z0.first().map(|h| h.surface.as_str()), Some("今日"));
+        let z1 = idx.zero_query_predictions("今日", 4);
+        assert_eq!(z1.first().map(|h| h.surface.as_str()), Some("は"));
+        let z2 = idx.zero_query_predictions("晴れ。", 4);
+        assert!(z2.is_empty(), "sentence end must break chain: {z2:?}");
+        let z3 = idx.zero_query_predictions("明日", 4);
+        assert_eq!(z3.first().map(|h| h.surface.as_str()), Some("も"));
+    }
+
+    #[test]
+    fn zero_query_ranks_personal_ahead_of_builtin_and_guards_boundaries() {
+        let mut idx = PersonalIndex::new(200);
+        // Day-1 cold start: built-in follow-up works immediately
+        let day1 = idx.zero_query_predictions("お疲れ様です", 4);
+        assert_eq!(
+            day1.first().map(|h| h.surface.as_str()),
+            Some("よろしくお願いいたします")
+        );
+        assert_eq!(day1[0].source, "builtin_followup");
+
+        // Personal learned chain outranks built-in fallback
+        idx.record_commit_with_prev(Some("お疲れ様です"), "おせわになります", "お世話になります", false);
+        let personalized = idx.zero_query_predictions("お疲れ様です", 4);
+        assert_eq!(
+            personalized.first().map(|h| h.surface.as_str()),
+            Some("お世話になります")
+        );
+        assert_eq!(personalized[0].source, "personal_zero_query");
+        assert!(personalized.iter().any(|h| h.surface == "よろしくお願いいたします"));
+
+        // Boundary guards: empty, trailing space/newline, opening bracket, sentence-end punctuation
+        for ctx in [
+            "",
+            "お疲れ様です ",
+            "お疲れ様です\n",
+            "お疲れ様です。",
+            "お疲れ様です！",
+            "お疲れ様です？",
+            "「",
+        ] {
+            assert!(
+                idx.zero_query_predictions(ctx, 4).is_empty(),
+                "expected empty zero-query for {ctx:?}"
+            );
+        }
     }
 }

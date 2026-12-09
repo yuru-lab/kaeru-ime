@@ -58,6 +58,7 @@ pub const IBUS_INPUT_PURPOSE_PIN: u32 = 9;
 pub const IBUS_INPUT_HINT_PRIVATE: u32 = 1 << 11;
 
 const PAGE_SIZE: usize = 8;
+const ZERO_QUERY_TTL_MS: u32 = 6000;
 
 pub use kaeru_engine::{compose_sticky_live_preview, PreeditBuffer};
 use kaeru_engine::{
@@ -73,6 +74,8 @@ pub fn roman_to_kana(input: &str, finish: bool) -> String {
 pub struct PreeditSpan {
     pub text: String,
     pub focused: bool,
+    #[serde(default)]
+    pub ghost: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -94,6 +97,8 @@ pub struct LookupView {
     pub cursor_pos: u32,
     #[serde(default = "default_true")]
     pub cursor_visible: bool,
+    #[serde(default)]
+    pub compact_chip: bool,
     pub candidates: Vec<String>,
     #[serde(default)]
     pub annotations: Vec<String>,
@@ -106,6 +111,8 @@ pub struct IbusAction {
     pub context_id: String,
     pub composition_id: u64,
     pub handled: bool,
+    #[serde(default)]
+    pub dismiss_ui: bool,
     #[serde(default)]
     pub delete_surrounding_chars: usize,
     pub commit_text: Option<String>,
@@ -130,6 +137,8 @@ struct ComposingState {
     live_converted_reading: String,
     live_converted_text: Option<String>,
     live_conv_debounce: bool,
+    temp_ascii: bool,
+    temp_ascii_mixed_mode: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -177,8 +186,16 @@ struct ContextState {
     left_context: String,
     right_context: String,
     last_commit: Option<(String, String, std::time::Instant)>,
+    last_chain_surface: Option<String>,
     last_conv_record: Option<LastConvRecord>,
     pending_retro_fix: Option<PendingRetroFix>,
+    zero_query_preds: Vec<String>,
+    zero_query_selected: Option<usize>,
+    zero_query_expanded: bool,
+    zero_query_expires_at: Option<std::time::Instant>,
+    zero_query_anchor_tail: Option<String>,
+    zero_query_pre_commit_tail: Option<String>,
+    zero_query_created_at: Option<std::time::Instant>,
     mode: ContextMode,
 }
 
@@ -210,7 +227,26 @@ fn sanitize_context_text(text: &str) -> String {
     out
 }
 
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().skip(count - max_chars).collect()
+    }
+}
+
 impl ContextState {
+    fn clear_zero_query(&mut self) {
+        self.zero_query_preds.clear();
+        self.zero_query_selected = None;
+        self.zero_query_expanded = false;
+        self.zero_query_expires_at = None;
+        self.zero_query_anchor_tail = None;
+        self.zero_query_pre_commit_tail = None;
+        self.zero_query_created_at = None;
+    }
+
     fn combined_context(&self) -> String {
         if self.right_context.is_empty() {
             self.left_context.clone()
@@ -306,6 +342,9 @@ impl IbusBridge {
     pub fn new(session: Session) -> Self {
         let test_cfg = crate::config::UserConfig {
             prediction_enabled: false,
+            inline_prediction_enabled: false,
+            zero_query_prediction_enabled: false,
+            auto_ascii_enabled: false,
             learning_history_enabled: false,
             candidate_cost_cutoff: 0,
             max_candidates: 64,
@@ -381,10 +420,17 @@ impl IbusBridge {
                 let prev_surf = self
                     .contexts
                     .get(context_id)
-                    .and_then(|c| c.last_commit.as_ref().map(|(_, s, _)| s.clone()));
+                    .and_then(|c| c.last_chain_surface.clone());
                 self.session
                     .record_v2_commit_with_prev(prev_surf.as_deref(), r, committed, false);
             }
+        }
+        if let Some(ctx) = self.contexts.get_mut(context_id) {
+            ctx.last_chain_surface = if kaeru_engine::should_break_chain(committed) {
+                None
+            } else {
+                Some(committed.to_string())
+            };
         }
         self.stats.record_commit();
         self.stats.flush_if_dirty();
@@ -478,11 +524,13 @@ impl IbusBridge {
             ctx.append_context(&replacement);
             ctx.pending_retro_fix = None;
             ctx.last_conv_record = None;
+            ctx.clear_zero_query();
         }
         self.session
             .learn_retroactive_fix(&fix.reading, &fix.new_surface);
         let mut act = self.empty_action(context_id, true, Some(replacement));
         act.delete_surrounding_chars = del_chars;
+        act.dismiss_ui = true;
         Some(act)
     }
 
@@ -576,9 +624,34 @@ impl IbusBridge {
             .unwrap_or_default()
     }
 
+    fn new_composing_state_for_char(ch: char, auto_ascii_enabled: bool) -> ComposingState {
+        let mut comp = ComposingState::default();
+        if auto_ascii_enabled && ch.is_ascii_uppercase() {
+            comp.temp_ascii = true;
+            comp.buf.push_raw_ascii(ch);
+        } else {
+            comp.buf.push_char(ch);
+        }
+        comp
+    }
+
+    fn selected_pred_preview(comp: &ComposingState, idx: usize) -> Option<String> {
+        let word = comp.predictions.get(idx)?;
+        if comp.temp_ascii && !comp.temp_ascii_mixed_mode {
+            Some(format!(
+                "{}{}",
+                comp.buf.ascii_prefix_before_current_word(),
+                word
+            ))
+        } else {
+            Some(word.clone())
+        }
+    }
+
     fn refresh_predictions(&mut self, context_id: &str, comp: &mut ComposingState) {
         self.session.cancel();
         comp.selected_pred = None;
+        comp.temp_ascii_mixed_mode = false;
         comp.live_snapshot = None;
         comp.live_revision = 0;
         comp.pred_ai_debounce = false;
@@ -586,12 +659,12 @@ impl IbusBridge {
         comp.live_conversion_counted = false;
         comp.live_conv_debounce = false;
         let cfg = self.config.get().clone();
-        let want_v2_live = self.session.is_v2() && cfg.live_conversion_enabled;
+        let want_v2_live = !comp.temp_ascii && self.session.is_v2() && cfg.live_conversion_enabled;
         if !want_v2_live {
             comp.live_converted_reading.clear();
             comp.live_converted_text = None;
         }
-        if !cfg.prediction_enabled && !want_v2_live {
+        if !cfg.prediction_enabled && !cfg.inline_prediction_enabled && !want_v2_live {
             comp.predictions.clear();
             comp.pred_reading.clear();
             return;
@@ -604,8 +677,74 @@ impl IbusBridge {
         };
         if ctx.purpose_sensitive {
             comp.predictions.clear();
+            comp.pred_reading.clear();
             comp.live_converted_reading.clear();
             comp.live_converted_text = None;
+            return;
+        }
+        if comp.temp_ascii {
+            let left_context = ctx.left_context.clone();
+            let private = ctx.hint_private;
+            let full_text = comp.buf.display_text();
+            comp.pred_reading = full_text.clone();
+            let cursor_pos = comp.buf.cursor_char_pos();
+            let full_char_len = full_text.chars().count();
+            let before_cursor: String = full_text.chars().take(cursor_pos).collect();
+            let cur_token = before_cursor
+                .rsplit(|c: char| c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            if kaeru_engine::is_url_or_path_token(cur_token) {
+                comp.predictions.clear();
+                return;
+            }
+            let word_prefix = comp.buf.current_ascii_word_before_cursor();
+            if word_prefix.chars().count() >= 2
+                && word_prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphabetic() || c == '-')
+            {
+                let limit = cfg.prediction_limit.clamp(1, 6);
+                let mut preds = self.session.predict_english_word(
+                    &left_context,
+                    word_prefix,
+                    limit,
+                    &cfg.user_dictionary,
+                );
+                preds.retain(|p| p != word_prefix);
+                if !preds.is_empty() {
+                    comp.predictions = preds;
+                    comp.temp_ascii_mixed_mode = false;
+                    return;
+                }
+            }
+            if cfg
+                .user_dictionary
+                .iter()
+                .any(|e| e.surface.is_ascii() && e.surface.eq_ignore_ascii_case(&full_text))
+            {
+                comp.predictions.clear();
+                return;
+            }
+            if !full_text.chars().any(char::is_whitespace)
+                && !kaeru_engine::is_url_or_path_token(&full_text)
+                && (3..=32).contains(&full_char_len)
+                && cursor_pos == full_char_len
+            {
+                let mut mixed = self.session.convert_uppercase_mixed(
+                    &full_text,
+                    &left_context,
+                    private,
+                    &cfg.user_dictionary,
+                );
+                mixed.retain(|c| c != &full_text);
+                if !mixed.is_empty() {
+                    comp.predictions = mixed;
+                    comp.temp_ascii_mixed_mode = true;
+                    return;
+                }
+            }
+            comp.predictions.clear();
             return;
         }
         let mut kana = comp
@@ -649,7 +788,7 @@ impl IbusBridge {
         if self.session.is_v2() {
             // Kaeru v2: ultra-fast (<0.5ms) prefix prediction while typing; leave live_snapshot=None
             // so pressing Space always triggers full neural cursor-beam conversion + typo + rewriters!
-            if cfg.prediction_enabled {
+            if cfg.prediction_enabled || cfg.inline_prediction_enabled {
                 comp.predictions = self.session.predict(
                     &kana,
                     &left_context,
@@ -671,14 +810,26 @@ impl IbusBridge {
             }
             return;
         }
-        if let Ok(snap) = self
-            .session
-            .submit_unified(req, &cfg.user_dictionary, true, false)
-        {
-            comp.live_revision = snap["revision"].as_u64().unwrap_or(0);
-            let mut cands = Self::extract_snapshot_candidates(&snap);
-            if cands.is_empty() {
-                cands = self.session.predict(
+        if cfg.prediction_enabled {
+            if let Ok(snap) = self
+                .session
+                .submit_unified(req, &cfg.user_dictionary, true, false)
+            {
+                comp.live_revision = snap["revision"].as_u64().unwrap_or(0);
+                let mut cands = Self::extract_snapshot_candidates(&snap);
+                if cands.is_empty() {
+                    cands = self.session.predict(
+                        &kana,
+                        &left_context,
+                        private,
+                        cfg.prediction_limit,
+                        &cfg.user_dictionary,
+                    );
+                }
+                comp.predictions = cands;
+                comp.live_snapshot = Some(snap);
+            } else {
+                comp.predictions = self.session.predict(
                     &kana,
                     &left_context,
                     private,
@@ -686,9 +837,14 @@ impl IbusBridge {
                     &cfg.user_dictionary,
                 );
             }
-            comp.predictions = cands;
-            comp.live_snapshot = Some(snap);
-        } else {
+            if cfg.prediction_ai_rerank
+                && cfg.ai_rerank_enabled
+                && !private
+                && comp.predictions.len() >= 2
+            {
+                comp.pred_ai_debounce = true;
+            }
+        } else if cfg.inline_prediction_enabled {
             comp.predictions = self.session.predict(
                 &kana,
                 &left_context,
@@ -696,13 +852,8 @@ impl IbusBridge {
                 cfg.prediction_limit,
                 &cfg.user_dictionary,
             );
-        }
-        if cfg.prediction_ai_rerank
-            && cfg.ai_rerank_enabled
-            && !private
-            && comp.predictions.len() >= 2
-        {
-            comp.pred_ai_debounce = true;
+        } else {
+            comp.predictions.clear();
         }
     }
 
@@ -732,9 +883,18 @@ impl IbusBridge {
             .get(context_id)
             .map(|c| {
                 let mode = match &c.mode {
-                    ContextMode::Idle => InputModeKind::Idle,
+                    ContextMode::Idle => {
+                        if !c.zero_query_preds.is_empty() {
+                            InputModeKind::ZeroQuery {
+                                expanded: c.zero_query_expanded,
+                            }
+                        } else {
+                            InputModeKind::Idle
+                        }
+                    }
                     ContextMode::Composing(comp) => InputModeKind::Composing {
                         has_predictions: !comp.predictions.is_empty(),
+                        temp_ascii: comp.temp_ascii,
                     },
                     ContextMode::Converting(_) => InputModeKind::Converting,
                 };
@@ -751,6 +911,7 @@ impl IbusBridge {
             context_id: context_id.to_string(),
             composition_id: comp_id,
             handled,
+            dismiss_ui: false,
             delete_surrounding_chars: 0,
             commit_text,
             preedit: PreeditView::default(),
@@ -758,6 +919,160 @@ impl IbusBridge {
             poll_after_ms: None,
             state,
         }
+    }
+
+    fn build_zero_query_action(
+        &self,
+        context_id: &str,
+        commit_text: Option<String>,
+    ) -> IbusAction {
+        let Some(ctx) = self.contexts.get(context_id) else {
+            return self.empty_action(context_id, commit_text.is_some(), commit_text);
+        };
+        if ctx.zero_query_preds.is_empty() {
+            return self.empty_action(context_id, commit_text.is_some(), commit_text);
+        }
+        let cfg = self.config.get();
+        let now = std::time::Instant::now();
+        let poll_after_ms = ctx.zero_query_expires_at.map(|exp| {
+            let rem = exp.saturating_duration_since(now).as_millis() as u32;
+            rem.clamp(50, ZERO_QUERY_TTL_MS)
+        });
+        let sel_idx = ctx
+            .zero_query_selected
+            .unwrap_or(0)
+            .min(ctx.zero_query_preds.len() - 1);
+        let top = ctx.zero_query_preds[sel_idx].clone();
+        if !ctx.zero_query_expanded && cfg.inline_prediction_style == "ghost" {
+            return IbusAction {
+                context_id: context_id.to_string(),
+                composition_id: ctx.composition_id,
+                handled: true,
+                dismiss_ui: false,
+                delete_surrounding_chars: 0,
+                commit_text,
+                preedit: PreeditView {
+                    visible: true,
+                    text: top.clone(),
+                    cursor_chars: 0,
+                    spans: vec![PreeditSpan {
+                        text: top,
+                        focused: false,
+                        ghost: true,
+                    }],
+                },
+                lookup: LookupView::default(),
+                poll_after_ms,
+                state: InputStateSync {
+                    mode: InputModeKind::ZeroQuery { expanded: false },
+                    direct_mode: ctx.direct_mode,
+                },
+            };
+        }
+        if !ctx.zero_query_expanded {
+            return IbusAction {
+                context_id: context_id.to_string(),
+                composition_id: ctx.composition_id,
+                handled: true,
+                dismiss_ui: false,
+                delete_surrounding_chars: 0,
+                commit_text,
+                preedit: PreeditView::default(),
+                lookup: LookupView {
+                    visible: true,
+                    page_size: 1,
+                    cursor_pos: 0,
+                    cursor_visible: true,
+                    compact_chip: true,
+                    candidates: vec![top],
+                    annotations: vec!["Tab".to_string()],
+                    phase: "zero_query".to_string(),
+                    detail: "zero_query".to_string(),
+                },
+                poll_after_ms,
+                state: InputStateSync {
+                    mode: InputModeKind::ZeroQuery { expanded: false },
+                    direct_mode: ctx.direct_mode,
+                },
+            };
+        }
+        let mut annotations = vec![String::new(); ctx.zero_query_preds.len()];
+        if let Some(a) = annotations.get_mut(sel_idx) {
+            *a = "Tab".to_string();
+        }
+        IbusAction {
+            context_id: context_id.to_string(),
+            composition_id: ctx.composition_id,
+            handled: true,
+            dismiss_ui: false,
+            delete_surrounding_chars: 0,
+            commit_text,
+            preedit: PreeditView::default(),
+            lookup: LookupView {
+                visible: true,
+                page_size: PAGE_SIZE as u32,
+                cursor_pos: sel_idx as u32,
+                cursor_visible: true,
+                compact_chip: false,
+                candidates: ctx.zero_query_preds.clone(),
+                annotations,
+                phase: "zero_query".to_string(),
+                detail: "zero_query_expanded".to_string(),
+            },
+            poll_after_ms,
+            state: InputStateSync {
+                mode: InputModeKind::ZeroQuery { expanded: true },
+                direct_mode: ctx.direct_mode,
+            },
+        }
+    }
+
+    fn finish_commit_to_idle(&mut self, context_id: &str, committed: String) -> IbusAction {
+        let cfg = self.config.get().clone();
+        let eligible = cfg.inline_prediction_enabled
+            && cfg.zero_query_prediction_enabled
+            && !kaeru_engine::should_break_chain(&committed)
+            && self
+                .contexts
+                .get(context_id)
+                .is_some_and(|c| !c.purpose_sensitive && !c.hint_private && !c.direct_mode);
+        if !eligible {
+            if let Some(ctx) = self.contexts.get_mut(context_id) {
+                ctx.clear_zero_query();
+            }
+            return self.empty_action(context_id, true, Some(committed));
+        }
+        let (left_ctx, private) = {
+            let ctx = self.contexts.get(context_id).unwrap();
+            (ctx.left_context.clone(), ctx.hint_private)
+        };
+        let limit = cfg.prediction_limit.clamp(1, 6);
+        let preds = self.session.zero_query_predictions(&left_ctx, private, limit);
+        if preds.is_empty() {
+            if let Some(ctx) = self.contexts.get_mut(context_id) {
+                ctx.clear_zero_query();
+            }
+            return self.empty_action(context_id, true, Some(committed));
+        }
+        if let Some(ctx) = self.contexts.get_mut(context_id) {
+            let clean_committed = sanitize_context_text(&committed);
+            let pre_commit_tail = ctx
+                .left_context
+                .strip_suffix(&clean_committed)
+                .map(|before| tail_chars(before, 32));
+            let anchor_tail = tail_chars(&ctx.left_context, 32);
+            ctx.zero_query_preds = preds;
+            ctx.zero_query_selected = None;
+            ctx.zero_query_expanded = false;
+            let now = std::time::Instant::now();
+            ctx.zero_query_created_at = Some(now);
+            ctx.zero_query_expires_at = Some(
+                now + std::time::Duration::from_millis(u64::from(ZERO_QUERY_TTL_MS)),
+            );
+            ctx.zero_query_anchor_tail = Some(anchor_tail);
+            ctx.zero_query_pre_commit_tail = pre_commit_tail;
+        }
+        self.build_zero_query_action(context_id, Some(committed))
     }
 
     fn candidate_source_annotation(source: &str) -> &'static str {
@@ -908,6 +1223,7 @@ impl IbusBridge {
                 spans.push(PreeditSpan {
                     text,
                     focused: i == focused_seg,
+                    ghost: false,
                 });
             }
             if detail != "segment_editing" {
@@ -919,6 +1235,7 @@ impl IbusBridge {
                         spans.push(PreeditSpan {
                             text: target_sentence.clone(),
                             focused: true,
+                            ghost: false,
                         });
                     }
                 }
@@ -932,6 +1249,7 @@ impl IbusBridge {
             spans.push(PreeditSpan {
                 text: surface,
                 focused: true,
+                ghost: false,
             });
         }
         let full_preedit: String = spans.iter().map(|s| s.text.as_str()).collect();
@@ -944,6 +1262,7 @@ impl IbusBridge {
             context_id: context_id.to_string(),
             composition_id,
             handled: true,
+            dismiss_ui: false,
             delete_surrounding_chars: 0,
             commit_text,
             preedit: PreeditView {
@@ -957,6 +1276,7 @@ impl IbusBridge {
                 page_size: PAGE_SIZE as u32,
                 cursor_pos: selected as u32,
                 cursor_visible: true,
+                compact_chip: false,
                 candidates,
                 annotations,
                 phase,
@@ -975,13 +1295,12 @@ impl IbusBridge {
         composition_id: u64,
         comp: &ComposingState,
         commit_text: Option<String>,
-        debounce_ms: u32,
+        cfg: &crate::config::UserConfig,
     ) -> IbusAction {
         let showing_raw = comp.selected_pred.is_none() && comp.live_converted_text.is_none();
-        let text = comp
+        let user_text = comp
             .selected_pred
-            .and_then(|idx| comp.predictions.get(idx))
-            .cloned()
+            .and_then(|idx| Self::selected_pred_preview(comp, idx))
             .or_else(|| {
                 let live = comp.live_converted_text.as_deref()?;
                 let tail = comp.buf.pending_ascii_tail(!comp.buf.kana_prefix().is_empty());
@@ -994,18 +1313,28 @@ impl IbusBridge {
                 )
             })
             .unwrap_or_else(|| comp.buf.display_text());
-        let len = text.chars().count() as u32;
+        let user_len = user_text.chars().count() as u32;
         let cursor_chars = if showing_raw {
-            (comp.buf.cursor_char_pos() as u32).min(len)
+            (comp.buf.cursor_char_pos() as u32).min(user_len)
         } else {
-            len
+            user_len
         };
         let has_preds = !comp.predictions.is_empty();
+        let cur_word = comp.buf.current_ascii_word_before_cursor();
+        let top_compare = if comp.temp_ascii && !comp.temp_ascii_mixed_mode {
+            cur_word
+        } else {
+            user_text.as_str()
+        };
+        let top_pred = comp
+            .predictions
+            .first()
+            .filter(|p| p.as_str() != top_compare);
         let poll_after_ms = if comp.selected_pred.is_none() {
             if comp.live_conv_debounce {
-                Some(debounce_ms.max(140))
+                Some(cfg.prediction_debounce_ms.max(140))
             } else if comp.pred_ai_debounce {
-                Some(debounce_ms)
+                Some(cfg.prediction_debounce_ms)
             } else if comp.pred_ai_pending {
                 Some(15)
             } else {
@@ -1014,53 +1343,116 @@ impl IbusBridge {
         } else {
             None
         };
-        IbusAction {
-            context_id: context_id.to_string(),
-            composition_id,
-            handled: true,
-            delete_surrounding_chars: 0,
-            commit_text,
-            preedit: PreeditView {
-                visible: !text.is_empty(),
-                text: text.clone(),
-                cursor_chars,
-                spans: if text.is_empty() {
-                    Vec::new()
+
+        let mut preedit_text = user_text.clone();
+        let mut preedit_spans = if user_text.is_empty() {
+            Vec::new()
+        } else {
+            vec![PreeditSpan {
+                text: user_text.clone(),
+                focused: true,
+                ghost: false,
+            }]
+        };
+        let mut lookup = LookupView::default();
+
+        let show_inline_chip_or_ghost = comp.selected_pred.is_none()
+            && cfg.inline_prediction_enabled
+            && (!cfg.prediction_enabled || comp.temp_ascii_mixed_mode);
+        if show_inline_chip_or_ghost {
+            if let Some(top) = top_pred {
+                let ghost_suffix = if cfg.inline_prediction_style == "ghost"
+                    && cursor_chars == user_len
+                {
+                    let base = if comp.temp_ascii && !comp.temp_ascii_mixed_mode {
+                        cur_word
+                    } else {
+                        user_text.as_str()
+                    };
+                    if base.is_empty() {
+                        None
+                    } else {
+                        top.strip_prefix(base).filter(|s| !s.is_empty())
+                    }
                 } else {
-                    vec![PreeditSpan {
-                        text,
-                        focused: true,
-                    }]
-                },
-            },
-            lookup: LookupView {
-                visible: has_preds,
+                    None
+                };
+                if let Some(suffix) = ghost_suffix {
+                    preedit_text.push_str(suffix);
+                    preedit_spans.push(PreeditSpan {
+                        text: suffix.to_string(),
+                        focused: false,
+                        ghost: true,
+                    });
+                } else {
+                    lookup = LookupView {
+                        visible: true,
+                        page_size: 1,
+                        cursor_pos: 0,
+                        cursor_visible: true,
+                        compact_chip: true,
+                        candidates: vec![top.clone()],
+                        annotations: vec!["Tab".to_string()],
+                        phase: "prediction".to_string(),
+                        detail: "prediction_chip".to_string(),
+                    };
+                }
+            }
+        } else if (cfg.prediction_enabled || comp.selected_pred.is_some()) && has_preds {
+            let mut annotations = Vec::new();
+            if cfg.inline_prediction_enabled && !comp.predictions.is_empty() {
+                annotations = vec![String::new(); comp.predictions.len()];
+                let active_idx = comp
+                    .selected_pred
+                    .unwrap_or(0)
+                    .min(comp.predictions.len() - 1);
+                annotations[active_idx] = "Tab".to_string();
+            }
+            lookup = LookupView {
+                visible: true,
                 page_size: PAGE_SIZE as u32,
                 cursor_pos: comp.selected_pred.unwrap_or(0) as u32,
                 cursor_visible: comp.selected_pred.is_some(),
+                compact_chip: false,
                 candidates: comp.predictions.clone(),
-                annotations: Vec::new(),
+                annotations,
                 phase: if comp.live_converted_text.is_some() {
                     "live_conversion".to_string()
-                } else if has_preds {
-                    "prediction".to_string()
                 } else {
-                    String::new()
+                    "prediction".to_string()
                 },
                 detail: if comp.live_converted_text.is_some() {
                     "live_conversion".to_string()
                 } else if comp.live_conv_debounce || comp.pred_ai_debounce || comp.pred_ai_pending {
                     "prediction_reranking_pending".to_string()
-                } else if has_preds {
-                    "prediction".to_string()
                 } else {
-                    String::new()
+                    "prediction".to_string()
                 },
+            };
+        } else if comp.live_converted_text.is_some() {
+            lookup.phase = "live_conversion".to_string();
+            lookup.detail = "live_conversion".to_string();
+        }
+
+        IbusAction {
+            context_id: context_id.to_string(),
+            composition_id,
+            handled: true,
+            dismiss_ui: false,
+            delete_surrounding_chars: 0,
+            commit_text,
+            preedit: PreeditView {
+                visible: !preedit_text.is_empty(),
+                text: preedit_text,
+                cursor_chars,
+                spans: preedit_spans,
             },
+            lookup,
             poll_after_ms,
             state: InputStateSync {
                 mode: InputModeKind::Composing {
                     has_predictions: has_preds,
+                    temp_ascii: comp.temp_ascii,
                 },
                 direct_mode: false,
             },
@@ -1070,16 +1462,34 @@ impl IbusBridge {
     pub fn focus_in(&mut self, context_id: &str) -> IbusAction {
         self.reload_config_if_changed();
         self.ensure_active_context(context_id);
-        let debounce_ms = self.config.get().prediction_debounce_ms;
+        let cfg = self.config.get().clone();
+        let expired = self
+            .contexts
+            .get(context_id)
+            .is_some_and(|c| {
+                c.zero_query_expires_at
+                    .is_some_and(|exp| std::time::Instant::now() >= exp)
+            });
+        if expired {
+            if let Some(ctx) = self.contexts.get_mut(context_id) {
+                ctx.clear_zero_query();
+            }
+        }
         let ctx = self.contexts.get(context_id).unwrap();
         match &ctx.mode {
-            ContextMode::Idle => self.empty_action(context_id, true, None),
+            ContextMode::Idle => {
+                if !ctx.zero_query_preds.is_empty() {
+                    self.build_zero_query_action(context_id, None)
+                } else {
+                    self.empty_action(context_id, true, None)
+                }
+            }
             ContextMode::Composing(comp) => Self::build_composing_action(
                 context_id,
                 ctx.composition_id,
                 comp,
                 None,
-                debounce_ms,
+                &cfg,
             ),
             ContextMode::Converting(conv) => {
                 Self::build_converting_action(context_id, ctx.composition_id, conv, None)
@@ -1095,11 +1505,14 @@ impl IbusBridge {
             }
             ctx.mode = ContextMode::Idle;
             ctx.last_commit = None;
+            ctx.last_chain_surface = None;
             ctx.left_context.clear();
             ctx.right_context.clear();
+            ctx.clear_zero_query();
         }
         if self.active_context.as_deref() == Some(context_id) {
             self.active_context = None;
+            self.session.clear_v2_commit_chain();
         }
         self.empty_action(context_id, true, None)
     }
@@ -1111,22 +1524,26 @@ impl IbusBridge {
         if let Some(ctx) = self.contexts.get_mut(context_id) {
             ctx.composition_id = ctx.composition_id.wrapping_add(1);
             ctx.mode = ContextMode::Idle;
+            ctx.clear_zero_query();
+            ctx.last_chain_surface = None;
         }
         self.empty_action(context_id, true, None)
     }
 
-    pub fn set_surrounding_text(&mut self, context_id: &str, text: &str, cursor_pos: u32) {
+    /// Sync surrounding text while `Idle`. Returns `true` if active zero-query predictions were
+    /// dismissed because the caret moved away from the post-commit anchor.
+    pub fn set_surrounding_text(&mut self, context_id: &str, text: &str, cursor_pos: u32) -> bool {
         // Do NOT call ensure_active_context here: a background window's surrounding-text update
         // must never steal active focus or cancel another window's active conversion!
         let ctx = self.contexts.entry(context_id.to_string()).or_default();
         if ctx.purpose_sensitive || ctx.hint_private {
             ctx.left_context.clear();
             ctx.right_context.clear();
-            return;
+            return false;
         }
         // Only sync surrounding text while Idle so we don't overwrite active composition state.
         if !matches!(ctx.mode, ContextMode::Idle) {
-            return;
+            return false;
         }
         let chars: Vec<char> = text.chars().collect();
         let end = (cursor_pos as usize).min(chars.len());
@@ -1134,10 +1551,51 @@ impl IbusBridge {
         let raw_before: String = chars[start..end].iter().collect();
         let after_end = (end + 64).min(chars.len());
         let raw_after: String = chars[end..after_end].iter().collect();
+        let new_left = sanitize_context_text(&raw_before);
+        let new_right = sanitize_context_text(&raw_after);
+
+        if !ctx.zero_query_preds.is_empty() {
+            let matches_tail = |expected: &str| {
+                if expected.is_empty() {
+                    new_left.is_empty()
+                } else {
+                    new_left.ends_with(expected)
+                }
+            };
+            let matches_anchor = ctx
+                .zero_query_anchor_tail
+                .as_deref()
+                .is_some_and(matches_tail);
+            if matches_anchor {
+                ctx.left_context = new_left;
+                ctx.right_context = new_right;
+                return false;
+            }
+            let within_pre_commit_window = ctx
+                .zero_query_created_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(120));
+            let matches_pre_commit = within_pre_commit_window
+                && ctx
+                    .zero_query_pre_commit_tail
+                    .as_deref()
+                    .is_some_and(matches_tail);
+            if matches_pre_commit {
+                // Delayed pre-commit echo before editor finishes applying commit_text: keep
+                // zero-query predictions and preserve post-commit left_context.
+                return false;
+            }
+            ctx.clear_zero_query();
+            ctx.last_chain_surface = None;
+            ctx.left_context = new_left;
+            ctx.right_context = new_right;
+            return true;
+        }
+
         // Always sync (including empty `""`) so clearing a text box / sending a chat message
         // clears stale context instead of poisoning the next conversion!
-        ctx.left_context = sanitize_context_text(&raw_before);
-        ctx.right_context = sanitize_context_text(&raw_after);
+        ctx.left_context = new_left;
+        ctx.right_context = new_right;
+        false
     }
 
     pub fn set_content_type(&mut self, context_id: &str, purpose: u32, hints: u32) -> IbusAction {
@@ -1151,8 +1609,13 @@ impl IbusBridge {
             self.session.cancel();
             ctx.left_context.clear();
             ctx.right_context.clear();
+            ctx.last_chain_surface = None;
+            ctx.clear_zero_query();
             ctx.composition_id = ctx.composition_id.wrapping_add(1);
             ctx.mode = ContextMode::Idle;
+        } else if private {
+            ctx.clear_zero_query();
+            ctx.last_chain_surface = None;
         }
         self.empty_action(context_id, true, None)
     }
@@ -1161,7 +1624,7 @@ impl IbusBridge {
         if self.active_context.as_deref() != Some(context_id) {
             return Ok(self.empty_action(context_id, false, None));
         }
-        let debounce_ms = self.config.get().prediction_debounce_ms;
+        let cfg = self.config.get().clone();
         let Some(ctx) = self.contexts.get_mut(context_id) else {
             return Ok(self.empty_action(context_id, false, None));
         };
@@ -1202,7 +1665,6 @@ impl IbusBridge {
                 if comp.selected_pred.is_some() {
                     return Ok(self.empty_action(context_id, false, None));
                 }
-                let cfg = self.config.get().clone();
                 if comp.live_conv_debounce {
                     comp.live_conv_debounce = false;
                     if self.session.is_v2() && !private {
@@ -1279,7 +1741,7 @@ impl IbusBridge {
                                 comp_id,
                                 comp,
                                 None,
-                                debounce_ms,
+                                &cfg,
                             ));
                         }
                     }
@@ -1314,7 +1776,7 @@ impl IbusBridge {
                             comp_id,
                             comp,
                             None,
-                            debounce_ms,
+                            &cfg,
                         ));
                     }
                     return Ok(self.empty_action(context_id, false, None));
@@ -1348,14 +1810,32 @@ impl IbusBridge {
                             comp_id,
                             comp,
                             None,
-                            debounce_ms,
+                            &cfg,
                         ));
                     }
                     comp.pred_ai_pending = false;
                 }
                 Ok(self.empty_action(context_id, false, None))
             }
-            ContextMode::Idle => Ok(self.empty_action(context_id, false, None)),
+            ContextMode::Idle => {
+                if !ctx.zero_query_preds.is_empty() {
+                    let now = std::time::Instant::now();
+                    if ctx.zero_query_expires_at.is_some_and(|exp| now >= exp) {
+                        ctx.clear_zero_query();
+                        let mut act = self.empty_action(context_id, true, None);
+                        act.dismiss_ui = true;
+                        return Ok(act);
+                    }
+                    let rem_ms = ctx.zero_query_expires_at.map(|exp| {
+                        (exp.saturating_duration_since(now).as_millis() as u32)
+                            .clamp(50, ZERO_QUERY_TTL_MS)
+                    });
+                    let mut act = self.empty_action(context_id, false, None);
+                    act.poll_after_ms = rem_ms;
+                    return Ok(act);
+                }
+                Ok(self.empty_action(context_id, false, None))
+            }
         }
     }
 
@@ -1368,17 +1848,52 @@ impl IbusBridge {
         let Some(ctx) = self.contexts.get_mut(context_id) else {
             return Ok(self.empty_action(context_id, false, None));
         };
+        if matches!(ctx.mode, ContextMode::Idle) && !ctx.zero_query_preds.is_empty() {
+            let page = if ctx.zero_query_expanded {
+                ctx.zero_query_selected.unwrap_or(0) / PAGE_SIZE
+            } else {
+                0
+            };
+            let idx = page * PAGE_SIZE + page_index;
+            let private = ctx.hint_private;
+            if let Some(text) = ctx.zero_query_preds.get(idx).cloned() {
+                let reading = if private {
+                    String::new()
+                } else {
+                    let r = self.session.reading_for_surface(&text);
+                    if r.is_empty() {
+                        text.clone()
+                    } else {
+                        r
+                    }
+                };
+                {
+                    let ctx = self.contexts.get_mut(context_id).unwrap();
+                    ctx.clear_zero_query();
+                    ctx.append_context(&text);
+                }
+                self.record_commit_side_effects(context_id, Some(&reading), &text, !private);
+                return Ok(self.finish_commit_to_idle(context_id, text));
+            }
+            return Ok(self.empty_action(context_id, false, None));
+        }
         if let ContextMode::Composing(comp) = &ctx.mode {
             let page = comp.selected_pred.unwrap_or(0) / PAGE_SIZE;
             let idx = page * PAGE_SIZE + page_index;
             let pred_reading = comp.pred_reading.clone();
-            if let Some(text) = comp.predictions.get(idx).cloned() {
+            let should_learn = !comp.temp_ascii || comp.temp_ascii_mixed_mode;
+            if let Some(text) = Self::selected_pred_preview(comp, idx) {
                 self.session.engine.cancel_current();
                 let ctx = self.contexts.get_mut(context_id).unwrap();
                 ctx.append_context(&text);
                 ctx.mode = ContextMode::Idle;
-                self.record_commit_side_effects(context_id, Some(&pred_reading), &text, true);
-                return Ok(self.empty_action(context_id, true, Some(text)));
+                self.record_commit_side_effects(
+                    context_id,
+                    Some(&pred_reading),
+                    &text,
+                    should_learn,
+                );
+                return Ok(self.finish_commit_to_idle(context_id, text));
             }
             return Ok(self.empty_action(context_id, false, None));
         }
@@ -1408,7 +1923,7 @@ impl IbusBridge {
         ctx.append_context(&committed);
         ctx.mode = ContextMode::Idle;
         self.record_commit_side_effects(context_id, None, &committed, false);
-        Ok(self.empty_action(context_id, true, Some(committed)))
+        Ok(self.finish_commit_to_idle(context_id, committed))
     }
 
     pub fn page_step(&mut self, context_id: &str, page_delta: isize) -> IbusAction {
@@ -1456,7 +1971,6 @@ impl IbusBridge {
         &mut self,
         context_id: &str,
         ch: char,
-        debounce_ms: u32,
     ) -> Result<IbusAction, String> {
         let ContextMode::Converting(conv) =
             self.contexts.get(context_id).unwrap().mode.clone()
@@ -1476,21 +1990,22 @@ impl IbusBridge {
         };
         let comp_id = {
             let ctx = self.contexts.get_mut(context_id).unwrap();
+            ctx.clear_zero_query();
             ctx.append_context(&committed);
             ctx.composition_id = ctx.composition_id.wrapping_add(1);
             ctx.composition_id
         };
         self.record_commit_side_effects(context_id, None, &committed, false);
         self.maybe_record_compound_suggestion(context_id, &conv.reading, &committed);
-        let mut comp = ComposingState::default();
-        comp.buf.push_char(ch);
+        let cfg = self.config.get().clone();
+        let mut comp = Self::new_composing_state_for_char(ch, cfg.auto_ascii_enabled);
         self.refresh_predictions(context_id, &mut comp);
         let action = Self::build_composing_action(
             context_id,
             comp_id,
             &comp,
             Some(committed),
-            debounce_ms,
+            &cfg,
         );
         self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
         Ok(action)
@@ -1520,8 +2035,12 @@ impl IbusBridge {
             ctx.append_context(c);
         }
         ctx.mode = ContextMode::Idle;
+        ctx.clear_zero_query();
+        ctx.last_chain_surface = None;
         ctx.direct_mode = direct;
-        self.empty_action(context_id, true, committed)
+        let mut act = self.empty_action(context_id, true, committed);
+        act.dismiss_ui = true;
+        act
     }
 
     pub fn toggle_direct_mode(&mut self, context_id: &str) -> IbusAction {
@@ -1568,24 +2087,44 @@ impl IbusBridge {
             return Ok(self.empty_action(context_id, false, None));
         }
         self.ensure_active_context(context_id);
+        if let Some(ctx) = self.contexts.get_mut(context_id) {
+            if ctx
+                .zero_query_expires_at
+                .is_some_and(|exp| std::time::Instant::now() >= exp)
+            {
+                ctx.clear_zero_query();
+            }
+        }
         let (purpose_sensitive, direct_mode, mode_kind) = {
             let ctx = self.contexts.get(context_id).unwrap();
             let mk = match &ctx.mode {
-                ContextMode::Idle => InputModeKind::Idle,
+                ContextMode::Idle => {
+                    if !ctx.zero_query_preds.is_empty() {
+                        InputModeKind::ZeroQuery {
+                            expanded: ctx.zero_query_expanded,
+                        }
+                    } else {
+                        InputModeKind::Idle
+                    }
+                }
                 ContextMode::Composing(c) => InputModeKind::Composing {
                     has_predictions: !c.predictions.is_empty(),
+                    temp_ascii: c.temp_ascii,
                 },
                 ContextMode::Converting(_) => InputModeKind::Converting,
             };
             (ctx.purpose_sensitive, ctx.direct_mode, mk)
         };
-        // Hot-reload settings on every new Idle keystroke (<2us stat) so changes made in
+        // Hot-reload settings on every new Idle/ZeroQuery keystroke (<2us stat) so changes made in
         // kaeru-settings apply immediately without needing focus_in or re-selecting IBus!
-        if mode_kind == InputModeKind::Idle && !purpose_sensitive {
+        if matches!(mode_kind, InputModeKind::Idle | InputModeKind::ZeroQuery { .. })
+            && !purpose_sensitive
+        {
             self.reload_config_if_changed();
         }
 
-        let toggle_ascii_key = self.config.get().toggle_ascii_key;
+        let cfg = self.config.get().clone();
+        let toggle_ascii_key = cfg.toggle_ascii_key;
         let cmd = InputKeyFsm::decide(
             mode_kind,
             key,
@@ -1594,7 +2133,6 @@ impl IbusBridge {
             purpose_sensitive,
             toggle_ascii_key,
         );
-        let debounce_ms = self.config.get().prediction_debounce_ms;
 
         match cmd {
             InputCommand::PassThrough { clear_idle_context } => {
@@ -1604,6 +2142,7 @@ impl IbusBridge {
                         ctx.right_context.clear();
                         ctx.last_conv_record = None;
                         ctx.pending_retro_fix = None;
+                        ctx.last_chain_surface = None;
                     }
                     self.session.clear_v2_commit_chain();
                 }
@@ -1616,22 +2155,109 @@ impl IbusBridge {
                 .unwrap_or_else(|| self.empty_action(context_id, false, None))),
             InputCommand::CommitLiteral(lit) => {
                 if let Some(ctx) = self.contexts.get_mut(context_id) {
+                    ctx.clear_zero_query();
                     ctx.append_context(lit);
+                    ctx.last_chain_surface = None;
                 }
-                Ok(self.empty_action(context_id, true, Some(lit.to_string())))
+                let mut act = self.empty_action(context_id, true, Some(lit.to_string()));
+                act.dismiss_ui = true;
+                Ok(act)
             }
-            InputCommand::IdleReconvert => Ok(self.empty_action(context_id, false, None)),
+            InputCommand::IdleReconvert => {
+                if let Some(ctx) = self.contexts.get_mut(context_id) {
+                    ctx.clear_zero_query();
+                }
+                Ok(self.empty_action(context_id, false, None))
+            }
+            InputCommand::ZeroQueryAccept => {
+                let (selected_text, private) = {
+                    let ctx = self.contexts.get(context_id).unwrap();
+                    if ctx.zero_query_preds.is_empty() {
+                        return Ok(self.empty_action(context_id, false, None));
+                    }
+                    let idx = ctx
+                        .zero_query_selected
+                        .unwrap_or(0)
+                        .min(ctx.zero_query_preds.len() - 1);
+                    (ctx.zero_query_preds[idx].clone(), ctx.hint_private)
+                };
+                let reading = if private {
+                    String::new()
+                } else {
+                    let r = self.session.reading_for_surface(&selected_text);
+                    if r.is_empty() {
+                        selected_text.clone()
+                    } else {
+                        r
+                    }
+                };
+                {
+                    let ctx = self.contexts.get_mut(context_id).unwrap();
+                    ctx.clear_zero_query();
+                    ctx.append_context(&selected_text);
+                }
+                self.record_commit_side_effects(
+                    context_id,
+                    Some(&reading),
+                    &selected_text,
+                    !private,
+                );
+                Ok(self.finish_commit_to_idle(context_id, selected_text))
+            }
+            InputCommand::ZeroQueryStep(delta) => {
+                {
+                    let ctx = self.contexts.get_mut(context_id).unwrap();
+                    if ctx.zero_query_preds.is_empty() {
+                        return Ok(self.empty_action(context_id, false, None));
+                    }
+                    let len = ctx.zero_query_preds.len() as isize;
+                    let next = if !ctx.zero_query_expanded {
+                        0usize
+                    } else {
+                        let cur = ctx.zero_query_selected.unwrap_or(0) as isize;
+                        (cur + delta).rem_euclid(len) as usize
+                    };
+                    ctx.zero_query_expanded = true;
+                    ctx.zero_query_selected = Some(next);
+                    ctx.zero_query_expires_at = Some(
+                        std::time::Instant::now()
+                            + std::time::Duration::from_millis(u64::from(ZERO_QUERY_TTL_MS)),
+                    );
+                }
+                Ok(self.build_zero_query_action(context_id, None))
+            }
+            InputCommand::ZeroQueryDismiss {
+                pass_through,
+                clear_idle_context,
+            } => {
+                if let Some(ctx) = self.contexts.get_mut(context_id) {
+                    ctx.clear_zero_query();
+                    if clear_idle_context {
+                        ctx.left_context.clear();
+                        ctx.right_context.clear();
+                        ctx.last_conv_record = None;
+                        ctx.pending_retro_fix = None;
+                        ctx.last_chain_surface = None;
+                    }
+                }
+                if clear_idle_context {
+                    self.session.clear_v2_commit_chain();
+                }
+                let mut act = self.empty_action(context_id, !pass_through, None);
+                act.dismiss_ui = true;
+                Ok(act)
+            }
             InputCommand::StartComposing(ch) => {
                 let comp_id = {
                     let ctx = self.contexts.get_mut(context_id).unwrap();
+                    ctx.clear_zero_query();
                     ctx.composition_id = ctx.composition_id.wrapping_add(1);
                     ctx.composition_id
                 };
-                let mut comp = ComposingState::default();
-                comp.buf.push_char(ch);
+                let mut comp = Self::new_composing_state_for_char(ch, cfg.auto_ascii_enabled);
                 self.refresh_predictions(context_id, &mut comp);
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -1646,7 +2272,7 @@ impl IbusBridge {
                     comp.selected_pred = None;
                     let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                     let action =
-                        Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                        Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                     return Ok(action);
                 }
@@ -1664,7 +2290,7 @@ impl IbusBridge {
                     comp.selected_pred = None;
                     let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                     let action =
-                        Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                        Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                     return Ok(action);
                 }
@@ -1676,7 +2302,7 @@ impl IbusBridge {
                     self.refresh_predictions(context_id, &mut comp);
                     let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                     let action =
-                        Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                        Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                     Ok(action)
                 }
@@ -1701,7 +2327,7 @@ impl IbusBridge {
                     }
                     let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                     let action =
-                        Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                        Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                     Ok(action)
                 }
@@ -1718,7 +2344,7 @@ impl IbusBridge {
                 comp.buf.move_cursor(delta);
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -1734,7 +2360,7 @@ impl IbusBridge {
                 comp.buf.move_home();
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -1750,7 +2376,7 @@ impl IbusBridge {
                 comp.buf.move_end();
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -1763,19 +2389,18 @@ impl IbusBridge {
                 self.session.engine.cancel_current();
                 let raw_ascii = comp.buf.raw_ascii().to_string();
                 let raw_reading = comp.buf.finish();
-                let cfg = self.config.get().clone();
                 let (left_ctx, private) = {
                     let ctx = self.contexts.get(context_id).unwrap();
                     (ctx.left_context.clone(), ctx.hint_private)
                 };
                 let (committed, should_learn) = if let Some(idx) = comp.selected_pred {
                     (
-                        comp.predictions
-                            .get(idx)
-                            .cloned()
+                        Self::selected_pred_preview(&comp, idx)
                             .unwrap_or_else(|| raw_reading.clone()),
-                        true,
+                        !comp.temp_ascii || comp.temp_ascii_mixed_mode,
                     )
+                } else if comp.temp_ascii {
+                    (raw_reading.clone(), false)
                 } else if cfg.live_conversion_enabled && self.session.is_v2() && !private {
                     if let Some(live) = comp
                         .live_converted_text
@@ -1813,7 +2438,105 @@ impl IbusBridge {
                     should_learn,
                 );
                 self.maybe_record_compound_suggestion(context_id, &raw_reading, &committed);
-                Ok(self.empty_action(context_id, true, Some(committed)))
+                Ok(self.finish_commit_to_idle(context_id, committed))
+            }
+            InputCommand::ComposingTabAccept => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                if comp.temp_ascii {
+                    if comp.temp_ascii_mixed_mode && !comp.predictions.is_empty() {
+                        self.session.engine.cancel_current();
+                        let idx = comp
+                            .selected_pred
+                            .unwrap_or(0)
+                            .min(comp.predictions.len() - 1);
+                        let committed = comp.predictions[idx].clone();
+                        let raw_reading = comp.buf.finish();
+                        {
+                            let ctx = self.contexts.get_mut(context_id).unwrap();
+                            ctx.append_context(&committed);
+                            ctx.mode = ContextMode::Idle;
+                        }
+                        self.record_commit_side_effects(
+                            context_id,
+                            Some(&raw_reading),
+                            &committed,
+                            true,
+                        );
+                        self.maybe_record_compound_suggestion(
+                            context_id,
+                            &raw_reading,
+                            &committed,
+                        );
+                        return Ok(self.finish_commit_to_idle(context_id, committed));
+                    }
+                    if !comp.predictions.is_empty()
+                        && (cfg.inline_prediction_enabled || comp.selected_pred.is_some())
+                    {
+                        self.session.engine.cancel_current();
+                        let idx = comp
+                            .selected_pred
+                            .unwrap_or(0)
+                            .min(comp.predictions.len() - 1);
+                        let word = comp.predictions[idx].clone();
+                        comp.buf.replace_current_word_before_cursor(&word);
+                        comp.predictions.clear();
+                        comp.selected_pred = None;
+                        comp.temp_ascii_mixed_mode = false;
+                        comp.pred_reading = comp.buf.display_text();
+                        let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                        let action =
+                            Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
+                        self.contexts.get_mut(context_id).unwrap().mode =
+                            ContextMode::Composing(comp);
+                        return Ok(action);
+                    }
+                    let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                    let action =
+                        Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
+                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                    return Ok(action);
+                }
+                if cfg.inline_prediction_enabled && !comp.predictions.is_empty() {
+                    self.session.engine.cancel_current();
+                    let idx = comp
+                        .selected_pred
+                        .unwrap_or(0)
+                        .min(comp.predictions.len() - 1);
+                    let committed = comp.predictions[idx].clone();
+                    let raw_reading = comp.buf.finish();
+                    {
+                        let ctx = self.contexts.get_mut(context_id).unwrap();
+                        ctx.append_context(&committed);
+                        ctx.mode = ContextMode::Idle;
+                    }
+                    self.record_commit_side_effects(
+                        context_id,
+                        Some(&raw_reading),
+                        &committed,
+                        true,
+                    );
+                    self.maybe_record_compound_suggestion(context_id, &raw_reading, &committed);
+                    return Ok(self.finish_commit_to_idle(context_id, committed));
+                }
+                if !comp.predictions.is_empty() {
+                    self.session.engine.cancel_current();
+                    comp.pred_ai_debounce = false;
+                    comp.pred_ai_pending = false;
+                    let len = comp.predictions.len();
+                    let next = match comp.selected_pred {
+                        None => 0,
+                        Some(i) => (i + 1) % len,
+                    };
+                    comp.selected_pred = Some(next);
+                }
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action = Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
             }
             InputCommand::ComposingCyclePred { reverse } => {
                 let ContextMode::Composing(mut comp) =
@@ -1846,7 +2569,7 @@ impl IbusBridge {
                 }
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -1861,7 +2584,7 @@ impl IbusBridge {
                 }
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -1881,7 +2604,7 @@ impl IbusBridge {
                 comp.selected_pred = Some(next);
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -1901,7 +2624,7 @@ impl IbusBridge {
                 comp.selected_pred = Some(0);
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -1917,15 +2640,54 @@ impl IbusBridge {
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Idle;
                     return Ok(self.empty_action(context_id, true, None));
                 }
-                let (combined_context, private, comp_id) = {
+                let (left_ctx, combined_context, private, comp_id) = {
                     let ctx = self.contexts.get(context_id).unwrap();
                     (
+                        ctx.left_context.clone(),
                         ctx.combined_context(),
                         ctx.hint_private,
                         ctx.composition_id,
                     )
                 };
                 let cfg = self.config.get().clone();
+                if comp.temp_ascii {
+                    let mut mixed_cands =
+                        if comp.temp_ascii_mixed_mode && !comp.predictions.is_empty() {
+                            comp.predictions.clone()
+                        } else {
+                            self.session.convert_uppercase_mixed(
+                                &raw_ascii,
+                                &left_ctx,
+                                private,
+                                &cfg.user_dictionary,
+                            )
+                        };
+                    if !mixed_cands.is_empty() {
+                        if !mixed_cands.iter().any(|c| c == &raw_ascii) {
+                            mixed_cands.push(raw_ascii.clone());
+                        }
+                        let candidates_json: Vec<Value> =
+                            mixed_cands.iter().map(|t| json!({"text": t})).collect();
+                        let conv = ConvertingState {
+                            reading,
+                            raw_ascii,
+                            revision: 0,
+                            snapshot: json!({
+                                "phase": "base",
+                                "detail": "temp_ascii_mixed",
+                                "revision": 0,
+                                "candidates": candidates_json,
+                            }),
+                            selected: comp.selected_pred.unwrap_or(0).min(mixed_cands.len() - 1),
+                            navigating: false,
+                            lookup_visible: true,
+                        };
+                        let action = Self::build_converting_action(context_id, comp_id, &conv, None);
+                        self.contexts.get_mut(context_id).unwrap().mode =
+                            ContextMode::Converting(conv);
+                        return Ok(action);
+                    }
+                }
                 let (snapshot, revision, already_counted) = if let Some(snap) =
                     comp.live_snapshot.filter(|_| {
                         cfg.prediction_enabled
@@ -1985,7 +2747,7 @@ impl IbusBridge {
                     return Ok(self.empty_action(context_id, false, None));
                 };
                 if let Some(idx) = comp.selected_pred {
-                    if let Some(committed) = comp.predictions.get(idx).cloned() {
+                    if let Some(committed) = Self::selected_pred_preview(&comp, idx) {
                         let raw_reading = comp.buf.finish();
                         self.session.engine.cancel_current();
                         let comp_id = {
@@ -1998,28 +2760,60 @@ impl IbusBridge {
                             context_id,
                             Some(&raw_reading),
                             &committed,
-                            true,
+                            !comp.temp_ascii || comp.temp_ascii_mixed_mode,
                         );
-                        let mut next_comp = ComposingState::default();
-                        next_comp.buf.push_char(ch);
+                        let mut next_comp =
+                            Self::new_composing_state_for_char(ch, cfg.auto_ascii_enabled);
                         self.refresh_predictions(context_id, &mut next_comp);
                         let action = Self::build_composing_action(
                             context_id,
                             comp_id,
                             &next_comp,
                             Some(committed),
-                            debounce_ms,
+                            &cfg,
                         );
                         self.contexts.get_mut(context_id).unwrap().mode =
                             ContextMode::Composing(next_comp);
                         return Ok(action);
                     }
                 }
-                comp.buf.push_char(ch);
+                if comp.temp_ascii {
+                    comp.buf.push_raw_ascii(ch);
+                } else {
+                    comp.buf.push_char(ch);
+                    if cfg.auto_ascii_enabled
+                        && kaeru_engine::is_auto_ascii_trigger(comp.buf.raw_ascii())
+                    {
+                        comp.temp_ascii = true;
+                        let raw = comp.buf.raw_ascii().to_string();
+                        comp.buf = PreeditBuffer::from_raw_ascii(raw);
+                    }
+                }
                 self.refresh_predictions(context_id, &mut comp);
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
+                self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
+                Ok(action)
+            }
+            InputCommand::ComposingInsertSpace => {
+                let ContextMode::Composing(mut comp) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
+                };
+                if let Some(idx) = comp.selected_pred {
+                    if !comp.temp_ascii_mixed_mode {
+                        if let Some(word) = comp.predictions.get(idx).cloned() {
+                            comp.buf.replace_current_word_before_cursor(&word);
+                        }
+                    }
+                }
+                comp.buf.push_raw_ascii(' ');
+                self.refresh_predictions(context_id, &mut comp);
+                let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let action =
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -2035,7 +2829,7 @@ impl IbusBridge {
                     comp_id,
                     &comp,
                     None,
-                    debounce_ms,
+                    &cfg,
                 ))
             }
             InputCommand::ConvertingCancelToComposing => {
@@ -2052,7 +2846,7 @@ impl IbusBridge {
                 self.refresh_predictions(context_id, &mut comp);
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -2067,7 +2861,7 @@ impl IbusBridge {
                     self.candidate_clicked(context_id, page_idx)
                 } else {
                     let ch = char::from_digit((page_idx + 1) as u32, 10).unwrap_or('1');
-                    self.converting_commit_and_start(context_id, ch, debounce_ms)
+                    self.converting_commit_and_start(context_id, ch)
                 }
             }
             InputCommand::ConvertingDeleteHistory => {
@@ -2222,7 +3016,7 @@ impl IbusBridge {
                 comp.pred_ai_debounce = false;
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action =
-                    Self::build_composing_action(context_id, comp_id, &comp, None, debounce_ms);
+                    Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                 Ok(action)
             }
@@ -2342,10 +3136,10 @@ impl IbusBridge {
                     &committed,
                     alts,
                 );
-                Ok(self.empty_action(context_id, true, Some(committed)))
+                Ok(self.finish_commit_to_idle(context_id, committed))
             }
             InputCommand::ConvertingCommitAndStart(ch) => {
-                self.converting_commit_and_start(context_id, ch, debounce_ms)
+                self.converting_commit_and_start(context_id, ch)
             }
             InputCommand::ConvertingKeep => {
                 let ContextMode::Converting(conv) =
@@ -2918,31 +3712,62 @@ mod native_ibus {
             if let Ok(c_str) = CString::new(action.preedit.text.as_str()) {
                 let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
                 let attrs = (ffi.ibus_attr_list_new)();
-                let total_chars = action.preedit.text.chars().count() as c_uint;
-                // IBUS_ATTR_UNDERLINE_SINGLE = 1, IBUS_ATTR_UNDERLINE_DOUBLE = 2
-                let base_ul = (ffi.ibus_attr_underline_new)(1, 0, total_chars);
-                (ffi.ibus_attr_list_append)(attrs, base_ul);
-                let mut offset = 0u32;
-                for span in &action.preedit.spans {
-                    let len = span.text.chars().count() as u32;
-                    if span.focused && len > 0 {
-                        let ul = (ffi.ibus_attr_underline_new)(2, offset, offset + len);
-                        let bg = (ffi.ibus_attr_background_new)(0x00eaf2e8, offset, offset + len);
-                        let fg = (ffi.ibus_attr_foreground_new)(0x00245438, offset, offset + len);
-                        (ffi.ibus_attr_list_append)(attrs, ul);
-                        (ffi.ibus_attr_list_append)(attrs, bg);
-                        (ffi.ibus_attr_list_append)(attrs, fg);
+                if action.preedit.spans.is_empty() {
+                    let total_chars = action.preedit.text.chars().count() as c_uint;
+                    // IBUS_ATTR_UNDERLINE_SINGLE = 1, IBUS_ATTR_UNDERLINE_DOUBLE = 2
+                    let base_ul = (ffi.ibus_attr_underline_new)(1, 0, total_chars);
+                    (ffi.ibus_attr_list_append)(attrs, base_ul);
+                } else {
+                    let mut offset = 0u32;
+                    for span in &action.preedit.spans {
+                        let len = span.text.chars().count() as u32;
+                        if len > 0 {
+                            if span.ghost {
+                                let fg = (ffi.ibus_attr_foreground_new)(
+                                    0x00888888,
+                                    offset,
+                                    offset + len,
+                                );
+                                (ffi.ibus_attr_list_append)(attrs, fg);
+                            } else {
+                                let ul_kind = if span.focused { 2 } else { 1 };
+                                let ul = (ffi.ibus_attr_underline_new)(
+                                    ul_kind,
+                                    offset,
+                                    offset + len,
+                                );
+                                (ffi.ibus_attr_list_append)(attrs, ul);
+                                if span.focused {
+                                    let bg = (ffi.ibus_attr_background_new)(
+                                        0x00eaf2e8,
+                                        offset,
+                                        offset + len,
+                                    );
+                                    let fg = (ffi.ibus_attr_foreground_new)(
+                                        0x00245438,
+                                        offset,
+                                        offset + len,
+                                    );
+                                    (ffi.ibus_attr_list_append)(attrs, bg);
+                                    (ffi.ibus_attr_list_append)(attrs, fg);
+                                }
+                            }
+                        }
+                        offset += len;
                     }
-                    offset += len;
                 }
                 (ffi.ibus_text_set_attributes)(txt, attrs);
+                let all_ghost = !action.preedit.spans.is_empty()
+                    && action.preedit.spans.iter().all(|s| s.ghost);
+                // mode 0 = IBUS_ENGINE_PREEDIT_CLEAR (safe for pure-ghost text so focus loss never commits)
                 // mode 1 = IBUS_ENGINE_PREEDIT_COMMIT
+                let mode = if all_ghost { 0 } else { 1 };
                 (ffi.ibus_engine_update_preedit_text_with_mode)(
                     engine,
                     txt,
                     action.preedit.cursor_chars,
                     1,
-                    1,
+                    mode,
                 );
             }
         } else if !hide_preedit_first {
@@ -2950,14 +3775,27 @@ mod native_ibus {
         }
 
         if action.lookup.visible && !action.lookup.candidates.is_empty() {
+            let page_size = if action.lookup.compact_chip {
+                1
+            } else {
+                action.lookup.page_size.max(1)
+            };
             let tbl = (ffi.ibus_lookup_table_new)(
-                action.lookup.page_size,
+                page_size,
                 action.lookup.cursor_pos,
                 c_int::from(action.lookup.cursor_visible),
                 1,
             );
-            for cand in &action.lookup.candidates {
-                if let Ok(c_str) = CString::new(cand.as_str()) {
+            for (i, cand) in action.lookup.candidates.iter().enumerate() {
+                let display = if action.lookup.compact_chip {
+                    match action.lookup.annotations.get(i).map(String::as_str) {
+                        Some(ann) if !ann.is_empty() => format!("{cand}  [{ann}]"),
+                        _ => cand.clone(),
+                    }
+                } else {
+                    cand.clone()
+                };
+                if let Ok(c_str) = CString::new(display.as_str()) {
                     let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
                     (ffi.ibus_lookup_table_append_candidate)(tbl, txt);
                 }
@@ -3103,6 +3941,15 @@ mod native_ibus {
                     apply_action_to_engine(ffi, pending_timers, engine, &action);
                     1
                 } else {
+                    if action.dismiss_ui {
+                        if let Some(old_id) = pending_timers.remove(&(engine as usize)) {
+                            if old_id != 0 {
+                                (ffi.g_source_remove)(old_id);
+                            }
+                        }
+                        (ffi.ibus_engine_hide_lookup_table)(engine);
+                        (ffi.ibus_engine_hide_preedit_text)(engine);
+                    }
                     0
                 }
             }
@@ -3195,7 +4042,15 @@ mod native_ibus {
                 let c_ptr = (st.ffi.ibus_text_get_text)(text);
                 if !c_ptr.is_null() {
                     if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
-                        st.bridge.set_surrounding_text(&ctx_id, s, cursor_pos);
+                        if st.bridge.set_surrounding_text(&ctx_id, s, cursor_pos) {
+                            if let Some(old_id) = st.pending_timers.remove(&(engine as usize)) {
+                                if old_id != 0 {
+                                    (st.ffi.g_source_remove)(old_id);
+                                }
+                            }
+                            (st.ffi.ibus_engine_hide_lookup_table)(engine);
+                            (st.ffi.ibus_engine_hide_preedit_text)(engine);
+                        }
                     }
                 }
             }
@@ -4056,6 +4911,8 @@ mod tests {
         let cfg = crate::config::UserConfig {
             prediction_enabled: true,
             prediction_ai_rerank: false,
+            inline_prediction_enabled: true,
+            zero_query_prediction_enabled: false,
             user_dictionary: vec![crate::config::UserDictEntry {
                 reading: "かえる".into(),
                 surface: "KaeruIME".into(),
@@ -4074,19 +4931,233 @@ mod tests {
             Some("KaeruIME")
         );
 
-        // Pressing Tab highlights prediction #1 and updates preedit
-        let tabbed = bridge
-            .process_key_event("win-1", IBUS_KEY_TAB, 0, 0)
+        // Pressing Down highlights prediction #1 and updates preedit, then Return commits
+        let stepped = bridge
+            .process_key_event("win-1", IBUS_KEY_DOWN, 0, 0)
             .unwrap();
-        assert!(tabbed.lookup.cursor_visible);
-        assert_eq!(tabbed.preedit.text, "KaeruIME");
-
-        // Pressing Return commits the selected prediction
+        assert!(stepped.lookup.cursor_visible);
+        assert_eq!(stepped.preedit.text, "KaeruIME");
         let committed = bridge
             .process_key_event("win-1", IBUS_KEY_RETURN, 0, 0)
             .unwrap();
         assert_eq!(committed.commit_text.as_deref(), Some("KaeruIME"));
         assert!(!committed.lookup.visible);
+
+        // Pressing Tab directly commits prediction #1 in a single keystroke
+        let _ = type_ascii(&mut bridge, "win-1", "kae");
+        let tabbed = bridge
+            .process_key_event("win-1", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(tabbed.commit_text.as_deref(), Some("KaeruIME"));
+        assert!(!tabbed.preedit.visible);
+    }
+
+    #[test]
+    fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
+        let mut bridge = make_bridge(false);
+        let cfg = crate::config::UserConfig {
+            prediction_enabled: false,
+            inline_prediction_enabled: true,
+            inline_prediction_style: "chip".into(),
+            zero_query_prediction_enabled: true,
+            learning_history_enabled: true,
+            user_dictionary: vec![crate::config::UserDictEntry {
+                reading: "おつかれさまです".into(),
+                surface: "お疲れ様です".into(),
+            }],
+            ..crate::config::UserConfig::default()
+        };
+        bridge.session.apply_user_config(&cfg);
+        bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+
+        // 1. Typing in chip mode shows compact 1-line chip with [Tab] badge
+        let typed = type_ascii(&mut bridge, "win-zq", "otsu");
+        assert!(typed.lookup.visible);
+        assert!(typed.lookup.compact_chip);
+        assert_eq!(
+            typed.lookup.candidates.first().map(String::as_str),
+            Some("お疲れ様です")
+        );
+        assert_eq!(
+            typed.lookup.annotations.first().map(String::as_str),
+            Some("Tab")
+        );
+
+        // 2. Tab commits "お疲れ様です" and immediately surfaces built-in zero-query chip
+        let tab1 = bridge
+            .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(tab1.commit_text.as_deref(), Some("お疲れ様です"));
+        assert_eq!(
+            tab1.state.mode,
+            InputModeKind::ZeroQuery { expanded: false }
+        );
+        assert!(tab1.lookup.visible);
+        assert!(tab1.lookup.compact_chip);
+        assert_eq!(
+            tab1.lookup.candidates.first().map(String::as_str),
+            Some("よろしくお願いいたします")
+        );
+        assert!(
+            matches!(tab1.poll_after_ms, Some(ms) if (5000..=ZERO_QUERY_TTL_MS).contains(&ms)),
+            "unexpected zero-query TTL: {:?}",
+            tab1.poll_after_ms
+        );
+
+        // 3. Pressing Tab again accepts the zero-query suggestion
+        let tab2 = bridge
+            .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(tab2.commit_text.as_deref(), Some("よろしくお願いいたします"));
+
+        // 4. Down expands zero-query list, Enter commits selected candidate
+        bridge.focus_out("win-zq");
+        let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+        let zq = bridge
+            .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert!(zq.lookup.compact_chip);
+        let expanded = bridge
+            .process_key_event("win-zq", IBUS_KEY_DOWN, 0, 0)
+            .unwrap();
+        assert_eq!(
+            expanded.state.mode,
+            InputModeKind::ZeroQuery { expanded: true }
+        );
+        assert!(!expanded.lookup.compact_chip);
+        assert!(expanded.lookup.candidates.len() >= 2);
+        let down2 = bridge
+            .process_key_event("win-zq", IBUS_KEY_DOWN, 0, 0)
+            .unwrap();
+        assert_eq!(down2.lookup.cursor_pos, 1);
+        let ent = bridge
+            .process_key_event("win-zq", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(ent.commit_text.as_deref(), Some("確認しました"));
+
+        // 5. Enter while unexpanded dismisses zero-query and passes through to host app
+        let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+        let zq2 = bridge
+            .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(zq2.state.mode, InputModeKind::ZeroQuery { expanded: false });
+        let enter_pass = bridge
+            .process_key_event("win-zq", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert!(!enter_pass.handled);
+        assert!(enter_pass.dismiss_ui);
+        assert_eq!(enter_pass.state.mode, InputModeKind::Idle);
+
+        // 6. Esc consumes key and dismisses zero-query; TTL expiry triggers dismiss on poll()
+        let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+        let _ = bridge
+            .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        let esc = bridge
+            .process_key_event("win-zq", IBUS_KEY_ESCAPE, 0, 0)
+            .unwrap();
+        assert!(esc.handled);
+        assert!(esc.dismiss_ui);
+        assert_eq!(esc.state.mode, InputModeKind::Idle);
+
+        let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+        let _ = bridge
+            .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        bridge.contexts.get_mut("win-zq").unwrap().zero_query_expires_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(10));
+        let expired_poll = bridge.poll("win-zq").unwrap();
+        assert!(expired_poll.handled);
+        assert!(expired_poll.dismiss_ui);
+        assert!(!expired_poll.lookup.visible);
+        assert_eq!(expired_poll.state.mode, InputModeKind::Idle);
+
+        // 7. Experimental ghost mode: prefix-matching composing shows ghost suffix,
+        //    non-prefix-matching falls back to compact chip, and zero-query shows pure ghost span.
+        let ghost_cfg = crate::config::UserConfig {
+            prediction_enabled: false,
+            inline_prediction_enabled: true,
+            inline_prediction_style: "ghost".into(),
+            zero_query_prediction_enabled: true,
+            user_dictionary: vec![
+                crate::config::UserDictEntry {
+                    reading: "おつかれさまです".into(),
+                    surface: "お疲れ様です".into(),
+                },
+                crate::config::UserDictEntry {
+                    reading: "おつかれさまでした".into(),
+                    surface: "おつかれさまでした".into(),
+                },
+            ],
+            ..crate::config::UserConfig::default()
+        };
+        bridge.session.apply_user_config(&ghost_cfg);
+        bridge.config = crate::config::UserConfigHandle::in_memory(ghost_cfg);
+        bridge.focus_out("win-zq");
+
+        // Non-prefix-matching ("おつ" vs "お疲れ様です") falls back cleanly to compact_chip
+        let non_prefix = type_ascii(&mut bridge, "win-zq", "otsu");
+        assert!(non_prefix.lookup.visible);
+        assert!(non_prefix.lookup.compact_chip);
+
+        // Commit "お疲れ様です" -> zero-query shows pure ghost span with cursor at 0
+        let ghost_zq = bridge
+            .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert!(!ghost_zq.lookup.visible);
+        assert!(ghost_zq.preedit.visible);
+        assert_eq!(ghost_zq.preedit.cursor_chars, 0);
+        assert!(ghost_zq.preedit.spans.iter().all(|s| s.ghost));
+        let _ = bridge
+            .process_key_event("win-zq", IBUS_KEY_ESCAPE, 0, 0)
+            .unwrap();
+
+        // Prefix-matching ("おつ" vs "おつかれさまでした") renders user span + ghost suffix
+        let prefix_cfg = crate::config::UserConfig {
+            user_dictionary: vec![
+                crate::config::UserDictEntry {
+                    reading: "おつかれさまでした".into(),
+                    surface: "おつかれさまでした".into(),
+                },
+                crate::config::UserDictEntry {
+                    reading: "おわりました。".into(),
+                    surface: "終わりました。".into(),
+                },
+            ],
+            ..bridge.config.get().clone()
+        };
+        bridge.session.apply_user_config(&prefix_cfg);
+        bridge.config = crate::config::UserConfigHandle::in_memory(prefix_cfg);
+        let prefix_ghost = type_ascii(&mut bridge, "win-zq", "otsu");
+        assert!(!prefix_ghost.lookup.visible);
+        assert_eq!(prefix_ghost.preedit.text, "おつかれさまでした");
+        assert_eq!(prefix_ghost.preedit.cursor_chars, 2);
+        assert_eq!(prefix_ghost.preedit.spans.len(), 2);
+        assert!(!prefix_ghost.preedit.spans[0].ghost);
+        assert!(prefix_ghost.preedit.spans[1].ghost);
+        assert_eq!(prefix_ghost.preedit.spans[1].text, "かれさまでした");
+
+        // 8. Sentence-ending punctuation suppresses zero-query, and private hint disables it too
+        let _ = bridge
+            .process_key_event("win-zq", IBUS_KEY_ESCAPE, 0, 0)
+            .unwrap();
+        let _ = type_ascii(&mut bridge, "win-zq", "owari");
+        let end_tab = bridge
+            .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(end_tab.commit_text.as_deref(), Some("終わりました。"));
+        assert_eq!(end_tab.state.mode, InputModeKind::Idle);
+        assert!(!end_tab.lookup.visible);
+        assert!(!end_tab.preedit.visible);
+
+        let _ = bridge.set_content_type("win-zq", 0, IBUS_INPUT_HINT_PRIVATE);
+        let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+        let priv_tab = bridge
+            .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(priv_tab.state.mode, InputModeKind::Idle);
+        assert!(!priv_tab.lookup.visible);
+        assert!(!priv_tab.preedit.visible);
     }
 
     #[test]
@@ -4308,5 +5379,343 @@ mod tests {
             .process_key_event("win-s", IBUS_KEY_DELETE, 0, IBUS_CONTROL_MASK)
             .unwrap();
         assert!(del_hist.handled);
+    }
+
+    fn type_text_with_shift(bridge: &mut IbusBridge, ctx: &str, s: &str) -> IbusAction {
+        let mut last = None;
+        for ch in s.chars() {
+            let state = if ch.is_ascii_uppercase() {
+                IBUS_SHIFT_MASK
+            } else {
+                0
+            };
+            let keyval = if ch == ' ' {
+                IBUS_KEY_SPACE
+            } else {
+                ch as u32
+            };
+            last = Some(bridge.process_key_event(ctx, keyval, 0, state).unwrap());
+        }
+        last.unwrap()
+    }
+
+    fn configure_auto_ascii_bridge(
+        bridge: &mut IbusBridge,
+        style: &str,
+        extra_dict: Vec<crate::config::UserDictEntry>,
+    ) {
+        let cfg = crate::config::UserConfig {
+            prediction_enabled: false,
+            inline_prediction_enabled: true,
+            inline_prediction_style: style.into(),
+            zero_query_prediction_enabled: true,
+            auto_ascii_enabled: true,
+            learning_history_enabled: true,
+            user_dictionary: extra_dict,
+            ..crate::config::UserConfig::default()
+        };
+        bridge.session.apply_user_config(&cfg);
+        bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+    }
+
+    #[test]
+    fn temp_ascii_shift_multiword_and_converting_chain() {
+        let mut bridge = make_bridge(false);
+        configure_auto_ascii_bridge(&mut bridge, "chip", vec![]);
+
+        // 1. From Idle: Shift+R u s t Space Shift+C o d e Enter -> "Rust Code", returns to Japanese Idle
+        let typed1 = type_text_with_shift(&mut bridge, "win-ta1", "Rust Code");
+        assert!(matches!(
+            typed1.state.mode,
+            InputModeKind::Composing { temp_ascii: true, .. }
+        ));
+        assert_eq!(typed1.preedit.text, "Rust Code");
+
+        let committed1 = bridge
+            .process_key_event("win-ta1", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(committed1.commit_text.as_deref(), Some("Rust Code"));
+        assert_eq!(committed1.state.mode, InputModeKind::Idle);
+
+        // Next lowercase key starts normal Japanese composition
+        let kana_after = bridge
+            .process_key_event("win-ta1", b'a' as u32, 0, 0)
+            .unwrap();
+        assert!(matches!(
+            kana_after.state.mode,
+            InputModeKind::Composing {
+                temp_ascii: false,
+                ..
+            }
+        ));
+        assert_eq!(kana_after.preedit.text, "あ");
+        let _ = bridge
+            .process_key_event("win-ta1", IBUS_KEY_ESCAPE, 0, 0)
+            .unwrap();
+
+        // 2. From Converting: commit Japanese and immediately enter temp-ASCII on Shift+R
+        let _ = type_ascii(&mut bridge, "win-ta2", "kyouha");
+        let conv = bridge
+            .process_key_event("win-ta2", IBUS_KEY_SPACE, 0, 0)
+            .unwrap();
+        assert_eq!(conv.state.mode, InputModeKind::Converting);
+
+        let shift_r = bridge
+            .process_key_event("win-ta2", b'R' as u32, 0, IBUS_SHIFT_MASK)
+            .unwrap();
+        assert_eq!(shift_r.commit_text.as_deref(), Some("今日は"));
+        assert_eq!(shift_r.preedit.text, "R");
+        assert!(matches!(
+            shift_r.state.mode,
+            InputModeKind::Composing { temp_ascii: true, .. }
+        ));
+        let _ = type_text_with_shift(&mut bridge, "win-ta2", "ust");
+        let ent = bridge
+            .process_key_event("win-ta2", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(ent.commit_text.as_deref(), Some("Rust"));
+    }
+
+    #[test]
+    fn temp_ascii_english_tab_completion_and_ghost_mode() {
+        let mut bridge = make_bridge(false);
+        let dict = vec![
+            crate::config::UserDictEntry {
+                reading: "typescript".into(),
+                surface: "TypeScript".into(),
+            },
+            crate::config::UserDictEntry {
+                reading: "copilot".into(),
+                surface: "Copilot".into(),
+            },
+        ];
+        configure_auto_ascii_bridge(&mut bridge, "chip", dict.clone());
+
+        // Chip mode: "GitHub Co" shows "Copilot" [Tab]
+        let typed = type_text_with_shift(&mut bridge, "win-en1", "GitHub Co");
+        assert!(typed.lookup.visible);
+        assert!(typed.lookup.compact_chip);
+        assert_eq!(
+            typed.lookup.candidates.first().map(String::as_str),
+            Some("Copilot")
+        );
+        assert_eq!(
+            typed.lookup.annotations.first().map(String::as_str),
+            Some("Tab")
+        );
+
+        // Tab replaces ONLY current word while staying in temp_ascii with no lingering popup
+        let tab = bridge
+            .process_key_event("win-en1", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(tab.commit_text, None);
+        assert!(matches!(
+            tab.state.mode,
+            InputModeKind::Composing {
+                temp_ascii: true,
+                has_predictions: false
+            }
+        ));
+        assert_eq!(tab.preedit.text, "GitHub Copilot");
+        assert!(!tab.lookup.visible);
+
+        let ent = bridge
+            .process_key_event("win-en1", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(ent.commit_text.as_deref(), Some("GitHub Copilot"));
+
+        // Ghost mode: Shift+T y p shows focused "Typ" + ghost "eScript"
+        configure_auto_ascii_bridge(&mut bridge, "ghost", dict);
+        let ghost = type_text_with_shift(&mut bridge, "win-en2", "Typ");
+        assert_eq!(ghost.preedit.text, "TypeScript");
+        assert_eq!(ghost.preedit.spans.len(), 2);
+        assert_eq!(ghost.preedit.spans[0].text, "Typ");
+        assert!(!ghost.preedit.spans[0].ghost);
+        assert_eq!(ghost.preedit.spans[1].text, "eScript");
+        assert!(ghost.preedit.spans[1].ghost);
+
+        let ghost_tab = bridge
+            .process_key_event("win-en2", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(ghost_tab.commit_text, None);
+        assert_eq!(ghost_tab.preedit.text, "TypeScript");
+        assert_eq!(ghost_tab.preedit.spans.len(), 1);
+        assert!(!ghost_tab.preedit.spans[0].ghost);
+        let ent2 = bridge
+            .process_key_event("win-en2", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(ent2.commit_text.as_deref(), Some("TypeScript"));
+    }
+
+    #[test]
+    fn temp_ascii_uppercase_mixed_japanese_chip_tab_vs_enter() {
+        let mut bridge = make_bridge(false);
+        let dict = vec![crate::config::UserDictEntry {
+            reading: "げんご".into(),
+            surface: "言語".into(),
+        }];
+        configure_auto_ascii_bridge(&mut bridge, "chip", dict);
+
+        // 1. Shift+A t o Shift+B -> compact chip "AとB" [Tab], Tab commits immediately to Idle
+        let atob = type_text_with_shift(&mut bridge, "win-mix", "AtoB");
+        assert!(matches!(
+            atob.state.mode,
+            InputModeKind::Composing { temp_ascii: true, .. }
+        ));
+        assert!(atob.lookup.visible);
+        assert!(atob.lookup.compact_chip);
+        assert_eq!(
+            atob.lookup.candidates.first().map(String::as_str),
+            Some("AとB")
+        );
+        assert_eq!(
+            atob.lookup.annotations.first().map(String::as_str),
+            Some("Tab")
+        );
+
+        let tab_commit = bridge
+            .process_key_event("win-mix", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(tab_commit.commit_text.as_deref(), Some("AとB"));
+        assert_eq!(tab_commit.state.mode, InputModeKind::Idle);
+
+        // 2. Same Shift+A t o Shift+B + Enter -> commits literal "AtoB"
+        let _ = type_text_with_shift(&mut bridge, "win-mix", "AtoB");
+        let enter_commit = bridge
+            .process_key_event("win-mix", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(enter_commit.commit_text.as_deref(), Some("AtoB"));
+        assert_eq!(enter_commit.state.mode, InputModeKind::Idle);
+
+        // 3. Shift+C g e n g o -> chip "C言語" [Tab], Tab commits "C言語"
+        let cg = type_text_with_shift(&mut bridge, "win-mix", "Cgengo");
+        assert!(cg.lookup.visible);
+        assert_eq!(
+            cg.lookup.candidates.first().map(String::as_str),
+            Some("C言語")
+        );
+        assert_eq!(
+            cg.lookup.annotations.first().map(String::as_str),
+            Some("Tab")
+        );
+        let cg_tab = bridge
+            .process_key_event("win-mix", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(cg_tab.commit_text.as_deref(), Some("C言語"));
+    }
+
+    #[test]
+    fn auto_ascii_url_path_command_mention_triggers_and_guards() {
+        let mut bridge = make_bridge(false);
+        let dict = vec![
+            crate::config::UserDictEntry {
+                reading: "example".into(),
+                surface: "example-org".into(),
+            },
+            crate::config::UserDictEntry {
+                reading: "kaeru".into(),
+                surface: "kaeru-tool".into(),
+            },
+            crate::config::UserDictEntry {
+                reading: "yu".into(),
+                surface: "yuta".into(),
+            },
+        ];
+        configure_auto_ascii_bridge(&mut bridge, "chip", dict);
+
+        for token in [
+            "https://example.com",
+            "www.rust-lang.org",
+            "./kaeru.sh",
+            "/grill-me",
+            "@yu",
+        ] {
+            let typed = type_text_with_shift(&mut bridge, "win-url", token);
+            assert!(
+                matches!(
+                    typed.state.mode,
+                    InputModeKind::Composing {
+                        temp_ascii: true,
+                        has_predictions: false
+                    }
+                ),
+                "expected temp_ascii without predictions for token {token}, got {:?}",
+                typed.state.mode
+            );
+            assert_eq!(typed.preedit.text, token);
+            assert!(!typed.lookup.visible);
+            assert!(typed.lookup.candidates.is_empty());
+
+            let ent = bridge
+                .process_key_event("win-url", IBUS_KEY_RETURN, 0, 0)
+                .unwrap();
+            assert_eq!(ent.commit_text.as_deref(), Some(token));
+        }
+
+        // Standalone "/" or "@" must stay Japanese symbol mode (NOT temp_ascii)
+        for ch in ['/', '@'] {
+            let act = bridge
+                .process_key_event("win-url", ch as u32, 0, 0)
+                .unwrap();
+            assert!(!matches!(
+                act.state.mode,
+                InputModeKind::Composing {
+                    temp_ascii: true,
+                    ..
+                }
+            ));
+            let _ = bridge
+                .process_key_event("win-url", IBUS_KEY_RETURN, 0, 0)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn zero_query_cursor_move_dismissal_via_surrounding_text() {
+        let mut bridge = make_bridge(false);
+        let dict = vec![crate::config::UserDictEntry {
+            reading: "おつかれさまです".into(),
+            surface: "お疲れ様です".into(),
+        }];
+        configure_auto_ascii_bridge(&mut bridge, "chip", dict);
+
+        // Seed pre-commit surrounding context so pre-commit echo window can be tested too
+        assert!(!bridge.set_surrounding_text("win-zqc", "先頭、", 3));
+        let _ = type_ascii(&mut bridge, "win-zqc", "otsu");
+        let zq = bridge
+            .process_key_event("win-zqc", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(zq.commit_text.as_deref(), Some("お疲れ様です"));
+        assert!(matches!(zq.state.mode, InputModeKind::ZeroQuery { .. }));
+
+        // 1. Immediate delayed pre-commit echo (<120ms) returns false and preserves post-commit left_context
+        assert!(!bridge.set_surrounding_text("win-zqc", "先頭、", 3));
+        {
+            let ctx = bridge.contexts.get("win-zqc").unwrap();
+            assert!(!ctx.zero_query_preds.is_empty());
+            assert!(ctx.left_context.ends_with("お疲れ様です"));
+        }
+
+        // 2. Post-commit matching anchor echo returns false and keeps zero-query
+        assert!(!bridge.set_surrounding_text("win-zqc", "先頭、お疲れ様です", 9));
+        assert!(!bridge
+            .contexts
+            .get("win-zqc")
+            .unwrap()
+            .zero_query_preds
+            .is_empty());
+
+        // 3. Moving caret to a different location returns true, clears zero-query and chain state
+        assert!(bridge.set_surrounding_text("win-zqc", "別の文章", 4));
+        {
+            let ctx = bridge.contexts.get("win-zqc").unwrap();
+            assert!(ctx.zero_query_preds.is_empty());
+            assert!(ctx.last_chain_surface.is_none());
+            assert_eq!(ctx.left_context, "別の文章");
+        }
+        let tab_idle = bridge
+            .process_key_event("win-zqc", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert!(!tab_idle.handled);
     }
 }

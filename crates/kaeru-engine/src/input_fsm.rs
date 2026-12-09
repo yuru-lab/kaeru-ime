@@ -179,6 +179,67 @@ impl PreeditBuffer {
         }
     }
 
+    pub fn from_raw_ascii(raw: String) -> Self {
+        Self {
+            kana_prefix: raw.clone(),
+            roman_tail: String::new(),
+            after_cursor: String::new(),
+            raw_ascii: raw,
+            raw_ascii_broken: false,
+        }
+    }
+
+    pub fn push_raw_ascii(&mut self, ch: char) -> bool {
+        if self.display_text().chars().count() >= 256 {
+            return false;
+        }
+        if self.is_empty() {
+            self.raw_ascii.clear();
+            self.raw_ascii_broken = false;
+        }
+        if !self.roman_tail.is_empty() {
+            self.kana_prefix.push_str(&self.roman_tail);
+            self.roman_tail.clear();
+        }
+        self.kana_prefix.push(ch);
+        if !self.after_cursor.is_empty() {
+            self.raw_ascii.clear();
+            self.raw_ascii_broken = true;
+        } else if !self.raw_ascii_broken {
+            self.raw_ascii.push(ch);
+        }
+        true
+    }
+
+    pub fn current_ascii_word_before_cursor(&self) -> &str {
+        let start = self
+            .kana_prefix
+            .rfind(char::is_whitespace)
+            .map(|i| i + self.kana_prefix[i..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        &self.kana_prefix[start..]
+    }
+
+    pub fn ascii_prefix_before_current_word(&self) -> &str {
+        let word = self.current_ascii_word_before_cursor();
+        let prefix_len = self.kana_prefix.len().saturating_sub(word.len());
+        &self.kana_prefix[..prefix_len]
+    }
+
+    pub fn replace_current_word_before_cursor(&mut self, replacement: &str) {
+        let prefix_len = self.ascii_prefix_before_current_word().len();
+        self.kana_prefix.truncate(prefix_len);
+        self.kana_prefix.push_str(replacement);
+        self.roman_tail.clear();
+        if self.after_cursor.is_empty() {
+            self.raw_ascii = self.kana_prefix.clone();
+            self.raw_ascii_broken = false;
+        } else {
+            self.raw_ascii.clear();
+            self.raw_ascii_broken = true;
+        }
+    }
+
     pub fn raw_ascii(&self) -> &str {
         if self.raw_ascii_broken {
             ""
@@ -446,6 +507,85 @@ pub fn compose_sticky_live_preview(
     Some(out)
 }
 
+/// Returns `true` when raw ASCII typed from Japanese mode unambiguously indicates a URL,
+/// filesystem/home path, slash command, or `@` mention and should auto-switch to temporary ASCII.
+pub fn is_auto_ascii_trigger(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if [
+        "http:", "https:", "www.", "ftp:", "file:", "mailto:", "ssh:",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+    {
+        return true;
+    }
+    if raw.starts_with("./") || raw.starts_with("../") || raw.starts_with("~/") {
+        return true;
+    }
+    if raw.starts_with('/')
+        && raw
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return true;
+    }
+    if raw.starts_with('@')
+        && raw
+            .as_bytes()
+            .get(1)
+            .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` if `s` contains URL/path/mention delimiters where English/JP word completion
+/// should be suppressed.
+pub fn is_url_or_path_token(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '/' | ':' | '@' | '.' | '\\'))
+}
+
+/// Applies the casing pattern of `typed_prefix` (`"HT"` -> ALL CAPS, `"Typ"` -> Title/CamelCase)
+/// onto `suggestion`, preserving any interior CamelCase already present in `suggestion`.
+pub fn apply_word_case(typed_prefix: &str, suggestion: &str) -> String {
+    if typed_prefix.is_empty() || suggestion.is_empty() {
+        return suggestion.to_string();
+    }
+    let has_alpha = typed_prefix.bytes().any(|b| b.is_ascii_alphabetic());
+    let all_upper = has_alpha
+        && typed_prefix.len() >= 2
+        && typed_prefix
+            .bytes()
+            .all(|b| !b.is_ascii_alphabetic() || b.is_ascii_uppercase());
+    if all_upper {
+        return suggestion.to_ascii_uppercase();
+    }
+    if typed_prefix
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase())
+    {
+        let has_interior_upper = suggestion.chars().skip(1).any(|c| c.is_ascii_uppercase());
+        let mut chars = suggestion.chars();
+        if let Some(first) = chars.next() {
+            let mut out = String::with_capacity(suggestion.len());
+            out.push(first.to_ascii_uppercase());
+            if has_interior_upper {
+                out.push_str(chars.as_str());
+            } else {
+                for c in chars {
+                    out.push(c.to_ascii_lowercase());
+                }
+            }
+            return out;
+        }
+    }
+    suggestion.to_string()
+}
+
 /// OS-agnostic modifier flags normalized from IBus / Win32 TSF / macOS IMK.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImeModifiers {
@@ -497,7 +637,12 @@ pub enum ImeKey {
 pub enum InputModeKind {
     #[default]
     Idle,
-    Composing { has_predictions: bool },
+    ZeroQuery { expanded: bool },
+    Composing {
+        has_predictions: bool,
+        #[serde(default)]
+        temp_ascii: bool,
+    },
     Converting,
 }
 
@@ -524,6 +669,15 @@ pub enum InputCommand {
     CommitLiteral(&'static str),
     /// `Idle`: reconvert currently selected text in host application (`Henkan` / `Convert`).
     IdleReconvert,
+    /// `ZeroQuery`: immediately commit the top (or selected) post-commit follow-up prediction (`Tab`, or `Enter` when expanded).
+    ZeroQueryAccept,
+    /// `ZeroQuery`: expand the 1-line chip / move selection cursor (`Down` / `Up`).
+    ZeroQueryStep(isize),
+    /// `ZeroQuery`: dismiss the zero-query UI, optionally passing the key through and/or clearing Idle context.
+    ZeroQueryDismiss {
+        pass_through: bool,
+        clear_idle_context: bool,
+    },
     /// `Idle -> Composing`: start a new composition with `ch`.
     StartComposing(char),
     /// `Composing`: cancel prediction selection or cancel entire composition (`Idle`).
@@ -540,7 +694,9 @@ pub enum InputCommand {
     ComposingEnd,
     /// `Composing -> Idle`: commit selected prediction / live conversion / raw reading.
     ComposingEnter,
-    /// `Composing`: cycle inline predictions (`Tab` / `Shift+Tab`).
+    /// `Composing`: accept top/selected inline prediction immediately on `Tab` (falls back to cycle if inline mode is off).
+    ComposingTabAccept,
+    /// `Composing`: cycle inline predictions (`Shift+Tab` / `BackTab` / legacy `Tab`).
     ComposingCyclePred { reverse: bool },
     /// `Composing`: step prediction cursor up (`Up`).
     ComposingStepPredUp,
@@ -548,6 +704,8 @@ pub enum InputCommand {
     ComposingStepPredDown,
     /// `Composing`: apply kana/ASCII width transform (`F6..=F10` or `Ctrl+U/I/O/P/T`).
     ComposingTransform(KanaTransform),
+    /// `Composing`: insert literal ASCII space while in temporary ASCII mode (`Space`).
+    ComposingInsertSpace,
     /// `Composing -> Converting`: open conversion candidate menu (`Space` / `Henkan`).
     ComposingStartConvert,
     /// `Composing`: append printable ASCII char (committing selected prediction first if any).
@@ -608,7 +766,7 @@ impl InputKeyFsm {
             if !mods.ctrl
                 && !mods.alt
                 && key == ImeKey::SwitchDirectMode
-                && mode == InputModeKind::Idle
+                && matches!(mode, InputModeKind::Idle | InputModeKind::ZeroQuery { .. })
             {
                 return InputCommand::SetDirectMode(true);
             }
@@ -621,13 +779,19 @@ impl InputKeyFsm {
             }
         }
 
-        // 2. Alt shortcuts (only Alt+Z retroactive fix while Idle; everything else passes through)
+        // 2. Alt shortcuts (only Alt+Z retroactive fix while Idle/ZeroQuery; everything else passes through)
         if mods.alt {
             if !mods.ctrl
                 && matches!(key, ImeKey::Char('z' | 'Z'))
-                && mode == InputModeKind::Idle
+                && matches!(mode, InputModeKind::Idle | InputModeKind::ZeroQuery { .. })
             {
                 return InputCommand::ApplyRetroFix;
+            }
+            if matches!(mode, InputModeKind::ZeroQuery { .. }) {
+                return InputCommand::ZeroQueryDismiss {
+                    pass_through: true,
+                    clear_idle_context: false,
+                };
             }
             return InputCommand::PassThrough {
                 clear_idle_context: false,
@@ -641,11 +805,17 @@ impl InputKeyFsm {
             };
         }
 
-        // 4. Ctrl shortcuts (Idle: only Ctrl+Shift+R retro fix; Active: classic Japanese IME Ctrl keys)
+        // 4. Ctrl shortcuts (Idle/ZeroQuery: only Ctrl+Shift+R retro fix; Active: classic Japanese IME Ctrl keys)
         let effective_key = if mods.ctrl {
-            if mode == InputModeKind::Idle {
+            if matches!(mode, InputModeKind::Idle | InputModeKind::ZeroQuery { .. }) {
                 if mods.shift && matches!(key, ImeKey::Char('r' | 'R')) {
                     return InputCommand::ApplyRetroFix;
+                }
+                if matches!(mode, InputModeKind::ZeroQuery { .. }) {
+                    return InputCommand::ZeroQueryDismiss {
+                        pass_through: true,
+                        clear_idle_context: false,
+                    };
                 }
                 return InputCommand::PassThrough {
                     clear_idle_context: false,
@@ -695,11 +865,48 @@ impl InputKeyFsm {
                     clear_idle_context: false,
                 },
             },
-            InputModeKind::Composing { has_predictions } => match effective_key {
+            InputModeKind::ZeroQuery { expanded } => match effective_key {
+                ImeKey::Tab if !mods.shift => InputCommand::ZeroQueryAccept,
+                ImeKey::Down => InputCommand::ZeroQueryStep(1),
+                ImeKey::Up if expanded => InputCommand::ZeroQueryStep(-1),
+                ImeKey::Enter if expanded => InputCommand::ZeroQueryAccept,
+                ImeKey::Escape => InputCommand::ZeroQueryDismiss {
+                    pass_through: false,
+                    clear_idle_context: false,
+                },
+                ImeKey::Space if mods.shift => InputCommand::CommitLiteral("　"),
+                ImeKey::Convert => InputCommand::IdleReconvert,
+                ImeKey::Char(ch) | ImeKey::DigitSelect(_, ch) if ch.is_ascii_graphic() => {
+                    InputCommand::StartComposing(ch)
+                }
+                ImeKey::Enter
+                | ImeKey::Backspace
+                | ImeKey::Delete
+                | ImeKey::Space
+                | ImeKey::Left
+                | ImeKey::Right
+                | ImeKey::Up
+                | ImeKey::Home
+                | ImeKey::End => InputCommand::ZeroQueryDismiss {
+                    pass_through: true,
+                    clear_idle_context: true,
+                },
+                _ => InputCommand::ZeroQueryDismiss {
+                    pass_through: true,
+                    clear_idle_context: false,
+                },
+            },
+            InputModeKind::Composing {
+                has_predictions,
+                temp_ascii,
+            } => match effective_key {
                 ImeKey::Escape => InputCommand::ComposingEscape,
                 ImeKey::Backspace => InputCommand::ComposingBackspace,
                 ImeKey::Delete => InputCommand::ComposingDelete,
                 ImeKey::Enter => InputCommand::ComposingEnter,
+                ImeKey::Tab if has_predictions && !mods.shift => {
+                    InputCommand::ComposingTabAccept
+                }
                 ImeKey::Tab => InputCommand::ComposingCyclePred {
                     reverse: mods.shift,
                 },
@@ -707,6 +914,7 @@ impl InputKeyFsm {
                 ImeKey::FnKana(tf) => InputCommand::ComposingTransform(tf),
                 ImeKey::Up => InputCommand::ComposingStepPredUp,
                 ImeKey::Down if has_predictions => InputCommand::ComposingStepPredDown,
+                ImeKey::Space if temp_ascii => InputCommand::ComposingInsertSpace,
                 ImeKey::Space | ImeKey::Convert | ImeKey::Down => {
                     InputCommand::ComposingStartConvert
                 }
@@ -853,7 +1061,8 @@ mod tests {
         assert_eq!(
             InputKeyFsm::decide(
                 InputModeKind::Composing {
-                    has_predictions: false
+                    has_predictions: false,
+                    temp_ascii: false,
                 },
                 ImeKey::FnKana(KanaTransform::Katakana),
                 none,
@@ -892,17 +1101,18 @@ mod tests {
             InputCommand::ConvertingDeleteHistory
         );
         assert_eq!(
-            InputKeyFsm::decide(InputModeKind::Composing { has_predictions: false }, ImeKey::Left, none, false, false, true),
+            InputKeyFsm::decide(InputModeKind::Composing { has_predictions: false, temp_ascii: false }, ImeKey::Left, none, false, false, true),
             InputCommand::ComposingMoveCursor(-1)
         );
         assert_eq!(
-            InputKeyFsm::decide(InputModeKind::Composing { has_predictions: false }, ImeKey::Delete, none, false, false, true),
+            InputKeyFsm::decide(InputModeKind::Composing { has_predictions: false, temp_ascii: false }, ImeKey::Delete, none, false, false, true),
             InputCommand::ComposingDelete
         );
         assert_eq!(
             InputKeyFsm::decide(
                 InputModeKind::Composing {
-                    has_predictions: false
+                    has_predictions: false,
+                    temp_ascii: false,
                 },
                 ImeKey::Char('i'),
                 ctrl,
@@ -932,6 +1142,245 @@ mod tests {
             ),
             InputCommand::ConvertingSelectNumber(2)
         );
+        // ZeroQuery transitions
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: false },
+                ImeKey::Tab,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ZeroQueryAccept
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: false },
+                ImeKey::Tab,
+                shift,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ZeroQueryDismiss {
+                pass_through: true,
+                clear_idle_context: false
+            }
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: false },
+                ImeKey::Down,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ZeroQueryStep(1)
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: true },
+                ImeKey::Up,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ZeroQueryStep(-1)
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: true },
+                ImeKey::Enter,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ZeroQueryAccept
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: false },
+                ImeKey::Enter,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ZeroQueryDismiss {
+                pass_through: true,
+                clear_idle_context: true
+            }
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: false },
+                ImeKey::Escape,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ZeroQueryDismiss {
+                pass_through: false,
+                clear_idle_context: false
+            }
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: false },
+                ImeKey::Backspace,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ZeroQueryDismiss {
+                pass_through: true,
+                clear_idle_context: true
+            }
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: false },
+                ImeKey::Space,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ZeroQueryDismiss {
+                pass_through: true,
+                clear_idle_context: true
+            }
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: false },
+                ImeKey::Char('z'),
+                alt,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ApplyRetroFix
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::ZeroQuery { expanded: false },
+                ImeKey::Char('a'),
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::StartComposing('a')
+        );
+        // Composing Tab accept when predictions exist
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Composing {
+                    has_predictions: true,
+                    temp_ascii: false,
+                },
+                ImeKey::Tab,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ComposingTabAccept
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Composing {
+                    has_predictions: true,
+                    temp_ascii: false,
+                },
+                ImeKey::Tab,
+                shift,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ComposingCyclePred { reverse: true }
+        );
+        // Temp-ASCII composing: Space inserts literal space, Convert still converts, Tab accepts
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Composing {
+                    has_predictions: true,
+                    temp_ascii: true,
+                },
+                ImeKey::Space,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ComposingInsertSpace
+        );
+        assert_eq!(
+            InputKeyFsm::decide(
+                InputModeKind::Composing {
+                    has_predictions: false,
+                    temp_ascii: true,
+                },
+                ImeKey::Convert,
+                none,
+                false,
+                false,
+                true
+            ),
+            InputCommand::ComposingStartConvert
+        );
+    }
+
+    #[test]
+    fn temp_ascii_buffer_triggers_and_case_helpers() {
+        for trigger in [
+            "http:",
+            "HTTPS:",
+            "www.",
+            "ftp:",
+            "file:",
+            "mailto:",
+            "ssh:",
+            "./",
+            "../",
+            "~/",
+            "/grill",
+            "@yu",
+        ] {
+            assert!(is_auto_ascii_trigger(trigger), "expected trigger: {trigger}");
+        }
+        for non_trigger in ["/", ".", "~", "@", "kaeru", "http", "www", "./ "[..1].as_ref()] {
+            assert!(
+                !is_auto_ascii_trigger(non_trigger),
+                "unexpected trigger: {non_trigger}"
+            );
+        }
+        assert!(is_url_or_path_token("https://example.com"));
+        assert!(is_url_or_path_token("./kaeru.sh"));
+        assert!(!is_url_or_path_token("TypeScript"));
+
+        assert_eq!(apply_word_case("HT", "http"), "HTTP");
+        assert_eq!(apply_word_case("Typ", "TypeScript"), "TypeScript");
+        assert_eq!(apply_word_case("Rus", "rust"), "Rust");
+        assert_eq!(apply_word_case("rus", "rust"), "rust");
+
+        let mut buf = PreeditBuffer::from_raw_ascii("GitHub ".into());
+        buf.push_raw_ascii('T');
+        buf.push_raw_ascii('y');
+        buf.push_raw_ascii('p');
+        assert_eq!(buf.display_text(), "GitHub Typ");
+        assert_eq!(buf.current_ascii_word_before_cursor(), "Typ");
+        assert_eq!(buf.ascii_prefix_before_current_word(), "GitHub ");
+        buf.replace_current_word_before_cursor("TypeScript");
+        assert_eq!(buf.finish(), "GitHub TypeScript");
     }
 
     #[test]

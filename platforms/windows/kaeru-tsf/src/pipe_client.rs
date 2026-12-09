@@ -54,6 +54,8 @@ fn monotonic_ms() -> u64 {
 pub struct PreeditSpan {
     pub text: String,
     pub focused: bool,
+    #[serde(default)]
+    pub ghost: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -77,6 +79,8 @@ pub struct LookupView {
     #[serde(default = "default_true")]
     pub cursor_visible: bool,
     #[serde(default)]
+    pub compact_chip: bool,
+    #[serde(default)]
     pub candidates: Vec<String>,
     #[serde(default)]
     pub annotations: Vec<String>,
@@ -94,6 +98,8 @@ pub struct IbusAction {
     pub composition_id: u64,
     #[serde(default)]
     pub handled: bool,
+    #[serde(default)]
+    pub dismiss_ui: bool,
     #[serde(default)]
     pub delete_surrounding_chars: usize,
     pub commit_text: Option<String>,

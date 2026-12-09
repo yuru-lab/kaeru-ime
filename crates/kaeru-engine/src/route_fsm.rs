@@ -414,4 +414,161 @@ impl ConversionRouteFsm {
             verified_raw_ascii: verified_raw.map(str::to_string),
         }
     }
+
+    /// Splits a raw ASCII string starting with an uppercase letter into alternating `[Ascii, Japanese, ...]`
+    /// segments (`AtoB` -> `[A, と, B]`, `Cgengo` -> `[C, げんご]`, `Rustwotsukau` -> `[Rust, をつかう]`),
+    /// returning `None` for real English words/prefixes, CamelCase identifiers, acronyms, or non-kana tails.
+    pub fn decompose_uppercase_mixed_segments(
+        raw: &str,
+        english: Option<&EnglishAssist>,
+    ) -> Option<Vec<MixedSegment>> {
+        let bytes = raw.as_bytes();
+        if bytes.len() < 3
+            || !bytes.iter().all(|b| b.is_ascii_alphabetic())
+            || !bytes[0].is_ascii_uppercase()
+            || bytes.iter().all(|b| b.is_ascii_uppercase())
+        {
+            return None;
+        }
+
+        if let Some(eng) = english {
+            if eng.contains_exact(raw) || !eng.predict_words("", raw, 1).is_empty() {
+                return None;
+            }
+            // Protect multi-word CamelCase English identifiers (TypeScript, GitHub, PullRequest, OpenAI)
+            let mut camel_parts: Vec<&str> = Vec::new();
+            let mut p = 0usize;
+            while p < bytes.len() {
+                if bytes[p].is_ascii_uppercase() {
+                    let mut u = p + 1;
+                    while u < bytes.len() && bytes[u].is_ascii_uppercase() {
+                        u += 1;
+                    }
+                    if u - p >= 2 && u < bytes.len() && bytes[u].is_ascii_lowercase() {
+                        camel_parts.push(&raw[p..u - 1]);
+                        p = u - 1;
+                        continue;
+                    }
+                    let mut end = u;
+                    while end < bytes.len() && bytes[end].is_ascii_lowercase() {
+                        end += 1;
+                    }
+                    camel_parts.push(&raw[p..end]);
+                    p = end;
+                } else {
+                    camel_parts.clear();
+                    break;
+                }
+            }
+            if camel_parts.len() >= 2
+                && camel_parts.iter().all(|part| {
+                    part.len() >= 2
+                        && (part.bytes().all(|b| b.is_ascii_uppercase())
+                            || eng.contains_exact(part))
+                })
+            {
+                return None;
+            }
+        }
+
+        let mut segments: Vec<MixedSegment> = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if !bytes[i].is_ascii_uppercase() {
+                return None;
+            }
+            let mut u_end = i + 1;
+            while u_end < bytes.len() && bytes[u_end].is_ascii_uppercase() {
+                u_end += 1;
+            }
+            let next_upper = (u_end..bytes.len())
+                .find(|&k| bytes[k].is_ascii_uppercase())
+                .unwrap_or(bytes.len());
+
+            // Pattern 1A: Capitalized real English word (len >= 3) + clean Japanese romaji (`Rustwotsukau`, `Gitde`)
+            let mut matched_eng = false;
+            if u_end == i + 1 && next_upper.saturating_sub(i) >= 4 {
+                if let Some(eng) = english {
+                    for w_end in ((i + 3)..next_upper).rev() {
+                        let candidate = &raw[i..w_end];
+                        if !eng.contains_exact(candidate) {
+                            continue;
+                        }
+                        let jp_raw = &raw[w_end..next_upper];
+                        let tokens = tokenize_romaji(jp_raw, true);
+                        if tokens.iter().any(|t| t.is_dangling_ascii) {
+                            continue;
+                        }
+                        let jp_kana = normalize_hiragana(&roman_to_kana(jp_raw, true));
+                        if jp_kana.is_empty() {
+                            continue;
+                        }
+                        let starts_boundary = jp_kana
+                            .chars()
+                            .next()
+                            .is_some_and(Self::is_jp_boundary_char);
+                        if candidate.len() >= 4 || starts_boundary || jp_kana.chars().count() >= 2 {
+                            segments.push(MixedSegment::Ascii {
+                                raw_span: candidate.to_string(),
+                                resolved_word: candidate.to_string(),
+                                is_english_dict: true,
+                            });
+                            segments.push(MixedSegment::Japanese {
+                                kana: jp_kana,
+                                raw: jp_raw.to_string(),
+                            });
+                            i = next_upper;
+                            matched_eng = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched_eng {
+                continue;
+            }
+
+            // Pattern 1B: Uppercase symbol / acronym (`A`, `B`, `C`, `AI`) + clean Japanese romaji
+            let sym = &raw[i..u_end];
+            segments.push(MixedSegment::Ascii {
+                raw_span: sym.to_string(),
+                resolved_word: sym.to_string(),
+                is_english_dict: false,
+            });
+            if next_upper > u_end {
+                let jp_raw = &raw[u_end..next_upper];
+                let tokens = tokenize_romaji(jp_raw, true);
+                if tokens.iter().any(|t| t.is_dangling_ascii) {
+                    return None;
+                }
+                let jp_kana = normalize_hiragana(&roman_to_kana(jp_raw, true));
+                if jp_kana.is_empty() {
+                    return None;
+                }
+                if next_upper == bytes.len()
+                    && jp_kana.chars().count() < 2
+                    && !Self::is_jp_boundary_kana(&jp_kana)
+                {
+                    return None;
+                }
+                segments.push(MixedSegment::Japanese {
+                    kana: jp_kana,
+                    raw: jp_raw.to_string(),
+                });
+            }
+            i = next_upper;
+        }
+
+        let has_ascii = segments
+            .iter()
+            .any(|s| matches!(s, MixedSegment::Ascii { .. }));
+        let has_jp = segments
+            .iter()
+            .any(|s| matches!(s, MixedSegment::Japanese { .. }));
+        if has_ascii && has_jp {
+            Some(segments)
+        } else {
+            None
+        }
+    }
 }

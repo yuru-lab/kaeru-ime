@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const POPUP_CLASS_NAME: &str = "KaeruImeCandidatePopupV2";
 const TIMER_POLL_ID: usize = 1;
 const ROW_HEIGHT: i32 = 30;
+const CHIP_ROW_HEIGHT: i32 = 28;
 const PAD_X: i32 = 10;
 const PAD_Y: i32 = 6;
 const FOOTER_HEIGHT: i32 = 22;
@@ -211,6 +212,71 @@ impl CandidatePopup {
             self.hide();
             return;
         }
+        if lookup.compact_chip {
+            let cand = &lookup.candidates[0];
+            let ann = lookup
+                .annotations
+                .first()
+                .map(String::as_str)
+                .unwrap_or("Tab");
+            let max_chars = cand.chars().count();
+            let (probe_x, probe_y) = if let Some(rc) = anchor {
+                (rc.left, rc.bottom)
+            } else {
+                (120, 120)
+            };
+            unsafe {
+                let mon =
+                    MonitorFromPoint(POINT { x: probe_x, y: probe_y }, MONITOR_DEFAULTTONEAREST);
+                let dpi = resolve_dpi(Some(mon), self.hwnd);
+                if let Ok(mut st) = self.state.try_borrow_mut() {
+                    st.lookup = lookup.clone();
+                    st.dpi = dpi;
+                }
+                let chip_row_h = scale_px(CHIP_ROW_HEIGHT, dpi);
+                let pad_y = scale_px(PAD_Y, dpi);
+                let gap = scale_px(4, dpi);
+                let ann_w = if ann.is_empty() { 0 } else { scale_px(46, dpi) };
+                let width = ((max_chars as i32) * scale_px(16, dpi) + scale_px(36, dpi) + ann_w)
+                    .clamp(scale_px(110, dpi), scale_px(440, dpi));
+                let height = pad_y * 2 + chip_row_h;
+                let (mut x, mut y) = if let Some(rc) = anchor {
+                    (rc.left, rc.bottom + gap)
+                } else {
+                    (120, 120)
+                };
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let work = mi.rcWork;
+                    if x + width > work.right {
+                        x = (work.right - width).max(work.left);
+                    }
+                    if y + height > work.bottom {
+                        if let Some(rc) = anchor {
+                            y = (rc.top - height - gap).max(work.top);
+                        } else {
+                            y = (work.bottom - height).max(work.top);
+                        }
+                    }
+                    x = x.max(work.left);
+                    y = y.max(work.top);
+                }
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                );
+                let _ = InvalidateRect(self.hwnd, None, true);
+            }
+            return;
+        }
         let page_size = (lookup.page_size as usize).clamp(1, 8);
         let cur = lookup.cursor_pos as usize;
         let page_start = (cur / page_size) * page_size;
@@ -349,17 +415,29 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
             if !ptr.is_null() {
-                let (dpi, cb) = (*ptr)
+                let (dpi, compact_chip, cb) = (*ptr)
                     .try_borrow()
                     .ok()
-                    .map(|st| (st.dpi, st.on_click.as_ref().map(Rc::clone)))
-                    .unwrap_or((96, None));
-                let pad_y = scale_px(PAD_Y, dpi);
-                let row_h = scale_px(ROW_HEIGHT, dpi).max(1);
-                if y >= pad_y {
-                    let row = ((y - pad_y) / row_h) as usize;
+                    .map(|st| {
+                        (
+                            st.dpi,
+                            st.lookup.compact_chip,
+                            st.on_click.as_ref().map(Rc::clone),
+                        )
+                    })
+                    .unwrap_or((96, false, None));
+                if compact_chip {
                     if let Some(f) = cb {
-                        f(row);
+                        f(0);
+                    }
+                } else {
+                    let pad_y = scale_px(PAD_Y, dpi);
+                    let row_h = scale_px(ROW_HEIGHT, dpi).max(1);
+                    if y >= pad_y {
+                        let row = ((y - pad_y) / row_h) as usize;
+                        if let Some(f) = cb {
+                            f(row);
+                        }
                     }
                 }
             }
@@ -454,6 +532,69 @@ unsafe extern "system" fn popup_wnd_proc(
             if !ptr.is_null() {
                 if let Ok(st) = (*ptr).try_borrow() {
                     let lk = &st.lookup;
+                    if lk.compact_chip && !lk.candidates.is_empty() {
+                        let cand = &lk.candidates[0];
+                        let ann = lk
+                            .annotations
+                            .first()
+                            .map(String::as_str)
+                            .filter(|s| !s.is_empty());
+                        let mut chip_rc = RECT {
+                            left: rc.left + pad_x,
+                            top: rc.top + pad_y,
+                            right: rc.right - pad_x,
+                            bottom: rc.bottom - pad_y,
+                        };
+                        if let Some(badge) = ann {
+                            let badge_w = scale_px(36, dpi);
+                            let badge_rc = RECT {
+                                left: (chip_rc.right - badge_w).max(chip_rc.left),
+                                top: chip_rc.top + scale_px(2, dpi),
+                                right: chip_rc.right,
+                                bottom: chip_rc.bottom - scale_px(2, dpi),
+                            };
+                            SelectObject(hdc, sel_pen);
+                            SelectObject(hdc, sel_brush);
+                            let _ = RoundRect(
+                                hdc,
+                                badge_rc.left,
+                                badge_rc.top,
+                                badge_rc.right,
+                                badge_rc.bottom,
+                                sel_rad,
+                                sel_rad,
+                            );
+                            SelectObject(hdc, small_font);
+                            SetTextColor(hdc, num_sel_c);
+                            let mut badge_w_txt = to_wide(badge);
+                            let badge_len = badge_w_txt.len().saturating_sub(1);
+                            let mut brc = badge_rc;
+                            if badge_len > 0 {
+                                let _ = DrawTextW(
+                                    hdc,
+                                    &mut badge_w_txt[..badge_len],
+                                    &mut brc,
+                                    windows::Win32::Graphics::Gdi::DT_CENTER
+                                        | DT_VCENTER
+                                        | DT_SINGLELINE
+                                        | DT_NOPREFIX,
+                                );
+                            }
+                            chip_rc.right = (badge_rc.left - scale_px(8, dpi)).max(chip_rc.left);
+                        }
+                        SelectObject(hdc, main_font);
+                        SetTextColor(hdc, text_c);
+                        let mut text_w = to_wide(cand);
+                        let text_len = text_w.len().saturating_sub(1);
+                        if text_len > 0 {
+                            let _ = DrawTextW(
+                                hdc,
+                                &mut text_w[..text_len],
+                                &mut chip_rc,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                    } else {
                     let page_size = (lk.page_size as usize).clamp(1, 8);
                     let cur = lk.cursor_pos as usize;
                     let page_idx = cur / page_size;
@@ -571,6 +712,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         &mut foot_rc,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
+                    }
                 }
             }
 
