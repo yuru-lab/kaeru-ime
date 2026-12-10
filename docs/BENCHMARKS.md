@@ -22,8 +22,8 @@ Pure PyTorch `BF16` (`safetensors`) scores before GGUF quantization, without any
 | **`kaeru-tonosama` v1** | トノサマガエル ★★★ | Qwen3 12L×768 (`88.9M`, `V=8k`) | 5B PT → SFT → Diff-DPO → EN+JP SFT + WiSE-FT (`α=0.25`) | **88.0%** | **1.36%** | **94.0 / 90.3%** | **95 / 80 / 70%** | 50.0% | 75.0% | **0** |
 | **`kaeru-amagaeru` v1** | アマガエル ★★☆ | Qwen3 6L×768 (`47.6M`, `V=8k`) | Online Dense Logit KD (`tonosama` teacher) + WiSE-FT (`α=0.55`) | **83.0%** | **2.32%** | 92.3 / 87.7% | 90 / 75 / 40% | **65.0%** | 80.0% | 1 |
 | **`kaeru-otama` v1** | オタマジャクシ ★☆☆ | Qwen3 8L×512 (`29.4M`, `V=8k`) | 2B PT → 2-Stage Online KD + WiSE-FT (`α=0.70`) | **79.5%** | **3.45%** | 90.0 / 85.3% | 85 / 45 / 10% | 60.0% | **85.0%** | **0** |
-| *`sweet-zenz-v1.2-small`* *(Official)* | *(Reference)* | GPT-2 (`~90M`, `V=32k`) | Upstream official README (BF16 greedy) | **89.0%** | 1.59% | — | *(JP only)* | — | — | — |
-| *`sweet-zenz-v1.2-xsmall`* *(Official)* | *(Reference)* | GPT-2 (`~22.5M`, `V=32k`) | Upstream official README (BF16 greedy) | 72.5% | 4.05% | — | *(JP only)* | — | — | — |
+| *`sweet-zenz-v1.2-small`* *(Official)* | *(Reference)* | GPT-2 (`~90M`, `V=6k`) | Upstream official README (BF16 greedy) | **89.0%** | 1.59% | — | *(JP only)* | — | — | — |
+| *`sweet-zenz-v1.2-xsmall`* *(Official)* | *(Reference)* | GPT-2 (`~22.5M`, `V=6k`) | Upstream official README (BF16 greedy) | 72.5% | 4.05% | — | *(JP only)* | — | — | — |
 
 ---
 
