@@ -8,15 +8,15 @@
 
 ---
 
-## Model Lineup (Choose Your Frog 🐸)
+## Model Lineup — Kaeru Models v1 (Choose Your Frog 🐸)
 
-All models are evaluated on CPU (4 threads, `cursor-beam` v2 + Hybrid English) across **1,000 test cases** (740 existing + 260 strictly unseen holdout). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the complete comparison table against existing Japanese IME models.
+All v1 models are published on Hugging Face ([`Yurup/kaeru-models`](https://huggingface.co/Yurup/kaeru-models), CC-BY-SA 4.0) and evaluated on CPU (4 threads, `cursor-beam` v2 + Hybrid English) across **1,000 test cases** (740 existing + 260 strictly unseen holdout). See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for pre-quantization BF16 baselines, pure `raw-greedy` vs `cursor-beam` latency/accuracy tables, and full comparisons against `sweet-zenz` and `zenz`.
 
-| Model | Japanese Name | Smartness | Params | GGUF Size | AJIMEE Top-1 | MinCER ↓ | `sweet_plus` 9cat | p50 Latency | **Unseen 260** | Best For |
+| Model (v1) | Japanese Name | Smartness | Params | GGUF Size | AJIMEE Top-1 | MinCER ↓ | `sweet_plus` 9cat | p50 Latency | **Unseen 260** | Best For |
 | :--- | :--- | :---: |---:|---:|---:|---:|---:|---:|---:| :--- |
-| **`kaeru-tonosama`** *(Default)* | **トノサマガエル** | ★★★ | 88.9M | **60.8 MiB** (`Q5_K_M`) | **88.0%** | **1.45%** | **94.3 / 90.0%** | 57.1ms | **80.4%** *(JP 90%)* | Flagship accuracy (long sentences, context, bilingual) |
-| **`kaeru-amagaeru`** | **アマガエル** | ★★☆ | 47.6M | **28.3 MiB** (`Q4_K_M`) | **83.5%** | **2.02%** | **92.3 / 87.0%** | **26.0ms** | **80.0%** *(JP 87%)* | Balanced & 2.2× faster everyday typing |
-| **`kaeru-otama`** | **オタマジャクシ** | ★☆☆ | 29.4M | **17.9–20.5 MiB** (`Q4/Q5`) | **79.0–80.0%** | **2.83%** | **90.7 / 85.0%** | **20.6ms** *(raw 13.7ms)* | **78.8%** *(JP 85%)* | Ultra-lightweight laptops & minimal RAM |
+| **`kaeru-tonosama`** *(Default)* | **トノサマガエル** | ★★★ | 88.9M | **60.8 MiB** (`Q5_K_M`) | **88.0%** | **1.45%** | **94.3 / 90.0%** | 57.1ms *(raw 41.1ms)* | **80.4%** *(JP 90%)* | Flagship accuracy (long sentences, context, bilingual) |
+| **`kaeru-amagaeru`** | **アマガエル** | ★★☆ | 47.6M | **28.3 MiB** (`Q4_K_M`) | **83.5%** | **2.02%** | **92.3 / 87.0%** | **26.0ms** *(raw 16.8ms)* | **80.0%** *(JP 87%)* | Balanced & 2.2× faster everyday typing |
+| **`kaeru-otama`** | **オタマジャクシ** | ★☆☆ | 29.4M | **17.9–20.5 MiB** (`Q4/Q5`) | **79.0–80.0%** | **2.83%** | **90.7 / 85.0%** | **20.6ms** *(raw 12.7ms)* | **78.8%** *(JP 85%)* | Ultra-lightweight laptops & minimal RAM |
 
 > Switch models anytime in **Kaeru IME 設定 → 変換・AI → 変換 AI モデル** (or via `KAERU_MODEL=/path/to/model.gguf`).
 
