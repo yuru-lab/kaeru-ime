@@ -66,18 +66,18 @@ Both our dataset (`benchmarks/ajimee_bench_v1.json`) and our `MinCER` macro-aver
 | **`kaeru-otama` BF16** *(pre-quant)* | ~56 MiB | **79.5% / 3.45%** | *(GPU)* | — | — |
 | **`kaeru-otama` Q5_K_M** (`imatrix`) ★ | **20.5 MiB** | **79.0% / 3.06%** | 15.5 / 44.7ms | **80.0% / 2.83%** | 26.2 / 95.7ms *(1.69×)* |
 | **`kaeru-otama` Q4_K_M** ★Smallest | **17.9 MiB** | **77.0% / 3.15%** | **12.7** / 37.9ms | 79.0% / 3.67% | **20.6** / 73.4ms *(1.62×)* |
-| *`sweet-zenz-v1.2-small` BF16* *(pre-quant)* | ~180 MiB | **89.0% / 1.59%** *(official; local 88.5%)* | *(GPU)* | — | — |
-| *`sweet-zenz-v1.2-small` Q8_0* ★Rec | 94.4 MiB | 88.5% / 2.33% *(official: 88.5% / 1.60%)* | 51.4 / 169.7ms | 88.5% / 1.62% | 57.5 / 198.7ms *(1.12×)* |
-| *`sweet-zenz-v1.2-small` Q5_K_M* | 66.1 MiB | 86.5% / 2.24% *(official: 86.0% / 1.89%)* | 45.2 / 132.1ms | 87.0% / 1.94% | 57.6 / 211.5ms *(1.27×)* |
+| *`sweet-zenz-v1.2-small` BF16* *(pre-quant)* | ~180 MiB | **89.0% / 1.59%** *(official)* | — | — | — |
+| *`sweet-zenz-v1.2-small` Q8_0* ★Rec | 94.4 MiB | **88.5% / 1.60%** *(official)* | 51.4 / 169.7ms | 88.5% / 1.62% | 57.5 / 198.7ms *(1.12×)* |
+| *`sweet-zenz-v1.2-small` Q5_K_M* | 66.1 MiB | 86.0% / 1.89% *(official)* | 45.2 / 132.1ms | 87.0% / 1.94% | 57.6 / 211.5ms *(1.27×)* |
 | *`zenz-v3.2-small` Q5_K_M* | 70.4 MiB | 85.5% / 2.57% | 45.4 / 135.3ms | 85.5% / 1.79% | 65.1 / 217.0ms *(1.43×)* |
-| *`sweet-zenz-v1.2-xsmall` BF16* *(pre-quant)* | ~45 MiB | **72.5% / 4.05%** *(official; local 73.0%)* | *(GPU)* | — | — |
-| *`sweet-zenz-v1.2-xsmall` Q8_0* ★Rec | 24.6 MiB | 72.5% / 5.39% *(official: 72.0% / 4.05%)* | 12.7 / 37.6ms | 73.5% / 3.92% | 18.3 / 70.0ms *(1.44×)* |
-| *`sweet-zenz-v1.2-xsmall` Q5_K_M* | 17.6 MiB | 70.5% / 4.37% *(official: 71.5% / 4.30%)* | 12.2 / 35.0ms | 73.0% / 4.44% | 20.0 / 77.1ms *(1.64×)* |
+| *`sweet-zenz-v1.2-xsmall` BF16* *(pre-quant)* | ~45 MiB | **72.5% / 4.05%** *(official)* | — | — | — |
+| *`sweet-zenz-v1.2-xsmall` Q8_0* ★Rec | 24.6 MiB | 72.0% / 4.05% *(official)* | 12.7 / 37.6ms | 73.5% / 3.92% | 18.3 / 70.0ms *(1.44×)* |
+| *`sweet-zenz-v1.2-xsmall` Q5_K_M* | 17.6 MiB | 71.5% / 4.30% *(official)* | 12.2 / 35.0ms | 73.0% / 4.44% | 20.0 / 77.1ms *(1.64×)* |
 | *`zenz-v3.2-xsmall` Q5_K_M* | 20.0 MiB | 69.0% / 8.37% | 12.5 / 35.5ms | 72.0% / 5.29% | 20.6 / 78.1ms *(1.65×)* |
 
 > **Why `cursor-beam` (`beam=4`) is only ~1.2×–1.7× slower than `raw-greedy` (not 4×)**: Kaeru batches all active beam tokens into a single `llama_decode` call (`decode_step_multi`, amortizing CPU memory-bandwidth weight loads) and prunes low-probability beams (`beam_prune_margin=3.0`), trading +8–16 ms for **+0.5–2.0 pt EM**, **-0.3–0.8 pt MinCER**, multi-candidate generation, and strict reading consistency (0 hallucinated readings).
+> **Reference values**: Greedy AJIMEE / MinCER scores marked *(official)* for `sweet-zenz` are cited directly from the upstream `sweet-zenz` Hugging Face model cards; latency (`p50 / p95`) and `cursor-beam` columns are measured under the same CPU 4-thread `kaeru-engine-bench` harness.
 > **Note on `Q8_0` vs `Q5_K_M` in `raw-greedy`**: On `kaeru-tonosama`, `Q8_0` and `Q5_K_M` agree on 198/200 AJIMEE cases in `raw-greedy`; `Q5_K_M` happens to flip 2 borderline cases (`ペテルブルグ軍/郡`, `フリー/freee`) by tiny rounding variance, whereas `cursor-beam` restores the expected monotonic order (`Q8_0` 88.5% / 1.29% > `Q5_K_M` 88.0% / 1.45% > `Q4_K_M` 86.5% / 1.65%).
-> **Note on `raw-greedy` MinCER for GPT-2 `zenz` / `sweet-zenz` models**: On the single ultra-long AJIMEE case `idx=1405` (67-char left context + 90-char reading, for which upstream `AJIMEE-Bench` provides `splitted_input_for_limited_input_length`), unconstrained unchunked `raw-greedy` exceeds GPT-2's positional context limit and loops until `max_steps`, inflating MinCER by ~0.7–1.3 pt on that item alone. Under `cursor-beam` (which chunks long readings cleanly), `sweet-zenz-v1.2-small` (`1.62%` / `1.94%`) and `sweet-zenz-v1.2-xsmall` (`3.92%` / `4.44%`) closely match upstream official MinCER (`1.60%` / `1.89%` / `4.05%` / `4.30%`), while all Kaeru Qwen3 (RoPE) models handle long inputs without looping even in unconstrained `raw-greedy`.
 
 ---
 
