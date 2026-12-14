@@ -121,6 +121,8 @@ type FnMemorySeqCp = unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32);
 type FnMemorySeqKeep = unsafe extern "C" fn(*mut c_void, i32);
 type FnVocabNTokens = unsafe extern "C" fn(*const c_void) -> i32;
 type FnVocabIsEog = unsafe extern "C" fn(*const c_void, i32) -> bool;
+type FnVocabToken = unsafe extern "C" fn(*const c_void) -> i32;
+type FnVocabGetAddBos = unsafe extern "C" fn(*const c_void) -> bool;
 type FnTokenize =
     unsafe extern "C" fn(*const c_void, *const c_char, i32, *mut i32, i32, bool, bool) -> i32;
 type FnTokenToPiece =
@@ -180,6 +182,9 @@ struct LlamaApi {
     memory_seq_keep: FnMemorySeqKeep,
     vocab_n_tokens: FnVocabNTokens,
     vocab_is_eog: FnVocabIsEog,
+    vocab_bos: Option<FnVocabToken>,
+    vocab_eos: Option<FnVocabToken>,
+    vocab_get_add_bos: Option<FnVocabGetAddBos>,
     tokenize: FnTokenize,
     token_to_piece: FnTokenToPiece,
     batch_ext_init: FnBatchExtInit,
@@ -282,6 +287,15 @@ unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &[u8]) -> Result<T, Strin
     Ok(std::mem::transmute_copy(&ptr))
 }
 
+unsafe fn load_sym_opt<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+    let cstr = CStr::from_bytes_with_nul(name).ok()?;
+    let ptr = llama_dlsym(handle, cstr);
+    if ptr.is_null() {
+        return None;
+    }
+    Some(std::mem::transmute_copy(&ptr))
+}
+
 impl LlamaApi {
     fn load(dylib_path: &Path) -> Result<Self, String> {
         let handle = unsafe { llama_dlopen(dylib_path)? };
@@ -305,6 +319,9 @@ impl LlamaApi {
                 memory_seq_keep: load_sym(handle, b"llama_memory_seq_keep\0")?,
                 vocab_n_tokens: load_sym(handle, b"llama_vocab_n_tokens\0")?,
                 vocab_is_eog: load_sym(handle, b"llama_vocab_is_eog\0")?,
+                vocab_bos: load_sym_opt(handle, b"llama_vocab_bos\0"),
+                vocab_eos: load_sym_opt(handle, b"llama_vocab_eos\0"),
+                vocab_get_add_bos: load_sym_opt(handle, b"llama_vocab_get_add_bos\0"),
                 tokenize: load_sym(handle, b"llama_tokenize\0")?,
                 token_to_piece: load_sym(handle, b"llama_token_to_piece\0")?,
                 batch_ext_init: load_sym(handle, b"llama_batch_ext_init\0")?,
@@ -364,6 +381,10 @@ pub struct LlamaRuntime {
     vocab_is_zenz_marker: Vec<bool>,
     cached_prefix: Vec<i32>,
     kaeru_v2_model: bool,
+    has_v2_pua_tags: bool,
+    add_bos: bool,
+    bos_token: i32,
+    eos_token: i32,
 }
 
 // Safety: LlamaRuntime owns its exclusive llama_context & model and is used via `&mut self`.
@@ -384,7 +405,7 @@ impl LlamaRuntime {
         mp.n_gpu_layers = cfg.n_gpu_layers;
 
         let mut overrides = [LlamaModelKvOverride::default(); 2];
-        let kaeru_v2_model = std::fs::File::open(model_path)
+        let (kaeru_v2_model, has_custom_pretokenizer) = std::fs::File::open(model_path)
             .ok()
             .and_then(|mut f| {
                 use std::io::Read;
@@ -392,10 +413,12 @@ impl LlamaRuntime {
                 let n = f.read(&mut buf).ok()?;
                 buf.truncate(n);
                 let has = |needle: &[u8]| buf.windows(needle.len()).any(|w| w == needle);
-                Some(has(b"sarvam-moe") || has(b"qwen3"))
+                let is_kaeru_arch = has(b"sarvam-moe") || has(b"qwen3");
+                let has_native_pre = is_kaeru_arch || has(b"qwen2") || has(b"olmo2") || has(b"gemma2");
+                Some((is_kaeru_arch, has_native_pre))
             })
-            .unwrap_or(false);
-        let skip_gpt2_override = cfg.gpt2_pretokenizer_compat && kaeru_v2_model;
+            .unwrap_or((false, false));
+        let skip_gpt2_override = cfg.gpt2_pretokenizer_compat && has_custom_pretokenizer;
         if cfg.gpt2_pretokenizer_compat && !skip_gpt2_override {
             overrides[0].tag = 3; // LLAMA_KV_OVERRIDE_TYPE_STR
             for (i, &b) in b"tokenizer.ggml.pre".iter().enumerate() {
@@ -493,13 +516,13 @@ impl LlamaRuntime {
                 let piece = String::from_utf8_lossy(&buf[..len as usize]);
                 is_marker = piece
                     .chars()
-                    .any(|c| ('\u{ee00}'..='\u{ee07}').contains(&c));
+                    .any(|c| ('\u{ee00}'..='\u{ee0f}').contains(&c));
                 let bytes_len = piece.len().min(u16::MAX as usize);
                 vocab_blob.push_str(&piece[..bytes_len]);
                 plen = bytes_len as u16;
             } else {
-                // Also inspect special tokens (`special = true`) so zenz PUA control tokens
-                // `\uee00..\uee07` are accurately flagged as markers / stop tokens!
+                // Also inspect special tokens (`special = true`) so zenz/Kaeru PUA control tokens
+                // `\uee00..\uee0f` are accurately flagged as markers / stop tokens!
                 let slen = unsafe {
                     (api.token_to_piece)(
                         vocab,
@@ -514,7 +537,7 @@ impl LlamaRuntime {
                     let piece = String::from_utf8_lossy(&buf[..slen as usize]);
                     is_marker = piece
                         .chars()
-                        .any(|c| ('\u{ee00}'..='\u{ee07}').contains(&c));
+                        .any(|c| ('\u{ee00}'..='\u{ee0f}').contains(&c));
                 }
             }
             vocab_is_eog.push(eog);
@@ -522,6 +545,32 @@ impl LlamaRuntime {
             vocab_spans.push((off, plen));
         }
         vocab_blob.shrink_to_fit();
+
+        let add_bos = api
+            .vocab_get_add_bos
+            .map(|f| unsafe { f(vocab) })
+            .unwrap_or(true);
+        let bos_token = api
+            .vocab_bos
+            .map(|f| unsafe { f(vocab) })
+            .unwrap_or(1);
+        let eos_token = api
+            .vocab_eos
+            .map(|f| unsafe { f(vocab) })
+            .unwrap_or(2);
+
+        // Detect Kaeru v2 dedicated single-token PUA tags (`\u{ee09}` typo, `\u{ee0a}` pred, `\u{ee0b}` en)
+        // as distinct from v1 models which used multi-token `\u{ee03}TYPO` / `\u{ee03}en`.
+        let has_single_pua_piece = |target: &str| -> bool {
+            vocab_spans.iter().any(|&(off, len)| {
+                let start = off as usize;
+                let end = start + (len as usize);
+                vocab_blob.get(start..end) == Some(target)
+            })
+        };
+        let has_v2_pua_tags = has_single_pua_piece("\u{ee09}")
+            && has_single_pua_piece("\u{ee0a}")
+            && has_single_pua_piece("\u{ee0b}");
 
         trim_process_heap();
 
@@ -542,14 +591,52 @@ impl LlamaRuntime {
             vocab_is_zenz_marker,
             cached_prefix: Vec::new(),
             kaeru_v2_model,
+            has_v2_pua_tags,
+            add_bos,
+            bos_token,
+            eos_token,
         })
     }
 
-    /// True when the loaded GGUF is a native Kaeru v2 Qwen3 model (`sarvam-moe` / `qwen3`
-    /// architecture trained with `<BOTAG>TYPO` and bilingual tasks).
+    /// True when the loaded GGUF is a native Kaeru Qwen3/Sarvam-MoE model.
     #[inline]
     pub fn is_kaeru_v2(&self) -> bool {
         self.kaeru_v2_model
+    }
+
+    /// True when the loaded GGUF uses Kaeru v2 dedicated single-token PUA task tags
+    /// (`\u{ee09}` typo, `\u{ee0a}` pred, `\u{ee0b}` en) and normal-token PUA encoding.
+    #[inline]
+    pub fn has_v2_pua_tags(&self) -> bool {
+        self.has_v2_pua_tags
+    }
+
+    /// Whether the GGUF tokenizer metadata requests automatic BOS insertion (`false` on Kaeru v2).
+    #[inline]
+    pub fn add_bos(&self) -> bool {
+        self.add_bos
+    }
+
+    #[inline]
+    pub fn bos_token(&self) -> i32 {
+        self.bos_token
+    }
+
+    #[inline]
+    pub fn eos_token(&self) -> i32 {
+        self.eos_token
+    }
+
+    /// On Kaeru v2 (`Kaeru-Bilingual-v2`), PUA tokens `\u{ee00}..\u{ee0f}` are normal ByteLevel
+    /// tokens (`special=false`), so `parse_special=false` matches HuggingFace bit-for-bit.
+    #[inline]
+    pub fn prompt_parse_special(&self) -> bool {
+        !self.has_v2_pua_tags
+    }
+
+    /// Tokenizes a zenz/Kaeru prompt honoring GGUF `add_bos` and `parse_special` semantics.
+    pub fn tokenize_prompt_str(&self, prompt: &str) -> Result<Vec<i32>, String> {
+        self.tokenize(prompt, self.add_bos, self.prompt_parse_special())
     }
 
     #[inline]
@@ -696,7 +783,7 @@ impl LlamaRuntime {
 
         let delta = &prefix[lcp..];
         let mut last_idx = 0i32;
-        let chunk_size = 256usize;
+        let chunk_size = (self.n_batch as usize).clamp(1, 256);
         let mut offset = 0usize;
         while offset < delta.len() {
             let end = (offset + chunk_size).min(delta.len());

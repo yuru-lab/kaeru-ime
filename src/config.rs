@@ -63,8 +63,8 @@ pub struct UserConfig {
     pub history_limit: usize,
     /// Enable AI contextual reranking during Space conversion.
     pub ai_rerank_enabled: bool,
-    /// Active AI model tier: `"kaeru_tonosama"` (flagship 89M), `"kaeru_amagaeru"` (balanced 48M),
-    /// `"kaeru_otama"` (ultra-light 29M), or `"none"` (dictionary-only).
+    /// Active AI model tier: `"kaeru_large"` (flagship 97.7M), `"kaeru_medium"` (balanced 55.9M),
+    /// `"kaeru_small"` (ultra-light 33.6M), or `"none"` (dictionary-only).
     pub active_model: String,
     /// Live conversion ON/OFF (disabled by default for predictable manual Space conversion).
     pub live_conversion_enabled: bool,
@@ -134,7 +134,7 @@ impl Default for UserConfig {
             learning_history_enabled: true,
             history_limit: 1000,
             ai_rerank_enabled: true,
-            active_model: "kaeru_tonosama".to_string(),
+            active_model: "kaeru_large".to_string(),
             live_conversion_enabled: false,
             inline_prediction_enabled: true,
             inline_prediction_style: "chip".to_string(),
@@ -178,13 +178,15 @@ impl UserConfig {
         if self.candidate_cost_cutoff < 0 {
             self.candidate_cost_cutoff = 0;
         }
-        // Normalize model tier IDs cleanly (`kaeru_tonosama` / `kaeru_amagaeru` / `kaeru_otama` / `none`),
-        // migrating legacy `"kaeru_v2"` and retired IDs seamlessly to `"kaeru_tonosama"`.
+        // Normalize model tier IDs cleanly (`kaeru_large` / `kaeru_medium` / `kaeru_small` / `none`),
+        // migrating legacy frog/v2 IDs seamlessly to the unified `kaeru_{large,medium,small}` tiers.
         self.active_model = match self.active_model.as_str() {
             "none" => "none".to_string(),
-            "kaeru_amagaeru" | "amagaeru" => "kaeru_amagaeru".to_string(),
-            "kaeru_otama" | "otama" | "otamajakushi" => "kaeru_otama".to_string(),
-            _ => "kaeru_tonosama".to_string(),
+            "kaeru_medium" | "medium" | "kaeru_amagaeru" | "amagaeru" => "kaeru_medium".to_string(),
+            "kaeru_small" | "small" | "kaeru_otama" | "otama" | "otamajakushi" => {
+                "kaeru_small".to_string()
+            }
+            _ => "kaeru_large".to_string(),
         };
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".to_string();
@@ -771,15 +773,15 @@ mod tests {
         });
         cfg.active_style_preset = "blog".into();
         let cfg = cfg.sanitized();
-        assert_eq!(cfg.active_model, "kaeru_tonosama");
+        assert_eq!(cfg.active_model, "kaeru_large");
         assert_eq!(
             UserConfig {
-                active_model: "kaeru_v1_70m".into(),
+                active_model: "kaeru_tonosama".into(),
                 ..UserConfig::default()
             }
             .sanitized()
             .active_model,
-            "kaeru_tonosama"
+            "kaeru_large"
         );
         assert_eq!(
             UserConfig {
@@ -788,7 +790,16 @@ mod tests {
             }
             .sanitized()
             .active_model,
-            "kaeru_tonosama"
+            "kaeru_large"
+        );
+        assert_eq!(
+            UserConfig {
+                active_model: "kaeru_medium".into(),
+                ..UserConfig::default()
+            }
+            .sanitized()
+            .active_model,
+            "kaeru_medium"
         );
         assert_eq!(
             UserConfig {
@@ -797,7 +808,16 @@ mod tests {
             }
             .sanitized()
             .active_model,
-            "kaeru_amagaeru"
+            "kaeru_medium"
+        );
+        assert_eq!(
+            UserConfig {
+                active_model: "kaeru_small".into(),
+                ..UserConfig::default()
+            }
+            .sanitized()
+            .active_model,
+            "kaeru_small"
         );
         assert_eq!(
             UserConfig {
@@ -806,7 +826,7 @@ mod tests {
             }
             .sanitized()
             .active_model,
-            "kaeru_otama"
+            "kaeru_small"
         );
         assert_eq!(
             UserConfig {

@@ -598,6 +598,7 @@ fn main() -> Result<(), String> {
     let run_rank20 = !args.iter().any(|a| a == "--skip-rank20");
     let run_sweet_plus = !args.iter().any(|a| a == "--skip-sweet-plus");
     let run_unseen = !args.iter().any(|a| a == "--skip-unseen");
+    let run_v2_blind = !args.iter().any(|a| a == "--skip-v2-blind");
 
     // 1. AJIMEE 200 evaluation (with fine-grained CER, MinCER, Kanji F1, length buckets, & full per-case log)
     let mut ajimee_hits = 0usize;
@@ -986,7 +987,7 @@ fn main() -> Result<(), String> {
         // 4c. English contextual word completion (`Thank you very` + `mu` -> `much`)
         let mut ep_hits = 0usize;
         for c in &bi.en_predict {
-            let pred = engine.assist_english(&c.context, &c.prefix, 6, budget_ms)?;
+            let pred = engine.assist_english_predict(&c.context, &c.prefix, 6, budget_ms)?;
             let first_word = pred.split_whitespace().next().unwrap_or("");
             if c.expected_any
                 .iter()
@@ -1181,7 +1182,7 @@ fn main() -> Result<(), String> {
                             .and_then(|v| v.as_array())
                             .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
                             .unwrap_or_default();
-                        let pred = engine.assist_english(ctx, pfx, 6, budget_ms)?;
+                        let pred = engine.assist_english_predict(ctx, pfx, 6, budget_ms)?;
                         let fw = pred.split_whitespace().next().unwrap_or("");
                         let ok = exps.iter().any(|e| e.eq_ignore_ascii_case(fw));
                         if ok {
@@ -1248,6 +1249,117 @@ fn main() -> Result<(), String> {
             "en_all_pct": ((en_tot_h as f64 * 100.0) / en_tot_n.max(1) as f64 * 100.0).round() / 100.0,
             "jp_all_pct": ((jp_hits as f64 * 100.0) / jp_n.max(1) as f64 * 100.0).round() / 100.0,
             "overall_pct": (((en_tot_h + jp_hits) as f64 * 100.0) / (en_tot_n + jp_n).max(1) as f64 * 100.0).round() / 100.0,
+            "categories": cat_map,
+        });
+    }
+
+    // 7. Frozen 200-case v2 Blind Holdout (`benchmarks/cases_v10_v2_blind.json`)
+    let mut v2_blind_report = json!({});
+    let v2_blind_path = Path::new("benchmarks/cases_v10_v2_blind.json");
+    if run_v2_blind && v2_blind_path.exists() {
+        let vb: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(v2_blind_path).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut cat_map = serde_json::Map::new();
+        let (mut jp_hits, mut jp_n) = (0usize, 0usize);
+        let (mut en_typo_hits, mut en_typo_n) = (0usize, 0usize);
+        let (mut en_pred_hits, mut en_pred_n) = (0usize, 0usize);
+        let (mut en_guard_hits, mut en_guard_n) = (0usize, 0usize);
+        if let Some(cats) = vb.get("categories").and_then(|v| v.as_object()) {
+            for (cat, arr_val) in cats {
+                let Some(arr) = arr_val.as_array() else {
+                    continue;
+                };
+                let mut hits = 0usize;
+                for item in arr {
+                    let ctx = item.get("context").and_then(|v| v.as_str()).unwrap_or("");
+                    if cat.starts_with("jp_") {
+                        let reading = item.get("reading").and_then(|v| v.as_str()).unwrap_or("");
+                        let exps: Vec<&str> = item
+                            .get("expected")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                            .unwrap_or_default();
+                        let res = engine.convert(&ConvertRequest {
+                            reading: reading.to_string(),
+                            left_context: ctx.to_string(),
+                            max_candidates: 5,
+                            budget_ms,
+                            allow_typos: false,
+                            ..Default::default()
+                        })?;
+                        let top1 = res.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
+                        if exps.iter().any(|e| *e == top1) {
+                            hits += 1;
+                        }
+                    } else if cat == "en_phrase_predict" {
+                        let pfx = item.get("prefix").and_then(|v| v.as_str()).unwrap_or("");
+                        let exps: Vec<&str> = item
+                            .get("expected_any")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                            .unwrap_or_default();
+                        let pred = engine.assist_english_predict(ctx, pfx, 20, budget_ms)?;
+                        let pred_trim = pred.trim();
+                        let pred_low = pred_trim.to_ascii_lowercase();
+                        let first_w = pred_trim.split_whitespace().next().unwrap_or("");
+                        let ok = exps.iter().any(|e| {
+                            let el = e.to_ascii_lowercase();
+                            pred_low == el
+                                || pred_low.starts_with(&format!("{el} "))
+                                || first_w.eq_ignore_ascii_case(e)
+                        });
+                        if ok {
+                            hits += 1;
+                        }
+                    } else {
+                        let inp = item.get("input").and_then(|v| v.as_str()).unwrap_or("");
+                        let exps: Vec<&str> = item
+                            .get("expected")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                            .unwrap_or_default();
+                        let pred = engine.assist_english(ctx, inp, 24, budget_ms)?;
+                        if exps.iter().any(|e| e.eq_ignore_ascii_case(pred.trim())) {
+                            hits += 1;
+                        }
+                    }
+                }
+                let n = arr.len();
+                if cat.starts_with("jp_") {
+                    jp_hits += hits;
+                    jp_n += n;
+                } else if cat == "en_phrase_predict" {
+                    en_pred_hits += hits;
+                    en_pred_n += n;
+                } else if cat == "en_clean_guard" {
+                    en_guard_hits += hits;
+                    en_guard_n += n;
+                } else {
+                    en_typo_hits += hits;
+                    en_typo_n += n;
+                }
+                // Note: omit per-case raw misses from JSON to preserve frozen blind holdout integrity!
+                cat_map.insert(
+                    cat.clone(),
+                    json!({
+                        "n": n,
+                        "hits": hits,
+                        "pct": ((hits as f64 * 100.0) / n.max(1) as f64 * 100.0).round() / 100.0,
+                    }),
+                );
+            }
+        }
+        let en_tot_h = en_typo_hits + en_pred_hits + en_guard_hits;
+        let en_tot_n = en_typo_n + en_pred_n + en_guard_n;
+        v2_blind_report = json!({
+            "jp_all_pct": ((jp_hits as f64 * 100.0) / jp_n.max(1) as f64 * 100.0).round() / 100.0,
+            "en_contextual_homophone_typo_pct": ((en_typo_hits as f64 * 100.0) / en_typo_n.max(1) as f64 * 100.0).round() / 100.0,
+            "en_phrase_predict_pct": ((en_pred_hits as f64 * 100.0) / en_pred_n.max(1) as f64 * 100.0).round() / 100.0,
+            "en_clean_guard_pct": ((en_guard_hits as f64 * 100.0) / en_guard_n.max(1) as f64 * 100.0).round() / 100.0,
+            "en_all_pct": ((en_tot_h as f64 * 100.0) / en_tot_n.max(1) as f64 * 100.0).round() / 100.0,
+            "overall_pct": (((jp_hits + en_tot_h) as f64 * 100.0) / (jp_n + en_tot_n).max(1) as f64 * 100.0).round() / 100.0,
             "categories": cat_map,
         });
     }
@@ -1343,6 +1455,7 @@ fn main() -> Result<(), String> {
         "bilingual": bilingual_report,
         "sweet_plus": sweet_plus_report,
         "unseen_holdout": unseen_report,
+        "v2_blind": v2_blind_report,
     });
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     Ok(())

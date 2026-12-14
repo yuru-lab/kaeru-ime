@@ -380,6 +380,72 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         cleaned.chars().take(max_chars).collect()
     }
 
+    fn format_v2_pua_prompt(
+        context: &str,
+        input: &str,
+        tag: Option<char>,
+        convert_kana: bool,
+        max_left_chars: usize,
+        max_right_chars: usize,
+    ) -> String {
+        let mut left_tail = Self::sanitize_zenz_left_context(context, max_left_chars);
+        let right_head = Self::sanitize_zenz_right_context(context, max_right_chars);
+        if !convert_kana && !left_tail.is_empty() && !left_tail.ends_with(char::is_whitespace) {
+            left_tail.push(' ');
+        }
+        let body: String = if convert_kana {
+            to_katakana(input)
+                .chars()
+                .map(|c| {
+                    let o = c as u32;
+                    if (0xFF10..=0xFF19).contains(&o) {
+                        char::from_u32(o - 0xFEE0).unwrap_or(c)
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        } else {
+            input.to_string()
+        };
+        let mut p = String::new();
+        if let Some(t) = tag {
+            p.push(t);
+        }
+        if !left_tail.is_empty() {
+            p.push('\u{ee02}');
+            p.push_str(&left_tail);
+        }
+        if !right_head.is_empty() {
+            p.push('\u{ee07}');
+            p.push_str(&right_head);
+        }
+        p.push('\u{ee00}');
+        p.push_str(&body);
+        p.push('\u{ee01}');
+        p
+    }
+
+    fn is_en_confusable_input(text: &str) -> bool {
+        const CONFUSABLES: &[&str] = &[
+            "their", "there", "they're", "affect", "effect", "its", "it's", "your", "you're",
+            "then", "than", "lose", "loose", "principal", "principle", "complement", "compliment",
+            "accept", "except", "weather", "whether", "passed", "past", "peace", "piece",
+            "discrete", "discreet", "ensure", "insure", "cite", "site", "sight", "bare", "bear",
+            "break", "brake", "desert", "dessert", "stationary", "stationery", "role", "roll",
+            "waist", "waste", "council", "counsel", "led", "lead", "allowed", "aloud",
+            "capital", "capitol", "breath", "breathe", "advice", "advise", "device", "devise",
+            "farther", "further", "to", "too", "two", "here", "hear", "write", "right",
+            "know", "no", "knew", "new", "where", "wear", "were", "we're", "whose", "who's",
+        ];
+        text.split_whitespace().any(|w| {
+            let clean = w
+                .trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'')
+                .to_ascii_lowercase();
+            CONFUSABLES.contains(&clean.as_str())
+        })
+    }
+
     fn format_zenz_v3_prompt(
         context: &str,
         reading_hira: &str,
@@ -494,7 +560,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             self.config.prompt_format,
             PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 | PromptFormat::KaeruCoreV3
         ) {
-            return self.llama.tokenize(prompt, true, true);
+            return self.llama.tokenize_prompt_str(prompt);
         }
         let nl_tok = self
             .llama
@@ -553,16 +619,23 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         Ok(ids)
     }
 
-    /// Runs a single fast greedy pass with the native Kaeru v2 `<BOTAG>en` (`\u{ee03}en`)
-    /// bilingual prompt tag for English spell-correction or contextual word completion.
+    /// Runs a single fast greedy pass with the native Kaeru English prompt tag:
+    /// - Kaeru v2 (`has_v2_pua_tags`): `\u{ee0a}` (predict) or `\u{ee0b}` (spell/homophone)
+    /// - Kaeru v1 (`!has_v2_pua_tags`): `<BOTAG>en` (`\u{ee03}en`)
     fn run_kaeru_en_greedy(
         &mut self,
         left_context: &str,
         input: &str,
+        is_predict: bool,
         max_tokens: usize,
         budget_ms: u32,
     ) -> Result<String, String> {
-        let prompt = Self::format_zenz_v3_prompt(left_context, input, "en", 64, 32);
+        let prompt = if self.llama.has_v2_pua_tags() {
+            let tag = if is_predict { '\u{ee0a}' } else { '\u{ee0b}' };
+            Self::format_v2_pua_prompt(left_context, input, Some(tag), false, 64, 32)
+        } else {
+            Self::format_zenz_v3_prompt(left_context, input, "en", 64, 32)
+        };
         self.llama
             .set_deadline(Duration::from_millis(budget_ms.max(20) as u64), None);
         let res = (|| -> Result<String, String> {
@@ -593,14 +666,41 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         res
     }
 
+    /// Explicit English contextual word/phrase prediction (`\u{ee0a}` on Kaeru v2).
+    pub fn assist_english_predict(
+        &mut self,
+        left_context: &str,
+        prefix: &str,
+        max_tokens: usize,
+        budget_ms: u32,
+    ) -> Result<String, String> {
+        let trimmed = prefix.trim();
+        let is_kaeru = self.llama.is_kaeru_v2() || self.llama.has_v2_pua_tags();
+        if self.config.mode == DecoderMode::RawGreedy && is_kaeru {
+            return self.run_kaeru_en_greedy(left_context, trimmed, true, max_tokens, budget_ms);
+        }
+        // Multi-word phrase prediction (`max_tokens > 8`) on v2 uses neural `\u{ee0a}` directly
+        if self.llama.has_v2_pua_tags() && max_tokens > 8 {
+            if let Ok(nn_raw) = self.run_kaeru_en_greedy(left_context, trimmed, true, max_tokens, budget_ms) {
+                let cleaned = nn_raw
+                    .trim()
+                    .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'))
+                    .trim();
+                if !cleaned.is_empty() {
+                    return Ok(cleaned.to_string());
+                }
+            }
+        }
+        self.assist_english_inner(left_context, trimmed, true, max_tokens, budget_ms)
+    }
+
     /// Bilingual English spell-correction & contextual prefix completion.
     ///
-    /// Uses Hybrid Neural (`<BOTAG>en` on Kaeru v2) × Pure-Rust `EnglishAssist` (`< 0.2ms`
-    /// SymSpell + real human typo table + bigram PMI):
-    /// - Prefix completion fuses full-sentence Kaeru v2 `<BOTAG>en` context with `EnglishAssist`
-    ///   collocation bigrams (dominant bigrams stay fast & accurate; multi-word context uses neural).
-    /// - Spell correction runs `<0.2ms` `EnglishAssist` first (preserving valid words with near-100%
-    ///   guard precision), and invokes Kaeru v2 `<BOTAG>en` only when an OOV typo remains unfixed.
+    /// Uses Hybrid Neural (`\u{ee0a}`/`\u{ee0b}` on Kaeru v2, `\u{ee03}en` on v1) × Pure-Rust `EnglishAssist`:
+    /// - In `DecoderMode::RawGreedy`, bypasses `EnglishAssist` so benchmarks measure raw neural accuracy.
+    /// - Prefix completion fuses full-sentence neural context with `EnglishAssist` collocation bigrams.
+    /// - Spell correction runs `<0.2ms` `EnglishAssist` first and invokes neural rescue for OOV typos
+    ///   and (on v2) contextual homophone/confusable disambiguation (`their/there/they're`, `affect/effect`, etc.).
     pub fn assist_english(
         &mut self,
         left_context: &str,
@@ -609,18 +709,63 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         budget_ms: u32,
     ) -> Result<String, String> {
         let trimmed = input.trim();
-        let is_kaeru_v2 = self.llama.is_kaeru_v2();
+        let is_predict = !trimmed.contains(' ') && max_tokens <= 8;
+        self.assist_english_inner(left_context, trimmed, is_predict, max_tokens, budget_ms)
+    }
+
+    fn assist_english_inner(
+        &mut self,
+        left_context: &str,
+        trimmed: &str,
+        is_predict: bool,
+        max_tokens: usize,
+        budget_ms: u32,
+    ) -> Result<String, String> {
+        let is_kaeru_v2 = self.llama.is_kaeru_v2() || self.llama.has_v2_pua_tags();
+
+        // Pure neural evaluation in `RawGreedy` mode (zero dictionary / EnglishAssist post-processing)
+        if self.config.mode == DecoderMode::RawGreedy && is_kaeru_v2 {
+            return self.run_kaeru_en_greedy(left_context, trimmed, is_predict, max_tokens, budget_ms);
+        }
 
         if self.english.is_some() {
             // 1. Contextual single-word prefix completion (`en_predict`)
-            if !trimmed.contains(' ') && max_tokens <= 8 {
+            if is_predict {
+                if self.llama.has_v2_pua_tags() && !trimmed.is_empty() {
+                    if let Ok(nn_raw) =
+                        self.run_kaeru_en_greedy(left_context, trimmed, true, max_tokens.max(8), budget_ms)
+                    {
+                        let nn_first = nn_raw
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'' && c != '-');
+                        let low_pfx = trimmed.to_ascii_lowercase();
+                        let low_nn = nn_first.to_ascii_lowercase();
+                        if !low_nn.is_empty()
+                            && low_nn.starts_with(&low_pfx)
+                            && low_nn.len() > low_pfx.len()
+                        {
+                            let formatted = if trimmed.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                                let mut chs = low_nn.chars();
+                                match chs.next() {
+                                    Some(f) => format!("{}{}", f.to_ascii_uppercase(), chs.as_str()),
+                                    None => low_nn,
+                                }
+                            } else {
+                                low_nn
+                            };
+                            return Ok(formatted);
+                        }
+                    }
+                }
                 let scored = self
                     .english
                     .as_ref()
                     .unwrap()
                     .predict_words_scored(left_context, trimmed, 12);
-                if is_kaeru_v2 && !trimmed.is_empty() {
-                    if let Ok(nn_raw) = self.run_kaeru_en_greedy(left_context, trimmed, 8, budget_ms) {
+                if is_kaeru_v2 && !self.llama.has_v2_pua_tags() && !trimmed.is_empty() {
+                    if let Ok(nn_raw) = self.run_kaeru_en_greedy(left_context, trimmed, true, max_tokens.max(8), budget_ms) {
                         let nn_first = nn_raw
                             .split_whitespace()
                             .next()
@@ -642,18 +787,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                                 .first()
                                 .filter(|(_, _, bg)| *bg)
                                 .map(|(_, sc, _)| *sc);
-                            // Promote Kaeru v2 full-context neural word when:
-                            // (a) `EnglishAssist` has no bigram match, OR
-                            // (b) Neural word is itself a valid bigram within 5.5 log-score of top bigram
-                            //     (resolves full-sentence context like `Looking forward to` + `he` -> `hearing`
-                            //      without overriding strong collocations like `merge request` / `unit tests`!).
                             let allow_neural = match (top_bg_score, nn_bg_score) {
                                 (None, _) => true,
                                 (Some(t_sc), Some(n_sc)) => (t_sc - n_sc) <= 5.5,
                                 (Some(_), None) => false,
                             };
                             if allow_neural {
-                                // Match input capitalization
                                 let formatted = if trimmed.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
                                     let mut chs = low_nn.chars();
                                     match chs.next() {
@@ -673,16 +812,56 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 }
             }
 
-            // 2. Spell correction (`en_spell`): fast <0.2ms `EnglishAssist` + Kaeru v2 OOV rescue
+            // 2. Spell correction (`en_spell`):
+            //    For Kaeru v2 (`\u{ee0b}`), consult neural model FIRST so valid OOV technical/rare words
+            //    (`en_clean_guard`) are never corrupted by SymSpell and contextual homophones/typos use
+            //    full sentence context; fall back to `EnglishAssist` only on unambiguous human typos or OOV errors.
+            if self.llama.has_v2_pua_tags() {
+                let cap = max_tokens.max(trimmed.len() + 8).min(48);
+                if let Ok(nn_out) = self.run_kaeru_en_greedy(left_context, trimmed, false, cap, budget_ms) {
+                    let eng = self.english.as_ref().unwrap();
+                    let same_words =
+                        nn_out.split_whitespace().count() == trimmed.split_whitespace().count();
+                    if !nn_out.is_empty() && same_words {
+                        if nn_out.eq_ignore_ascii_case(trimmed) {
+                            let mut prev_w: Option<String> = left_context
+                                .split(|c: char| !c.is_ascii_alphabetic())
+                                .rev()
+                                .find(|w| !w.is_empty())
+                                .map(|w| w.to_ascii_lowercase());
+                            let mut has_clear_typo = false;
+                            for w in trimmed.split_whitespace() {
+                                let clean = w.trim_matches(|c: char| !c.is_ascii_alphabetic());
+                                if !clean.is_empty() {
+                                    if eng.has_dist1_common_typo(prev_w.as_deref(), clean) {
+                                        has_clear_typo = true;
+                                        break;
+                                    }
+                                    prev_w = Some(clean.to_ascii_lowercase());
+                                }
+                            }
+                            if !has_clear_typo {
+                                return Ok(nn_out);
+                            }
+                        } else if !eng.has_unknown_alpha_word(&nn_out) {
+                            return Ok(nn_out);
+                        }
+                    }
+                }
+            }
+
             let (eng_fixed, has_oov) = {
                 let eng = self.english.as_ref().unwrap();
                 let fixed = eng.correct_text(left_context, trimmed);
                 let oov = eng.has_unknown_alpha_word(&fixed);
                 (fixed, oov)
             };
-            if is_kaeru_v2 && has_oov {
+            let needs_ctx_homophone = self.llama.has_v2_pua_tags()
+                && !left_context.trim().is_empty()
+                && Self::is_en_confusable_input(trimmed);
+            if is_kaeru_v2 && (has_oov || needs_ctx_homophone) {
                 let cap = max_tokens.max(trimmed.len() + 8).min(48);
-                if let Ok(nn_out) = self.run_kaeru_en_greedy(left_context, trimmed, cap, budget_ms) {
+                if let Ok(nn_out) = self.run_kaeru_en_greedy(left_context, trimmed, false, cap, budget_ms) {
                     let eng = self.english.as_ref().unwrap();
                     let same_words =
                         nn_out.split_whitespace().count() == trimmed.split_whitespace().count();
@@ -695,7 +874,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
 
         if is_kaeru_v2 {
-            return self.run_kaeru_en_greedy(left_context, trimmed, max_tokens, budget_ms);
+            return self.run_kaeru_en_greedy(left_context, trimmed, is_predict, max_tokens, budget_ms);
         }
 
         let left_tail: String = left_context
@@ -707,9 +886,9 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             .rev()
             .collect();
         let prompt = if left_tail.is_empty() {
-            format!("英:{input}\n→")
+            format!("英:{trimmed}\n→")
         } else {
-            format!("{left_tail}\n英:{input}\n→")
+            format!("{left_tail}\n英:{trimmed}\n→")
         };
         self.llama
             .set_deadline(Duration::from_millis(budget_ms.max(20) as u64), None);
@@ -978,7 +1157,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             || norm.contains("かいしや")
             || norm.contains("じようぶ")
             || norm.contains("げにん");
-        if self.llama.is_kaeru_v2()
+        if (self.llama.is_kaeru_v2() || self.llama.has_v2_pua_tags())
             && self.config.prompt_format == PromptFormat::ZenzV3
             && !self.llama.is_aborted()
             && (exact_is_kata_fallback || exact_low_conf || has_typo_cue)
@@ -1079,7 +1258,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         left_context: &str,
         reading_hira: &str,
     ) -> Result<String, String> {
-        let prompt = Self::format_zenz_v3_prompt(left_context, reading_hira, "TYPO", 64, 32);
+        let prompt = if self.llama.has_v2_pua_tags() {
+            Self::format_v2_pua_prompt(left_context, reading_hira, Some('\u{ee09}'), true, 64, 32)
+        } else {
+            Self::format_zenz_v3_prompt(left_context, reading_hira, "TYPO", 64, 32)
+        };
         let prefix = self.tokenize_prompt(&prompt)?;
         let last_idx = self.llama.eval_prefix_cached(&prefix)?;
         let max_steps = (reading_hira.chars().count() * 2 + 6).min(128);
@@ -1129,10 +1312,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 exact_beams[..top_n].sort_by(|a, b| b.score.total_cmp(&a.score));
             }
         } else if !self.has_rescorer()
-            && matches!(
+            && (matches!(
                 self.config.prompt_format,
                 PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 | PromptFormat::KaeruCoreV3
-            )
+            ) || self.llama.is_kaeru_v2()
+                || self.llama.has_v2_pua_tags())
             && self.config.self_rescore_alpha > 0.0
             && !self.llama.is_aborted()
         {
@@ -1200,7 +1384,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             )
         };
         let n_vocab = self.llama.n_vocab().max(1000) as u32;
-        let rank_step = (n_vocab / 24).max(160);
+        // On Kaeru v2 (`V=14,336` JIS-ordered atomic kanji), reading rank priority must dominate over JIS order.
+        let rank_step = if self.llama.has_v2_pua_tags() {
+            (n_vocab / 4).max(2000)
+        } else {
+            (n_vocab / 24).max(160)
+        };
         let mut items: Vec<((u8, u32), char)> = self
             .tankanji
             .lookup_ranked(reading)
@@ -1248,7 +1437,13 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let mut tier2_kana = Vec::new();
         let mut tier3_proper_other = Vec::new();
         let mut seen = HashSet::new();
-        let common_tok_cutoff = ((self.llama.n_vocab().max(1000) * 55) / 100).max(1000) as u32;
+        // On Kaeru v2 (`V=14,336` JIS-ordered vocab), JIS Level-1 everyday kanji end at token ID 4109 (`腕`),
+        // while JIS Level-2 rare kanji start at 4110 (`弌`).
+        let common_tok_cutoff = if self.llama.has_v2_pua_tags() {
+            4109u32
+        } else {
+            ((self.llama.n_vocab().max(1000) * 55) / 100).max(1000) as u32
+        };
         let has_kanji = |s: &str| {
             s.chars()
                 .any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'))
@@ -1751,31 +1946,40 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     48,
                     32,
                 );
-                let pref = rescorer.tokenize(&prompt, true, true)?;
+                let pref = rescorer.tokenize_prompt_str(&prompt)?;
                 let mut sufs = Vec::with_capacity(cands.len());
                 for c in cands.iter() {
                     sufs.push(rescorer.tokenize(&c.text, false, false)?);
                 }
                 rescorer.score_suffixes_against_prefix(&pref, &sufs, true)
             } else if left_tail.is_empty() {
-                // Clean unconditional `P_LM(candidate | <s>)` without out-of-distribution dummy prompt
-                let mut pref: Option<Vec<i32>> = None;
-                let mut sufs = Vec::with_capacity(cands.len());
-                for c in cands.iter() {
-                    let full_toks = rescorer.tokenize(&c.text, true, false)?;
-                    if full_toks.len() >= 2 {
-                        if pref.is_none() {
-                            pref = Some(vec![full_toks[0]]);
-                        }
-                        sufs.push(full_toks[1..].to_vec());
-                    } else {
-                        sufs.push(full_toks);
+                // Clean unconditional `P_LM(candidate | <doc_sep>)` handling both BOS-prefixed and BOS-less (EOS-sep) models
+                if !rescorer.add_bos() {
+                    let sep_pref = vec![rescorer.eos_token()];
+                    let mut sufs = Vec::with_capacity(cands.len());
+                    for c in cands.iter() {
+                        sufs.push(rescorer.tokenize(&c.text, false, false)?);
                     }
+                    rescorer.score_suffixes_against_prefix(&sep_pref, &sufs, false)
+                } else {
+                    let mut pref: Option<Vec<i32>> = None;
+                    let mut sufs = Vec::with_capacity(cands.len());
+                    for c in cands.iter() {
+                        let full_toks = rescorer.tokenize(&c.text, true, false)?;
+                        if full_toks.len() >= 2 {
+                            if pref.is_none() {
+                                pref = Some(vec![full_toks[0]]);
+                            }
+                            sufs.push(full_toks[1..].to_vec());
+                        } else {
+                            sufs.push(full_toks);
+                        }
+                    }
+                    let Some(bos_pref) = pref else {
+                        return Err("empty BOS prefix".into());
+                    };
+                    rescorer.score_suffixes_against_prefix(&bos_pref, &sufs, false)
                 }
-                let Some(bos_pref) = pref else {
-                    return Err("empty BOS prefix".into());
-                };
-                rescorer.score_suffixes_against_prefix(&bos_pref, &sufs, false)
             } else {
                 let prompt = left_tail.replace('\n', " ");
                 let pref = rescorer.tokenize(&prompt, true, false)?;
@@ -1840,36 +2044,45 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             .collect();
         let res = (|| -> Result<Vec<f32>, String> {
             if left_tail.is_empty() {
-                // Unconditional `P_LM(candidate | <s>)` without forcing a document-start `▁`
-                // (empirically +2.0pt on `noctx` vs leading-space, since Japanese IME inputs are
-                // frequently mid-sentence clauses rather than document beginnings).
-                let mut pref: Option<Vec<i32>> = None;
-                let mut sufs = Vec::with_capacity(cands.len());
-                for c in cands.iter() {
-                    let full_toks = self.llama.tokenize(&c.text, true, false)?;
-                    if full_toks.len() >= 2 {
-                        if pref.is_none() {
-                            pref = Some(vec![full_toks[0]]);
-                        }
-                        sufs.push(full_toks[1..].to_vec());
-                    } else {
-                        sufs.push(full_toks);
+                // Unconditional `P_LM(candidate | <doc_sep>)` handling both BOS-prefixed and BOS-less models
+                if !self.llama.add_bos() {
+                    let sep_pref = vec![self.llama.eos_token()];
+                    let mut sufs = Vec::with_capacity(cands.len());
+                    for c in cands.iter() {
+                        sufs.push(self.llama.tokenize(&c.text, false, false)?);
                     }
+                    self.llama
+                        .score_suffixes_against_prefix(&sep_pref, &sufs, false)
+                } else {
+                    let mut pref: Option<Vec<i32>> = None;
+                    let mut sufs = Vec::with_capacity(cands.len());
+                    for c in cands.iter() {
+                        let full_toks = self.llama.tokenize(&c.text, true, false)?;
+                        if full_toks.len() >= 2 {
+                            if pref.is_none() {
+                                pref = Some(vec![full_toks[0]]);
+                            }
+                            sufs.push(full_toks[1..].to_vec());
+                        } else {
+                            sufs.push(full_toks);
+                        }
+                    }
+                    let Some(bos_pref) = pref else {
+                        return Err("empty BOS prefix".into());
+                    };
+                    self.llama
+                        .score_suffixes_against_prefix(&bos_pref, &sufs, false)
                 }
-                let Some(bos_pref) = pref else {
-                    return Err("empty BOS prefix".into());
-                };
-                self.llama
-                    .score_suffixes_against_prefix(&bos_pref, &sufs, false)
             } else {
                 // Continuation `P_LM(candidate | left_tail)` without forcing document-start `▁`
                 // (empirically +1.0pt on `ctx`, matching mid-sentence `left_tail` slices cleanly).
                 let prompt = left_tail.replace('\n', " ");
-                let pref = self.llama.tokenize(&prompt, true, false)?;
+                let add_bos = self.llama.add_bos();
+                let pref = self.llama.tokenize(&prompt, add_bos, false)?;
                 let mut sufs = Vec::with_capacity(cands.len());
                 for c in cands.iter() {
                     let full_str = format!("{prompt}{}", c.text);
-                    let full_toks = self.llama.tokenize(&full_str, true, false)?;
+                    let full_toks = self.llama.tokenize(&full_str, add_bos, false)?;
                     let mut lcp = 0usize;
                     let max_lcp = pref.len().min(full_toks.len());
                     while lcp < max_lcp && pref[lcp] == full_toks[lcp] {
@@ -1920,7 +2133,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let top_k = if matches!(
             self.config.prompt_format,
             PromptFormat::KaeruCoreV1 | PromptFormat::KaeruCoreV2 | PromptFormat::KaeruCoreV3
-        ) {
+        ) || self.llama.has_v2_pua_tags()
+        {
             self.config.top_k_per_step.max(48).clamp(8, 64)
         } else {
             self.config.top_k_per_step.clamp(8, 64)
@@ -2247,7 +2461,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
 
         let prompt = self.format_prompt(&req.left_context, norm);
-        let prefix = self.llama.tokenize(&prompt, true, true)?;
+        let prefix = self.llama.tokenize_prompt_str(&prompt)?;
         let mut suffixes: Vec<Vec<i32>> = Vec::with_capacity(paths.len());
         for p in &paths {
             let toks = self.llama.tokenize(&p.surface, false, false)?;
@@ -2514,7 +2728,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             };
             self.llama.set_deadline(Duration::from_millis(120), None);
             let r = (|| -> Option<Vec<f32>> {
-                let pref = self.llama.tokenize(&z_prompt, true, true).ok()?;
+                let pref = self.llama.tokenize_prompt_str(&z_prompt).ok()?;
                 let mut sufs = Vec::with_capacity(cands.len());
                 for c in &cands {
                     let full_tail = format!("{c}{right_s}");
@@ -2581,7 +2795,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 }
             }
         };
-        let pref = self.llama.tokenize(&prompt, true, true).ok()?;
+        let pref = self.llama.tokenize_prompt_str(&prompt).ok()?;
         let ta = self.llama.tokenize(a, false, false).ok()?;
         let tb = self.llama.tokenize(b, false, false).ok()?;
         if ta.is_empty() || tb.is_empty() {
@@ -3230,7 +3444,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     }
                 }
             };
-            if let Ok(pref_toks) = self.llama.tokenize(&lm_prompt, true, true) {
+            if let Ok(pref_toks) = self.llama.tokenize_prompt_str(&lm_prompt) {
                 let mut sufs: Vec<Vec<i32>> = Vec::with_capacity(pool.len());
                 for (surf, _, _, _) in &pool {
                     sufs.push(self.llama.tokenize(surf, false, false).unwrap_or_default());
@@ -3442,7 +3656,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         let result = (|| -> Result<(String, usize, usize, usize), String> {
             let prompt = self.format_prompt(left_context, &norm);
-            let prefix = self.llama.tokenize(&prompt, true, true)?;
+            let prefix = self.llama.tokenize_prompt_str(&prompt)?;
             let first_idx = self.llama.eval_prefix_cached(&prefix)?;
             let prefix_len = prefix.len() as i32;
             let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));

@@ -140,3 +140,67 @@ fn personal_index_remove_history_entry_erases_history_and_bigrams() {
     assert!(idx.bigram_predictions("私は", "かえる", 4).is_empty());
     assert!(!idx.remove_history_entry("かえる", "カエル"));
 }
+
+#[test]
+fn kaeru_v2_qwen3_bosless_pua_and_stop_token_probe() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let dylib = root.join(".experiments/llama-build-v2/bin/libllama.so");
+    let model = {
+        let m = root.join("models/kaeru-large-Q4_K_M.gguf");
+        if m.is_file() {
+            m
+        } else {
+            root.join(".experiments/v2_models/kaeru-v2-tonosama-qwen3-gguf/kaeru-v2-tonosama-qwen3-Q4_K_M.gguf")
+        }
+    };
+    if !dylib.is_file() || !model.is_file() {
+        return;
+    }
+    let mut rt = LlamaRuntime::load(
+        &dylib,
+        &model,
+        LlamaConfig {
+            n_ctx: 512,
+            n_batch: 192,
+            n_seq_max: 6,
+            n_threads: 2,
+            n_gpu_layers: 0,
+            gpt2_pretokenizer_compat: true,
+        },
+    )
+    .expect("load kaeru v2 qwen3 gguf");
+
+    assert_eq!(rt.n_vocab(), 14_336);
+    assert!(rt.is_kaeru_v2());
+    assert!(rt.has_v2_pua_tags());
+    assert!(!rt.add_bos(), "Kaeru v2 MUST be BOS-less");
+    assert!(!rt.prompt_parse_special());
+
+    // Every PUA control token \u{ee00}..\u{ee0f} must tokenize to 1 token AND be a stop token!
+    for code in 0xEE00u32..=0xEE0Fu32 {
+        let ch = char::from_u32(code).unwrap();
+        let s = ch.to_string();
+        let toks = rt.tokenize_prompt_str(&s).expect("tok pua");
+        assert_eq!(toks.len(), 1, "PUA U+{code:04X} must be 1 token, got {toks:?}");
+        assert!(
+            rt.is_stop_token(toks[0]),
+            "PUA U+{code:04X} (id={}) must be flagged as stop token",
+            toks[0]
+        );
+    }
+
+    // BOS-less prompt tokenization & eval must work cleanly with right-context + EN tag
+    let prompt = "\u{ee0b}\u{ee02}They went to \u{ee07} house.\u{ee00}there\u{ee01}";
+    let pref = rt.tokenize_prompt_str(prompt).expect("tok v2 prompt");
+    assert_ne!(pref[0], rt.bos_token(), "v2 prompt must NOT start with BOS");
+    assert_eq!(rt.token_piece(pref[0]), "\u{ee0b}");
+    let sufs = vec![
+        rt.tokenize("their", false, false).unwrap(),
+        rt.tokenize("there", false, false).unwrap(),
+    ];
+    let scores = rt
+        .score_suffixes_against_prefix(&pref, &sufs, true)
+        .expect("score_suffixes_against_prefix on v2");
+    assert_eq!(scores.len(), 2);
+    assert!(scores.iter().all(|s| s.is_finite()));
+}

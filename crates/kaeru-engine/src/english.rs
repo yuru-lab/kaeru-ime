@@ -243,6 +243,38 @@ impl EnglishAssist {
     }
 
     #[inline]
+    pub fn is_known_human_typo(&self, word: &str) -> bool {
+        self.human_typos.contains_key(&word.to_ascii_lowercase())
+    }
+
+    /// Returns true if `word` is an OOV token with a Damerau-Levenshtein == 1 match to a frequent word
+    /// (distinguishes clear spelling typos from valid rare/technical OOV words like `hotfix`/`idempotent`).
+    pub fn has_dist1_common_typo(&self, prev_word: Option<&str>, word: &str) -> bool {
+        if word.len() <= 2 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return false;
+        }
+        if word.len() <= 5 && word.bytes().all(|b| b.is_ascii_uppercase()) {
+            return false;
+        }
+        let low = word.to_ascii_lowercase();
+        if self.word_to_idx.contains_key(&low) {
+            return false;
+        }
+        if self.human_typos.contains_key(&low) {
+            return true;
+        }
+        let corr = self.correct_word(prev_word, word);
+        let corr_low = corr.to_ascii_lowercase();
+        if corr_low == low {
+            return false;
+        }
+        if damerau_levenshtein(low.as_bytes(), corr_low.as_bytes()) != 1 {
+            return false;
+        }
+        self.word_log_freq(&corr_low).is_some_and(|lf| lf >= 13.5)
+    }
+
+    #[inline]
     pub fn word_log_freq(&self, word: &str) -> Option<f32> {
         let &idx = self.word_to_idx.get(&word.to_ascii_lowercase())?;
         Some(self.words_alpha[idx as usize].1)
@@ -269,16 +301,55 @@ impl EnglishAssist {
         if word.len() <= 1 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
             return word.to_string();
         }
-        // Preserve short ALL-CAPS technical acronyms (`CPU`, `GPU`, `API`, `RSS`, `SQL`, `IME`).
-        if word.len() <= 5 && word.bytes().all(|b| b.is_ascii_uppercase()) {
+        // Preserve ALL-CAPS technical acronyms (`CPU`, `GPU`, `API`, `README`, `CUDA`, `SIMD`).
+        if word.len() <= 10 && word.bytes().all(|b| b.is_ascii_uppercase()) {
             return word.to_string();
         }
         let low = word.to_ascii_lowercase();
-        if self.word_to_idx.contains_key(&low) {
-            return word.to_string();
-        }
         if let Some(corr) = self.human_typos.get(&low) {
             return apply_case_like(word, corr);
+        }
+        if let Some(&idx) = self.word_to_idx.get(&low) {
+            // Protect real English words, while catching ultra-rare typo noise in SymSpell web dicts (e.g. `occured`)
+            let lf = self.words_alpha[idx as usize].1;
+            if lf >= 13.0 || low.len() <= 4 {
+                return word.to_string();
+            }
+            let qb_chk = low.as_bytes();
+            let mut chk: Vec<u32> = Vec::with_capacity(8);
+            self.lookup_del1(fnv1a_64(qb_chk), &mut chk);
+            for &ci in &chk {
+                let (ref cw, clf) = self.words_alpha[ci as usize];
+                if clf >= lf + 3.5 && damerau_levenshtein(qb_chk, cw.as_bytes()) == 1 {
+                    return apply_case_like(word, cw);
+                }
+            }
+            return word.to_string();
+        }
+        // Protect short consonant-heavy programming/CLI abbreviations (`nvcc`, `jsonl`, `rustc`, `memcpy`, `stderr`, `vram`)
+        // from aggressive SymSpell over-correction into unrelated English prose words (`acc`, `json`, `rust`, `mercy`),
+        // while still allowing exact adjacent-letter transpositions of real English words (`tpyo` -> `typo`, `teh` -> `the`).
+        let core_vowels = low.bytes().filter(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')).count();
+        if low.len() <= 6 && core_vowels <= 1 {
+            let mut has_transposition_word = false;
+            let bytes = low.as_bytes();
+            let mut buf = bytes.to_vec();
+            for i in 0..bytes.len().saturating_sub(1) {
+                if bytes[i] == bytes[i + 1] {
+                    continue;
+                }
+                buf.swap(i, i + 1);
+                if let Ok(swapped) = std::str::from_utf8(&buf) {
+                    if self.word_to_idx.contains_key(swapped) {
+                        has_transposition_word = true;
+                        break;
+                    }
+                }
+                buf.swap(i, i + 1);
+            }
+            if !has_transposition_word {
+                return word.to_string();
+            }
         }
         let prev_idx = prev_word.and_then(|pw| self.word_to_idx.get(pw).copied());
         let qb = low.as_bytes();

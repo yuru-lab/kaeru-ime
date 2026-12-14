@@ -157,31 +157,37 @@ function showToast(msg: string) {
 
 function modelDescription(id: string): string {
   switch (id) {
+    case "kaeru_large":
     case "kaeru_tonosama":
-      return "トノサマガエル ★★★（最高精度・標準 / 約61MB）";
+      return "Kaeru Large ★★★（最高精度・標準 / 約67MB）";
+    case "kaeru_medium":
     case "kaeru_amagaeru":
-      return "アマガエル ★★☆（高速バランス / 約28–33MB）";
+      return "Kaeru Medium ★★☆（高速バランス / 約35–40MB）";
+    case "kaeru_small":
     case "kaeru_otama":
-      return "オタマジャクシ ★☆☆（超軽量・最速 / 約18–21MB）";
+      return "Kaeru Small ★☆☆（超軽量・最速 / 約22–24MB）";
     case "none":
       return "AI オフ（辞書変換のみ）";
     default:
-      return "トノサマガエル ★★★（最高精度・標準 / 約61MB）";
+      return "Kaeru Large ★★★（最高精度・標準 / 約67MB）";
   }
 }
 
 function modelShortName(id: string): string {
   switch (id) {
+    case "kaeru_large":
     case "kaeru_tonosama":
-      return "トノサマガエル";
+      return "Kaeru Large";
+    case "kaeru_medium":
     case "kaeru_amagaeru":
-      return "アマガエル";
+      return "Kaeru Medium";
+    case "kaeru_small":
     case "kaeru_otama":
-      return "オタマジャクシ";
+      return "Kaeru Small";
     case "none":
       return "AI オフ（辞書変換のみ）";
     default:
-      return "トノサマガエル";
+      return "Kaeru Large";
   }
 }
 
@@ -277,9 +283,9 @@ function renderTabContent(s: AppState): string {
         <div class="toggle-row" style="padding-top:0;">
           <div class="t">変換 AI モデル</div>
           <select id="active_model" style="min-width: 300px;">
-            <option value="kaeru_tonosama" ${c.active_model === "kaeru_tonosama" || c.active_model === "kaeru_v2" ? "selected" : ""}>${modelDescription("kaeru_tonosama")}</option>
-            <option value="kaeru_amagaeru" ${c.active_model === "kaeru_amagaeru" ? "selected" : ""}>${modelDescription("kaeru_amagaeru")}</option>
-            <option value="kaeru_otama" ${c.active_model === "kaeru_otama" ? "selected" : ""}>${modelDescription("kaeru_otama")}</option>
+            <option value="kaeru_large" ${c.active_model === "kaeru_large" || c.active_model === "kaeru_tonosama" || c.active_model === "kaeru_v2" ? "selected" : ""}>${modelDescription("kaeru_large")}</option>
+            <option value="kaeru_medium" ${c.active_model === "kaeru_medium" || c.active_model === "kaeru_amagaeru" ? "selected" : ""}>${modelDescription("kaeru_medium")}</option>
+            <option value="kaeru_small" ${c.active_model === "kaeru_small" || c.active_model === "kaeru_otama" ? "selected" : ""}>${modelDescription("kaeru_small")}</option>
             <option value="none" ${c.active_model === "none" ? "selected" : ""}>${modelDescription("none")}</option>
           </select>
         </div>

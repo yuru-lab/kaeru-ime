@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -x "$ROOT/.experiments/gpu-venv/bin/python" ]]; then
+  PY="$ROOT/.experiments/gpu-venv/bin/python"
+elif [[ -x "$ROOT/.experiments/venv/bin/python" ]]; then
+  PY="$ROOT/.experiments/venv/bin/python"
+else
+  PY="$(command -v python3)"
+fi
+
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m benchmarks.kaeru_bench "$@"

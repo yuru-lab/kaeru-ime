@@ -1,0 +1,1754 @@
+{
+  "ckpt": "sweet-zenz-v1.2-small",
+  "bench": "benchmarks/cases_v11_diag_dev.json",
+  "split": "dev",
+  "elapsed_s": 5.6,
+  "axis_a_homophone_recall": {
+    "2_way": {
+      "n": 87,
+      "recall_at_5_pct": 84.48,
+      "recall_at_8_pct": 88.51,
+      "recall_at_10_pct": 90.23,
+      "full_set_hit_at_5_pct": 68.97,
+      "full_set_hit_at_10_pct": 80.46
+    },
+    "3_way": {
+      "n": 120,
+      "recall_at_5_pct": 81.67,
+      "recall_at_8_pct": 87.22,
+      "recall_at_10_pct": 89.17,
+      "full_set_hit_at_5_pct": 53.33,
+      "full_set_hit_at_10_pct": 70.83
+    },
+    "4_way": {
+      "n": 105,
+      "recall_at_5_pct": 80.0,
+      "recall_at_8_pct": 88.1,
+      "recall_at_10_pct": 89.76,
+      "full_set_hit_at_5_pct": 40.95,
+      "full_set_hit_at_10_pct": 68.57
+    },
+    "5plus_way": {
+      "n": 20,
+      "recall_at_5_pct": 70.0,
+      "recall_at_8_pct": 87.0,
+      "recall_at_10_pct": 93.0,
+      "full_set_hit_at_5_pct": 10.0,
+      "full_set_hit_at_10_pct": 70.0
+    },
+    "compound_2way": {
+      "n": 64,
+      "recall_at_5_pct": 70.14,
+      "recall_at_8_pct": 75.0,
+      "recall_at_10_pct": 78.47,
+      "full_set_hit_at_5_pct": 43.75,
+      "full_set_hit_at_10_pct": 54.69
+    },
+    "compound_3way": {
+      "n": 90,
+      "recall_at_5_pct": 83.52,
+      "recall_at_8_pct": 87.64,
+      "recall_at_10_pct": 89.14,
+      "full_set_hit_at_5_pct": 57.78,
+      "full_set_hit_at_10_pct": 72.22
+    },
+    "compound_4way": {
+      "n": 103,
+      "recall_at_5_pct": 82.86,
+      "recall_at_8_pct": 90.79,
+      "recall_at_10_pct": 92.33,
+      "full_set_hit_at_5_pct": 49.51,
+      "full_set_hit_at_10_pct": 76.7
+    },
+    "compound_5plus": {
+      "n": 21,
+      "recall_at_5_pct": 74.0,
+      "recall_at_8_pct": 90.0,
+      "recall_at_10_pct": 95.0,
+      "full_set_hit_at_5_pct": 19.05,
+      "full_set_hit_at_10_pct": 80.95
+    },
+    "overall": {
+      "n": 332,
+      "recall_at_5_pct": 80.36,
+      "recall_at_8_pct": 87.76,
+      "recall_at_10_pct": 89.94,
+      "full_set_hit_at_5_pct": 50.9,
+      "full_set_hit_at_10_pct": 72.59
+    },
+    "word_predicate": {
+      "n": 54,
+      "recall_at_5_pct": 82.24,
+      "recall_at_8_pct": 90.79,
+      "recall_at_10_pct": 92.76,
+      "full_set_hit_at_5_pct": 62.96,
+      "full_set_hit_at_10_pct": 83.33
+    }
+  },
+  "axis_a_worst_samples": [
+    {
+      "reading": "せいこう",
+      "cardinality": "5plus_way",
+      "missing_at_10": [
+        "政綱"
+      ],
+      "top10": [
+        "成功",
+        "性交",
+        "精巧",
+        "性向",
+        "清光",
+        "正攻",
+        "西光",
+        "成巧",
+        "せい好",
+        "せい高"
+      ]
+    },
+    {
+      "reading": "こうしん",
+      "cardinality": "5plus_way",
+      "missing_at_10": [
+        "興信"
+      ],
+      "top10": [
+        "更新",
+        "行進",
+        "交信",
+        "後進",
+        "後身",
+        "口唇",
+        "功臣",
+        "貢進",
+        "こう心",
+        "高進"
+      ]
+    },
+    {
+      "reading": "こうそう",
+      "cardinality": "5plus_way",
+      "missing_at_10": [
+        "好走",
+        "校葬"
+      ],
+      "top10": [
+        "構想",
+        "抗争",
+        "高僧",
+        "高層",
+        "高そう",
+        "後送",
+        "高宗",
+        "後奏",
+        "好想",
+        "後装"
+      ]
+    },
+    {
+      "reading": "しせい",
+      "cardinality": "5plus_way",
+      "missing_at_10": [
+        "死生"
+      ],
+      "top10": [
+        "姿勢",
+        "市制",
+        "市政",
+        "紙製",
+        "施政",
+        "刺青",
+        "至誠",
+        "市井",
+        "資生",
+        "氏姓"
+      ]
+    },
+    {
+      "reading": "しょうめい",
+      "cardinality": "3_way",
+      "missing_at_10": [
+        "正銘"
+      ],
+      "top10": [
+        "証明",
+        "照明",
+        "称名",
+        "正明",
+        "昇明",
+        "象徴",
+        "生命",
+        "正名",
+        "署名",
+        "証明!"
+      ]
+    },
+    {
+      "reading": "ちゅうしん",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "衷心"
+      ],
+      "top10": [
+        "中心",
+        "忠臣",
+        "忠心",
+        "中新",
+        "中進",
+        "注進",
+        "中信",
+        "中神",
+        "中身",
+        "中深"
+      ]
+    },
+    {
+      "reading": "ほうかい",
+      "cardinality": "3_way",
+      "missing_at_10": [
+        "報会"
+      ],
+      "top10": [
+        "崩壊",
+        "崩壊。",
+        "法界",
+        "崩壊!",
+        "崩壊！",
+        "砲界",
+        "方界",
+        "崩壊、",
+        "包界",
+        "崩壊."
+      ]
+    },
+    {
+      "reading": "かんしん",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "寒心"
+      ],
+      "top10": [
+        "関心",
+        "感心",
+        "感震",
+        "韓信",
+        "歓心",
+        "間進",
+        "観心",
+        "間心",
+        "韓進",
+        "関進"
+      ]
+    },
+    {
+      "reading": "きょうし",
+      "cardinality": "3_way",
+      "missing_at_10": [
+        "教旨"
+      ],
+      "top10": [
+        "教師",
+        "今日死",
+        "今日4",
+        "今日市",
+        "今日四",
+        "今日し",
+        "今日子",
+        "供試",
+        "狂詩",
+        "強視"
+      ]
+    },
+    {
+      "reading": "けいこう",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "鶏口"
+      ],
+      "top10": [
+        "傾向",
+        "携行",
+        "蛍光",
+        "経口",
+        "経光",
+        "警光",
+        "景行",
+        "又行",
+        "景光",
+        "けい口"
+      ]
+    },
+    {
+      "reading": "けいさん",
+      "cardinality": "3_way",
+      "missing_at_10": [
+        "珪酸"
+      ],
+      "top10": [
+        "計算",
+        "ケイ酸",
+        "経産",
+        "経算",
+        "kさん",
+        "継算",
+        "鶏酸",
+        "けい算",
+        "系算",
+        "ケイ産"
+      ]
+    },
+    {
+      "reading": "けいほう",
+      "cardinality": "3_way",
+      "missing_at_10": [
+        "軽砲"
+      ],
+      "top10": [
+        "刑法",
+        "警報",
+        "計法",
+        "警法",
+        "軽報",
+        "警報!",
+        "刑報",
+        "計報",
+        "形法",
+        "京方"
+      ]
+    },
+    {
+      "reading": "けんせつ",
+      "cardinality": "3_way",
+      "missing_at_10": [
+        "健設"
+      ],
+      "top10": [
+        "建設",
+        "見せつ",
+        "けん設",
+        "けん説",
+        "県設",
+        "県説",
+        "けん節",
+        "けん接",
+        "けん制",
+        "建節"
+      ]
+    },
+    {
+      "reading": "けんそう",
+      "cardinality": "2_way",
+      "missing_at_10": [
+        "健走"
+      ],
+      "top10": [
+        "喧騒",
+        "堅そう",
+        "嫌そう",
+        "顕宗",
+        "建装",
+        "喧嘩",
+        "憲宗",
+        "喧鋼",
+        "建創",
+        "喧ヮィ"
+      ]
+    },
+    {
+      "reading": "けんとう",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "拳闘"
+      ],
+      "top10": [
+        "検討",
+        "見当",
+        "健闘",
+        "見とう",
+        "剣闘",
+        "見立て",
+        "献灯",
+        "見通",
+        "遣唐",
+        "検闘"
+      ]
+    },
+    {
+      "reading": "げんり",
+      "cardinality": "2_way",
+      "missing_at_10": [
+        "減利"
+      ],
+      "top10": [
+        "原理",
+        "げんり",
+        "原り",
+        "原利",
+        "限り",
+        "弦理",
+        "減理",
+        "元理",
+        "減り",
+        "権利"
+      ]
+    },
+    {
+      "reading": "こうがい",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "口外",
+        "慷慨"
+      ],
+      "top10": [
+        "郊外",
+        "公害",
+        "口蓋",
+        "校外",
+        "香害",
+        "光害",
+        "路外",
+        "鉱害",
+        "港外",
+        "構外"
+      ]
+    },
+    {
+      "reading": "こうかん",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "交歓"
+      ],
+      "top10": [
+        "交換",
+        "高官",
+        "好感",
+        "後漢",
+        "公刊",
+        "公館",
+        "鋼管",
+        "交感",
+        "好漢",
+        "こう感"
+      ]
+    },
+    {
+      "reading": "こうげき",
+      "cardinality": "3_way",
+      "missing_at_10": [
+        "公劇"
+      ],
+      "top10": [
+        "攻撃",
+        "口撃",
+        "口劇",
+        "口隙",
+        "光撃",
+        "工撃",
+        "高撃",
+        "好撃",
+        "高原",
+        "攻撃!"
+      ]
+    },
+    {
+      "reading": "こうち",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "拘置"
+      ],
+      "top10": [
+        "高知",
+        "高地",
+        "耕地",
+        "公知",
+        "校地",
+        "巧遅",
+        "巧緻",
+        "河内",
+        "公地",
+        "光地"
+      ]
+    },
+    {
+      "reading": "こうはい",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "興廃"
+      ],
+      "top10": [
+        "後輩",
+        "交配",
+        "荒廃",
+        "後背",
+        "降灰",
+        "光背",
+        "高配",
+        "こう配",
+        "光配",
+        "降配"
+      ]
+    },
+    {
+      "reading": "さんこう",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "三校",
+        "参向"
+      ],
+      "top10": [
+        "参考",
+        "山行",
+        "三高",
+        "三光",
+        "三行",
+        "さん高",
+        "さん講",
+        "三幸",
+        "さん後",
+        "さん光"
+      ]
+    },
+    {
+      "reading": "じけん",
+      "cardinality": "2_way",
+      "missing_at_10": [
+        "自検"
+      ],
+      "top10": [
+        "事件",
+        "じけん",
+        "ジケン",
+        "地権",
+        "辞令",
+        "時見",
+        "自見",
+        "地圏",
+        "時件",
+        "試験"
+      ]
+    },
+    {
+      "reading": "してき",
+      "cardinality": "4_way",
+      "missing_at_10": [
+        "史的"
+      ],
+      "top10": [
+        "指摘",
+        "してき",
+        "私的",
+        "詩的",
+        "して気",
+        "して来",
+        "指敵",
+        "して着",
+        "して帰",
+        "し敵"
+      ]
+    },
+    {
+      "reading": "じどう",
+      "cardinality": "3_way",
+      "missing_at_10": [
+        "自働"
+      ],
+      "top10": [
+        "児童",
+        "自動",
+        "じどう",
+        "ジドウ",
+        "事動",
+        "時動",
+        "次動",
+        "事業",
+        "路道",
+        "侍道"
+      ]
+    }
+  ],
+  "axis_b1_compound_pairs": {
+    "n_cases": 254,
+    "n_groups": 82,
+    "greedy_top1_pct": 91.34,
+    "beam1_top1_pct": 91.73,
+    "beam3_pct": 99.61,
+    "greedy_pair_exact_pct": 75.61,
+    "beam1_pair_exact_pct": 76.83,
+    "sample_misses": [
+      {
+        "id": "cp_0027",
+        "group": "cmp_seisan",
+        "ctx": "戦場の光景は",
+        "reading": "せいさんをきわめた",
+        "expected": "凄惨を極めた",
+        "greedy": "生産を極めた",
+        "beam_top3": [
+          "生産を極めた",
+          "凄惨を極めた",
+          "生産をきわめた"
+        ]
+      },
+      {
+        "id": "cp_0032",
+        "group": "cmp_taisei",
+        "ctx": "災害に備える",
+        "reading": "たいせいをととのえる",
+        "expected": "態勢を整える",
+        "greedy": "体制を整える",
+        "beam_top3": [
+          "体制を整える",
+          "態勢を整える",
+          "体勢を整える"
+        ]
+      },
+      {
+        "id": "cp_0055",
+        "group": "cmp_kankou",
+        "ctx": "悪天候の中で",
+        "reading": "かんこうされたとざん",
+        "expected": "敢行された登山",
+        "greedy": "刊行された登山",
+        "beam_top3": [
+          "刊行された登山",
+          "敢行された登山",
+          "完工された登山"
+        ]
+      },
+      {
+        "id": "cp_0057",
+        "group": "cmp_kanshin",
+        "ctx": "上司の機嫌や",
+        "reading": "かんしんをかうたいど",
+        "expected": "歓心を買う態度",
+        "greedy": "関心を買う態度",
+        "beam_top3": [
+          "関心を買う態度",
+          "感心を買う態度",
+          "歓心を買う態度"
+        ]
+      },
+      {
+        "id": "cp_0063",
+        "group": "cmp_kikai",
+        "ctx": "貴重な学習の",
+        "reading": "きかいをいかす",
+        "expected": "機会を活かす",
+        "greedy": "機会を生かす",
+        "beam_top3": [
+          "機会を生かす",
+          "機会を活かす",
+          "機会をいかす"
+        ]
+      },
+      {
+        "id": "cp_0064",
+        "group": "cmp_kikai",
+        "ctx": "体育館の運動",
+        "reading": "きかいをてんけんする",
+        "expected": "器械を点検する",
+        "greedy": "機械を点検する",
+        "beam_top3": [
+          "機械を点検する",
+          "器械を点検する",
+          "機会を点検する"
+        ]
+      },
+      {
+        "id": "cp_0095",
+        "group": "cmp_genkou",
+        "ctx": "普段の立派な",
+        "reading": "げんこうがいっちしている",
+        "expected": "言行が一致している",
+        "greedy": "原稿が一致している",
+        "beam_top3": [
+          "原稿が一致している",
+          "言行が一致している",
+          "現行が一致している"
+        ]
+      },
+      {
+        "id": "cp_0103",
+        "group": "cmp_kentou",
+        "ctx": "だいたいの費用の",
+        "reading": "けんとうがついた",
+        "expected": "見当がついた",
+        "greedy": "検討がついた",
+        "beam_top3": [
+          "検討がついた",
+          "検討が付いた",
+          "見当がついた"
+        ]
+      },
+      {
+        "id": "cp_0139",
+        "group": "cmp_kouhyou",
+        "ctx": "審査員が作品ごとに",
+        "reading": "こうひょうをのべる",
+        "expected": "講評を述べる",
+        "greedy": "好評を述べる",
+        "beam_top3": [
+          "好評を述べる",
+          "講評を述べる",
+          "公表を述べる"
+        ]
+      },
+      {
+        "id": "cp_0157",
+        "group": "cmp_shikai",
+        "ctx": "濃い霧のせいで",
+        "reading": "しかいがほとんどきかない",
+        "expected": "視界がほとんど利かない",
+        "greedy": "視界がほとんどきかない",
+        "beam_top3": [
+          "視界がほとんどきかない",
+          "視界がほとんど効かない",
+          "視界がほとんど利かない"
+        ]
+      },
+      {
+        "id": "cp_0161",
+        "group": "cmp_shikaku",
+        "ctx": "紙をきれいな",
+        "reading": "しかくにおりたたむ",
+        "expected": "四角に折り畳む",
+        "greedy": "四角に折りたたむ",
+        "beam_top3": [
+          "四角に折りたたむ",
+          "四角に折り畳む",
+          "死角に折りたたむ"
+        ]
+      },
+      {
+        "id": "cp_0163",
+        "group": "cmp_shishou",
+        "ctx": "業務の進行に",
+        "reading": "ししょうをきたすおそれ",
+        "expected": "支障をきたす恐れ",
+        "greedy": "支障をきたすおそれ",
+        "beam_top3": [
+          "支障をきたす恐れ",
+          "支障を来すおそれ",
+          "支障を来す恐れ"
+        ]
+      },
+      {
+        "id": "cp_0201",
+        "group": "cmp_shinsei",
+        "ctx": "監督交代でチームが",
+        "reading": "しんせいしたしゅんかん",
+        "expected": "新生した瞬間",
+        "greedy": "申請した瞬間",
+        "beam_top3": [
+          "申請した瞬間",
+          "新生した瞬間",
+          "新製した瞬間"
+        ]
+      },
+      {
+        "id": "cp_0203",
+        "group": "cmp_shinsei",
+        "ctx": "偽物ではない",
+        "reading": "しんせいのしょうめいしょだ",
+        "expected": "真正の証明書だ",
+        "greedy": "真性の証明書だ",
+        "beam_top3": [
+          "真性の証明書だ",
+          "真正の証明書だ",
+          "申請の証明書だ"
+        ]
+      },
+      {
+        "id": "cp_0210",
+        "group": "cmp_shinri",
+        "ctx": "普遍的な科学の",
+        "reading": "しんりをたんきゅうする",
+        "expected": "真理を探究する",
+        "greedy": "真理を探求する",
+        "beam_top3": [
+          "真理を探求する",
+          "心理を探求する",
+          "真理を探究する"
+        ]
+      },
+      {
+        "id": "cp_0215",
+        "group": "cmp_seika",
+        "ctx": "市場で新鮮な",
+        "reading": "せいかをしいれる",
+        "expected": "青果を仕入れる",
+        "greedy": "成果を仕入れる",
+        "beam_top3": [
+          "成果を仕入れる",
+          "青果を仕入れる",
+          "生花を仕入れる"
+        ]
+      },
+      {
+        "id": "cp_0221",
+        "group": "cmp_seishi",
+        "ctx": "遭難した登山者の",
+        "reading": "せいしがわからない",
+        "expected": "生死が分からない",
+        "greedy": "生死がわからない",
+        "beam_top3": [
+          "生死がわからない",
+          "生死が分からない",
+          "制止がわからない"
+        ]
+      },
+      {
+        "id": "cp_0224",
+        "group": "cmp_seisei",
+        "ctx": "原油を蒸留して",
+        "reading": "せいせいするぷらんと",
+        "expected": "精製するプラント",
+        "greedy": "生成するプラント",
+        "beam_top3": [
+          "生成するプラント",
+          "精製するプラント",
+          "製製するプラント"
+        ]
+      },
+      {
+        "id": "cp_0262",
+        "group": "cmp_sousa",
+        "ctx": "電子顕微鏡の",
+        "reading": "そうさはんいをひろげる",
+        "expected": "走査範囲を広げる",
+        "greedy": "操作範囲を広げる",
+        "beam_top3": [
+          "操作範囲を広げる",
+          "操作範囲を拡げる",
+          "走査範囲を広げる"
+        ]
+      },
+      {
+        "id": "cp_0309",
+        "group": "cmp_tokuchou",
+        "ctx": "自分の強みや",
+        "reading": "とくちょうをめんせつでかたる",
+        "expected": "特長を面接で語る",
+        "greedy": "特徴を面接で語る",
+        "beam_top3": [
+          "特徴を面接で語る",
+          "特長を面接で語る",
+          "特徴を面接でかたる"
+        ]
+      },
+      {
+        "id": "cp_0317",
+        "group": "cmp_haisui",
+        "ctx": "浄水場から各家庭へ",
+        "reading": "はいすいするぱいぷ",
+        "expected": "配水するパイプ",
+        "greedy": "排水するパイプ",
+        "beam_top3": [
+          "排水するパイプ",
+          "配水するパイプ",
+          "廃水するパイプ"
+        ]
+      },
+      {
+        "id": "cp_0353",
+        "group": "cmp_henshin",
+        "ctx": "恋人の突然の",
+        "reading": "へんしんにとまどう",
+        "expected": "変心に戸惑う",
+        "greedy": "返信に戸惑う",
+        "beam_top3": [
+          "返信に戸惑う",
+          "変身に戸惑う",
+          "返信にとまどう"
+        ]
+      }
+    ]
+  },
+  "axis_b2_predicate_pairs": {
+    "n_cases": 123,
+    "n_groups": 46,
+    "greedy_top1_pct": 93.5,
+    "beam1_top1_pct": 93.5,
+    "beam3_pct": 99.19,
+    "greedy_pair_exact_pct": 84.78,
+    "beam1_pair_exact_pct": 84.78,
+    "sample_misses": [
+      {
+        "id": "pp_0074",
+        "group": "prd_hanasu",
+        "ctx": "捕まえたトンボを空へ",
+        "reading": "はなす",
+        "expected": "放す",
+        "greedy": "離す",
+        "beam_top3": [
+          "離す",
+          "放す",
+          "はなす"
+        ]
+      },
+      {
+        "id": "pp_0116",
+        "group": "prd_okasu",
+        "ctx": "大きな危険をあえて",
+        "reading": "おかす",
+        "expected": "冒す",
+        "greedy": "犯す",
+        "beam_top3": [
+          "犯す",
+          "侵す",
+          "冒す"
+        ]
+      },
+      {
+        "id": "pp_0128",
+        "group": "prd_tsugu",
+        "ctx": "東京に次ぐ大都市として順位が",
+        "reading": "つぐ",
+        "expected": "次ぐ",
+        "greedy": "継ぐ",
+        "beam_top3": [
+          "継ぐ",
+          "次ぐ",
+          "注ぐ"
+        ]
+      },
+      {
+        "id": "pp_0131",
+        "group": "prd_tsugu",
+        "ctx": "割れた陶器の破片を漆で",
+        "reading": "つぐ",
+        "expected": "接ぐ",
+        "greedy": "継ぐ",
+        "beam_top3": [
+          "継ぐ",
+          "注ぐ",
+          "つぐ"
+        ]
+      },
+      {
+        "id": "pp_0136",
+        "group": "prd_furuu",
+        "ctx": "仲間たちの応援に士気が",
+        "reading": "ふるう",
+        "expected": "奮う",
+        "greedy": "振るう",
+        "beam_top3": [
+          "振るう",
+          "ふるう",
+          "奮う"
+        ]
+      },
+      {
+        "id": "pp_0153",
+        "group": "prd_yasashii",
+        "ctx": "初学者でもすぐ解ける",
+        "reading": "やさしい",
+        "expected": "易しい",
+        "greedy": "やさしい",
+        "beam_top3": [
+          "やさしい",
+          "優しい",
+          "易しい"
+        ]
+      },
+      {
+        "id": "pp_0178",
+        "group": "prd_kawaru",
+        "ctx": "古い部品が新しいパーツに",
+        "reading": "かわる",
+        "expected": "替わる",
+        "greedy": "変わる",
+        "beam_top3": [
+          "変わる",
+          "代わる",
+          "替わる"
+        ]
+      },
+      {
+        "id": "pp_0188",
+        "group": "prd_nobiru",
+        "ctx": "雨天のため試合の開始が",
+        "reading": "のびる",
+        "expected": "延びる",
+        "greedy": "伸びる",
+        "beam_top3": [
+          "伸びる",
+          "延びる",
+          "のびる"
+        ]
+      }
+    ]
+  },
+  "axis_c_domains": {
+    "C01_it_ai": {
+      "n": 24,
+      "greedy_top1_pct": 75.0,
+      "beam1_top1_pct": 70.83,
+      "beam3_pct": 83.33,
+      "greedy_cer_pct": 4.98,
+      "beam1_cer_pct": 6.31,
+      "sample_misses": [
+        {
+          "ctx": "分散合意アルゴリズムで",
+          "expected": "耐障害性と一貫性を両立する",
+          "greedy": "対象外性と一貫性を両立する",
+          "beam1": "対象外性と一貫性を両立する"
+        },
+        {
+          "ctx": "キャッシュのヒット率を上げる",
+          "expected": "空間局所性と時間局所性",
+          "greedy": "空間局所生と時間局所生",
+          "beam1": "空間局所生と時間局所生"
+        },
+        {
+          "ctx": "ネットワークの輻輳を抑える",
+          "expected": "流量制御と再送制御",
+          "greedy": "流量制御と再送成御",
+          "beam1": "流量制御と再送成御"
+        },
+        {
+          "ctx": "蒸留パイプラインでは",
+          "expected": "教師モデルの軟確率分布を模倣する",
+          "greedy": "今日子モデルの何角率分布を模倣する",
+          "beam1": "今日子モデルの何角率分布を模倣する"
+        },
+        {
+          "ctx": "ローカル推論エンジンの",
+          "expected": "量子化誤差と行列積の帯域幅",
+          "greedy": "量子化誤差と行列積の大域幅",
+          "beam1": "量子化誤差と行列積の大域幅"
+        }
+      ]
+    },
+    "C02_business_finance": {
+      "n": 22,
+      "greedy_top1_pct": 86.36,
+      "beam1_top1_pct": 86.36,
+      "beam3_pct": 86.36,
+      "greedy_cer_pct": 0.99,
+      "beam1_cer_pct": 0.99,
+      "sample_misses": [
+        {
+          "ctx": "現金収支計算書で",
+          "expected": "営業活動による現金創出を測る",
+          "greedy": "営業活動による現金創出を図る",
+          "beam1": "営業活動による現金創出を図る"
+        },
+        {
+          "ctx": "原価計算における",
+          "expected": "直接原価と間接費の配賦基準",
+          "greedy": "直接原価と間接費の配布基準",
+          "beam1": "直接原価と間接費の配布基準"
+        },
+        {
+          "ctx": "手元流動性を厚く保ち",
+          "expected": "不測の資金繰り悪化に備える",
+          "greedy": "不足の資金繰り悪化に備える",
+          "beam1": "不足の資金繰り悪化に備える"
+        }
+      ]
+    },
+    "C03_law_politics": {
+      "n": 28,
+      "greedy_top1_pct": 92.86,
+      "beam1_top1_pct": 89.29,
+      "beam3_pct": 96.43,
+      "greedy_cer_pct": 0.79,
+      "beam1_cer_pct": 1.06,
+      "sample_misses": [
+        {
+          "ctx": "不動産売買契約に伴う",
+          "expected": "所有権移転登記と抵当権抹消",
+          "greedy": "所有権移転登記登記と抵当権抹消",
+          "beam1": "所有権移転登記登記と抵当権抹消"
+        },
+        {
+          "ctx": "仮処分命令の申立てにより",
+          "expected": "侵害行為の即時差止めを求める",
+          "greedy": "侵害行為の即時差止を求める",
+          "beam1": "侵害行為の即時差止を求める"
+        }
+      ]
+    },
+    "C04_medical_bio": {
+      "n": 19,
+      "greedy_top1_pct": 94.74,
+      "beam1_top1_pct": 94.74,
+      "beam3_pct": 100.0,
+      "greedy_cer_pct": 0.36,
+      "beam1_cer_pct": 0.36,
+      "sample_misses": [
+        {
+          "ctx": "神経伝達物質が",
+          "expected": "シナプス間隙を越えて信号を伝える",
+          "greedy": "シナプス間隙を超えて信号を伝える",
+          "beam1": "シナプス間隙を超えて信号を伝える"
+        }
+      ]
+    },
+    "C05_science_eng": {
+      "n": 26,
+      "greedy_top1_pct": 80.77,
+      "beam1_top1_pct": 80.77,
+      "beam3_pct": 88.46,
+      "greedy_cer_pct": 2.59,
+      "beam1_cer_pct": 2.59,
+      "sample_misses": [
+        {
+          "ctx": "確率統計における",
+          "expected": "中心極限定理と最尤推定法",
+          "greedy": "中心極限定理と最有推定法",
+          "beam1": "中心極限定理と最有推定法"
+        },
+        {
+          "ctx": "太陽電池の変換効率を上げる",
+          "expected": "多接合構造と禁制帯幅の最適化",
+          "greedy": "多接合構造と金星帯幅の最適化",
+          "beam1": "多接合構造と金星帯幅の最適化"
+        },
+        {
+          "ctx": "結晶構造の解析に",
+          "expected": "エックス線回折と電子顕微鏡を使う",
+          "greedy": "X線回折と電子顕微鏡を使う",
+          "beam1": "X線回折と電子顕微鏡を使う"
+        },
+        {
+          "ctx": "酸化還元反応における",
+          "expected": "標準電極電位と電気分解の効率",
+          "greedy": "標準電極電極電位と電気分解の効率",
+          "beam1": "標準電極電極電位と電気分解の効率"
+        },
+        {
+          "ctx": "建築構造の耐震設計で",
+          "expected": "免震装置と制振ダンパーを比較する",
+          "greedy": "免震装置と制震ダンパーを比較する",
+          "beam1": "免震装置と制震ダンパーを比較する"
+        }
+      ]
+    },
+    "C06_history_culture": {
+      "n": 28,
+      "greedy_top1_pct": 85.71,
+      "beam1_top1_pct": 89.29,
+      "beam3_pct": 92.86,
+      "greedy_cer_pct": 2.51,
+      "beam1_cer_pct": 1.95,
+      "sample_misses": [
+        {
+          "ctx": "茶道の精神を表す言葉として",
+          "expected": "一期一会と和敬清寂がある",
+          "greedy": "一木一枝と和敬清寂がある",
+          "beam1": "一起一会と和敬清寂がある"
+        },
+        {
+          "ctx": "能楽の理論書である",
+          "expected": "風姿花伝と幽玄の美意識",
+          "greedy": "風刺花伝と幽玄の美意識",
+          "beam1": "風刺花伝と幽玄の美意識"
+        },
+        {
+          "ctx": "唐代の長安を模範とした",
+          "expected": "平城京の条坊制と遣唐使の役割",
+          "greedy": "平城京の上坊制と遣唐使の役割",
+          "beam1": "平城京の条坊制と遣唐使の役割"
+        },
+        {
+          "ctx": "雅楽の演奏に用いられる",
+          "expected": "笙と篳篥と龍笛の三管",
+          "greedy": "鐘と七力と龍笛の3間",
+          "beam1": "鐘と七力と龍笛の3間"
+        }
+      ]
+    },
+    "C07_daily_cooking": {
+      "n": 26,
+      "greedy_top1_pct": 61.54,
+      "beam1_top1_pct": 57.69,
+      "beam3_pct": 92.31,
+      "greedy_cer_pct": 5.08,
+      "beam1_cer_pct": 5.33,
+      "sample_misses": [
+        {
+          "ctx": "冷蔵庫の常備菜として",
+          "expected": "ひじきの煮物と切り干し大根を作る",
+          "greedy": "ひじきの煮物と切干大根を作る",
+          "beam1": "ひじきの煮物と切干大根を作る"
+        },
+        {
+          "ctx": "季節の果物で作る",
+          "expected": "無添加の苺ジャムと果実酒",
+          "greedy": "無添加のいちごジャムと果実酒",
+          "beam1": "無添加のいちごジャムと果実酒"
+        },
+        {
+          "ctx": "キッチンの油汚れを落とす",
+          "expected": "重曹水のスプレーと拭き上げ",
+          "greedy": "重曹水のスプレーと吹き上げ",
+          "beam1": "重曹水のスプレーと吹き上げ"
+        },
+        {
+          "ctx": "梅雨の湿気対策として",
+          "expected": "除湿機の稼働と押し入れの換気を行う",
+          "greedy": "除湿器の稼働と押入れの換気を行う",
+          "beam1": "除湿器の稼働と押入れの換気を行う"
+        },
+        {
+          "ctx": "家庭菜園のミニトマトは",
+          "expected": "脇芽摘みと追肥で収穫量が増える",
+          "greedy": "脇目つみと追肥で収穫量が増える",
+          "beam1": "脇目つみと追肥で収穫量が増える"
+        }
+      ]
+    },
+    "C08_slang_colloquial": {
+      "n": 24,
+      "greedy_top1_pct": 87.5,
+      "beam1_top1_pct": 87.5,
+      "beam3_pct": 91.67,
+      "greedy_cer_pct": 1.59,
+      "beam1_cer_pct": 1.59,
+      "sample_misses": [
+        {
+          "ctx": "新しく買ったイヤホンが",
+          "expected": "音質良すぎて沼にハマりそう",
+          "greedy": "音質良すぎて沼にはまりそう",
+          "beam1": "音質良すぎて沼にはまりそう"
+        },
+        {
+          "ctx": "配信の切り抜き見てたら",
+          "expected": "気づいたら三時間溶けてた",
+          "greedy": "気づいたら3時間溶けてた",
+          "beam1": "気づいたら3時間溶けてた"
+        },
+        {
+          "ctx": "上司の無茶ぶりを華麗に",
+          "expected": "さばき切って定時退社した",
+          "greedy": "捌き切って定時退社した",
+          "beam1": "捌き切って定時退社した"
+        }
+      ]
+    },
+    "C09_modern_proper": {
+      "n": 19,
+      "greedy_top1_pct": 94.74,
+      "beam1_top1_pct": 94.74,
+      "beam3_pct": 100.0,
+      "greedy_cer_pct": 0.42,
+      "beam1_cer_pct": 0.42,
+      "sample_misses": [
+        {
+          "ctx": "福岡県の名物グルメである",
+          "expected": "博多ラーメンと明太子と水炊き",
+          "greedy": "博多ラーメンと明太子と水たき",
+          "beam1": "博多ラーメンと明太子と水たき"
+        }
+      ]
+    },
+    "C10_long_30_60": {
+      "n": 21,
+      "greedy_top1_pct": 71.43,
+      "beam1_top1_pct": 71.43,
+      "beam3_pct": 100.0,
+      "greedy_cer_pct": 0.94,
+      "beam1_cer_pct": 0.94,
+      "sample_misses": [
+        {
+          "ctx": "",
+          "expected": "環境負荷を減らす取り組みとして再生可能エネルギーの調達比率を引き上げるとともに包装資材の簡素化を進めている",
+          "greedy": "環境負荷を減らす取り組みとして再生可能エネルギーの調達比率を引き上げるとともに放送資材の簡素化を進めている",
+          "beam1": "環境負荷を減らす取り組みとして再生可能エネルギーの調達比率を引き上げるとともに放送資材の簡素化を進めている"
+        },
+        {
+          "ctx": "",
+          "expected": "複雑な業務手順を自動化するスクリプトを整備した結果これまで毎週二時間かかっていた集計作業が数分で終わるようになった",
+          "greedy": "複雑な業務手順を自動化するスクリプトを整備した結果これまで毎週2時間かかっていた集計作業が数分で終わるようになった",
+          "beam1": "複雑な業務手順を自動化するスクリプトを整備した結果これまで毎週2時間かかっていた集計作業が数分で終わるようになった"
+        },
+        {
+          "ctx": "",
+          "expected": "大学時代に専攻していた言語学の知識が現在の自然言語処理モデルや入力方式の設計に思わぬ形で役立っている",
+          "greedy": "大学時代に先行していた言語学の知識が現在の自然言語処理モデルや入力方式の設計に思わぬ形で役立っている",
+          "beam1": "大学時代に先行していた言語学の知識が現在の自然言語処理モデルや入力方式の設計に思わぬ形で役立っている"
+        },
+        {
+          "ctx": "",
+          "expected": "公共交通機関の利便性を高めるためダイヤの最適化と乗り継ぎ案内の改善に関する利用者アンケートが実施されている",
+          "greedy": "公共交通機関の利便性を高めるためダイヤの最適化と乗継案内の改善に関する利用者アンケートが実施されている",
+          "beam1": "公共交通機関の利便性を高めるためダイヤの最適化と乗継案内の改善に関する利用者アンケートが実施されている"
+        },
+        {
+          "ctx": "",
+          "expected": "高齢化が進む地域社会において住民同士が緩やかに見守り合える仕組みづくりと移動手段の確保が大きな課題だ",
+          "greedy": "高齢化が進む地域社会において住民同士がゆるやかに見守り合える仕組みづくりと移動手段の確保が大きな課題だ",
+          "beam1": "高齢化が進む地域社会において住民同士がゆるやかに見守り合える仕組みづくりと移動手段の確保が大きな課題だ"
+        }
+      ]
+    },
+    "overall": {
+      "n": 237,
+      "greedy_top1_pct": 82.7,
+      "beam1_top1_pct": 81.86,
+      "beam3_pct": 92.83,
+      "greedy_cer_pct": 1.92,
+      "beam1_cer_pct": 2.02,
+      "sample_misses": []
+    }
+  },
+  "axis_d_bilingual_stress": {
+    "en_clean_guard": {
+      "n": 15,
+      "top1_pct": 0.0,
+      "sample_misses": [
+        {
+          "ctx": "Deploy the ",
+          "in": "hotfix branch",
+          "expected": "hotfix branch",
+          "pred": "hotfixbranch"
+        },
+        {
+          "ctx": "Edit the ",
+          "in": "README file",
+          "expected": "README file",
+          "pred": "READMEfile"
+        },
+        {
+          "ctx": "Check ",
+          "in": "stderr output",
+          "expected": "stderr output",
+          "pred": "stderroutput"
+        },
+        {
+          "ctx": "Install ",
+          "in": "ripgrep locally",
+          "expected": "ripgrep locally",
+          "pred": "ripgreplocally"
+        },
+        {
+          "ctx": "Configure ",
+          "in": "systemd service",
+          "expected": "systemd service",
+          "pred": "systemdservice"
+        }
+      ]
+    },
+    "en_in_jp": {
+      "n": 10,
+      "top1_pct": 70.0,
+      "sample_misses": [
+        {
+          "ctx": "リバースプロキシを",
+          "in": "えんじんえっくすでせっていする",
+          "expected": "Nginxで設定する",
+          "pred": "nginxで設定する"
+        },
+        {
+          "ctx": "データ分析の集計に",
+          "in": "ぱんだすとなんぱいをつかう",
+          "expected": "pandasとNumPyを使う",
+          "pred": "パンダストナンパイを使う"
+        },
+        {
+          "ctx": "認証プロトコルとして",
+          "in": "おーおーすにをじっそうする",
+          "expected": "OAuth2を実装する",
+          "pred": "OOS2を実装する"
+        }
+      ]
+    },
+    "en_spell": {
+      "n": 8,
+      "top1_pct": 0.0,
+      "sample_misses": [
+        {
+          "ctx": "We can ",
+          "in": "accomodate your schedule",
+          "expected": "accommodate your schedule",
+          "pred": "accomodateyourschedule"
+        },
+        {
+          "ctx": "An error ",
+          "in": "occured during startup",
+          "expected": "occurred during startup",
+          "pred": "occuredduringstartup"
+        },
+        {
+          "ctx": "Check your ",
+          "in": "adress and phone number",
+          "expected": "address and phone number",
+          "pred": "adressandphonenumber"
+        },
+        {
+          "ctx": "The team ",
+          "in": "acheived every milestone",
+          "expected": "achieved every milestone",
+          "pred": "acheivedeverymilestone"
+        },
+        {
+          "ctx": "Wait ",
+          "in": "untill the build finishes",
+          "expected": "until the build finishes",
+          "pred": "untillthebuildfinishes"
+        }
+      ]
+    },
+    "jp_clean_guard": {
+      "n": 3,
+      "top1_pct": 66.67,
+      "sample_misses": [
+        {
+          "ctx": "自然な表現で",
+          "in": "わかりました",
+          "expected": "分かりました",
+          "pred": "わかりました"
+        }
+      ]
+    },
+    "jp_typo_recovery": {
+      "n": 2,
+      "top1_pct": 0.0,
+      "sample_misses": [
+        {
+          "ctx": "新しい機能を",
+          "in": "じっそうしましった",
+          "expected": "実装しました",
+          "pred": "実装しましった"
+        },
+        {
+          "ctx": "開発環境を",
+          "in": "こうちくしていまう",
+          "expected": "構築しています",
+          "pred": "構築していまう"
+        }
+      ]
+    },
+    "overall": {
+      "n": 38,
+      "top1_pct": 23.68,
+      "sample_misses": []
+    }
+  },
+  "axis_e_bidirectional_context": {
+    "overall": {
+      "n_cases": 89,
+      "n_groups": 32,
+      "with_right_top1_pct": 50.56,
+      "no_right_ablation_top1_pct": 42.7,
+      "right_context_gain_pt": 7.87,
+      "with_right_pair_exact_pct": 28.12,
+      "no_right_pair_exact_pct": 12.5,
+      "with_right_top3_pct": 66.29,
+      "sample_misses": [
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "を練り直して記事を書く",
+          "expected": "構成",
+          "pred_with_right": "を練り直して記事を書く",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "刷りに赤ペンで修正を入れる",
+          "expected": "校正",
+          "pred_with_right": "構成",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "な審査を求める声が高まる",
+          "expected": "公正",
+          "pred_with_right": "高い審査を求める声が高まる",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "労働省が新しい指針を出した",
+          "expected": "厚生",
+          "pred_with_right": "公正な指針を出した",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "施設で社会復帰を目指す",
+          "expected": "更生",
+          "pred_with_right": "構成",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "きかい",
+          "right": "損失を防ぐため早め動く",
+          "expected": "機会",
+          "pred_with_right": "機械",
+          "pred_no_right": "機械"
+        },
+        {
+          "left": "",
+          "reading": "きかい",
+          "right": "体操の種目で金メダルを取る",
+          "expected": "器械",
+          "pred_with_right": "棋譜の種目で金メダルを取る",
+          "pred_no_right": "機械"
+        },
+        {
+          "left": "",
+          "reading": "かいてい",
+          "right": "版が来月書店に並ぶ",
+          "expected": "改訂",
+          "pred_with_right": "改訂版が来月刊",
+          "pred_no_right": "改訂"
+        },
+        {
+          "left": "",
+          "reading": "かいてい",
+          "right": "時刻の午前十時になった",
+          "expected": "開廷",
+          "pred_with_right": "改定",
+          "pred_no_right": "改訂"
+        },
+        {
+          "left": "",
+          "reading": "きたい",
+          "right": "分子の運動エネルギーを測る",
+          "expected": "気体",
+          "pred_with_right": "気体の運動エネルギーを測る",
+          "pred_no_right": "機体"
+        },
+        {
+          "left": "",
+          "reading": "きたい",
+          "right": "番号が主翼に印字されている",
+          "expected": "機体",
+          "pred_with_right": "機体が主翼に印字されている",
+          "pred_no_right": "機体"
+        },
+        {
+          "left": "",
+          "reading": "こうえん",
+          "right": "のベンチで昼食を食べる",
+          "expected": "公園",
+          "pred_with_right": "公園で夜食を食べる",
+          "pred_no_right": "公演"
+        }
+      ]
+    },
+    "E1_right_only": {
+      "n_cases": 49,
+      "n_groups": 16,
+      "with_right_top1_pct": 34.69,
+      "no_right_ablation_top1_pct": 32.65,
+      "right_context_gain_pt": 2.04,
+      "with_right_pair_exact_pct": 12.5,
+      "no_right_pair_exact_pct": 0.0,
+      "with_right_top3_pct": 42.86,
+      "sample_misses": [
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "を練り直して記事を書く",
+          "expected": "構成",
+          "pred_with_right": "を練り直して記事を書く",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "刷りに赤ペンで修正を入れる",
+          "expected": "校正",
+          "pred_with_right": "構成",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "な審査を求める声が高まる",
+          "expected": "公正",
+          "pred_with_right": "高い審査を求める声が高まる",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "労働省が新しい指針を出した",
+          "expected": "厚生",
+          "pred_with_right": "公正な指針を出した",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "こうせい",
+          "right": "施設で社会復帰を目指す",
+          "expected": "更生",
+          "pred_with_right": "構成",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "",
+          "reading": "きかい",
+          "right": "損失を防ぐため早め動く",
+          "expected": "機会",
+          "pred_with_right": "機械",
+          "pred_no_right": "機械"
+        },
+        {
+          "left": "",
+          "reading": "きかい",
+          "right": "体操の種目で金メダルを取る",
+          "expected": "器械",
+          "pred_with_right": "棋譜の種目で金メダルを取る",
+          "pred_no_right": "機械"
+        },
+        {
+          "left": "",
+          "reading": "かいてい",
+          "right": "版が来月書店に並ぶ",
+          "expected": "改訂",
+          "pred_with_right": "改訂版が来月刊",
+          "pred_no_right": "改訂"
+        },
+        {
+          "left": "",
+          "reading": "かいてい",
+          "right": "時刻の午前十時になった",
+          "expected": "開廷",
+          "pred_with_right": "改定",
+          "pred_no_right": "改訂"
+        },
+        {
+          "left": "",
+          "reading": "きたい",
+          "right": "分子の運動エネルギーを測る",
+          "expected": "気体",
+          "pred_with_right": "気体の運動エネルギーを測る",
+          "pred_no_right": "機体"
+        },
+        {
+          "left": "",
+          "reading": "きたい",
+          "right": "番号が主翼に印字されている",
+          "expected": "機体",
+          "pred_with_right": "機体が主翼に印字されている",
+          "pred_no_right": "機体"
+        },
+        {
+          "left": "",
+          "reading": "こうえん",
+          "right": "のベンチで昼食を食べる",
+          "expected": "公園",
+          "pred_with_right": "公園で夜食を食べる",
+          "pred_no_right": "公演"
+        }
+      ]
+    },
+    "E2_left_and_right": {
+      "n_cases": 40,
+      "n_groups": 16,
+      "with_right_top1_pct": 70.0,
+      "no_right_ablation_top1_pct": 55.0,
+      "right_context_gain_pt": 15.0,
+      "with_right_pair_exact_pct": 43.75,
+      "no_right_pair_exact_pct": 25.0,
+      "with_right_top3_pct": 95.0,
+      "sample_misses": [
+        {
+          "left": "今度の会議で",
+          "reading": "たいしょう",
+          "right": "表を使って二案を比べる",
+          "expected": "対照",
+          "pred_with_right": "対象",
+          "pred_no_right": "大将"
+        },
+        {
+          "left": "今度の会議で",
+          "reading": "たいしょう",
+          "right": "性のあるデザイン案を選ぶ",
+          "expected": "対称",
+          "pred_with_right": "対象",
+          "pred_no_right": "大将"
+        },
+        {
+          "left": "提出前に",
+          "reading": "こうせい",
+          "right": "記号を使って誤植を直す",
+          "expected": "校正",
+          "pred_with_right": "構成",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "提出前に",
+          "reading": "こうせい",
+          "right": "な評価基準か再点検する",
+          "expected": "公正",
+          "pred_with_right": "構成",
+          "pred_no_right": "構成"
+        },
+        {
+          "left": "新しい",
+          "reading": "きかい",
+          "right": "部品を工場へ納品する",
+          "expected": "機械",
+          "pred_with_right": "機会",
+          "pred_no_right": "機械"
+        },
+        {
+          "left": "来週から",
+          "reading": "しどう",
+          "right": "の舗装工事で通行止めになる",
+          "expected": "私道",
+          "pred_with_right": "市道",
+          "pred_no_right": "指導"
+        },
+        {
+          "left": "大学の",
+          "reading": "せんこう",
+          "right": "研究を参考に実験を組む",
+          "expected": "先行",
+          "pred_with_right": "専攻",
+          "pred_no_right": "専攻"
+        },
+        {
+          "left": "近所の",
+          "reading": "ふしん",
+          "right": "者情報に気をつけて歩く",
+          "expected": "不審",
+          "pred_with_right": "不振",
+          "pred_no_right": "不振"
+        },
+        {
+          "left": "社会の",
+          "reading": "ほしょう",
+          "right": "費の増大が財政を圧迫する",
+          "expected": "保障",
+          "pred_with_right": "補償",
+          "pred_no_right": "保障"
+        },
+        {
+          "left": "安全な",
+          "reading": "ゆうき",
+          "right": "野菜を産地直送で取り寄せる",
+          "expected": "有機",
+          "pred_with_right": "勇気",
+          "pred_no_right": "有機"
+        },
+        {
+          "left": "丁寧に",
+          "reading": "かく",
+          "right": "文字は読み手に思いが伝わる",
+          "expected": "書く",
+          "pred_with_right": "格",
+          "pred_no_right": "書く"
+        },
+        {
+          "left": "鮮やかに",
+          "reading": "かく",
+          "right": "油絵の風景が展示された",
+          "expected": "描く",
+          "pred_with_right": "各",
+          "pred_no_right": "描く"
+        }
+      ]
+    }
+  }
+}

@@ -483,6 +483,7 @@ impl ConversionPipelineFsm {
         // on a counter expression (`にかい`, `にかいは` -> `に下位は`), decode once with empty
         // context and promote the clean context-free candidate while keeping context beams as alts!
         if ctx.intent == ConvertIntent::FullConvert
+            && engine.config.mode != DecoderMode::RawGreedy
             && !is_chunked
             && norm_chars <= 8
             && !ctx.effective_req.left_context.is_empty()
@@ -973,13 +974,28 @@ impl ConversionPipelineFsm {
         PipelineStage::FinalizePool
     }
 
+    fn is_common_upper_acronym(s: &str) -> bool {
+        const ACRONYMS: &[&str] = &[
+            "cpu", "gpu", "npu", "tpu", "ram", "rom", "ssd", "hdd", "usb", "url", "uri", "sql",
+            "ssh", "ssl", "tls", "tcp", "udp", "dns", "cdn", "vpn", "lan", "wan", "cli", "gui",
+            "tui", "ide", "sdk", "ndk", "abi", "ffi", "ime", "api", "llm", "rag", "ocr", "asr",
+            "tts", "pdf", "png", "jpg", "gif", "svg", "csv", "tsv", "xml", "jwt", "rgb", "fps",
+            "dpi", "pc", "os", "ui", "ux", "pr", "ci", "cd", "qa", "ai", "ml", "dl", "vr", "ar",
+            "xr", "vram", "gguf", "simd", "avx", "cuda", "http", "html", "json", "yaml", "toml",
+            "wasm", "uuid", "tsf", "ibus", "dll",
+        ];
+        ACRONYMS.iter().any(|&a| s.eq_ignore_ascii_case(a))
+    }
+
     fn ascii_display_forms(
         raw_span: &str,
         resolved_word: &str,
         is_english_dict: bool,
     ) -> Vec<String> {
         let is_pure_alpha = raw_span.bytes().all(|b| b.is_ascii_alphabetic());
-        let prefer_upper = is_pure_alpha && !is_english_dict && raw_span.len() <= 4;
+        let prefer_upper = is_pure_alpha
+            && raw_span.len() <= 4
+            && (!is_english_dict || Self::is_common_upper_acronym(raw_span));
         let mut forms: Vec<String> = Vec::with_capacity(4);
         let mut push_uniq = |s: String| {
             if !s.is_empty() && !forms.contains(&s) {
@@ -1105,7 +1121,12 @@ impl ConversionPipelineFsm {
         }
 
         if jp_unrecognized_kana && raw_trimmed.len() >= 3 {
-            let forms = if eng_freq.is_some_and(|lf| lf >= 14.4) {
+            let forms = if Self::is_common_upper_acronym(raw_trimmed) {
+                Some(ConversionEngine::<L>::build_ascii_case_candidates(
+                    raw_trimmed,
+                    true,
+                ))
+            } else if eng_freq.is_some_and(|lf| lf >= 14.4) {
                 Some(ConversionEngine::<L>::build_ascii_case_candidates(
                     raw_trimmed,
                     false,
@@ -1255,7 +1276,12 @@ impl ConversionPipelineFsm {
                             .english
                             .as_ref()
                             .and_then(|e| e.word_log_freq(&acc_raw));
-                        let forms = if pref_freq.is_some_and(|lf| lf >= 14.4) {
+                        let forms = if Self::is_common_upper_acronym(&acc_raw) {
+                            Some(ConversionEngine::<L>::build_ascii_case_candidates(
+                                &acc_raw,
+                                true,
+                            ))
+                        } else if pref_freq.is_some_and(|lf| lf >= 14.4) {
                             Some(ConversionEngine::<L>::build_ascii_case_candidates(
                                 &acc_raw,
                                 false,

@@ -1,47 +1,47 @@
 #!/usr/bin/env bash
 # Download a local neural conversion model GGUF for Kaeru IME from Hugging Face.
 #
-# Official Kaeru 3-tier frog lineup (CC-BY-SA 4.0):
-#   tonosama  (トノサマガエル ★★★ / 89M / Q5_K_M ~61 MB) — Flagship accuracy (default)
-#   amagaeru  (アマガエル     ★★☆ / 48M / Q4_K_M ~28 MB) — Balanced & 2.2x faster
-#   otama     (オタマジャクシ ★☆☆ / 29M / Q5_K_M ~21 MB) — Ultra-light & ~20ms latency
-#   zenz      (zenz-v3.2-small       / 90M / Q5_K_M ~70 MB) — Upstream CC-BY-SA fallback
+# Official Kaeru 3-tier model lineup (CC-BY-SA 4.0):
+#   large   (Kaeru Large  ★★★ / 97.7M / Q5_K_M ~67.3 MiB) — Flagship accuracy (default)
+#   medium  (Kaeru Medium ★★☆ / 55.9M / Q5_K_M ~40.0 MiB) — Balanced speed & accuracy
+#   small   (Kaeru Small  ★☆☆ / 33.6M / Q4_K_M ~22.0 MiB) — Ultra-light & fastest
+#   zenz    (zenz-v3.2-small  / ~90M  / Q5_K_M ~70.5 MiB) — Upstream CC-BY-SA fallback
 #
 # Usage:
-#   ./scripts/release/download-model.sh [tonosama|amagaeru|otama|zenz] [DEST_PATH]
+#   ./scripts/release/download-model.sh [large|medium|small|zenz] [DEST_PATH]
 set -euo pipefail
 
-TIER="${1:-tonosama}"
+TIER="${1:-large}"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/kaeru-ime"
 HF_REPO="${KAERU_HF_REPO:-Yurup/kaeru-models}"
 
 case "$TIER" in
-  tonosama|kaeru-tonosama)
-    FILE="kaeru-tonosama-Q5_K_M.gguf"
+  large|kaeru-large|tonosama|kaeru-tonosama)
+    FILE="kaeru-large-Q5_K_M.gguf"
     MODEL_URL="https://huggingface.co/${HF_REPO}/resolve/main/${FILE}"
-    LABEL="トノサマガエル (kaeru-tonosama Q5_K_M, ~61 MB)"
+    LABEL="Kaeru Large (kaeru-large Q5_K_M, ~67.3 MiB)"
     LICENSE="CC-BY-SA 4.0 (Kaeru IME)"
     ;;
-  amagaeru|kaeru-amagaeru)
-    FILE="kaeru-amagaeru-Q4_K_M.gguf"
+  medium|kaeru-medium|amagaeru|kaeru-amagaeru)
+    FILE="kaeru-medium-Q5_K_M.gguf"
     MODEL_URL="https://huggingface.co/${HF_REPO}/resolve/main/${FILE}"
-    LABEL="アマガエル (kaeru-amagaeru Q4_K_M, ~28 MB)"
+    LABEL="Kaeru Medium (kaeru-medium Q5_K_M, ~40.0 MiB)"
     LICENSE="CC-BY-SA 4.0 (Kaeru IME)"
     ;;
-  otama|otamajakushi|kaeru-otama)
-    FILE="kaeru-otama-Q5_K_M.gguf"
+  small|kaeru-small|otama|otamajakushi|kaeru-otama)
+    FILE="kaeru-small-Q4_K_M.gguf"
     MODEL_URL="https://huggingface.co/${HF_REPO}/resolve/main/${FILE}"
-    LABEL="オタマジャクシ (kaeru-otama Q5_K_M, ~21 MB)"
+    LABEL="Kaeru Small (kaeru-small Q4_K_M, ~22.0 MiB)"
     LICENSE="CC-BY-SA 4.0 (Kaeru IME)"
     ;;
   zenz)
     FILE="ggml-model-Q5_K_M.gguf"
     MODEL_URL="https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/resolve/main/ggml-model-Q5_K_M.gguf"
-    LABEL="zenz-v3.2-small Q5_K_M (~70.5 MB)"
+    LABEL="zenz-v3.2-small Q5_K_M (~70.5 MiB)"
     LICENSE="CC-BY-SA 4.0 (Keita Miwa)"
     ;;
   *)
-    echo "Usage: $0 [tonosama|amagaeru|otama|zenz] [DEST_PATH]" >&2
+    echo "Usage: $0 [large|medium|small|zenz] [DEST_PATH]" >&2
     exit 1
     ;;
 esac

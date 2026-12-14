@@ -211,12 +211,24 @@ impl ConversionRouteFsm {
                     let b_bonus =
                         (if left_clean { 18.0 } else { 0.0 }) + (if right_clean { 18.0 } else { 0.0 });
                     if let Some(lf) = exact_lf {
-                        let sc = 100.0 + lf * 1.5 + (word.len() as f32) * 3.0 + b_bonus;
+                        let partial_2char_pen =
+                            if word.len() <= 2 && !(bs == 0 && be == raw.len()) {
+                                -45.0
+                            } else {
+                                0.0
+                            };
+                        let sc =
+                            100.0 + lf * 1.5 + (word.len() as f32) * 3.0 + b_bonus + partial_2char_pen;
                         if best.as_ref().is_none_or(|b| sc > b.0) {
                             best = Some((sc, bs, be, word.to_string(), true));
                         }
                     } else if let Some(fixed) = spell_fix {
-                        let sc = 60.0 + (word.len() as f32) * 2.0 + b_bonus;
+                        let full_span_bonus = if bs == 0 && be == raw.len() {
+                            55.0 + eng.word_log_freq(&fixed).unwrap_or(10.0) * 1.2
+                        } else {
+                            0.0
+                        };
+                        let sc = 60.0 + (word.len() as f32) * 2.0 + b_bonus + full_span_bonus;
                         if best.as_ref().is_none_or(|b| sc > b.0) {
                             best = Some((sc, bs, be, fixed, false));
                         }

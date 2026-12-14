@@ -1,102 +1,101 @@
-# Kaeru IME v1 Benchmarks (1,000-Case Unified Evaluation)
+# Kaeru IME Benchmarks (`kaeru-large` / `kaeru-medium` / `kaeru-small`)
 
-All CPU GGUF measurements below were run on **local CPU (4 threads)** with `kaeru-engine-bench` across **6 frozen suites (1,000 cases total)**. Unquantized **BF16 (`safetensors`)** baselines were evaluated in PyTorch (`training/eval_multi_bench.py`, unconstrained greedy decoding) on the exact same frozen suites.
-
-| Suite | Cases | What it Measures |
-| :--- | ---: | :--- |
-| `ajimee_bench_v1.json` | 200 | Standard Japanese conversion (no-context & with-context; short / mid / long `>25` chars) |
-| `cases_v2_extended.json` | 140 | Colloquial, tech/business, proper modern nouns, typo recovery (Rank #2+), negative guard, hallucination probe |
-| `cases_v7_bilingual.json` | 50 | Mixed EN-in-JP (`en_in_jp`), English spell correction (`en_spell`), contextual English prefix prediction (`en_predict`) |
-| `candidate_ranking_cases.json` | 20 | Homophone contextual ranking (`箸`/`橋`/`端`, `飴`/`雨`, etc.) |
-| `cases_v8_sweet_plus.json` | 330 | 9 practical categories (`short_reading_prior`, `daily_homophones`, `local_llm_ai`, `tech_docs_dev`, `net_slang_chat`, `vr_gaming_subculture`, `alphanumeric_units`, `proper_nouns_modern`, `user_log_realistic`) + 30 `+α` stress cases |
-| `cases_v9_unseen_holdout.json` | 260 | **Strictly unseen generalization holdout** (100 unseen Japanese + 160 unseen English incl. 25 clean-English guard cases; 0% overlap with training & other suites) |
+> **Architecture**: Custom **Qwen3** causal LM with Japanese + English ByteLevel `qwen2` BPE (`V=14,336`, JIS Level 1+2 single kanji + English words, `add_bos_token=False`, azooKey/Zenzai PUA `\uEE00..\uEE0F` compatible, 100% pure K-quant).
+> **Zero external reranker**: All Kaeru numbers are **single-model only** (`raw-greedy` or `cursor-beam` with single-model `--self-rescore-alpha 0.35`).
+> **Hardware**: Local CPU **Intel Core i5-12600 (6C/12T)** (`kaeru-engine-bench`, 4 threads, `--budget-ms 5000`); pure BF16 **Kaeru-Bench v1.0** evaluated identically on GPU (`benchmarks/kaeru_bench/`).
 
 ---
 
-## 1. Unquantized BF16 Baselines (Pre-Quantization, Pure Greedy)
+## 1. Kaeru-Bench v1.0 (1,073-Case 5-Axis Open Diagnostic, Pure BF16)
 
-Pure PyTorch `BF16` (`safetensors`) scores before GGUF quantization, without any IME decoder/beam/lexicon assistance.
+Evaluated identically with zero external reranker or lexicon assist across 5 axes (`Dev 1,073` cases; full `Dev 1,073 + Blind 595 = 1,668` cases). Full Greedy & Beam leaderboards and 10-domain heatmaps are maintained in [`benchmarks/kaeru_bench/LEADERBOARD.md`](../benchmarks/kaeru_bench/LEADERBOARD.md) (reproducible via `./scripts/kaeru-bench`).
 
-| Model (Unquantized BF16) | Tier | Arch / Params | Training Method | AJIMEE Top-1 | MinCER ↓ | `sweet_plus` 9cat (Relax/Exact) | Neural-Only `EnJP / EnSp / EnPr` | TypoTag | Rank20 | HallV ↓ |
-| :--- | :--- | :--- | :--- |---:|---:|---:| :---: |---:|---:|---:|
-| **`kaeru-tonosama` v1** | トノサマガエル ★★★ | Qwen3 12L×768 (`88.9M`, `V=8k`) | 5B PT → SFT → Diff-DPO → EN+JP SFT + WiSE-FT (`α=0.25`) | **88.0%** | **1.36%** | **94.0 / 90.3%** | **95 / 80 / 70%** | 50.0% | 75.0% | **0** |
-| **`kaeru-amagaeru` v1** | アマガエル ★★☆ | Qwen3 6L×768 (`47.6M`, `V=8k`) | Online Dense Logit KD (`tonosama` teacher) + WiSE-FT (`α=0.55`) | **83.0%** | **2.32%** | 92.3 / 87.7% | 90 / 75 / 40% | **65.0%** | 80.0% | 1 |
-| **`kaeru-otama` v1** | オタマジャクシ ★☆☆ | Qwen3 8L×512 (`29.4M`, `V=8k`) | 2B PT → 2-Stage Online KD + WiSE-FT (`α=0.70`) | **79.5%** | **3.45%** | 90.0 / 85.3% | 85 / 45 / 10% | 60.0% | **85.0%** | **0** |
-| *`sweet-zenz-v1.2-small`* *(Official)* | *(Reference)* | GPT-2 (`~90M`, `V=6k`) | Upstream official README (BF16 greedy) | **89.0%** | 1.59% | — | *(JP only)* | — | — | — |
-| *`sweet-zenz-v1.2-xsmall`* *(Official)* | *(Reference)* | GPT-2 (`~22.5M`, `V=6k`) | Upstream official README (BF16 greedy) | 72.5% | 4.05% | — | *(JP only)* | — | — | — |
+- **JP-Core** = `0.25·A(R@10) + 0.15·B1 + 0.15·B2 + 0.25·C + 0.20·E(With-R)` (fair Japanese-only comparison)
+- **Bilingual-All** = `0.85·JP-Core + 0.15·D(Overall)` (unified JP + EN capability)
 
----
+| Model (Pure BF16) | **JP-Core** (G / B1) | **Bilingual-All** (G / B1) | **A: 同音網羅**<br>R@10 / FullSet | **B1: 熟語**<br>G / Top3 | **B2: 述語**<br>G / Top3 | **C: 10分野**<br>G (CER↓) | **C10: 長文**<br>G (CER↓) | **D: 日英**<br>EnSp / Guard | **E: 左右文脈 BOR**<br>With-R (Gain / Top3) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`kaeru-large`** *(97.7M)* | **87.0 / 86.3** | **84.2 / 83.6** | 87.3 / 66.6% | **91.3** / 98.0% | **94.3** / 98.4% | **84.4%** (1.99%) | **76.2% (0.75%)** | **87.5** / 80.0% | **80.9%** (+36.0pt / **97.8%**) |
+| **`kaeru-medium`** *(55.9M)* | **82.1 / 82.5** | **80.5 / 80.4** | 86.2 / 62.0% | 87.4 / 97.2% | 91.1 / **99.2%** | 76.8% (3.24%) | 66.7% (1.13%) | **87.5 / 86.7%** | 73.0% (+30.3pt / **97.8%**) |
+| **`kaeru-small`** *(33.6M)* | **78.2 / 78.1** | **76.8 / 76.2** | 85.3 / 61.1% | 84.2 / 94.9% | 85.4 / 95.1% | 69.2% (4.26%) | 61.9% (1.04%) | **100.0** / 73.3% | 70.8% (+25.8pt / 94.4%) |
+| *`zenz-v3.2-small`* *(~90M)* | 82.5 / 82.7 | 72.5 / 72.6 | 76.6 / 48.5% | 90.9 / 98.0% | 91.1 / 98.4% | 84.0% (**1.74%**) | **76.2%** (0.85%) | 0.0 / 0.0% | 75.3% (+33.7pt / 96.6%) |
+| *`sweet-zenz-v1.2-small`* *(~90M)* | 81.0 / 80.8 | 72.4 / 72.3 | **89.9 / 72.6%** | **91.3 / 99.6%** | 93.5 / **99.2%** | 82.7% (1.92%) | 71.4% (0.94%) | 0.0 / 0.0% | 50.6% (+7.9pt / 66.3%) |
+| *`sweet-zenz-v1.2-xsmall`* *(~23M)* | 74.2 / 74.6 | 65.1 / 65.3 | 86.4 / 62.6% | 78.7 / 94.5% | 83.7 / 95.1% | 66.2% (4.68%) | 66.7% (1.60%) | 0.0 / 0.0% | 58.4% (+21.4pt / 87.6%) |
+| *`zenz-v3.2-xsmall`* *(~23M)* | 65.8 / 65.9 | 58.3 / 58.4 | 42.0 / 14.2% | 80.3 / 95.7% | 82.1 / 95.1% | 67.9% (4.58%) | **76.2%** (1.13%) | 0.0 / 0.0% | 69.7% (+39.3pt / 94.4%) |
 
-## 2. Production `cursor-beam` Comparison (CPU 4-Thread, All 1,000 Cases)
+### Axis C: 10-Domain Breakdown (`Greedy / Beam-1`)
 
-Real IME evaluation using `kaeru-engine-bench` (`cursor-beam` v2, `beam=4` reading-constrained beam decoding + Hybrid Neural `<BOTAG>en` × `EnglishAssist`).
-
-| Model / Quant | Quant Method | Params | File Size | AJIMEE Top-1 | MinCER ↓ | `sweet_plus` 9cat (Relax/Exact) | p50 / p95 | Guard / HallV | En-in-JP | **Unseen JP (100)** | **Unseen EN (160)** | **Unseen 260 Total** |
-| :--- | :--- |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`kaeru-tonosama` Q8_0** | `Q8_0` (std) | 88.9M | 90.3 MiB | **88.5%** | **1.29%** | **94.7 / 90.3%** | **56.3** / 196.2ms | 80% / **0** | 95.0% | 89.0% | 74.4% | 80.0% |
-| **`kaeru-tonosama` Q5_K_M** ★Default | `Q5_K_M` (std) | 88.9M | **60.8 MiB** | **88.0%** | **1.45%** | **94.3 / 90.0%** | 57.1 / 187.5ms | 80% / **0** | 95.0% | **90.0%** | 74.4% | **80.4%** |
-| **`kaeru-tonosama` Q4_K_M** | `Q4_K_M` (`imatrix`) | 88.9M | 52.4 MiB | 86.5% | 1.65% | **94.3 / 90.7%** | **44.6** / **148.3ms** | 80% / **0** | 95.0% | 89.0% | 75.0% | **80.4%** |
-| **`kaeru-amagaeru` Q5_K_M** | `Q5_K_M` (std) | 47.6M | 32.7 MiB | **84.0%** | 2.04% | 92.0 / 87.0% | 31.0 / 106.7ms | **90%** / 1 | 90.0% | 87.0% | **75.6%** | **80.0%** |
-| **`kaeru-amagaeru` Q4_K_M** ★Fast Mid | `Q4_K_M` (`imatrix`) | 47.6M | **28.3 MiB** | **83.5%** | **2.02%** | **92.3 / 87.0%** | **26.0** / **88.7ms** | **90%** / 1 | 95.0% | 87.0% | **75.6%** | **80.0%** |
-| **`kaeru-otama` Q5_K_M** ★Ultra-Light | `Q5_K_M` (`imatrix`) | 29.4M | **20.5 MiB** | **80.0%** | **2.83%** | 89.7 / 85.0% | 26.2 / 95.7ms | **90% / 0** | 90.0% | 84.0% | 74.4% | 78.1% |
-| **`kaeru-otama` Q4_K_M** ★Smallest | `Q4_K_M` (std) | 29.4M | **17.9 MiB** | **79.0%** | 3.67% | **90.7 / 85.0%** | **20.6** / **73.4ms** | **90% / 0** | 90.0% | **85.0%** | 75.0% | **78.8%** |
-| *`sweet-zenz-v1.2-small` Q8_0* ★Rec | `Q8_0` | ~90M | 94.4 MiB | 88.5% | 1.62% | 94.0 / 88.7% | 57.5 / 198.7ms | 80% / 1 | 95.0% | 89.0% | 74.4% | 80.0% |
-| *`sweet-zenz-v1.2-small` Q5_K_M* | `Q5_K_M` | ~90M | 66.1 MiB | 87.0% | 1.94% | 94.0 / 89.0% | 57.6 / 211.5ms | 80% / 1 | 95.0% | 88.0% | 74.4% | 79.6% |
-| *`zenz-v3.2-small` Q5_K_M* | `Q5_K_M` | ~90M | 70.4 MiB | 85.5% | 1.79% | 93.7 / 88.7% | 65.1 / 217.0ms | 80% / 0 | 100.0% | 86.0% | 74.4% | 78.8% |
-| *`sweet-zenz-v1.2-xsmall` Q8_0* ★Rec | `Q8_0` | ~22.5M | 24.6 MiB | 73.5% | 3.92% | 90.3 / 84.0% | 18.3 / 70.0ms | 80% / 1 | 80.0% | 85.0% | 74.4% | 78.5% |
-| *`sweet-zenz-v1.2-xsmall` Q5_K_M* | `Q5_K_M` | ~22.5M | 17.6 MiB | 73.0% | 4.44% | 90.7 / 83.7% | 20.0 / 77.1ms | 80% / 1 | 80.0% | 85.0% | 74.4% | 78.5% |
-| *`zenz-v3.2-xsmall` Q5_K_M* | `Q5_K_M` | ~22.5M | 20.0 MiB | 72.0% | 5.29% | 91.0 / 84.0% | 20.6 / 78.1ms | 80% / 0 | 90.0% | 82.0% | 74.4% | 77.3% |
+| Model | IT・AI | ビジネス・金融 | 法律・政治 | 医療・生物 | 理工・数学 | 歴史・文化 | 日常・料理 | 口語・ネット | 現代固有名詞 | 現代長文(30–60字) | **Overall (G / B1 / T3)** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`kaeru-large`** | **83/75** | **91/91** | 93/93 | 89/89 | 73/73 | **89/89** | **69/65** | 88/88 | 95/95 | **76/76** | **`84.4 / 83.1 / 92.4%`** |
+| **`kaeru-medium`** | **83/79** | 86/86 | 89/93 | 84/84 | 69/73 | 71/71 | 42/42 | 88/88 | 95/95 | 67/67 | **`76.8 / 77.2 / 88.6%`** |
+| **`kaeru-small`** | 62/67 | 73/73 | 86/86 | 74/79 | 54/54 | 64/64 | 50/50 | 79/79 | **95/100** | 62/52 | **`69.2 / 69.6 / 84.4%`** |
+| *`zenz-v3.2-small`* | 79/79 | **91/91** | **96/96** | 74/79 | **81/81** | 86/86 | 65/69 | **92/92** | **100/95** | **76/76** | `84.0 / 84.4 / 95.8%` |
+| *`sweet-zenz-v1.2-small`* | 75/71 | 86/86 | 93/89 | **95/95** | **81/81** | 86/89 | 62/58 | 88/88 | 95/95 | 71/71 | `82.7 / 81.9 / 92.8%` |
 
 ---
 
-## 3. Decoding Method Comparison: Pure `raw-greedy` vs `cursor-beam` (Speed & Accuracy + Official Values)
+## 2. 7-Suite Production Evaluation (1,200 Cases, CPU 4-Thread, `--budget-ms 5000`)
 
-Model cards commonly report unconstrained **`raw-greedy`** (pure model capacity without an IME decoder), whereas production AI IMEs (including Zenzai/azooKey and Kaeru IME) use **reading-constrained search / beam decoding** to guarantee reading consistency and generate multi-candidate menus (`Space`). Both are reported side by side below (CPU 4 threads).
-Both our dataset (`benchmarks/ajimee_bench_v1.json`) and our `MinCER` macro-average formula match upstream `azooKey/AJIMEE-Bench` (`JWTD_v2/v1/evaluation_items.json` and `utils.py`) identically.
+Evaluated across **1,200 cases** (`ajimee_bench_v1.json` 200 + `cases_v2_extended.json` 140 + `cases_v7_bilingual.json` 50 + `candidate_ranking_cases.json` 20 + `cases_v8_sweet_plus.json` 330 + `cases_v9_unseen_holdout.json` 260 + `cases_v10_v2_blind.json` 200 strictly blind cases including JIS Level-2 rare kanji, bilingual IT/code, slang, and English stress).
 
-| Model / Quant | Size | `raw-greedy` (Pure Model)<br>AJIMEE / MinCER | `raw-greedy`<br>p50 / p95 | `cursor-beam` (`beam=4`)<br>AJIMEE / MinCER | `cursor-beam`<br>p50 / p95 *(vs Greedy)* |
-| :--- |---:| :---: |---:| :---: |---:|
-| **`kaeru-tonosama` BF16** *(pre-quant)* | ~170 MiB | **88.0% / 1.36%** | *(GPU)* | — | — |
-| **`kaeru-tonosama` Q8_0** | 90.3 MiB | 86.5% / 2.06% | 46.9 / 145.2ms | **88.5% / 1.29%** | 56.3 / 196.2ms *(1.20×)* |
-| **`kaeru-tonosama` Q5_K_M** ★Default | **60.8 MiB** | **87.5% / 1.76%** | 41.1 / 118.0ms | **88.0% / 1.45%** | 57.1 / 187.5ms *(1.39×)* |
-| **`kaeru-tonosama` Q4_K_M** (`imatrix`) | 52.4 MiB | 85.5% / 2.37% | 34.6 / 105.5ms | 86.5% / 1.65% | **44.6** / 148.3ms *(1.29×)* |
-| **`kaeru-amagaeru` BF16** *(pre-quant)* | ~91 MiB | **83.0% / 2.32%** | *(GPU)* | — | — |
-| **`kaeru-amagaeru` Q5_K_M** | 32.7 MiB | 82.5% / 2.50% | 19.9 / 56.1ms | 84.0% / 2.04% | 31.0 / 106.7ms *(1.56×)* |
-| **`kaeru-amagaeru` Q4_K_M** (`imatrix`) ★ | **28.3 MiB** | **82.5% / 2.37%** | **16.8** / 50.2ms | **83.5% / 2.02%** | **26.0** / 88.7ms *(1.55×)* |
-| **`kaeru-otama` BF16** *(pre-quant)* | ~56 MiB | **79.5% / 3.45%** | *(GPU)* | — | — |
-| **`kaeru-otama` Q5_K_M** (`imatrix`) ★ | **20.5 MiB** | **79.0% / 3.06%** | 15.5 / 44.7ms | **80.0% / 2.83%** | 26.2 / 95.7ms *(1.69×)* |
-| **`kaeru-otama` Q4_K_M** ★Smallest | **17.9 MiB** | **77.0% / 3.15%** | **12.7** / 37.9ms | 79.0% / 3.67% | **20.6** / 73.4ms *(1.62×)* |
-| *`sweet-zenz-v1.2-small` BF16* *(pre-quant)* | ~180 MiB | **89.0% / 1.59%** *(official)* | — | — | — |
-| *`sweet-zenz-v1.2-small` Q8_0* ★Rec | 94.4 MiB | **88.5% / 1.60%** *(official)* | 51.4 / 169.7ms | 88.5% / 1.62% | 57.5 / 198.7ms *(1.12×)* |
-| *`sweet-zenz-v1.2-small` Q5_K_M* | 66.1 MiB | 86.0% / 1.89% *(official)* | 45.2 / 132.1ms | 87.0% / 1.94% | 57.6 / 211.5ms *(1.27×)* |
-| *`zenz-v3.2-small` Q5_K_M* | 70.4 MiB | 85.5% / 2.57% | 45.4 / 135.3ms | 85.5% / 1.79% | 65.1 / 217.0ms *(1.43×)* |
-| *`sweet-zenz-v1.2-xsmall` BF16* *(pre-quant)* | ~45 MiB | **72.5% / 4.05%** *(official)* | — | — | — |
-| *`sweet-zenz-v1.2-xsmall` Q8_0* ★Rec | 24.6 MiB | 72.0% / 4.05% *(official)* | 12.7 / 37.6ms | 73.5% / 3.92% | 18.3 / 70.0ms *(1.44×)* |
-| *`sweet-zenz-v1.2-xsmall` Q5_K_M* | 17.6 MiB | 71.5% / 4.30% *(official)* | 12.2 / 35.0ms | 73.0% / 4.44% | 20.0 / 77.1ms *(1.64×)* |
-| *`zenz-v3.2-xsmall` Q5_K_M* | 20.0 MiB | 69.0% / 8.37% | 12.5 / 35.5ms | 72.0% / 5.29% | 20.6 / 78.1ms *(1.65×)* |
+| Model / Quant | Mode | Params / Size | AJIMEE Top-1 (Top-3) | CER / MinCER ↓ | Long (`>25`) | Sweet9 (Exact / Relax) | EnJP / EnSp | **v9 Blind** (JP / EN) | **v10 Blind** (JP [JIS2] / EN) | p50 / p95 (4T) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: |
+| **`kaeru-large` Q8_0** | `beam_a35` | 97.7M / 99.6 MiB | **89.5%** (**94.5%**) | **0.90 / 1.03%** | 82.3% | 93.7 / **96.7%** | **100 / 95%** | 85.0 / **70.6%** | 84.0% [**100.0**] / 70.0% | 99.0 / 325.5ms |
+| **`kaeru-large` Q5_K_M** ★Default | `beam_a35` | 97.7M / **67.3 MiB** | **89.0%** (93.5%) | **0.97 / 1.03%** | 82.3% | **94.0 / 96.7%** | **100** / 90% | **88.0** / 69.4% | **85.0%** [**100.0**] / 69.0% | 96.4 / 310.6ms |
+| **`kaeru-large` Q4_K_M** ★Fast | `beam_a35` | 97.7M / **58.2 MiB** | **90.0%** (**94.5%**) | 1.11 / 1.49% | **84.7%** | **94.0 / 96.7%** | **100** / 85% | **88.0** / 68.8% | **85.0%** [**100.0**] / **71.0%** | **78.7** / 266.8ms |
+| **`kaeru-large` Q8_0** | `raw-greedy` | 97.7M / 99.6 MiB | 87.5% (87.5%) | 1.28 / 1.20% | 80.0% | 93.3 / 96.0% | 95 / 80% | **88.0** / 64.4% | **85.0%** [96.7] / 69.0% | 60.5 / 186.7ms |
+| **`kaeru-large` Q5_K_M** | `raw-greedy` | 97.7M / 67.3 MiB | 85.5% (85.5%) | 1.44 / 1.47% | 77.7% | 93.0 / 96.0% | 95 / 75% | 87.0 / 64.4% | **86.0%** [**100.0**] / 69.0% | 50.9 / 150.6ms |
+| **`kaeru-medium` Q5_K_M** ★Balanced | `beam_a35` | 55.9M / **39.3 MiB** | **81.5%** (**91.0%**) | **1.92 / 2.08%** | 70.6% | 91.0 / 94.7% | 95 / **95%** | **87.0 / 70.6%** | 81.0% [96.7] / 70.0% | 87.1 / 287.1ms |
+| **`kaeru-medium` Q4_K_M** ★Fast Mid | `beam_a35` | 55.9M / **34.7 MiB** | 79.0% (90.5%) | 2.39 / 2.71% | 69.4% | 90.7 / 93.3% | 95 / **95%** | 85.0 / **70.6%** | 80.0% [96.7] / 68.0% | **54.1** / 191.9ms |
+| **`kaeru-medium` Q5_K_M** | `raw-greedy` | 55.9M / 39.3 MiB | 80.5% (81.0%) | 2.48 / 2.57% | **71.8%** | **92.3 / 95.3%** | 95 / 85% | 84.0 / 66.2% | **85.0%** [96.7] / 68.0% | 41.9 / 122.4ms |
+| **`kaeru-medium` Q4_K_M** | `raw-greedy` | 55.9M / 34.7 MiB | 78.0% (78.5%) | 2.51 / 2.83% | 68.2% | 91.3 / 94.3% | 95 / 80% | 85.0 / 66.2% | 84.0% [93.3] / 65.0% | **27.3** / 83.5ms |
+| **`kaeru-small` Q4_K_M** ★Ultra-Light | `beam_a35` | 33.6M / **21.2 MiB** | **74.5%** (85.0%) | **2.51 / 3.32%** | **69.4%** | 90.7 / 92.7% | 95 / 90% | 85.0 / **70.6%** | 76.0% [90.0] / 74.0% | **36.0** / 127.3ms |
+| **`kaeru-small` Q5_K_M** | `beam_a35` | 33.6M / **23.9 MiB** | 73.0% (84.5%) | 2.84 / 3.78% | **69.4%** | 90.3 / 93.0% | 95 / 85% | **87.0** / 68.8% | 74.0% [90.0] / **78.0%** | 39.7 / 149.8ms |
+| **`kaeru-small` Q5_K_M** | `raw-greedy` | 33.6M / 23.9 MiB | 73.5% (75.5%) | 3.38 / 3.95% | 67.1% | 91.0 / 94.3% | 95 / 70% | 83.0 / 61.9% | **79.0%** [93.3] / 72.0% | 17.9 / 53.3ms |
+| **`kaeru-small` Q4_K_M** ★Fastest | `raw-greedy` | 33.6M / **21.2 MiB** | 71.0% (73.5%) | 3.66 / 4.27% | 65.9% | **91.7 / 95.0%** | 95 / 70% | 84.0 / 63.8% | **79.0%** [93.3] / 69.0% | **15.2** / 45.4ms |
+| *`sweet-zenz-v1.2-small` Q8_0* *(Ref)* | `cursor-beam` | ~90M / 94.4 MiB | 88.5% (—) | — / 1.62% | — | 88.7 / 94.0% | *(JP only)* | 89.0 / — | — | 57.5 / 198.7ms |
+| *`zenz-v3.2-small` Q5_K_M* *(Ref)* | `cursor-beam` | ~90M / 70.4 MiB | 85.5% (—) | — / 1.79% | — | 88.7 / 93.7% | *(JP only)* | 86.0 / — | — | 65.1 / 217.0ms |
+| *`sweet-zenz-v1.2-xsmall` Q8_0* *(Ref)* | `cursor-beam` | ~23M / 24.6 MiB | 73.5% (—) | — / 3.92% | — | 84.0 / 90.3% | *(JP only)* | 85.0 / — | — | 18.3 / 70.0ms |
+| *`zenz-v3.2-xsmall` Q5_K_M* *(Ref)* | `cursor-beam` | ~23M / 20.0 MiB | 72.0% (—) | — / 5.29% | — | 84.0 / 91.0% | *(JP only)* | 82.0 / — | — | 20.6 / 78.1ms |
 
-> **Why `cursor-beam` (`beam=4`) is only ~1.2×–1.7× slower than `raw-greedy` (not 4×)**: Kaeru batches all active beam tokens into a single `llama_decode` call (`decode_step_multi`, amortizing CPU memory-bandwidth weight loads) and prunes low-probability beams (`beam_prune_margin=3.0`), trading +8–16 ms for **+0.5–2.0 pt EM**, **-0.3–0.8 pt MinCER**, multi-candidate generation, and strict reading consistency (0 hallucinated readings).
-> **Reference values**: Greedy AJIMEE / MinCER scores marked *(official)* for `sweet-zenz` are cited directly from the upstream `sweet-zenz` Hugging Face model cards; latency (`p50 / p95`) and `cursor-beam` columns are measured under the same CPU 4-thread `kaeru-engine-bench` harness.
-> **Note on `Q8_0` vs `Q5_K_M` in `raw-greedy`**: On `kaeru-tonosama`, `Q8_0` and `Q5_K_M` agree on 198/200 AJIMEE cases in `raw-greedy`; `Q5_K_M` happens to flip 2 borderline cases (`ペテルブルグ軍/郡`, `フリー/freee`) by tiny rounding variance, whereas `cursor-beam` restores the expected monotonic order (`Q8_0` 88.5% / 1.29% > `Q5_K_M` 88.0% / 1.45% > `Q4_K_M` 86.5% / 1.65%).
+> Both our dataset (`benchmarks/ajimee_bench_v1.json`) and our `MinCER` macro-average formula match upstream `azooKey/AJIMEE-Bench` (`JWTD_v2/v1/evaluation_items.json` and `utils.py`) identically.
+
+---
+
+## 3. CPU Thread-Scaling (`1T / 2T / 4T / 6T`) & Memory Footprint (`i5-12600`)
+
+| Model / Quant | Size | `raw-greedy` p50 (1T / 2T / 4T / 6T) | `cursor-beam` (`a35`) p50 (1T / 2T / 4T / 6T) | RSS (Anon / Total, 4T) |
+| :--- | ---: | :---: | :---: | ---: |
+| **`kaeru-large` Q5_K_M** | 67.3 MiB | 152.7 / 87.3 / **54.3** / 54.3ms | 310.7 / 177.1 / 120.7 / 103.5ms | 48–66 / 144–187 MiB |
+| **`kaeru-large` Q4_K_M** | 58.2 MiB | 121.1 / 72.4 / **48.6** / 48.2ms | 235.1 / 144.3 / **93.7** / 86.7ms | 89–107 / 175–218 MiB |
+| **`kaeru-medium` Q5_K_M** | 39.3 MiB | 93.5 / 56.2 / **40.7** / 34.9ms | 174.6 / 118.5 / 83.7 / 75.7ms | 47–66 / 129–170 MiB |
+| **`kaeru-medium` Q4_K_M** | 34.7 MiB | 79.3 / 46.1 / **34.1** / 29.4ms | 146.8 / 89.5 / **60.6** / 58.3ms | 68–86 / 145–186 MiB |
+| **`kaeru-small` Q5_K_M** | 23.9 MiB | 44.4 / 30.3 / **24.4** / 20.1ms | 98.6 / 73.4 / 42.3 / 37.0ms | **46–70 / 112–159 MiB** |
+| **`kaeru-small` Q4_K_M** | **21.2 MiB** | 35.6 / 22.7 / **15.0** / **13.7ms** | 81.7 / 50.5 / **35.0** / **31.9ms** | 58–82 / 121–168 MiB |
 
 ---
 
 ## 4. Key Takeaways
 
-- **Flagship (`kaeru-tonosama` / トノサマガエル)**: At **60.8 MiB (`Q5_K_M`)**, beats 94.4 MiB `sweet-zenz-v1.2-small Q8_0` on **Unseen JP (`90.0%` vs `89.0%`)**, **Unseen 260 Total (`80.4%` vs `80.0%`)**, **AJIMEE MinCER (`1.45%` vs `1.62%`)**, **`sweet_plus` Exact (`90.0%` vs `88.7%`)**, and **Hallucination Violations (`0` vs `1`)** — and beats `sweet-zenz-v1.2-small Q5_K_M` even in pure `raw-greedy` (`87.5% / 1.76%` vs `86.0% / 1.89%` official).
-- **Balanced (`kaeru-amagaeru` / アマガエル)**: At **28.3 MiB (`Q4_K_M`)** and **26.0 ms p50** (2.2× faster, `16.8 ms` `raw-greedy`), ties 94.4 MiB `sweet-zenz-v1.2-small Q8_0` on the **260-case unseen holdout (`80.0%`)** and outperforms 70.4 MiB `zenz-v3.2-small` on Unseen JP (`87.0%` vs `86.0%`).
-- **Ultra-Light (`kaeru-otama` / オタマジャクシ)**: At **17.9–20.5 MiB** (smaller than 24.6 MiB `sweet-zenz-v1.2-xsmall Q8_0`), outperforms `sweet-zenz-v1.2-xsmall` (both `Q8_0` and `Q5_K_M`) and `zenz-v3.2-xsmall` by **+6.5 to +8.0 pt on AJIMEE** (`79.0–80.0%` vs `72.0–73.5%`, and `+7.0 pt` in pure `raw-greedy`), **-1.09 to -2.46 pt on MinCER**, and **+30 pt on Rank20 (`85.0%` vs `55.0%`)**, with **`raw-greedy` p50 down to 12.7 ms**.
-- **Hybrid English (`<BOTAG>en` × `EnglishAssist`)**: Achieves **100.0%** on `cases_v7_bilingual` `en_spell`, **92.0%** across unseen 1-word, 2-word, and 3–4-word real human misspellings, and **100.0%** on the 25-case clean-English non-overcorrection guard.
+- **Flagship (`kaeru-large`, 97.7M)**: Ranks **#1 overall on `Kaeru-Bench v1.0`** in BOTH **JP-Core (`87.0` vs `zenz-v3.2-small 82.5`, `+4.5pt`; vs `sweet-zenz-v1.2-small 81.0`, `+6.0pt`)** and **Bilingual-All (`84.2` vs `72.5`, `+11.7pt`)**, hits **89.0–90.0% AJIMEE Top-1 / 1.03% MinCER**, **94.0% / 96.7% Sweet9**, and **100.0% JIS Level-2 rare kanji** on the strictly blind `v10` suite.
+- **Balanced (`kaeru-medium`, 55.9M)**: At **34.7–39.3 MiB** (`27–54ms`), beats 90M-class `sweet-zenz-v1.2-small` on **JP-Core (`82.1` vs `81.0`)** and beats BOTH 90M `zenz` models on **Bilingual-All (`80.5` vs `72.5`, `+8.0pt`)** while achieving **99.2% Top-3** on predicate disambiguation and **97.8% Top-3** on right-context (`BOR`).
+- **Ultra-Light (`kaeru-small`, 33.6M)**: At **21.2–23.9 MiB** (`15.2ms` raw-greedy / `36.0ms` beam), outperforms `sweet-zenz-v1.2-xsmall` (`74.2 / 65.1`) and `zenz-v3.2-xsmall` (`65.8 / 58.3`) by **`+4.0 to +12.4pt` JP-Core** and **`+11.7 to +18.5pt` Bilingual-All** with **100% English spell recovery** on Kaeru-Bench Axis D.
 
 ---
 
 ## 5. Reproducing Benchmarks
 
 ```bash
+# 1. Kaeru-Bench v1.0 (5-axis open diagnostic leaderboard)
+./scripts/kaeru-bench info
+./scripts/kaeru-bench compare --domains
+
+# 2. 7-Suite CPU Production Evaluation (1,200 cases)
 cargo build --release -p kaeru-engine --bin kaeru-engine-bench
 LD_LIBRARY_PATH=.experiments/llama-build-v2/bin \
   ./target/release/kaeru-engine-bench \
   --llama-dylib .experiments/llama-build-v2/bin/libllama.so \
-  --model models/kaeru-tonosama-Q5_K_M.gguf \
-  --mode cursor-beam --prompt-format zenz --threads 4
+  --model models/kaeru-large-Q5_K_M.gguf \
+  --mode cursor-beam --self-rescore-alpha 0.35 --prompt-format zenz --threads 4
 ```

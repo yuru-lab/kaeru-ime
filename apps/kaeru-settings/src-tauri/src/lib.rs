@@ -187,19 +187,31 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
         });
     }
 
-    // 6. Neural conversion models (トノサマガエル / アマガエル / オタマジャクシ, fallback to zenz-v3.2-small)
+    // 6. Neural conversion models (Kaeru Large / Medium / Small, fallback to zenz-v3.2-small)
     let official_tiers: &[(&str, &[&str])] = &[
         (
-            "トノサマガエル ★★★ (89M)",
-            &["kaeru-tonosama-Q5_K_M.gguf", "kaeru-tonosama-Q4_K_M.gguf"],
+            "Kaeru Large ★★★ (98M)",
+            &[
+                "kaeru-large-Q5_K_M.gguf",
+                "kaeru-large-Q4_K_M.gguf",
+                "kaeru-large-Q8_0.gguf",
+            ],
         ),
         (
-            "アマガエル ★★☆ (48M)",
-            &["kaeru-amagaeru-Q4_K_M.gguf", "kaeru-amagaeru-Q5_K_M.gguf"],
+            "Kaeru Medium ★★☆ (56M)",
+            &[
+                "kaeru-medium-Q5_K_M.gguf",
+                "kaeru-medium-Q4_K_M.gguf",
+                "kaeru-medium-Q8_0.gguf",
+            ],
         ),
         (
-            "オタマジャクシ ★☆☆ (29M)",
-            &["kaeru-otama-Q5_K_M.gguf", "kaeru-otama-Q4_K_M.gguf"],
+            "Kaeru Small ★☆☆ (34M)",
+            &[
+                "kaeru-small-Q4_K_M.gguf",
+                "kaeru-small-Q5_K_M.gguf",
+                "kaeru-small-Q8_0.gguf",
+            ],
         ),
     ];
     let mut found_official = false;
@@ -229,7 +241,7 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
             });
         } else {
             out.push(InstalledAssetInfo {
-                name: "AI モデル: トノサマガエル ★★★ (89M)".into(),
+                name: "AI モデル: Kaeru Large ★★★ (98M)".into(),
                 license: "Kaeru Custom (CC-BY-SA 4.0)".into(),
                 installed: false,
                 detail: "未導入 (scripts/release/download-model を実行)".into(),
@@ -631,7 +643,7 @@ mod tests {
         std::env::set_var("KAERU_IME_CONFIG", &cfg_file);
 
         let initial = get_state();
-        assert_eq!(initial.config.active_model, "kaeru_tonosama");
+        assert_eq!(initial.config.active_model, "kaeru_large");
         assert!(!initial.config.style_profiles.is_empty());
 
         // Save updated config

@@ -189,19 +189,16 @@ fn make_v2_engine(
     } else {
         "3.5"
     };
-    let default_self_alpha = if prompt_format == kaeru_engine::PromptFormat::KaeruCoreV3 {
-        "0.85"
-    } else {
-        "0.0"
-    };
     let rescore_skip_margin = val(args, "--v2-rescore-skip-margin")
         .unwrap_or(default_skip_margin)
         .parse::<f32>()
         .map_err(|_| "invalid --v2-rescore-skip-margin")?;
-    let self_rescore_alpha = val(args, "--v2-self-rescore-alpha")
-        .unwrap_or(default_self_alpha)
-        .parse::<f32>()
-        .map_err(|_| "invalid --v2-self-rescore-alpha")?;
+    let explicit_self_alpha = val(args, "--v2-self-rescore-alpha")
+        .map(|s| {
+            s.parse::<f32>()
+                .map_err(|_| "invalid --v2-self-rescore-alpha")
+        })
+        .transpose()?;
     let gpt2_compat = prompt_format == kaeru_engine::PromptFormat::ZenzV3;
 
     let kanji = kaeru_engine::KanjiReadingsTable::open(&lex_dir.join("kanji_readings.klex"))?;
@@ -218,6 +215,15 @@ fn make_v2_engine(
             gpt2_pretokenizer_compat: gpt2_compat,
         },
     )?;
+    let self_rescore_alpha = explicit_self_alpha.unwrap_or_else(|| {
+        if prompt_format == kaeru_engine::PromptFormat::KaeruCoreV3 {
+            0.85
+        } else if llama.is_kaeru_v2() {
+            0.35
+        } else {
+            0.0
+        }
+    });
     let mut engine = kaeru_engine::ConversionEngine::new(
         llama,
         kanji,

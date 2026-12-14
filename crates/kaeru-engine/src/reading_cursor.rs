@@ -536,7 +536,7 @@ impl<'a> ReadingAligner<'a> {
                 // Check built-in tech/unit/brand Latin word readings (e.g. `Mbps`, `Wi-Fi`, `macOS`, `Spotify`, `JAXA`)
                 let is_ascii_run = combined
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+'));
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+' | b'#'));
                 if is_ascii_run && pt.pos < n {
                     for &br in builtin_latin_readings(&combined) {
                         let mchars: Vec<char> = br.chars().collect();
@@ -552,12 +552,16 @@ impl<'a> ReadingAligner<'a> {
                             });
                         }
                     }
-                    // Open-vocabulary Capitalized/UPPERCASE Latin word phonetic bridge (len >= 2):
+                    // Open-vocabulary Capitalized/UPPERCASE/camelCase/alphanumeric Latin IT/proper-noun bridge
+                    // (len >= 2, e.g. `Terraform`, `PostgreSQL`, `Next.js`, `C++`, `gRPC`, `GPT-4`):
                     // gated by initial-letter kana onset compatibility + bounded kana length.
                     let first_byte = combined.as_bytes()[0];
-                    if first_byte.is_ascii_uppercase()
+                    let has_upper_or_digit = first_byte.is_ascii_uppercase()
+                        || combined
+                            .bytes()
+                            .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+                    if has_upper_or_digit
                         && combined.len() >= 2
-                        && combined.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
                         && latin_onset_matches_kana(first_byte as char, rchars[pt.pos])
                     {
                         let min_k = (combined.len() / 2).max(2);
@@ -567,7 +571,7 @@ impl<'a> ReadingAligner<'a> {
                                 out.push(CursorPoint {
                                     pos: pt.pos + k,
                                     typo_edits: pt.typo_edits,
-                                    penalty: pt.penalty + 0.30,
+                                    penalty: pt.penalty + 0.10,
                                     pending: String::new(),
                                     prev_kanji: None,
                                 });
@@ -707,6 +711,15 @@ impl<'a> ReadingAligner<'a> {
                     pos: pt.pos + 1,
                     typo_edits: pt.typo_edits,
                     penalty: pt.penalty + 0.15,
+                    pending: String::new(),
+                    prev_kanji: pt.prev_kanji,
+                });
+                // Handle slang prolonged wave-dash equivalence (`ー` <-> `〜`/`～`)
+            } else if matches!((ch, r), ('〜' | '～', 'ー') | ('ー', '〜' | '～')) {
+                out.push(CursorPoint {
+                    pos: pt.pos + 1,
+                    typo_edits: pt.typo_edits,
+                    penalty: pt.penalty + 0.08,
                     pending: String::new(),
                     prev_kanji: pt.prev_kanji,
                 });
