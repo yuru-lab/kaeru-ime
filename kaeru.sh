@@ -1,12 +1,35 @@
 #!/usr/bin/env bash
-# Unified Kaeru IME entrypoint for Linux (build / install / package / test).
+# Unified Kaeru IME entrypoint for Linux & macOS (build / install / package / model / test).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
+OS="$(uname -s)"
 
 usage() {
-  cat <<'EOF'
+  if [[ "$OS" == "Darwin" ]]; then
+    cat <<'EOF'
+Kaeru IME (macOS) — Unified Entrypoint
+
+Usage:
+  ./kaeru.sh <command> [options]
+
+Commands:
+  build [--ime-only | --with-settings]
+                          Build release kaeru-ime & dist/KaeruIME.app
+  install [args...]       Build (if needed) and install KaeruIME.app into ~/Library/Input Methods/
+  uninstall [--purge]     Remove KaeruIME.app from ~/Library/Input Methods/
+  package                 Build release dist/kaeru-ime-macos-<arch>.tar.gz
+  model [tier] [dest]     Download neural model (large [default], medium, small, zenz)
+  test [--quality|--all]  Run workspace tests
+  help                    Show this help message
+
+Key Locations:
+  Input Method Bundle     : ~/Library/Input Methods/KaeruIME.app
+  Config / Lexicon / AI   : ~/Library/Application Support/kaeru-ime/
+EOF
+  else
+    cat <<'EOF'
 Kaeru IME (Linux) — Unified Entrypoint
 
 Usage:
@@ -18,7 +41,7 @@ Commands:
   install [args...]       Build (if needed) and install IBus + Settings (~/.local/share/kaeru-ime)
   uninstall               Remove local Kaeru IME IBus installation
   package                 Build release .deb and .tar.gz packages in dist/
-  model [args...]         Download default neural model (zenz-v3.2-small)
+  model [tier] [dest]     Download neural model (large [default], medium, small, zenz)
   test [--quality|--all]  Run workspace tests (--quality adds GGUF bench; --all runs full E2E)
   help                    Show this help message
 
@@ -28,12 +51,13 @@ Key Locations:
   Install Scripts         : platforms/linux/install-ibus.sh
   Installed Runtime       : ~/.local/share/kaeru-ime/  (or /usr/share/kaeru-ime/ for .deb)
 EOF
+  fi
 }
 
 ensure_settings_frontend() {
   local force="${1:-0}"
   if [[ "$force" == "1" || ! -f "$ROOT/apps/kaeru-settings/dist/index.html" ]]; then
-    if [[ -f "$ROOT/apps/kaeru-settings/package.json" ]]; then
+    if [[ -f "$ROOT/apps/kaeru-settings/package.json" ]] && command -v npm >/dev/null 2>&1; then
       echo "[kaeru.sh] Building Kaeru Settings frontend (apps/kaeru-settings)..."
       (cd "$ROOT/apps/kaeru-settings" && npm install && npm run build)
     fi
@@ -65,25 +89,46 @@ case "$cmd" in
       ensure_settings_frontend "$with_settings"
       cargo build --release --workspace
     fi
+    if [[ "$OS" == "Darwin" ]]; then
+      "$ROOT/platforms/macos/build-macos.sh" "$ROOT/dist"
+    fi
     ;;
   install)
-    if [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
-      "$0" build --ime-only
+    if [[ "$OS" == "Darwin" ]]; then
+      if [[ ! -d "$ROOT/dist/KaeruIME.app" ]]; then
+        "$0" build --ime-only
+      fi
+      exec "$ROOT/platforms/macos/install-macos.sh" "$@"
+    else
+      if [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
+        "$0" build --ime-only
+      fi
+      exec "$ROOT/platforms/linux/install-ibus.sh" "$@"
     fi
-    exec "$ROOT/platforms/linux/install-ibus.sh" "$@"
     ;;
   uninstall)
-    exec "$ROOT/platforms/linux/uninstall-ibus.sh" "$@"
+    if [[ "$OS" == "Darwin" ]]; then
+      exec "$ROOT/platforms/macos/uninstall-macos.sh" "$@"
+    else
+      exec "$ROOT/platforms/linux/uninstall-ibus.sh" "$@"
+    fi
     ;;
   package)
-    if [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
-      "$0" build --ime-only
+    if [[ "$OS" == "Darwin" ]]; then
+      if [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
+        "$0" build --ime-only
+      fi
+      "$ROOT/scripts/release/package-macos.sh"
+    else
+      if [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
+        "$0" build --ime-only
+      fi
+      "$ROOT/scripts/release/package-linux.sh"
+      "$ROOT/scripts/release/build-linux-deb.sh"
+      echo ""
+      echo "[kaeru.sh] Packages created in dist/:"
+      ls -lh "$ROOT/dist/kaeru-ime_0.1.0_amd64.deb" "$ROOT/dist/kaeru-ime-linux-x64.tar.gz"
     fi
-    "$ROOT/scripts/release/package-linux.sh"
-    "$ROOT/scripts/release/build-linux-deb.sh"
-    echo ""
-    echo "[kaeru.sh] Packages created in dist/:"
-    ls -lh "$ROOT/dist/kaeru-ime_0.1.0_amd64.deb" "$ROOT/dist/kaeru-ime-linux-x64.tar.gz"
     ;;
   model)
     exec "$ROOT/scripts/release/download-model.sh" "$@"

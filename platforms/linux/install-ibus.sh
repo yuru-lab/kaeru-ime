@@ -21,7 +21,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 INSTALL_DIR="$DATA_HOME/kaeru-ime"
 LEX_DST="$INSTALL_DIR/lexicon"
-MODEL_DST="$INSTALL_DIR/models/ggml-model-Q5_K_M.gguf"
+MODEL_DST="$INSTALL_DIR/models/kaeru-large-Q5_K_M.gguf"
 
 if [[ -x "$HERE/bin/kaeru-ime" ]]; then
   IS_RELEASE=1
@@ -46,7 +46,7 @@ else
   ICON_SRC="$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png"
   DL_SCRIPT="$ROOT/scripts/release/download-model.sh"
   REPO_LEX_SRC="$ROOT/.experiments/v2-assets/lexicon"
-  REPO_MODEL_SRC="$ROOT/.experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf"
+  REPO_MODEL_SRC="$ROOT/models/kaeru-large-Q5_K_M.gguf"
 fi
 
 if [[ ! -x "$BIN_IME" ]]; then
@@ -103,12 +103,12 @@ if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
   fi
 fi
 
-echo "[3/5] Checking neural model (zenz-v3.2-small, CC-BY-SA 4.0)..."
+echo "[3/5] Checking neural model (kaeru-large, CC-BY-SA 4.0)..."
 if [[ ! -f "$MODEL_DST" ]]; then
-  if [[ "$SKIP_MODEL_DOWNLOAD" == "0" && -x "$INSTALL_DIR/download-model.sh" ]]; then
-    "$INSTALL_DIR/download-model.sh" "$MODEL_DST"
-  elif [[ -n "$REPO_MODEL_SRC" && -f "$REPO_MODEL_SRC" ]]; then
+  if [[ -n "$REPO_MODEL_SRC" && -f "$REPO_MODEL_SRC" ]]; then
     cp -f "$REPO_MODEL_SRC" "$MODEL_DST"
+  elif [[ "$SKIP_MODEL_DOWNLOAD" == "0" && -x "$INSTALL_DIR/download-model.sh" ]]; then
+    "$INSTALL_DIR/download-model.sh" large "$MODEL_DST"
   fi
 fi
 

@@ -70,6 +70,10 @@ foreach ($f in @("vocab_trie.klex", "kanji_readings.klex", "knowledge.kgraph", "
     if (-not (Test-Path $src)) { throw "Missing lexicon asset: $src" }
     Copy-Item -Force $src (Join-Path $Stage "lexicon")
 }
+foreach ($f in @("english_extra_freq.tsv", "english_extra_bigram.tsv", "english_typos.tsv")) {
+    $src = Join-Path $LexDir $f
+    if (Test-Path $src) { Copy-Item -Force $src (Join-Path $Stage "lexicon") }
+}
 
 # 4. Licenses & NOTICE.txt
 Copy-Item -Force (Join-Path $Root "LICENSE") $Stage
@@ -87,8 +91,8 @@ Included components:
 - llama.dll & ggml*.dll: llama.cpp (MIT)
 See licenses\ directory for full upstream LICENSE and LEGAL notices.
 
-External neural model (zenz-v3.2-small, CC-BY-SA 4.0) is NOT bundled in this installer
-and is downloaded directly from Hugging Face during setup.
+External neural models (Kaeru Large / Medium / Small, CC-BY-SA 4.0) are NOT bundled in this installer
+and are downloaded directly from Hugging Face during setup.
 "@ | Set-Content -Encoding UTF8 (Join-Path $Stage "NOTICE.txt")
 
 # 5. Helper scripts

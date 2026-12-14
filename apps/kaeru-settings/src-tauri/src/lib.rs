@@ -81,7 +81,17 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
             roots.push(PathBuf::from(local).join("KaeruIME"));
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            roots.push(PathBuf::from(&home).join("Library/Application Support/kaeru-ime"));
+            roots.push(
+                PathBuf::from(&home).join("Library/Input Methods/KaeruIME.app/Contents/Resources"),
+            );
+            roots.push(PathBuf::from(&home).join(".local/share/kaeru-ime"));
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         roots.push(PathBuf::from("/usr/share/kaeru-ime"));
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {

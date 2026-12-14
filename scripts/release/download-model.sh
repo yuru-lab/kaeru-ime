@@ -12,7 +12,11 @@
 set -euo pipefail
 
 TIER="${1:-large}"
-DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/kaeru-ime"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  DATA_HOME="$HOME/Library/Application Support/kaeru-ime"
+else
+  DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/kaeru-ime"
+fi
 HF_REPO="${KAERU_HF_REPO:-Yurup/kaeru-models}"
 
 case "$TIER" in

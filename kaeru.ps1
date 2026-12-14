@@ -31,7 +31,7 @@ Commands:
   installer [-WithSettings] [-Run]      Build single-file GUI Setup EXE in dist\ (runs if -Run)
   uninstall                             Uninstall Kaeru IME TSF & services
   server [-Watch]                       Start resident tsf-server (-Watch auto-restarts on exit)
-  model                                 Download default neural model (zenz-v3.2-small)
+  model                                 Download default neural model (kaeru-large)
   test                                  Run Rust workspace tests
   help                                  Show this help message
 

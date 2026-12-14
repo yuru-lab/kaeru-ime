@@ -1,0 +1,380 @@
+import Cocoa
+import InputMethodKit
+
+// MARK: - macOS Native InputMethodKit Controller
+
+@objc(KaeruInputController)
+final class KaeruInputController: IMKInputController {
+    private static let sharedPanel = CandidatePanel()
+
+    private lazy var contextId: String = "mac-\(ObjectIdentifier(self).hashValue)"
+    private var hasMarkedText = false
+    private var pollWorkItem: DispatchWorkItem?
+    private weak var lastClient: AnyObject?
+
+    // MARK: - IMK Lifecycle
+
+    override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        lastClient = sender as AnyObject?
+        _ = KaeruBridge.shared.sendAction([
+            "type": "focus_in",
+            "context_id": contextId,
+        ])
+    }
+
+    override func deactivateServer(_ sender: Any!) {
+        cancelPoll()
+        if let action = KaeruBridge.shared.sendAction([
+            "type": "focus_out",
+            "context_id": contextId,
+        ]) {
+            applyAction(action, client: sender)
+        }
+        Self.sharedPanel.hide()
+        hasMarkedText = false
+        super.deactivateServer(sender)
+    }
+
+    override func commitComposition(_ sender: Any!) {
+        cancelPoll()
+        if hasMarkedText {
+            if let action = KaeruBridge.shared.sendAction([
+                "type": "ime_key_event",
+                "context_id": contextId,
+                "key": ["kind": "enter"],
+                "mods": [
+                    "shift": false,
+                    "ctrl": false,
+                    "alt": false,
+                    "super_or_meta": false,
+                    "is_release": false,
+                ],
+            ]) {
+                applyAction(action, client: sender)
+            }
+        }
+        Self.sharedPanel.hide()
+        hasMarkedText = false
+    }
+
+    override func recognizedEvents(_ sender: Any!) -> Int {
+        return Int(NSEvent.EventTypeMask.keyDown.rawValue)
+    }
+
+    // MARK: - Key Event Dispatch
+
+    override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        guard let event = event, event.type == .keyDown else {
+            return false
+        }
+        lastClient = sender as AnyObject?
+
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Always pass macOS Command shortcuts (Cmd+C/V/Space/etc.) through to the host app.
+        if flags.contains(.command) {
+            return false
+        }
+
+        guard let (keyObj, modsObj) = mapEventToImeKey(event, flags: flags) else {
+            return false
+        }
+
+        // Sync bidirectional surrounding text (left + right context) right before starting/triggering conversion.
+        let keyKind = keyObj["kind"] as? String ?? ""
+        if !hasMarkedText || keyKind == "space" || keyKind == "convert" || keyKind == "tab" {
+            syncSurroundingText(client: sender)
+        }
+
+        cancelPoll()
+        guard let action = KaeruBridge.shared.sendAction([
+            "type": "ime_key_event",
+            "context_id": contextId,
+            "key": keyObj,
+            "mods": modsObj,
+        ]) else {
+            return false
+        }
+
+        applyAction(action, client: sender)
+        return action.handled
+    }
+
+    // MARK: - Input Menu
+
+    override func menu() -> NSMenu! {
+        let menu = NSMenu(title: "Kaeru IME")
+
+        let settingsItem = NSMenuItem(
+            title: "Kaeru IME 設定を開く...",
+            action: #selector(openSettings(_:)),
+            keyEquivalent: ""
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        let reloadItem = NSMenuItem(
+            title: "モデル・設定を再読み込み",
+            action: #selector(reloadEngine(_:)),
+            keyEquivalent: ""
+        )
+        reloadItem.target = self
+        menu.addItem(reloadItem)
+
+        return menu
+    }
+
+    @objc private func openSettings(_ sender: Any?) {
+        let fm = FileManager.default
+        let appCandidates = [
+            "/Applications/Kaeru Settings.app",
+            NSHomeDirectory() + "/Applications/Kaeru Settings.app",
+            NSHomeDirectory() + "/Library/Application Support/kaeru-ime/Kaeru Settings.app",
+        ]
+        for path in appCandidates where fm.fileExists(atPath: path) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            return
+        }
+        let binCandidates = [
+            NSHomeDirectory() + "/Library/Application Support/kaeru-ime/bin/kaeru-settings",
+            (Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("kaeru-settings").path) ?? "",
+        ]
+        for path in binCandidates where !path.isEmpty && fm.isExecutableFile(atPath: path) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: path)
+            try? proc.run()
+            return
+        }
+    }
+
+    @objc private func reloadEngine(_ sender: Any?) {
+        KaeruBridge.shared.reload()
+    }
+
+    // MARK: - Apply Core `KaeruAction` to macOS Client
+
+    private func applyAction(_ action: KaeruAction, client sender: Any!) {
+        guard let textInput = sender as? IMKTextInput else { return }
+
+        if let del = action.delete_surrounding_chars, del > 0 {
+            let sel = textInput.selectedRange()
+            if sel.location != NSNotFound && sel.location >= del {
+                let replaceRange = NSRange(location: sel.location - del, length: del)
+                textInput.insertText("", replacementRange: replaceRange)
+            }
+        }
+
+        if let commit = action.commit_text, !commit.isEmpty {
+            textInput.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+            hasMarkedText = false
+        }
+
+        if action.preedit.visible {
+            let attr = buildPreeditAttributedString(action.preedit)
+            let utf16Cursor = utf16Offset(in: action.preedit.text, charOffset: Int(action.preedit.cursor_chars))
+            textInput.setMarkedText(
+                attr,
+                selectionRange: NSRange(location: utf16Cursor, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
+            hasMarkedText = true
+        } else if hasMarkedText {
+            textInput.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
+            hasMarkedText = false
+        }
+
+        if action.dismiss_ui == true || !action.lookup.visible {
+            Self.sharedPanel.hide()
+        } else {
+            let caretRect = queryCaretRect(textInput: textInput)
+            Self.sharedPanel.show(lookup: action.lookup, caretRect: caretRect) { [weak self] clickedIndex in
+                guard let self = self, let client = self.lastClient else { return }
+                if let resp = KaeruBridge.shared.sendAction([
+                    "type": "candidate_clicked",
+                    "context_id": self.contextId,
+                    "index": clickedIndex,
+                ]) {
+                    self.applyAction(resp, client: client)
+                }
+            }
+        }
+
+        if let delayMs = action.poll_after_ms, delayMs > 0 {
+            schedulePoll(afterMs: delayMs)
+        }
+    }
+
+    private func buildPreeditAttributedString(_ preedit: KaeruPreeditView) -> NSAttributedString {
+        let result = NSMutableAttributedString()
+        if preedit.spans.isEmpty {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .markedClauseSegment: 0,
+            ]
+            result.append(NSAttributedString(string: preedit.text, attributes: attrs))
+            return result
+        }
+        for (idx, span) in preedit.spans.enumerated() {
+            var attrs: [NSAttributedString.Key: Any] = [
+                .markedClauseSegment: idx,
+            ]
+            if span.ghost == true {
+                attrs[.foregroundColor] = NSColor.secondaryLabelColor
+                attrs[.underlineStyle] = NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue
+            } else if span.focused {
+                attrs[.underlineStyle] = NSUnderlineStyle.thick.rawValue
+            } else {
+                attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+            }
+            result.append(NSAttributedString(string: span.text, attributes: attrs))
+        }
+        return result
+    }
+
+    private func utf16Offset(in text: String, charOffset: Int) -> Int {
+        if charOffset <= 0 { return 0 }
+        let idx = text.index(text.startIndex, offsetBy: min(charOffset, text.count))
+        return text[..<idx].utf16.count
+    }
+
+    private func queryCaretRect(textInput: IMKTextInput) -> NSRect {
+        var rect = NSRect.zero
+        _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+        if rect.origin == .zero && rect.size == .zero {
+            let mouse = NSEvent.mouseLocation
+            rect = NSRect(x: mouse.x, y: mouse.y, width: 1, height: 18)
+        }
+        return rect
+    }
+
+    // MARK: - Bidirectional Surrounding Text Sync (Left + Right Context)
+
+    private func syncSurroundingText(client sender: Any!) {
+        guard let textInput = sender as? IMKTextInput else { return }
+        let sel = textInput.selectedRange()
+        guard sel.location != NSNotFound else { return }
+
+        let leftLen = min(sel.location, 64)
+        let leftRange = NSRange(location: sel.location - leftLen, length: leftLen)
+        let leftStr = (textInput.attributedSubstring(from: leftRange)?.string) ?? ""
+
+        let rightRange = NSRange(location: sel.location + sel.length, length: 32)
+        let rightStr = (textInput.attributedSubstring(from: rightRange)?.string) ?? ""
+
+        let combined = leftStr + rightStr
+        let cursorChars = leftStr.count
+        _ = KaeruBridge.shared.sendSimple([
+            "type": "set_surrounding_text",
+            "context_id": contextId,
+            "text": combined,
+            "cursor_pos": cursorChars,
+        ])
+    }
+
+    // MARK: - Async Poll (Live Conversion / AI Prediction)
+
+    private func cancelPoll() {
+        pollWorkItem?.cancel()
+        pollWorkItem = nil
+    }
+
+    private func schedulePoll(afterMs: UInt32) {
+        cancelPoll()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, let client = self.lastClient else { return }
+            if let action = KaeruBridge.shared.sendAction([
+                "type": "poll",
+                "context_id": self.contextId,
+            ]) {
+                self.applyAction(action, client: client)
+            }
+        }
+        pollWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(afterMs)), execute: item)
+    }
+
+    // MARK: - macOS NSEvent -> OS-Agnostic `kaeru_engine::ImeKey`
+
+    private func mapEventToImeKey(_ event: NSEvent, flags: NSEvent.ModifierFlags) -> ([String: Any], [String: Any])? {
+        let shift = flags.contains(.shift)
+        let ctrl = flags.contains(.control)
+        let alt = flags.contains(.option)
+        let mods: [String: Any] = [
+            "shift": shift,
+            "ctrl": ctrl,
+            "alt": alt,
+            "super_or_meta": false,
+            "is_release": false,
+        ]
+
+        let keyObj: [String: Any]
+        switch event.keyCode {
+        case 102: // JIS Eisu (英数)
+            keyObj = ["kind": "switch_direct_mode"]
+        case 104: // JIS Kana (かな)
+            keyObj = ["kind": "switch_kana_mode"]
+        case 49: // Space
+            keyObj = ["kind": "space"]
+        case 36, 76: // Return / Keypad Enter
+            keyObj = ["kind": "enter"]
+        case 51: // Backspace / Delete
+            keyObj = ["kind": "backspace"]
+        case 117: // Forward Delete
+            keyObj = ["kind": "delete"]
+        case 53: // Escape
+            keyObj = ["kind": "escape"]
+        case 48: // Tab
+            keyObj = ["kind": shift ? "back_tab" : "tab"]
+        case 123: // Left Arrow
+            keyObj = ["kind": "left"]
+        case 124: // Right Arrow
+            keyObj = ["kind": "right"]
+        case 125: // Down Arrow
+            keyObj = ["kind": "down"]
+        case 126: // Up Arrow
+            keyObj = ["kind": "up"]
+        case 116: // Page Up
+            keyObj = ["kind": "page_up"]
+        case 121: // Page Down
+            keyObj = ["kind": "page_down"]
+        case 115: // Home
+            keyObj = ["kind": "home"]
+        case 119: // End
+            keyObj = ["kind": "end"]
+        case 97: // F6 -> Hiragana
+            keyObj = ["kind": "fn_kana", "value": "hiragana"]
+        case 98: // F7 -> Katakana
+            keyObj = ["kind": "fn_kana", "value": "katakana"]
+        case 100: // F8 -> Halfwidth Katakana
+            keyObj = ["kind": "fn_kana", "value": "halfwidth_katakana"]
+        case 101: // F9 -> Fullwidth ASCII
+            keyObj = ["kind": "fn_kana", "value": "fullwidth_ascii"]
+        case 109: // F10 -> Halfwidth ASCII
+            keyObj = ["kind": "fn_kana", "value": "halfwidth_ascii"]
+        default:
+            // When Ctrl or Option is held, use `charactersIgnoringModifiers` so `Ctrl+U`, `Alt+Z`, etc. map cleanly.
+            let rawChars = (ctrl || alt) ? event.charactersIgnoringModifiers : event.characters
+            guard let chars = rawChars, let scalar = chars.unicodeScalars.first, chars.count == 1 else {
+                return nil
+            }
+            let v = scalar.value
+            guard v >= 0x21 && v <= 0x7E else {
+                return nil
+            }
+            let chStr = String(scalar)
+            if !ctrl && !alt && !shift && v >= 0x31 && v <= 0x38 {
+                // Top-row digits '1'..'8' (0-based candidate index 0..7)
+                let idx = Int(v - 0x31)
+                keyObj = ["kind": "digit_select", "value": [idx, chStr]]
+            } else {
+                keyObj = ["kind": "char", "value": chStr]
+            }
+        }
+
+        return (keyObj, mods)
+    }
+}

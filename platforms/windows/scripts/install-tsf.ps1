@@ -11,7 +11,7 @@ $InstallDir = "C:\ProgramData\KaeruIME"
 $DataHome = Join-Path $env:LOCALAPPDATA "KaeruIME"
 $LexDst = Join-Path $DataHome "lexicon"
 $ModelDir = Join-Path $DataHome "models"
-$ModelDst = Join-Path $ModelDir "ggml-model-Q5_K_M.gguf"
+$ModelDst = Join-Path $ModelDir "kaeru-large-Q5_K_M.gguf"
 
 # Detect packaged Release ZIP layout vs source repository layout
 $IsReleasePack = Test-Path (Join-Path $Here "kaeru_tsf.dll")
@@ -122,13 +122,13 @@ if (-not (Test-Path (Join-Path $LexDst "vocab_trie.klex"))) {
     }
 }
 
-Write-Host "[4/6] Checking neural conversion model (zenz-v3.2-small, CC-BY-SA 4.0)..."
+Write-Host "[4/6] Checking neural conversion model (kaeru-large, CC-BY-SA 4.0)..."
 if (-not (Test-Path $ModelDst)) {
-    if (-not $SkipModelDownload -and (Test-Path (Join-Path $InstallDir "download-model.ps1"))) {
-        & (Join-Path $InstallDir "download-model.ps1") -Dest $ModelDst
-    } elseif (-not $IsReleasePack) {
-        $RepoModel = Join-Path $RepoRoot ".experiments\v2-assets\models\zenz-v3.2-small-gguf\ggml-model-Q5_K_M.gguf"
-        if (Test-Path $RepoModel) { Copy-Item -Force $RepoModel $ModelDst }
+    $RepoModel = if (-not $IsReleasePack) { Join-Path $RepoRoot "models\kaeru-large-Q5_K_M.gguf" } else { "" }
+    if ($RepoModel -and (Test-Path $RepoModel)) {
+        Copy-Item -Force $RepoModel $ModelDst
+    } elseif (-not $SkipModelDownload -and (Test-Path (Join-Path $InstallDir "download-model.ps1"))) {
+        & (Join-Path $InstallDir "download-model.ps1") -Tier large -Dest $ModelDst
     }
 }
 

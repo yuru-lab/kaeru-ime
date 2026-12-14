@@ -1,0 +1,258 @@
+import Foundation
+
+// MARK: - Rust `ibus-stdio` Wire Types (100% parity with `src/ibus.rs` & `kaeru_engine::input_fsm`)
+
+struct KaeruPreeditSpan: Decodable {
+    let text: String
+    let focused: Bool
+    let ghost: Bool?
+}
+
+struct KaeruPreeditView: Decodable {
+    let visible: Bool
+    let text: String
+    let cursor_chars: UInt32
+    let spans: [KaeruPreeditSpan]
+}
+
+struct KaeruLookupView: Decodable {
+    let visible: Bool
+    let page_size: UInt32
+    let cursor_pos: UInt32
+    let cursor_visible: Bool?
+    let compact_chip: Bool?
+    let candidates: [String]
+    let annotations: [String]?
+    let phase: String
+    let detail: String
+}
+
+struct KaeruModeKind: Decodable {
+    let kind: String
+    let has_predictions: Bool?
+    let temp_ascii: Bool?
+    let expanded: Bool?
+}
+
+struct KaeruStateSync: Decodable {
+    let mode: KaeruModeKind?
+    let direct_mode: Bool?
+}
+
+struct KaeruAction: Decodable {
+    let context_id: String?
+    let composition_id: UInt64?
+    let handled: Bool
+    let dismiss_ui: Bool?
+    let delete_surrounding_chars: Int?
+    let commit_text: String?
+    let preedit: KaeruPreeditView
+    let lookup: KaeruLookupView
+    let poll_after_ms: UInt32?
+    let state: KaeruStateSync?
+}
+
+// MARK: - Persistent Child-Process Bridge to `kaeru-ime ibus-stdio`
+
+final class KaeruBridge {
+    static let shared = KaeruBridge()
+
+    private let lock = NSLock()
+    private var process: Process?
+    private var stdinHandle: FileHandle?
+    private var stdoutHandle: FileHandle?
+    private var readBuffer = Data()
+    private let launcherPathOverride: String?
+    private let launcherArgsOverride: [String]?
+
+    init(launcherPath: String? = nil, launcherArgs: [String]? = nil) {
+        self.launcherPathOverride = launcherPath
+        self.launcherArgsOverride = launcherArgs
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    func ensureStarted() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ensureStartedLocked()
+    }
+
+    func reload() {
+        lock.lock()
+        defer { lock.unlock() }
+        stopLocked()
+        _ = ensureStartedLocked()
+    }
+
+    func shutdown() {
+        lock.lock()
+        defer { lock.unlock() }
+        if let stdin = stdinHandle {
+            if let data = "{\"type\":\"shutdown\"}\n".data(using: .utf8) {
+                try? stdin.write(contentsOf: data)
+            }
+        }
+        stopLocked()
+    }
+
+    /// Sends a JSON command dictionary and returns the decoded `KaeruAction` (or `nil` on non-action ack).
+    func sendAction(_ payload: [String: Any]) -> KaeruAction? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let line = sendRawLocked(payload) else { return nil }
+        return try? JSONDecoder().decode(KaeruAction.self, from: line)
+    }
+
+    /// Sends a JSON command whose response is a simple ack (e.g. `set_surrounding_text`).
+    func sendSimple(_ payload: [String: Any]) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sendRawLocked(payload) != nil
+    }
+
+    private func resolveLauncher() -> (String, [String])? {
+        if let p = launcherPathOverride {
+            return (p, launcherArgsOverride ?? [])
+        }
+        let fm = FileManager.default
+        if let bundleExec = Bundle.main.executableURL?.deletingLastPathComponent() {
+            let bundledScript = bundleExec.appendingPathComponent("kaeru-macos-engine.sh").path
+            if fm.isExecutableFile(atPath: bundledScript) {
+                return (bundledScript, [])
+            }
+        }
+        let appSupport = NSHomeDirectory() + "/Library/Application Support/kaeru-ime/kaeru-macos-engine.sh"
+        if fm.isExecutableFile(atPath: appSupport) {
+            return (appSupport, [])
+        }
+        let localShare = NSHomeDirectory() + "/.local/share/kaeru-ime/kaeru-macos-engine.sh"
+        if fm.isExecutableFile(atPath: localShare) {
+            return (localShare, [])
+        }
+        return nil
+    }
+
+    private func ensureStartedLocked() -> Bool {
+        if let proc = process, proc.isRunning {
+            return true
+        }
+        stopLocked()
+
+        guard let (execPath, args) = resolveLauncher() else {
+            NSLog("[KaeruIME] kaeru-macos-engine.sh launcher not found")
+            return false
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: execPath)
+        proc.arguments = args
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        // Drain stderr asynchronously into NSLog so the child never blocks on stderr pipe buffer.
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                NSLog("[kaeru-engine] %@", text)
+            }
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            NSLog("[KaeruIME] Failed to start engine %@: %@", execPath, error.localizedDescription)
+            return false
+        }
+
+        self.process = proc
+        self.stdinHandle = inPipe.fileHandleForWriting
+        self.stdoutHandle = outPipe.fileHandleForReading
+        self.readBuffer.removeAll(keepingCapacity: true)
+
+        // Consume initial `{"type":"ready", ...}` handshake line.
+        guard let readyLine = readLineLocked() else {
+            NSLog("[KaeruIME] Engine exited before ready handshake")
+            stopLocked()
+            return false
+        }
+        if let readyStr = String(data: readyLine, encoding: .utf8) {
+            NSLog("[KaeruIME] Engine ready: %@", readyStr)
+        }
+        return true
+    }
+
+    private func stopLocked() {
+        if let stdin = stdinHandle {
+            try? stdin.close()
+        }
+        if let stdout = stdoutHandle {
+            try? stdout.close()
+        }
+        if let proc = process, proc.isRunning {
+            proc.terminate()
+            proc.waitUntilExit()
+        }
+        process = nil
+        stdinHandle = nil
+        stdoutHandle = nil
+        readBuffer.removeAll(keepingCapacity: true)
+    }
+
+    private func sendRawLocked(_ payload: [String: Any]) -> Data? {
+        for attempt in 0..<2 {
+            if !ensureStartedLocked() {
+                return nil
+            }
+            guard let stdin = stdinHandle,
+                  var jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+                return nil
+            }
+            jsonData.append(0x0A) // '\n'
+            do {
+                try stdin.write(contentsOf: jsonData)
+            } catch {
+                NSLog("[KaeruIME] Write error (attempt %d): %@", attempt, error.localizedDescription)
+                stopLocked()
+                continue
+            }
+            if let line = readLineLocked() {
+                return line
+            }
+            NSLog("[KaeruIME] EOF reading engine response (attempt %d); restarting", attempt)
+            stopLocked()
+        }
+        return nil
+    }
+
+    private func readLineLocked() -> Data? {
+        guard let stdout = stdoutHandle else { return nil }
+        while true {
+            if let nlIndex = readBuffer.firstIndex(of: 0x0A) {
+                let line = readBuffer.subdata(in: 0..<nlIndex)
+                readBuffer.removeSubrange(0...nlIndex)
+                if !line.isEmpty {
+                    return line
+                }
+                continue
+            }
+            let chunk = stdout.availableData
+            if chunk.isEmpty {
+                return nil
+            }
+            readBuffer.append(chunk)
+        }
+    }
+}

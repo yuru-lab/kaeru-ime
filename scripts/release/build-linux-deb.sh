@@ -53,6 +53,11 @@ for f in vocab_trie.klex kanji_readings.klex knowledge.kgraph english_freq.tsv e
   fi
   install -m 0644 "$LEX_DIR/$f" "$PKG/usr/share/kaeru-ime/lexicon/$f"
 done
+for f in english_extra_freq.tsv english_extra_bigram.tsv english_typos.tsv; do
+  if [[ -f "$LEX_DIR/$f" ]]; then
+    install -m 0644 "$LEX_DIR/$f" "$PKG/usr/share/kaeru-ime/lexicon/$f"
+  fi
+done
 
 # 3. IBus component XML + GNOME Desktop entry + icon
 "$ROOT/target/release/kaeru-ime" ibus-xml --exec "/usr/lib/kaeru-ime/kaeru-ibus.sh --ibus" \
@@ -105,10 +110,10 @@ cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = "configure" ]; then
-  MODEL="/usr/share/kaeru-ime/models/ggml-model-Q5_K_M.gguf"
+  MODEL="/usr/share/kaeru-ime/models/kaeru-large-Q5_K_M.gguf"
   if [ ! -f "$MODEL" ] && [ -x /usr/lib/kaeru-ime/download-model.sh ]; then
-    echo "Downloading default local AI model (zenz-v3.2-small, CC-BY-SA 4.0) from Hugging Face..."
-    /usr/lib/kaeru-ime/download-model.sh "$MODEL" || \
+    echo "Downloading default local AI model (kaeru-large, CC-BY-SA 4.0) from Hugging Face..."
+    /usr/lib/kaeru-ime/download-model.sh large "$MODEL" || \
       echo "Note: Offline install detected; model will download on first use."
   fi
   if [ -x /usr/lib/kaeru-ime/kaeru-ime ]; then

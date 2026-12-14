@@ -1,6 +1,6 @@
 # Kaeru IME
 
-**Local-first, Mozc-free Japanese / Bilingual AI IME written in Pure Rust** — running natively on **Linux (IBus)** and **Windows 11 (TSF)** with a single shared Finite State Machine (FSM) core and custom 3-tier **Kaeru Models** (`kaeru-large` / `kaeru-medium` / `kaeru-small`).
+**Local-first, Mozc-free Japanese / Bilingual AI IME written in Pure Rust** — running natively on **macOS (InputMethodKit)**, **Windows 11 (TSF)**, and **Linux (IBus)** with a single shared Finite State Machine (FSM) core and custom 3-tier **Kaeru Models** (`kaeru-large` / `kaeru-medium` / `kaeru-small`).
 
 - **100% Local & Private**: Zero cloud calls, zero telemetry; neural conversion, bidirectional context disambiguation, typo recovery, bilingual English assistance, and personal learning run entirely on-device (~112–218 MiB RSS).
 - **Zero Mozc / Zero ONNX**: Powered by `kaeru-engine` (Pure Rust FSM pipeline + zero-copy mmap SudachiDict `.klex` + Micro-GraphRAG `.kgraph` + Hybrid Neural × `EnglishAssist` + `llama.cpp` FFI).
@@ -49,7 +49,15 @@ Run or reproduce the leaderboard with one command (see [benchmarks/kaeru_bench/R
 
 ## Quick Commands (Start Here)
 
-Use the unified root entrypoint (`./kaeru.sh` on Linux, `.\kaeru.ps1` on Windows):
+Use the unified root entrypoint (`./kaeru.sh` on macOS & Linux, `.\kaeru.ps1` on Windows):
+
+```bash
+# macOS (Apple Silicon / Intel): build KaeruIME.app -> install to ~/Library/Input Methods/
+./kaeru.sh install
+
+# macOS: build release tarball into dist/kaeru-ime-macos-<arch>.tar.gz
+./kaeru.sh package
+```
 
 ```powershell
 # Windows (PowerShell): build -> create GUI installer -> run (zero reboot)
@@ -71,7 +79,10 @@ Use the unified root entrypoint (`./kaeru.sh` on Linux, `.\kaeru.ps1` on Windows
 
 | Purpose | File / Path |
 | :--- | :--- |
-| **Unified CLI (Windows / Linux)** | [`kaeru.ps1`](kaeru.ps1) / [`kaeru.sh`](kaeru.sh) |
+| **Unified CLI (macOS / Linux / Windows)** | [`kaeru.sh`](kaeru.sh) / [`kaeru.ps1`](kaeru.ps1) |
+| **macOS InputMethodKit Bundle (built output)** | `dist/KaeruIME.app` & `dist/kaeru-ime-macos-arm64.tar.gz` |
+| **macOS Builder / Installer Source** | [`platforms/macos/build-macos.sh`](platforms/macos/build-macos.sh) & [`platforms/macos/install-macos.sh`](platforms/macos/install-macos.sh) |
+| **macOS Installed Runtime** | `~/Library/Input Methods/KaeruIME.app` + `~/Library/Application Support/kaeru-ime/` |
 | **Windows Setup EXE (built output)** | `dist/KaeruIME-Setup-0.1.0-x64.exe` |
 | **Windows Installer Source (Inno Setup)** | [`platforms/windows/installer/kaeru-ime.iss`](platforms/windows/installer/kaeru-ime.iss) & [`scripts/release/build-windows-installer.ps1`](scripts/release/build-windows-installer.ps1) |
 | **Windows Installed Runtime** | `C:\ProgramData\KaeruIME\` (`kaeru_tsf.dll`, `kaeru-ime.exe`, `kaeru-settings.exe`) + `%LOCALAPPDATA%\KaeruIME\` |
@@ -89,6 +100,7 @@ kaeru-ime/
 ├── crates/kaeru-engine/        # OS-agnostic Pure Rust core FSMs, mmap lexicons, GraphRAG, Hybrid EnglishAssist, llama FFI
 ├── src/                        # Resident IME bridge (`ibus`, `ibus-stdio`, `tsf-server`), config, history, stats
 ├── platforms/
+│   ├── macos/                  # Native macOS InputMethodKit (`KaeruIME.app`), Metal-ready launcher & installer
 │   ├── linux/                  # Native Linux IBus launcher & GNOME install/uninstall scripts
 │   └── windows/
 │       ├── kaeru-tsf/          # Native Windows 11 TSF COM DLL (`kaeru_tsf.dll`, Win+Space, AppContainer-safe)
@@ -110,7 +122,7 @@ kaeru-ime/
 
 ## Key Features
 
-- **Bidirectional Context-Aware Conversion**: Reads surrounding text (`left_context` + `right_context` via `\uEE02` / `\uEE07`) on both Linux (IBus) and Windows (TSF `ITfContext`) to disambiguate homophones via neural scoring + Micro-GraphRAG (`ご飯を食べるときに` + `はし` → `箸`, `川の` + `はし` → `橋`).
+- **Bidirectional Context-Aware Conversion**: Reads surrounding text (`left_context` + `right_context` via `\uEE02` / `\uEE07`) on **macOS (InputMethodKit)**, **Windows (TSF `ITfContext`)**, and **Linux (IBus)** to disambiguate homophones via neural scoring + Micro-GraphRAG (`ご飯を食べるときに` + `はし` → `箸`, `川の` + `はし` → `橋`).
 - **Hybrid Bilingual English Assistance**: Combines Kaeru's native `\uEE0A` (predict) / `\uEE0B` (spell & confusable disambiguation) neural pass with a `<0.2ms` Pure-Rust SymSpell + real-human-typo + bigram engine (**100%** `en_in_jp`, **90–95%** `en_spell`, **100%** clean-English guard).
 - **Strict Rank-2+ Typo Guard**: Recovers accidental Japanese typos via confidence-gated neural repair while guaranteeing Rank #1 always respects exact readings (`CandidatePool`).
 - **Inline Prediction & Zero-Query Bigrams**: Tab-completes phrases inline (`chip` or `ghost` mode), learns personal bigrams locally, and auto-detects temporary ASCII input seamlessly.
@@ -149,6 +161,12 @@ cargo build --release --manifest-path platforms\windows\kaeru-tsf\Cargo.toml
 
 ### 3. Install & Run
 
+**macOS (InputMethodKit):**
+```bash
+./kaeru.sh install
+# System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> '+' -> Japanese -> Kaeru IME
+```
+
 **Linux (IBus / GNOME):**
 ```bash
 ./platforms/linux/install-ibus.sh
@@ -171,6 +189,9 @@ All release packages produced by `scripts/release/` contain **only permissive-li
 ```bash
 # OS-independent lexicon & Micro-GraphRAG pack (dist/kaeru-lexicon-v2.tar.gz & .zip)
 ./scripts/release/package-lexicon.sh
+
+# macOS arm64 / x86_64 release archive (dist/kaeru-ime-macos-<arch>.tar.gz)
+./scripts/release/package-macos.sh
 
 # Linux x64 release archive (dist/kaeru-ime-linux-x64.tar.gz)
 ./scripts/release/package-linux.sh

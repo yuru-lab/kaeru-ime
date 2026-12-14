@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Zero-to-Ready Installer for Kaeru IME on macOS (InputMethodKit).
+# Supports both standalone Release tarball (`kaeru-ime-macos-*.tar.gz`) and source repo layout.
+set -euo pipefail
+
+LEXICON_ARCHIVE=""
+SKIP_MODEL_DOWNLOAD=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --lexicon) LEXICON_ARCHIVE="$2"; shift 2 ;;
+    --skip-model-download) SKIP_MODEL_DOWNLOAD=1; shift ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IM_DIR="$HOME/Library/Input Methods"
+APP_DST="$IM_DIR/KaeruIME.app"
+APP_SUPPORT="$HOME/Library/Application Support/kaeru-ime"
+LEX_DST="$APP_SUPPORT/lexicon"
+MODEL_DST="$APP_SUPPORT/models/kaeru-large-Q5_K_M.gguf"
+
+if [[ -d "$HERE/KaeruIME.app" ]]; then
+  IS_RELEASE=1
+  APP_SRC="$HERE/KaeruIME.app"
+  DL_SCRIPT="$HERE/download-model.sh"
+  REPO_LEX_SRC=""
+  REPO_MODEL_SRC=""
+else
+  IS_RELEASE=0
+  ROOT="$(cd "$HERE/../.." && pwd)"
+  APP_SRC="$ROOT/dist/KaeruIME.app"
+  if [[ ! -d "$APP_SRC" ]]; then
+    "$ROOT/platforms/macos/build-macos.sh" "$ROOT/dist"
+  fi
+  DL_SCRIPT="$ROOT/scripts/release/download-model.sh"
+  REPO_LEX_SRC="$ROOT/.experiments/v2-assets/lexicon"
+  REPO_MODEL_SRC="$ROOT/models/kaeru-large-Q5_K_M.gguf"
+fi
+
+echo "[1/4] Stopping any running KaeruIME input method server..."
+pkill -x KaeruIME >/dev/null 2>&1 || true
+sleep 0.3
+
+echo "[2/4] Installing KaeruIME.app into $IM_DIR..."
+mkdir -p "$IM_DIR" "$LEX_DST" "$(dirname "$MODEL_DST")"
+rm -rf "$APP_DST"
+cp -R "$APP_SRC" "$APP_DST"
+[[ -f "$DL_SCRIPT" ]] && cp -f "$DL_SCRIPT" "$APP_SUPPORT/download-model.sh" && chmod +x "$APP_SUPPORT/download-model.sh"
+
+echo "[3/4] Setting up lexicon & Micro-GraphRAG assets in $LEX_DST..."
+if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
+  FOUND_LEX=""
+  for cand in "$LEXICON_ARCHIVE" "$HERE/kaeru-lexicon-v2.tar.gz" "$(dirname "$HERE")/kaeru-lexicon-v2.tar.gz"; do
+    if [[ -n "$cand" && -f "$cand" ]]; then
+      FOUND_LEX="$cand"
+      break
+    fi
+  done
+  if [[ -n "$FOUND_LEX" ]]; then
+    echo "  Extracting $FOUND_LEX..."
+    TMP_LEX="$(mktemp -d)"
+    tar -xzf "$FOUND_LEX" -C "$TMP_LEX"
+    if [[ -d "$TMP_LEX/kaeru-lexicon-v2" ]]; then
+      cp -rf "$TMP_LEX/kaeru-lexicon-v2"/* "$LEX_DST/"
+    else
+      cp -rf "$TMP_LEX"/* "$LEX_DST/"
+    fi
+    rm -rf "$TMP_LEX"
+  elif [[ -n "$REPO_LEX_SRC" && -f "$REPO_LEX_SRC/vocab_trie.klex" ]]; then
+    cp -f "$REPO_LEX_SRC"/* "$LEX_DST/"
+  else
+    echo "WARNING: kaeru-lexicon-v2.tar.gz not found; extract it into $LEX_DST." >&2
+  fi
+fi
+
+echo "[4/4] Checking neural model (kaeru-large, CC-BY-SA 4.0)..."
+if [[ ! -f "$MODEL_DST" ]]; then
+  if [[ -n "$REPO_MODEL_SRC" && -f "$REPO_MODEL_SRC" ]]; then
+    cp -f "$REPO_MODEL_SRC" "$MODEL_DST"
+  elif [[ "$SKIP_MODEL_DOWNLOAD" == "0" && -x "$APP_SUPPORT/download-model.sh" ]]; then
+    "$APP_SUPPORT/download-model.sh" large "$MODEL_DST"
+  fi
+fi
+
+echo ""
+echo "[OK] Kaeru IME installed to $APP_DST"
+echo "     1. Log out & log back in (or run: killall -HUP TextInputMenuAgent) if this is a first-time install."
+echo "     2. Open System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> '+' -> Japanese -> Kaeru IME."
