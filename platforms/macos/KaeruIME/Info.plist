@@ -43,7 +43,7 @@
     <dict>
         <key>tsInputModeListKey</key>
         <dict>
-            <key>dev.kaeru.inputmethod.KaeruIME.Hiragana</key>
+            <key>com.apple.inputmethod.Japanese</key>
             <dict>
                 <key>TISIntendedLanguage</key>
                 <string>ja</string>
@@ -58,10 +58,10 @@
                 <key>tsInputModeScriptKey</key>
                 <string>smJapanese</string>
             </dict>
-            <key>dev.kaeru.inputmethod.KaeruIME.Roman</key>
+            <key>com.apple.inputmethod.Roman</key>
             <dict>
                 <key>TISIntendedLanguage</key>
-                <string>ja</string>
+                <string>en</string>
                 <key>tsInputModeDefaultStateKey</key>
                 <true/>
                 <key>tsInputModeIsVisibleKey</key>
@@ -76,8 +76,8 @@
         </dict>
         <key>tsVisibleInputModeOrderedArrayKey</key>
         <array>
-            <string>dev.kaeru.inputmethod.KaeruIME.Hiragana</string>
-            <string>dev.kaeru.inputmethod.KaeruIME.Roman</string>
+            <string>com.apple.inputmethod.Japanese</string>
+            <string>com.apple.inputmethod.Roman</string>
         </array>
     </dict>
 </dict>
