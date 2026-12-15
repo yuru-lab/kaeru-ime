@@ -47,6 +47,13 @@ cp -f "$ROOT/platforms/macos/KaeruIME/Info.plist" "$APP_DIR/Contents/Info.plist"
 
 if [[ -f "$LLAMA_DIR/libllama.dylib" ]]; then
   cp -a "$LLAMA_DIR"/libllama*.dylib "$LLAMA_DIR"/libggml*.dylib "$APP_DIR/Contents/Frameworks/" 2>/dev/null || true
+  # Make bundled dylibs 100% self-contained via @loader_path so KaeruIME.app works on any Mac without build paths
+  if command -v install_name_tool >/dev/null 2>&1; then
+    for dylib in "$APP_DIR/Contents/Frameworks/"*.dylib; do
+      [[ -L "$dylib" ]] && continue
+      install_name_tool -add_rpath "@loader_path" "$dylib" >/dev/null 2>&1 || true
+    done
+  fi
 fi
 
 for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do

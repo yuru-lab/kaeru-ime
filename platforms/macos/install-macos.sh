@@ -40,7 +40,13 @@ fi
 
 echo "[1/4] Stopping any running KaeruIME input method server..."
 pkill -x KaeruIME >/dev/null 2>&1 || true
-sleep 0.3
+for _ in 1 2 3 4 5; do
+  pgrep -x KaeruIME >/dev/null 2>&1 || break
+  sleep 0.2
+done
+pkill -9 -x KaeruIME >/dev/null 2>&1 || true
+pkill -f "KaeruIME.app/Contents/MacOS/kaeru-ime" >/dev/null 2>&1 || true
+sleep 0.2
 
 echo "[2/4] Installing KaeruIME.app into $IM_DIR..."
 mkdir -p "$IM_DIR" "$LEX_DST" "$(dirname "$MODEL_DST")" "$HOME/Applications"

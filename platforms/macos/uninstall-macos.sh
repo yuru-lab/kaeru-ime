@@ -8,6 +8,9 @@ if [[ "${1:-}" == "--purge" ]]; then
 fi
 
 pkill -x KaeruIME >/dev/null 2>&1 || true
+sleep 0.3
+pkill -9 -x KaeruIME >/dev/null 2>&1 || true
+pkill -f "KaeruIME.app/Contents/MacOS/kaeru-ime" >/dev/null 2>&1 || true
 rm -rf "$HOME/Library/Input Methods/KaeruIME.app"
 echo "[OK] Removed $HOME/Library/Input Methods/KaeruIME.app"
 

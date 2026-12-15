@@ -155,27 +155,17 @@ final class KaeruInputController: IMKInputController {
         }
 
         let keyKind = keyObj["kind"] as? String ?? ""
-        // Fast path when idle and non-typing navigation/enter/backspace keys are pressed: pass through in 0ms!
-        if !hasMarkedText && !isComposingTriggerKey(keyKind, mods: modsObj) {
-            if keyKind == "switch_direct_mode" || keyKind == "switch_kana_mode" {
-                KaeruBridge.shared.sendFireAndForget([
-                    "type": "ime_key_event",
-                    "context_id": contextId,
-                    "key": keyObj,
-                    "mods": modsObj,
-                ])
-                return true
-            }
-            return false
-        }
-
         // Sync bidirectional surrounding text ONLY when starting a new composition or triggering conversion.
-        if !hasMarkedText || keyKind == "space" || keyKind == "convert" {
+        if (!hasMarkedText && (keyKind == "char" || keyKind == "digit_select"))
+            || keyKind == "space"
+            || keyKind == "convert"
+        {
             syncSurroundingText(client: sender)
         }
 
         inputGeneration &+= 1
         cancelPoll()
+        // Delegate 100% of IME key handling & mode/prediction decisions to the shared Rust core (`src/ibus.rs`).
         guard let action = KaeruBridge.shared.sendAction([
             "type": "ime_key_event",
             "context_id": contextId,
@@ -187,14 +177,6 @@ final class KaeruInputController: IMKInputController {
 
         applyAction(action, client: sender)
         return action.handled
-    }
-
-    private func isComposingTriggerKey(_ kind: String, mods: [String: Any]) -> Bool {
-        let ctrl = mods["ctrl"] as? Bool ?? false
-        let alt = mods["alt"] as? Bool ?? false
-        if alt && kind == "char" { return true } // Alt+Z retroactive fix
-        if ctrl { return false }
-        return kind == "char" || kind == "digit_select" || kind == "tab"
     }
 
     // MARK: - Input Menu

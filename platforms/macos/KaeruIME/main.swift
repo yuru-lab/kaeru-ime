@@ -23,13 +23,15 @@ kaeruCandidates?.setDismissesAutomatically(false)
 // Pre-warm the local Rust conversion engine asynchronously so input-source switching never stalls.
 KaeruBridge.shared.warmUpAsync()
 
-signal(SIGTERM) { _ in
-    KaeruBridge.shared.shutdown()
-    exit(0)
-}
-signal(SIGINT) { _ in
-    KaeruBridge.shared.shutdown()
-    exit(0)
-}
+// Async-signal-safe termination via GCD signal sources (NEVER acquire NSLock inside a POSIX signal handler!).
+// Exiting closes the engine stdin pipe, causing `kaeru-ime ibus-stdio` to exit cleanly on EOF.
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .utility))
+sigTermSource.setEventHandler { _exit(0) }
+sigTermSource.resume()
+let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global(qos: .utility))
+sigIntSource.setEventHandler { _exit(0) }
+sigIntSource.resume()
 
 app.run()
