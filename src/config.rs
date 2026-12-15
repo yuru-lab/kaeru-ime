@@ -127,10 +127,10 @@ pub struct UserConfig {
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
-            prediction_enabled: false,
+            prediction_enabled: true,
             prediction_ai_rerank: true,
             prediction_limit: 8,
-            prediction_debounce_ms: 80,
+            prediction_debounce_ms: 150,
             learning_history_enabled: true,
             history_limit: 1000,
             ai_rerank_enabled: true,

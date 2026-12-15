@@ -556,7 +556,7 @@ fn run() -> Result<(), String> {
                     "--profile-root",
                     "--mozc-budget-ms",
                 ],
-                &[],
+                &["--user-config"],
             )?;
             let native = match (val(&args, "--mozc-worker"), val(&args, "--mozc-data")) {
                 (Some(worker), Some(data)) => Some(kaeru_ime::resident::MozcWorker::new(
@@ -582,7 +582,11 @@ fn run() -> Result<(), String> {
             }
             session.set_legacy_rules(!args.iter().any(|a| a == "--no-legacy-rules"));
             if cmd == "ibus-stdio" {
-                kaeru_ime::ibus::run_stdio(session)
+                if args.iter().any(|a| a == "--user-config") {
+                    kaeru_ime::ibus::run_stdio_with_user_config(session)
+                } else {
+                    kaeru_ime::ibus::run_stdio(session)
+                }
             } else if cmd == "tsf-server" {
                 kaeru_ime::tsf_server::run_tsf_pipe_server(session)
             } else {
@@ -713,7 +717,7 @@ fn run() -> Result<(), String> {
                     "--onnx-dylib",
                     "--max-tokens",
                 ],
-                &[],
+                &["--user-config"],
             )?;
             let model_path =
                 Path::new(val(&args, "--onnx-model").ok_or("--onnx-model is required")?);
@@ -830,7 +834,7 @@ fn run() -> Result<(), String> {
                     "--mozc-budget-ms",
                     "--candidate-limit",
                 ],
-                &[],
+                &["--user-config"],
             )?;
             let worker_path =
                 Path::new(val(&args, "--mozc-worker").ok_or("--mozc-worker is required")?);
@@ -896,7 +900,7 @@ fn run() -> Result<(), String> {
                     "--profile-root",
                     "--mozc-budget-ms",
                 ],
-                &[],
+                &["--user-config"],
             )?;
             let native = match (val(&args, "--mozc-worker"), val(&args, "--mozc-data")) {
                 (Some(worker), Some(data)) => Some(kaeru_ime::resident::MozcWorker::new(

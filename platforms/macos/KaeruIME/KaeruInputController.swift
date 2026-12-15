@@ -1,7 +1,7 @@
 import Cocoa
 import InputMethodKit
 
-// MARK: - macOS Native InputMethodKit Controller (using native Apple IMKCandidates)
+// MARK: - macOS Native InputMethodKit Controller (0ms switch, async typing-pause candidates, native IMKCandidates)
 
 @objc(KaeruInputController)
 final class KaeruInputController: IMKInputController {
@@ -9,33 +9,44 @@ final class KaeruInputController: IMKInputController {
     private var hasMarkedText = false
     private var currentCandidates: [String] = []
     private var pollWorkItem: DispatchWorkItem?
+    private var inputGeneration: UInt64 = 0
     private weak var lastClient: AnyObject?
 
-    // MARK: - IMK Lifecycle
+    // MARK: - IMK Lifecycle (Strictly Non-Blocking on Main Thread!)
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         lastClient = sender as AnyObject?
-        _ = KaeruBridge.shared.sendAction([
+        // Fire asynchronously so switching to Kaeru IME NEVER stalls macOS UI thread, even on cold start.
+        KaeruBridge.shared.sendFireAndForget([
             "type": "focus_in",
             "context_id": contextId,
         ])
     }
 
     override func deactivateServer(_ sender: Any!) {
+        inputGeneration &+= 1
         cancelPoll()
-        if let action = KaeruBridge.shared.sendAction([
-            "type": "focus_out",
-            "context_id": contextId,
-        ]) {
-            applyAction(action, client: sender)
-        }
         hideCandidates()
-        hasMarkedText = false
+        if hasMarkedText {
+            if let action = KaeruBridge.shared.sendAction([
+                "type": "focus_out",
+                "context_id": contextId,
+            ]) {
+                applyAction(action, client: sender)
+            }
+            hasMarkedText = false
+        } else {
+            KaeruBridge.shared.sendFireAndForget([
+                "type": "focus_out",
+                "context_id": contextId,
+            ])
+        }
         super.deactivateServer(sender)
     }
 
     override func commitComposition(_ sender: Any!) {
+        inputGeneration &+= 1
         cancelPoll()
         if hasMarkedText {
             if let action = KaeruBridge.shared.sendAction([
@@ -73,6 +84,8 @@ final class KaeruInputController: IMKInputController {
               let client = lastClient else {
             return
         }
+        inputGeneration &+= 1
+        cancelPoll()
         if let resp = KaeruBridge.shared.sendAction([
             "type": "candidate_clicked",
             "context_id": contextId,
@@ -83,8 +96,12 @@ final class KaeruInputController: IMKInputController {
     }
 
     private func hideCandidates() {
-        currentCandidates.removeAll(keepingCapacity: true)
-        kaeruCandidates?.hide()
+        if !currentCandidates.isEmpty {
+            currentCandidates.removeAll(keepingCapacity: true)
+        }
+        if kaeruCandidates?.isVisible() == true {
+            kaeruCandidates?.hide()
+        }
     }
 
     private func showCandidates(lookup: KaeruLookupView) {
@@ -129,7 +146,6 @@ final class KaeruInputController: IMKInputController {
         lastClient = sender as AnyObject?
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        // Always pass macOS Command shortcuts (Cmd+C/V/Space/etc.) through to the host app.
         if flags.contains(.command) {
             return false
         }
@@ -138,12 +154,27 @@ final class KaeruInputController: IMKInputController {
             return false
         }
 
-        // Sync bidirectional surrounding text (left + right context) right before starting/triggering conversion.
         let keyKind = keyObj["kind"] as? String ?? ""
-        if !hasMarkedText || keyKind == "space" || keyKind == "convert" || keyKind == "tab" {
+        // Fast path when idle and non-typing navigation/enter/backspace keys are pressed: pass through in 0ms!
+        if !hasMarkedText && !isComposingTriggerKey(keyKind, mods: modsObj) {
+            if keyKind == "switch_direct_mode" || keyKind == "switch_kana_mode" {
+                KaeruBridge.shared.sendFireAndForget([
+                    "type": "ime_key_event",
+                    "context_id": contextId,
+                    "key": keyObj,
+                    "mods": modsObj,
+                ])
+                return true
+            }
+            return false
+        }
+
+        // Sync bidirectional surrounding text ONLY when starting a new composition or triggering conversion.
+        if !hasMarkedText || keyKind == "space" || keyKind == "convert" {
             syncSurroundingText(client: sender)
         }
 
+        inputGeneration &+= 1
         cancelPoll()
         guard let action = KaeruBridge.shared.sendAction([
             "type": "ime_key_event",
@@ -156,6 +187,14 @@ final class KaeruInputController: IMKInputController {
 
         applyAction(action, client: sender)
         return action.handled
+    }
+
+    private func isComposingTriggerKey(_ kind: String, mods: [String: Any]) -> Bool {
+        let ctrl = mods["ctrl"] as? Bool ?? false
+        let alt = mods["alt"] as? Bool ?? false
+        if alt && kind == "char" { return true } // Alt+Z retroactive fix
+        if ctrl { return false }
+        return kind == "char" || kind == "digit_select" || kind == "tab"
     }
 
     // MARK: - Input Menu
@@ -262,7 +301,7 @@ final class KaeruInputController: IMKInputController {
         }
 
         if let delayMs = action.poll_after_ms, delayMs > 0 {
-            schedulePoll(afterMs: delayMs)
+            schedulePoll(afterMs: delayMs, generation: inputGeneration)
         }
     }
 
@@ -306,11 +345,11 @@ final class KaeruInputController: IMKInputController {
         let sel = textInput.selectedRange()
         guard sel.location != NSNotFound else { return }
 
-        let leftLen = min(sel.location, 64)
+        let leftLen = min(sel.location, 48)
         let leftRange = NSRange(location: sel.location - leftLen, length: leftLen)
         let leftStr = (textInput.attributedSubstring(from: leftRange)?.string) ?? ""
 
-        let rightRange = NSRange(location: sel.location + sel.length, length: 32)
+        let rightRange = NSRange(location: sel.location + sel.length, length: 24)
         let rightStr = (textInput.attributedSubstring(from: rightRange)?.string) ?? ""
 
         let combined = leftStr + rightStr
@@ -323,22 +362,32 @@ final class KaeruInputController: IMKInputController {
         ])
     }
 
-    // MARK: - Async Poll (Live Conversion / AI Prediction)
+    // MARK: - Off-Main-Thread Debounced Poll (Auto-Show Candidates When Typing Pauses!)
 
     private func cancelPoll() {
         pollWorkItem?.cancel()
         pollWorkItem = nil
     }
 
-    private func schedulePoll(afterMs: UInt32) {
+    private func schedulePoll(afterMs: UInt32, generation: UInt64) {
         cancelPoll()
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self, let client = self.lastClient else { return }
-            if let action = KaeruBridge.shared.sendAction([
+            guard let self = self, self.inputGeneration == generation, self.hasMarkedText else { return }
+            KaeruBridge.shared.sendActionAsync([
                 "type": "poll",
                 "context_id": self.contextId,
-            ]) {
-                self.applyAction(action, client: client)
+            ]) { [weak self] action in
+                guard let self = self,
+                      self.inputGeneration == generation,
+                      self.hasMarkedText,
+                      let client = self.lastClient,
+                      let action = action else {
+                    return
+                }
+                // Only update candidate popup/preedit when poll actually produced candidates or live conversion.
+                if action.lookup.visible || action.preedit.visible {
+                    self.applyAction(action, client: client)
+                }
             }
         }
         pollWorkItem = item

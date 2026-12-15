@@ -20,10 +20,8 @@ let kaeruCandidates = IMKCandidates(
 )
 kaeruCandidates?.setDismissesAutomatically(false)
 
-// Pre-warm the local Rust conversion engine in the background so the first keystroke is instant.
-DispatchQueue.global(qos: .userInitiated).async {
-    _ = KaeruBridge.shared.ensureStarted()
-}
+// Pre-warm the local Rust conversion engine asynchronously so input-source switching never stalls.
+KaeruBridge.shared.warmUpAsync()
 
 signal(SIGTERM) { _ in
     KaeruBridge.shared.shutdown()

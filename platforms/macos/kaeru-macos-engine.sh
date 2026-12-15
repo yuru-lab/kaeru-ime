@@ -95,6 +95,7 @@ fi
 
 export DYLD_LIBRARY_PATH="$LLAMA_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 exec "$BIN" ibus-stdio \
+  --user-config \
   --v2-llama-dylib "$LLAMA_DIR/libllama.dylib" \
   --v2-model "$V2_MODEL" \
   --v2-lexicon-dir "$LEX_DIR" \

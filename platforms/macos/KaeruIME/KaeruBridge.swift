@@ -52,18 +52,33 @@ struct KaeruAction: Decodable {
     let state: KaeruStateSync?
 }
 
-// MARK: - Persistent Child-Process Bridge to `kaeru-ime ibus-stdio`
+// MARK: - Persistent Child-Process Bridge to `kaeru-ime ibus-stdio --user-config`
 
 final class KaeruBridge {
     static let shared = KaeruBridge()
 
     private let lock = NSLock()
+    private let bgQueue = DispatchQueue(label: "dev.kaeru.ime.bridge.bg", qos: .userInteractive)
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var stdoutHandle: FileHandle?
     private var readBuffer = Data()
+    private var _ready = false
+    private let readyLock = NSLock()
     private let launcherPathOverride: String?
     private let launcherArgsOverride: [String]?
+
+    var isReady: Bool {
+        readyLock.lock()
+        defer { readyLock.unlock() }
+        return _ready
+    }
+
+    private func setReady(_ val: Bool) {
+        readyLock.lock()
+        _ready = val
+        readyLock.unlock()
+    }
 
     init(launcherPath: String? = nil, launcherArgs: [String]? = nil) {
         self.launcherPathOverride = launcherPath
@@ -74,6 +89,12 @@ final class KaeruBridge {
         shutdown()
     }
 
+    func warmUpAsync() {
+        bgQueue.async { [weak self] in
+            _ = self?.ensureStarted()
+        }
+    }
+
     func ensureStarted() -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -81,10 +102,13 @@ final class KaeruBridge {
     }
 
     func reload() {
-        lock.lock()
-        defer { lock.unlock() }
-        stopLocked()
-        _ = ensureStartedLocked()
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            self.stopLocked()
+            _ = self.ensureStartedLocked()
+            self.lock.unlock()
+        }
     }
 
     func shutdown() {
@@ -98,7 +122,31 @@ final class KaeruBridge {
         stopLocked()
     }
 
-    /// Sends a JSON command dictionary and returns the decoded `KaeruAction` (or `nil` on non-action ack).
+    /// Non-blocking fire-and-forget command (never stalls macOS main thread on focus/switch).
+    func sendFireAndForget(_ payload: [String: Any]) {
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            _ = self.sendRawLocked(payload)
+            self.lock.unlock()
+        }
+    }
+
+    /// Off-main-thread async action (used for debounced typing-pause AI candidate lookup).
+    func sendActionAsync(_ payload: [String: Any], completion: @escaping (KaeruAction?) -> Void) {
+        bgQueue.async { [weak self] in
+            guard let self = self else {
+                completion(nil)
+                return
+            }
+            let act = self.sendAction(payload)
+            DispatchQueue.main.async {
+                completion(act)
+            }
+        }
+    }
+
+    /// Sends a JSON command dictionary synchronously and returns the decoded `KaeruAction`.
     func sendAction(_ payload: [String: Any]) -> KaeruAction? {
         lock.lock()
         defer { lock.unlock() }
@@ -157,7 +205,6 @@ final class KaeruBridge {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        // Drain stderr asynchronously into NSLog so the child never blocks on stderr pipe buffer.
         errPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             if data.isEmpty {
@@ -182,12 +229,12 @@ final class KaeruBridge {
         self.stdoutHandle = outPipe.fileHandleForReading
         self.readBuffer.removeAll(keepingCapacity: true)
 
-        // Consume initial `{"type":"ready", ...}` handshake line.
         guard let readyLine = readLineLocked() else {
             NSLog("[KaeruIME] Engine exited before ready handshake")
             stopLocked()
             return false
         }
+        setReady(true)
         if let readyStr = String(data: readyLine, encoding: .utf8) {
             NSLog("[KaeruIME] Engine ready: %@", readyStr)
         }
@@ -195,6 +242,7 @@ final class KaeruBridge {
     }
 
     private func stopLocked() {
+        setReady(false)
         if let stdin = stdinHandle {
             try? stdin.close()
         }
@@ -220,7 +268,7 @@ final class KaeruBridge {
                   var jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
                 return nil
             }
-            jsonData.append(0x0A) // '\n'
+            jsonData.append(0x0A)
             do {
                 try stdin.write(contentsOf: jsonData)
             } catch {

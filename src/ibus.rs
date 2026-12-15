@@ -801,11 +801,11 @@ impl IbusBridge {
             }
             comp.live_snapshot = None;
             // Only schedule a single debounced neural call after a genuine typing pause when
-            // Live Conversion is ON, OR for short/medium stems (<= 24 chars) when AI prediction is ON.
-            let want_neural_cont = cfg.prediction_enabled
-                && cfg.prediction_ai_rerank
-                && (3..=24).contains(&kana.chars().count());
-            if !private && ((want_v2_live && kana.chars().count() >= 2) || want_neural_cont) {
+            // Live Conversion is ON, OR when predictive candidate display is ON (2..=32 chars).
+            let want_neural_pred = cfg.prediction_enabled
+                && cfg.ai_rerank_enabled
+                && (2..=32).contains(&kana.chars().count());
+            if !private && ((want_v2_live && kana.chars().count() >= 2) || want_neural_pred) {
                 comp.live_conv_debounce = true;
             }
             return;
@@ -1670,7 +1670,9 @@ impl IbusBridge {
                     if self.session.is_v2() && !private {
                         let mut changed = false;
                         let mut top_surface: Option<String> = None;
-                        if cfg.live_conversion_enabled && comp.pred_reading.chars().count() >= 2 {
+                        if (cfg.live_conversion_enabled || cfg.prediction_enabled)
+                            && comp.pred_reading.chars().count() >= 2
+                        {
                             let tail_len = comp
                                 .buf
                                 .pending_ascii_tail(!comp.buf.kana_prefix().is_empty())
@@ -1690,9 +1692,11 @@ impl IbusBridge {
                             );
                             if let Some(top) = live_cands.first().cloned() {
                                 top_surface = Some(top.clone());
-                                comp.live_converted_reading = comp.pred_reading.clone();
-                                comp.live_converted_text = Some(top);
-                                changed = true;
+                                if cfg.live_conversion_enabled {
+                                    comp.live_converted_reading = comp.pred_reading.clone();
+                                    comp.live_converted_text = Some(top);
+                                    changed = true;
+                                }
                                 if cfg.prediction_enabled {
                                     let mut merged = live_cands;
                                     for p in comp.predictions.drain(..) {
@@ -1701,7 +1705,10 @@ impl IbusBridge {
                                         }
                                     }
                                     merged.truncate(cfg.prediction_limit.max(4));
-                                    comp.predictions = merged;
+                                    if !merged.is_empty() {
+                                        comp.predictions = merged;
+                                        changed = true;
+                                    }
                                 }
                             }
                         }
@@ -3380,7 +3387,14 @@ pub fn handle_stdio_command_json(
 }
 
 pub fn run_stdio(session: Session) -> Result<(), String> {
-    let mut bridge = IbusBridge::new(session);
+    run_stdio_inner(IbusBridge::new(session))
+}
+
+pub fn run_stdio_with_user_config(session: Session) -> Result<(), String> {
+    run_stdio_inner(IbusBridge::new_with_user_config(session))
+}
+
+fn run_stdio_inner(mut bridge: IbusBridge) -> Result<(), String> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     let ready = json!({
