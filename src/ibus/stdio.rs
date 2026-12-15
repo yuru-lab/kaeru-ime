@@ -36,6 +36,8 @@ enum StdioCommand {
     FocusIn {
         #[serde(default = "default_context_id")]
         context_id: String,
+        #[serde(default)]
+        app_id: Option<String>,
     },
     FocusOut {
         #[serde(default = "default_context_id")]
@@ -125,7 +127,10 @@ pub fn handle_stdio_command_json(
         StdioCommand::Poll { context_id } => {
             serde_json::to_value(bridge.poll(&context_id)?).unwrap()
         }
-        StdioCommand::FocusIn { context_id } => {
+        StdioCommand::FocusIn { context_id, app_id } => {
+            if let Some(app) = app_id.as_deref() {
+                bridge.set_client_app(&context_id, app);
+            }
             serde_json::to_value(bridge.focus_in(&context_id)).unwrap()
         }
         StdioCommand::FocusOut { context_id } => {

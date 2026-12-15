@@ -1491,4 +1491,30 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
     let pw = type_ascii(&mut bridge, "win-eng", "recieve");
     assert!(!pw.handled);
     assert!(!pw.preedit.visible);
+
+    // 7. Terminal / IDE host app exclusion: Ghostty, Windows Terminal, VSCode keep native Tab uncontested
+    bridge.set_client_app("win-term", "com.mitchellh.ghostty");
+    let _ = bridge.focus_in("win-term");
+    let _ = bridge.set_direct_mode("win-term", true);
+    let term_typed = type_ascii(&mut bridge, "win-term", "imple");
+    assert!(!term_typed.handled);
+    assert!(!term_typed.preedit.visible);
+    let term_tab = bridge
+        .process_key_event("win-term", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert!(!term_tab.handled);
+    let term_typo = type_ascii(&mut bridge, "win-term", "recieve");
+    assert!(!term_typo.preedit.visible);
+    let term_sp = bridge
+        .process_key_event("win-term", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(!term_sp.handled);
+
+    // Normal browser app (Chrome) STILL gets inline English assist & ZeroQuery!
+    bridge.set_client_app("win-chrome", "com.google.Chrome");
+    let _ = bridge.focus_in("win-chrome");
+    let _ = bridge.set_direct_mode("win-chrome", true);
+    let chrome_typed = type_ascii(&mut bridge, "win-chrome", "imple");
+    assert!(chrome_typed.preedit.visible);
+    assert_eq!(chrome_typed.preedit.text, "mentation");
 }

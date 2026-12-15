@@ -512,6 +512,25 @@ mod native_ibus {
         }
     }
 
+    unsafe extern "C" fn on_focus_in_id(
+        engine: *mut c_void,
+        _object_path: *const c_char,
+        client: *const c_char,
+        _user_data: *mut c_void,
+    ) {
+        let ctx_id = context_id_for_engine(engine);
+        if !client.is_null() {
+            if let Ok(client_str) = CStr::from_ptr(client).to_str() {
+                if let Some(lock) = NATIVE_STATE.get() {
+                    if let Ok(mut st) = lock.lock() {
+                        st.bridge.set_client_app(&ctx_id, client_str);
+                    }
+                }
+            }
+        }
+        on_focus_in(engine, std::ptr::null_mut());
+    }
+
     unsafe extern "C" fn on_focus_in(engine: *mut c_void, _user_data: *mut c_void) {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
@@ -772,6 +791,14 @@ mod native_ibus {
             eng,
             c"enable".as_ptr(),
             on_focus_in as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"focus-in-id".as_ptr(),
+            on_focus_in_id as *mut c_void,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0,

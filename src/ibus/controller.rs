@@ -104,6 +104,7 @@ pub(super) struct ContextState {
     purpose_sensitive: bool,
     hint_private: bool,
     direct_mode: bool,
+    client_app_id: String,
     direct_english: DirectEnglishState,
     pub(super) left_context: String,
     pub(super) right_context: String,
@@ -1007,6 +1008,7 @@ impl IbusBridge {
         let cfg = self.config.get().clone();
         let eligible = cfg.inline_prediction_enabled
             && cfg.zero_query_prediction_enabled
+            && !self.inline_assist_suppressed(context_id, &cfg)
             && !kaeru_engine::should_break_chain(&committed)
             && self
                 .contexts
@@ -1424,6 +1426,21 @@ impl IbusBridge {
                 direct_mode: false,
             },
         }
+    }
+
+    /// Records the active host application identifier (macOS bundle ID, Windows exe name, or
+    /// Linux IBus client name) so terminal/IDE apps can keep native Tab completion uncontested.
+    pub fn set_client_app(&mut self, context_id: &str, app_id: &str) {
+        self.ensure_active_context(context_id);
+        if let Some(ctx) = self.contexts.get_mut(context_id) {
+            ctx.client_app_id = app_id.trim().to_string();
+        }
+    }
+
+    fn inline_assist_suppressed(&self, context_id: &str, cfg: &crate::config::UserConfig) -> bool {
+        self.contexts
+            .get(context_id)
+            .is_some_and(|c| cfg.is_inline_prediction_excluded(&c.client_app_id))
     }
 
     pub fn focus_in(&mut self, context_id: &str) -> IbusAction {
@@ -2179,7 +2196,7 @@ impl IbusBridge {
         mods: ImeModifiers,
         cfg: &crate::config::UserConfig,
     ) -> Option<IbusAction> {
-        if !cfg.inline_prediction_enabled {
+        if !cfg.inline_prediction_enabled || self.inline_assist_suppressed(context_id, cfg) {
             if let Some(ctx) = self.contexts.get_mut(context_id) {
                 let had = ctx.direct_english.suggestion.is_some();
                 ctx.direct_english.clear_all();

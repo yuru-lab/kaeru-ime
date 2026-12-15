@@ -1047,9 +1047,18 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
 
         // Deferred first-key focus_in (keeps Activate/OnSetFocus 100% zero-I/O on the UI thread!)
         if pending_focus_in {
+            static HOST_EXE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let app_id = HOST_EXE_NAME
+                .get_or_init(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_default()
+                })
+                .as_str();
             if let Ok(mut pipe) = pipe_rc.try_borrow_mut() {
                 let _ = pipe.send_request_fast(
-                    &json!({"type": "focus_in", "context_id": cid}).to_string(),
+                    &json!({"type": "focus_in", "context_id": cid, "app_id": app_id}).to_string(),
                 );
             }
         }

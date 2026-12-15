@@ -82,9 +82,11 @@ final class KaeruInputController: IMKInputController {
             }
         }
         // Fire asynchronously so switching to Kaeru IME NEVER stalls macOS UI thread, even on cold start.
+        let appId = (sender as? IMKTextInput)?.bundleIdentifier() ?? ""
         KaeruBridge.shared.sendFireAndForget([
             "type": "focus_in",
             "context_id": contextId,
+            "app_id": appId,
         ])
         KaeruBridge.shared.sendFireAndForget([
             "type": "ime_key_event",

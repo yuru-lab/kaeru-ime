@@ -77,6 +77,10 @@ pub struct UserConfig {
     /// Enable post-commit zero-query next-phrase prediction before any new keystrokes.
     #[serde(default = "default_true")]
     pub zero_query_prediction_enabled: bool,
+    /// Case-insensitive app ID substrings where inline ghost predictions and direct-mode English
+    /// Tab assist are suppressed so the host app's own Tab completion (terminals, IDEs) wins.
+    #[serde(default = "default_inline_prediction_excluded_apps")]
+    pub inline_prediction_excluded_apps: Vec<String>,
     /// Enable automatic temporary ASCII input on uppercase starts (`Shift+A..Z`) and URLs/paths (`https://`, `./`, `~/`, `/cmd`, `@user`).
     #[serde(default = "default_true")]
     pub auto_ascii_enabled: bool,
@@ -139,6 +143,7 @@ impl Default for UserConfig {
             inline_prediction_enabled: true,
             inline_prediction_style: "ghost".to_string(),
             zero_query_prediction_enabled: true,
+            inline_prediction_excluded_apps: default_inline_prediction_excluded_apps(),
             auto_ascii_enabled: true,
             show_candidates_on_second_space: true,
             gpu_offload: false,
@@ -164,6 +169,20 @@ impl Default for UserConfig {
 }
 
 impl UserConfig {
+    /// Returns true if `app_id` (macOS bundle ID, Windows exe name, or Linux client name) matches
+    /// an entry in `inline_prediction_excluded_apps` (case-insensitive substring match).
+    pub fn is_inline_prediction_excluded(&self, app_id: &str) -> bool {
+        let trimmed = app_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        self.inline_prediction_excluded_apps.iter().any(|pat| {
+            let p = pat.trim().to_ascii_lowercase();
+            !p.is_empty() && low.contains(&p)
+        })
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.prediction_limit = self.prediction_limit.clamp(1, 16);
         self.prediction_debounce_ms = self.prediction_debounce_ms.clamp(60, 1500);
@@ -272,6 +291,38 @@ fn default_true() -> bool {
 
 fn default_inline_prediction_style() -> String {
     "ghost".to_string()
+}
+
+fn default_inline_prediction_excluded_apps() -> Vec<String> {
+    [
+        "ghostty",
+        "terminal",
+        "iterm",
+        "warp",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "konsole",
+        "foot",
+        "mintty",
+        "wt.exe",
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "vscode",
+        "code.exe",
+        "cursor",
+        "zed",
+        "xcode",
+        "jetbrains",
+        "intellij",
+        "neovide",
+        "emacs",
+        "vim",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 
 pub fn default_style_profiles() -> Vec<StyleProfile> {
