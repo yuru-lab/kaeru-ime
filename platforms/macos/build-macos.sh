@@ -14,9 +14,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-if [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
+if command -v cargo >/dev/null 2>&1; then
   echo "[macos] Building target/release/kaeru-ime..."
   (cd "$ROOT" && cargo build --release --bin kaeru-ime)
+elif [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
+  echo "cargo not found and $ROOT/target/release/kaeru-ime is missing." >&2
+  exit 1
 fi
 
 echo "[macos] Building KaeruIME.app bundle at $APP_DIR..."
