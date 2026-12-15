@@ -1,14 +1,13 @@
 import Cocoa
 import InputMethodKit
 
-// MARK: - macOS Native InputMethodKit Controller
+// MARK: - macOS Native InputMethodKit Controller (using native Apple IMKCandidates)
 
 @objc(KaeruInputController)
 final class KaeruInputController: IMKInputController {
-    private static let sharedPanel = CandidatePanel()
-
     private lazy var contextId: String = "mac-\(ObjectIdentifier(self).hashValue)"
     private var hasMarkedText = false
+    private var currentCandidates: [String] = []
     private var pollWorkItem: DispatchWorkItem?
     private weak var lastClient: AnyObject?
 
@@ -31,7 +30,7 @@ final class KaeruInputController: IMKInputController {
         ]) {
             applyAction(action, client: sender)
         }
-        Self.sharedPanel.hide()
+        hideCandidates()
         hasMarkedText = false
         super.deactivateServer(sender)
     }
@@ -54,12 +53,71 @@ final class KaeruInputController: IMKInputController {
                 applyAction(action, client: sender)
             }
         }
-        Self.sharedPanel.hide()
+        hideCandidates()
         hasMarkedText = false
     }
 
     override func recognizedEvents(_ sender: Any!) -> Int {
         return Int(NSEvent.EventTypeMask.keyDown.rawValue)
+    }
+
+    // MARK: - Native Apple IMKCandidates Data Source & Delegate
+
+    override func candidates(_ sender: Any!) -> [Any]! {
+        return currentCandidates
+    }
+
+    override func candidateSelected(_ candidateString: NSAttributedString!) {
+        guard let text = candidateString?.string,
+              let idx = currentCandidates.firstIndex(of: text),
+              let client = lastClient else {
+            return
+        }
+        if let resp = KaeruBridge.shared.sendAction([
+            "type": "candidate_clicked",
+            "context_id": contextId,
+            "index": idx,
+        ]) {
+            applyAction(resp, client: client)
+        }
+    }
+
+    private func hideCandidates() {
+        currentCandidates.removeAll(keepingCapacity: true)
+        kaeruCandidates?.hide()
+    }
+
+    private func showCandidates(lookup: KaeruLookupView) {
+        guard lookup.visible, !lookup.candidates.isEmpty, let panel = kaeruCandidates else {
+            hideCandidates()
+            return
+        }
+
+        let annotations = lookup.annotations ?? []
+        let displayItems: [String] = lookup.candidates.enumerated().map { idx, cand in
+            if idx < annotations.count && !annotations[idx].isEmpty {
+                return "\(cand)  (\(annotations[idx]))"
+            }
+            return cand
+        }
+        currentCandidates = displayItems
+
+        panel.setCandidateData(displayItems)
+        panel.update()
+        if !panel.isVisible() {
+            panel.show(kIMKLocateCandidatesBelowHint)
+        }
+
+        let cursorVisible = lookup.cursor_visible ?? true
+        if cursorVisible {
+            let lineIdx = min(Int(lookup.cursor_pos), max(0, displayItems.count - 1))
+            let cid = panel.candidateIdentifier(atLineNumber: lineIdx)
+            if cid != NSNotFound {
+                panel.selectCandidate(withIdentifier: cid)
+            }
+        } else {
+            panel.clearSelection()
+        }
     }
 
     // MARK: - Key Event Dispatch
@@ -126,18 +184,27 @@ final class KaeruInputController: IMKInputController {
 
     @objc private func openSettings(_ sender: Any?) {
         let fm = FileManager.default
+        let bundleRes = Bundle.main.resourceURL?.appendingPathComponent("Kaeru Settings.app").path ?? ""
         let appCandidates = [
-            "/Applications/Kaeru Settings.app",
             NSHomeDirectory() + "/Applications/Kaeru Settings.app",
+            "/Applications/Kaeru Settings.app",
+            bundleRes,
             NSHomeDirectory() + "/Library/Application Support/kaeru-ime/Kaeru Settings.app",
         ]
-        for path in appCandidates where fm.fileExists(atPath: path) {
-            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        for path in appCandidates where !path.isEmpty && fm.fileExists(atPath: path) {
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, err in
+                if let err = err {
+                    NSLog("[KaeruIME] Failed to open %@: %@", path, err.localizedDescription)
+                }
+            }
             return
         }
+
         let binCandidates = [
-            NSHomeDirectory() + "/Library/Application Support/kaeru-ime/bin/kaeru-settings",
             (Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("kaeru-settings").path) ?? "",
+            NSHomeDirectory() + "/Library/Application Support/kaeru-ime/bin/kaeru-settings",
         ]
         for path in binCandidates where !path.isEmpty && fm.isExecutableFile(atPath: path) {
             let proc = Process()
@@ -145,6 +212,7 @@ final class KaeruInputController: IMKInputController {
             try? proc.run()
             return
         }
+        NSLog("[KaeruIME] Kaeru Settings app not found")
     }
 
     @objc private func reloadEngine(_ sender: Any?) {
@@ -188,19 +256,9 @@ final class KaeruInputController: IMKInputController {
         }
 
         if action.dismiss_ui == true || !action.lookup.visible {
-            Self.sharedPanel.hide()
+            hideCandidates()
         } else {
-            let caretRect = queryCaretRect(textInput: textInput)
-            Self.sharedPanel.show(lookup: action.lookup, caretRect: caretRect) { [weak self] clickedIndex in
-                guard let self = self, let client = self.lastClient else { return }
-                if let resp = KaeruBridge.shared.sendAction([
-                    "type": "candidate_clicked",
-                    "context_id": self.contextId,
-                    "index": clickedIndex,
-                ]) {
-                    self.applyAction(resp, client: client)
-                }
-            }
+            showCandidates(lookup: action.lookup)
         }
 
         if let delayMs = action.poll_after_ms, delayMs > 0 {
@@ -239,16 +297,6 @@ final class KaeruInputController: IMKInputController {
         if charOffset <= 0 { return 0 }
         let idx = text.index(text.startIndex, offsetBy: min(charOffset, text.count))
         return text[..<idx].utf16.count
-    }
-
-    private func queryCaretRect(textInput: IMKTextInput) -> NSRect {
-        var rect = NSRect.zero
-        _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
-        if rect.origin == .zero && rect.size == .zero {
-            let mouse = NSEvent.mouseLocation
-            rect = NSRect(x: mouse.x, y: mouse.y, width: 1, height: 18)
-        }
-        return rect
     }
 
     // MARK: - Bidirectional Surrounding Text Sync (Left + Right Context)
@@ -356,7 +404,6 @@ final class KaeruInputController: IMKInputController {
         case 109: // F10 -> Halfwidth ASCII
             keyObj = ["kind": "fn_kana", "value": "halfwidth_ascii"]
         default:
-            // When Ctrl or Option is held, use `charactersIgnoringModifiers` so `Ctrl+U`, `Alt+Z`, etc. map cleanly.
             let rawChars = (ctrl || alt) ? event.charactersIgnoringModifiers : event.characters
             guard let chars = rawChars, let scalar = chars.unicodeScalars.first, chars.count == 1 else {
                 return nil
@@ -367,7 +414,6 @@ final class KaeruInputController: IMKInputController {
             }
             let chStr = String(scalar)
             if !ctrl && !alt && !shift && v >= 0x31 && v <= 0x38 {
-                // Top-row digits '1'..'8' (0-based candidate index 0..7)
                 let idx = Int(v - 0x31)
                 keyObj = ["kind": "digit_select", "value": [idx, chStr]]
             } else {

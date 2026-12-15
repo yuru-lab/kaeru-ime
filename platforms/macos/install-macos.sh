@@ -43,9 +43,16 @@ pkill -x KaeruIME >/dev/null 2>&1 || true
 sleep 0.3
 
 echo "[2/4] Installing KaeruIME.app into $IM_DIR..."
-mkdir -p "$IM_DIR" "$LEX_DST" "$(dirname "$MODEL_DST")"
+mkdir -p "$IM_DIR" "$LEX_DST" "$(dirname "$MODEL_DST")" "$HOME/Applications"
 rm -rf "$APP_DST"
 cp -R "$APP_SRC" "$APP_DST"
+if [[ -d "$APP_SRC/Contents/Resources/Kaeru Settings.app" ]]; then
+  rm -rf "$HOME/Applications/Kaeru Settings.app"
+  cp -R "$APP_SRC/Contents/Resources/Kaeru Settings.app" "$HOME/Applications/Kaeru Settings.app"
+elif [[ -d "$(dirname "$APP_SRC")/Kaeru Settings.app" ]]; then
+  rm -rf "$HOME/Applications/Kaeru Settings.app"
+  cp -R "$(dirname "$APP_SRC")/Kaeru Settings.app" "$HOME/Applications/Kaeru Settings.app"
+fi
 [[ -f "$DL_SCRIPT" ]] && cp -f "$DL_SCRIPT" "$APP_SUPPORT/download-model.sh" && chmod +x "$APP_SUPPORT/download-model.sh"
 
 echo "[3/4] Setting up lexicon & Micro-GraphRAG assets in $LEX_DST..."

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Build native macOS InputMethodKit bundle (`dist/KaeruIME.app`).
+# Build native macOS InputMethodKit bundle (`dist/KaeruIME.app`) and `dist/Kaeru Settings.app`.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${1:-$ROOT/dist}"
 APP_DIR="$OUT_DIR/KaeruIME.app"
+SETTINGS_APP="$OUT_DIR/Kaeru Settings.app"
 LLAMA_DIR="${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}"
 [[ -f "$LLAMA_DIR/libllama.dylib" ]] || LLAMA_DIR="$ROOT/.experiments/llama-build/bin"
 
@@ -24,27 +25,23 @@ mkdir -p \
   "$APP_DIR/Contents/MacOS" \
   "$APP_DIR/Contents/Frameworks" \
   "$APP_DIR/Contents/Resources/data" \
-  "$APP_DIR/Contents/Resources/licenses"
+  "$APP_DIR/Contents/Resources/licenses" \
+  "$APP_DIR/Contents/Resources/ja.lproj" \
+  "$APP_DIR/Contents/Resources/en.lproj"
 
-# 1. Compile native Swift InputMethodKit host executable
+# 1. Compile native Swift InputMethodKit host executable (uses native macOS IMKCandidates)
 swiftc -O \
   -framework Cocoa \
   -framework InputMethodKit \
   "$ROOT/platforms/macos/KaeruIME/KaeruBridge.swift" \
-  "$ROOT/platforms/macos/KaeruIME/CandidatePanel.swift" \
   "$ROOT/platforms/macos/KaeruIME/KaeruInputController.swift" \
   "$ROOT/platforms/macos/KaeruIME/main.swift" \
   -o "$APP_DIR/Contents/MacOS/KaeruIME"
 
-# 2. Bundle Rust core binary, launcher, Info.plist, data tables, and icon
+# 2. Bundle Rust core binary, launcher, Info.plist, data tables, and licenses
 cp -f "$ROOT/target/release/kaeru-ime" "$APP_DIR/Contents/MacOS/kaeru-ime"
 cp -f "$ROOT/platforms/macos/kaeru-macos-engine.sh" "$APP_DIR/Contents/MacOS/kaeru-macos-engine.sh"
 chmod +x "$APP_DIR/Contents/MacOS/KaeruIME" "$APP_DIR/Contents/MacOS/kaeru-ime" "$APP_DIR/Contents/MacOS/kaeru-macos-engine.sh"
-
-if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
-  cp -f "$ROOT/target/release/kaeru-settings" "$APP_DIR/Contents/MacOS/kaeru-settings"
-  chmod +x "$APP_DIR/Contents/MacOS/kaeru-settings"
-fi
 
 cp -f "$ROOT/platforms/macos/KaeruIME/Info.plist" "$APP_DIR/Contents/Info.plist"
 
@@ -55,36 +52,139 @@ fi
 for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
   [[ -f "$ROOT/data/$f" ]] && cp -f "$ROOT/data/$f" "$APP_DIR/Contents/Resources/data/"
 done
-if [[ -f "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" ]]; then
-  # macOS Input Menu renders menu icons at their native point size; create a crisp 16x16pt (@1x 16px + @2x 32px) TIFF!
-  TMP_ICON_DIR="$(mktemp -d)"
-  sips -z 16 16 "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" --out "$TMP_ICON_DIR/icon_16.png" >/dev/null 2>&1
-  sips -z 32 32 "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" --out "$TMP_ICON_DIR/icon_32.png" >/dev/null 2>&1
-  sips -s dpiWidth 72 -s dpiHeight 72 "$TMP_ICON_DIR/icon_16.png" >/dev/null 2>&1
-  sips -s dpiWidth 144 -s dpiHeight 144 "$TMP_ICON_DIR/icon_32.png" >/dev/null 2>&1
-  if command -v tiffutil >/dev/null 2>&1; then
-    tiffutil -cathidpicheck "$TMP_ICON_DIR/icon_16.png" "$TMP_ICON_DIR/icon_32.png" \
-      -out "$APP_DIR/Contents/Resources/kaeru-menu.tiff" >/dev/null 2>&1
-  else
-    cp -f "$TMP_ICON_DIR/icon_16.png" "$APP_DIR/Contents/Resources/kaeru-menu.tiff"
-  fi
-  rm -rf "$TMP_ICON_DIR"
-fi
 
-# Localized input-mode display names so macOS Input Menu shows "Kaeru IME (ひらがな)" instead of raw bundle IDs
-mkdir -p "$APP_DIR/Contents/Resources/ja.lproj" "$APP_DIR/Contents/Resources/en.lproj"
+# 3. Generate Apple-standard 18x16pt monochrome alpha-cutout template icon (`kaeru-menu.tiff`, @1x + @2x).
+#    Matches macOS native `あ` / `A` badges pixel-for-pixel in Light Mode, Dark Mode, and the cursor switcher pill!
+TMP_ICON_DIR="$(mktemp -d)"
+swift - "$TMP_ICON_DIR" <<'SWIFT'
+import Cocoa
+import CoreGraphics
+
+let outDir = CommandLine.arguments[1]
+
+func renderTemplate(scale: Int, outPath: String) {
+    let ptW: CGFloat = 18
+    let ptH: CGFloat = 16
+    let pxW = Int(ptW) * scale
+    let pxH = Int(ptH) * scale
+
+    guard let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: pxW,
+        pixelsHigh: pxH,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .calibratedRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
+    ) else { exit(1) }
+    rep.size = NSSize(width: ptW, height: ptH)
+
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    let ctx = NSGraphicsContext.current!.cgContext
+
+    // Solid black rounded badge (macOS treats Input Menu icons as monochrome template masks)
+    let badgeRect = CGRect(x: 0.5, y: 0.5, width: ptW - 1.0, height: ptH - 1.0)
+    let path = CGPath(roundedRect: badgeRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+    ctx.setFillColor(NSColor.black.cgColor)
+    ctx.addPath(path)
+    ctx.fillPath()
+
+    // Punch out crisp "か" with transparent alpha=0 so macOS renders the glyph cleanly in Light/Dark/Blue-Pill!
+    ctx.setBlendMode(.clear)
+    let font = NSFont(name: "HiraginoSans-W6", size: 11.5) ?? NSFont.boldSystemFont(ofSize: 11.5)
+    let str = NSAttributedString(string: "か", attributes: [
+        .font: font,
+        .foregroundColor: NSColor.black,
+    ])
+    let sz = str.size()
+    let drawPoint = NSPoint(x: (ptW - sz.width) / 2.0, y: (ptH - sz.height) / 2.0 - 0.5)
+    str.draw(at: drawPoint)
+
+    NSGraphicsContext.restoreGraphicsState()
+
+    guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
+    try! png.write(to: URL(fileURLWithPath: outPath))
+}
+
+renderTemplate(scale: 1, outPath: outDir + "/menu_1x.png")
+renderTemplate(scale: 2, outPath: outDir + "/menu_2x.png")
+SWIFT
+if command -v tiffutil >/dev/null 2>&1; then
+  tiffutil -cathidpicheck "$TMP_ICON_DIR/menu_1x.png" "$TMP_ICON_DIR/menu_2x.png" \
+    -out "$APP_DIR/Contents/Resources/kaeru-menu.tiff" >/dev/null 2>&1
+else
+  cp -f "$TMP_ICON_DIR/menu_1x.png" "$APP_DIR/Contents/Resources/kaeru-menu.tiff"
+fi
+rm -rf "$TMP_ICON_DIR"
+
+# 4. Localized display names so macOS Input Menu shows "Kaeru IME" cleanly
 cat > "$APP_DIR/Contents/Resources/ja.lproj/InfoPlist.strings" <<'EOF'
 CFBundleName = "Kaeru IME";
 CFBundleDisplayName = "Kaeru IME";
-"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME (ひらがな)";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME";
 EOF
 cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
 CFBundleName = "Kaeru IME";
 CFBundleDisplayName = "Kaeru IME";
-"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME (Hiragana)";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME";
 EOF
+
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/"
 cp -f "$ROOT/licenses/"* "$APP_DIR/Contents/Resources/licenses/" 2>/dev/null || true
+
+# 5. Build standalone `Kaeru Settings.app` bundle (and embed inside KaeruIME.app/Contents/Resources/) if kaeru-settings exists
+if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
+  echo "[macos] Packaging Kaeru Settings.app..."
+  rm -rf "$SETTINGS_APP"
+  mkdir -p "$SETTINGS_APP/Contents/MacOS" "$SETTINGS_APP/Contents/Resources"
+  cp -f "$ROOT/target/release/kaeru-settings" "$SETTINGS_APP/Contents/MacOS/kaeru-settings"
+  chmod +x "$SETTINGS_APP/Contents/MacOS/kaeru-settings"
+  if [[ -f "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.icns" ]]; then
+    cp -f "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.icns" "$SETTINGS_APP/Contents/Resources/icon.icns"
+  elif [[ -f "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" ]]; then
+    cp -f "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" "$SETTINGS_APP/Contents/Resources/icon.png"
+  fi
+  cat > "$SETTINGS_APP/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>ja</string>
+    <key>CFBundleExecutable</key>
+    <string>kaeru-settings</string>
+    <key>CFBundleIdentifier</key>
+    <string>dev.kaeru.ime.settings</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Kaeru Settings</string>
+    <key>CFBundleDisplayName</key>
+    <string>Kaeru IME 設定</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>CFBundleIconFile</key>
+    <string>icon.icns</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+EOF
+  cp -R "$SETTINGS_APP" "$APP_DIR/Contents/Resources/Kaeru Settings.app"
+  cp -f "$ROOT/target/release/kaeru-settings" "$APP_DIR/Contents/MacOS/kaeru-settings"
+  chmod +x "$APP_DIR/Contents/MacOS/kaeru-settings"
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$SETTINGS_APP" >/dev/null 2>&1 || true
+  fi
+fi
 
 # Ad-hoc sign so macOS InputMethodKit accepts the bundle locally without Gatekeeper errors
 if command -v codesign >/dev/null 2>&1; then
