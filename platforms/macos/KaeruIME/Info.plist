@@ -61,7 +61,7 @@
             <key>dev.kaeru.inputmethod.KaeruIME.Roman</key>
             <dict>
                 <key>TISIntendedLanguage</key>
-                <string>en</string>
+                <string>ja</string>
                 <key>tsInputModeDefaultStateKey</key>
                 <true/>
                 <key>tsInputModeIsVisibleKey</key>

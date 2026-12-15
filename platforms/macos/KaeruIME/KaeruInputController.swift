@@ -20,7 +20,7 @@ final class KaeruInputController: IMKInputController {
 
     override func setValue(_ value: Any!, forTag tag: Int, client sender: Any!) {
         if let modeId = value as? String {
-            let wantRoman = (modeId == Self.kModeRoman)
+            let wantRoman = modeId.hasSuffix(".Roman")
             if wantRoman != isRomanMode {
                 isRomanMode = wantRoman
                 inputGeneration &+= 1

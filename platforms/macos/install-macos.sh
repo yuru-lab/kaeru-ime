@@ -96,10 +96,25 @@ if [[ ! -f "$MODEL_DST" ]]; then
   fi
 fi
 
-# Register KaeruIME.app with macOS Text Input Services immediately so no logout is required
+# Register KaeruIME.app with macOS Text Input Services and enable both Japanese & English modes immediately
 if command -v swift >/dev/null 2>&1; then
-  swift -e 'import Carbon; import Foundation; let u = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Input Methods/KaeruIME.app") as CFURL; _ = TISRegisterInputSource(u)' >/dev/null 2>&1 || true
+  swift - <<'SWIFT' >/dev/null 2>&1 || true
+import Carbon
+import Foundation
+let u = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Input Methods/KaeruIME.app") as CFURL
+_ = TISRegisterInputSource(u)
+if let list = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource] {
+    for src in list {
+        guard let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
+        let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+        if id.hasPrefix("dev.kaeru.inputmethod.KaeruIME.") {
+            _ = TISEnableInputSource(src)
+        }
+    }
+}
+SWIFT
 fi
+killall -HUP TextInputMenuAgent >/dev/null 2>&1 || true
 
 echo ""
 echo "[OK] Kaeru IME installed to $APP_DST"
