@@ -1507,11 +1507,21 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
         .unwrap();
     assert!(!sp_code.handled);
 
-    // 6. Safety guard: password fields NEVER trigger suggestions
+    // 6. Safety guard: switching to a password field mid-word clears direct English state
+    // and NEVER triggers suggestions or captures keystrokes
+    let _ = type_ascii(&mut bridge, "win-eng", "imp");
     bridge.set_content_type("win-eng", IBUS_INPUT_PURPOSE_PASSWORD, 0);
     let pw = type_ascii(&mut bridge, "win-eng", "imple");
     assert!(!pw.handled);
     assert!(!pw.preedit.visible);
+    // Leaving the password field must NOT resurrect the stale pre-password `"imp"` buffer
+    bridge.set_content_type("win-eng", 0, 0);
+    let after_pw = type_ascii(&mut bridge, "win-eng", "le");
+    assert!(!after_pw.preedit.visible);
+    assert_ne!(
+        after_pw.preedit.ghost_display.as_deref(),
+        Some("implementation")
+    );
 
     // 7. Terminal / IDE host app exclusion: Ghostty, Windows Terminal, VSCode keep native Tab uncontested
     bridge.set_client_app("win-term", "com.mitchellh.ghostty");

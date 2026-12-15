@@ -21,20 +21,25 @@ use windows::Win32::Foundation::{
     BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetGUIThreadInfo, GetWindowLongW, SendMessageW, GUITHREADINFO, GWL_STYLE,
+};
 use windows::Win32::UI::TextServices::{
     GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
-    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, IEnumTfDisplayAttributeInfo, ITfCompartmentMgr,
-    ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_INPUTSCOPE, IEnumTfDisplayAttributeInfo,
+    ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
     ITfContextComposition, ITfDisplayAttributeInfo, ITfDisplayAttributeProvider,
     ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfEditRecord, ITfEditSession,
     ITfEditSession_Impl, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunctionProvider,
-    ITfFunctionProvider_Impl, ITfFunction_Impl, ITfInsertAtSelection, ITfKeyEventSink,
-    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemMgr, ITfSource,
-    ITfTextEditSink, ITfTextEditSink_Impl, ITfTextInputProcessor, ITfTextInputProcessorEx,
-    ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
-    ITfThreadMgrEventSink_Impl, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION,
+    ITfFunctionProvider_Impl, ITfFunction_Impl, ITfInputScope, ITfInsertAtSelection,
+    ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemMgr,
+    ITfSource, ITfTextEditSink, ITfTextEditSink_Impl, ITfTextInputProcessor,
+    ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl,
+    ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, InputScope, IS_PASSWORD,
+    IS_PRIVATE, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION,
     TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_NOQUERY,
     TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE, TF_ST_CORRECTION,
 };
@@ -91,6 +96,7 @@ struct InnerState {
     mode_kind: InputModeKind,
     direct_mode: bool,
     secure_mode: bool,
+    input_scope_sensitive: bool,
     ui_element_only: bool,
     pending_focus_in: bool,
     pending_clear_idle_context: bool,
@@ -123,6 +129,7 @@ impl Default for InnerState {
             mode_kind: InputModeKind::Idle,
             direct_mode: false,
             secure_mode: false,
+            input_scope_sensitive: false,
             ui_element_only: false,
             pending_focus_in: false,
             pending_clear_idle_context: false,
@@ -268,7 +275,61 @@ impl KaeruTextService {
         }
     }
 
+    /// Detects classic Win32 `Edit` / `RichEdit` password controls (`ES_PASSWORD` or
+    /// `EM_GETPASSWORDCHAR != 0`) in `<1µs` without touching the IPC pipe.
+    fn is_focused_win32_password_edit() -> bool {
+        unsafe {
+            let hwnd = GetFocus();
+            if hwnd.0.is_null() {
+                return false;
+            }
+            let mut cls = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut cls);
+            if len <= 0 {
+                return false;
+            }
+            let name = String::from_utf16_lossy(&cls[..len as usize]);
+            let lower = name.to_ascii_lowercase();
+            // `0x0020` (`ES_PASSWORD`) only means password on Edit / RichEdit window classes.
+            if lower == "edit" || lower.contains("richedit") {
+                const ES_PASSWORD: u32 = 0x0020;
+                const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+                let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                if (style & ES_PASSWORD) != 0 {
+                    return true;
+                }
+                if SendMessageW(hwnd, EM_GETPASSWORDCHAR, WPARAM(0), LPARAM(0)).0 != 0 {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Queries TSF `GUID_PROP_INPUTSCOPE` (`ITfInputScope`) on the active context to detect
+    /// password / PIN / private fields (`IS_PASSWORD`, `IS_PRIVATE`, `IS_NUMERIC_PASSWORD`).
+    fn query_input_scope_sensitive(context: &ITfContext, client_id: u32) -> bool {
+        if client_id == 0 {
+            return false;
+        }
+        let sensitive = Rc::new(RefCell::new(false));
+        let reader: ITfEditSession = ReadInputScopeSession {
+            context: context.clone(),
+            out: Rc::clone(&sensitive),
+            _dll_guard: crate::DllObjectGuard::new(),
+        }
+        .into();
+        unsafe {
+            let _ = context.RequestEditSession(client_id, &reader, TF_ES_SYNC | TF_ES_READ);
+        }
+        let result = *sensitive.borrow();
+        result
+    }
+
     fn is_context_disabled(thread_mgr: Option<&ITfThreadMgr>, context: Option<&ITfContext>) -> bool {
+        if Self::is_focused_win32_password_edit() {
+            return true;
+        }
         if let Some(ctx) = context {
             if let Ok(mgr) = ctx.cast::<ITfCompartmentMgr>() {
                 if Self::compartment_bool(&mgr, &GUID_COMPARTMENT_KEYBOARD_DISABLED)
@@ -824,7 +885,18 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
         if !secure_mode {
             self.advise_text_edit_sink(new_ctx.as_ref());
         }
+        let scope_sensitive = if !secure_mode {
+            new_ctx
+                .as_ref()
+                .is_some_and(|ctx| KaeruTextService::query_input_scope_sensitive(ctx, client_id))
+        } else {
+            true
+        };
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.input_scope_sensitive = scope_sensitive;
+        }
         let disabled = new_ctx.is_none()
+            || scope_sensitive
             || KaeruTextService::is_context_disabled(tm_opt.as_ref(), new_ctx.as_ref());
         if new_ctx.is_some() {
             KaeruTextService::sync_openclose_compartment(tm_opt.as_ref(), client_id, !direct_mode);
@@ -837,14 +909,19 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
         Ok(())
     }
     fn OnPushContext(&self, pic: Option<&ITfContext>) -> WinResult<()> {
-        let should_advise = if let Ok(mut st) = self.inner.try_borrow_mut() {
+        let (should_advise, client_id) = if let Ok(mut st) = self.inner.try_borrow_mut() {
             st.active_context = pic.cloned();
-            !st.secure_mode
+            (!st.secure_mode, st.client_id)
         } else {
-            false
+            (false, 0)
         };
         if should_advise {
             self.advise_text_edit_sink(pic);
+            let scope_sensitive = pic
+                .is_some_and(|ctx| KaeruTextService::query_input_scope_sensitive(ctx, client_id));
+            if let Ok(mut st) = self.inner.try_borrow_mut() {
+                st.input_scope_sensitive = scope_sensitive;
+            }
         }
         Ok(())
     }
@@ -938,6 +1015,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             return Ok(false.into());
         };
         if st.secure_mode
+            || st.input_scope_sensitive
             || KaeruTextService::is_context_disabled(st.thread_mgr.as_ref(), pic)
         {
             return Ok(false.into());
@@ -1059,6 +1137,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
         };
         let (
             secure_mode,
+            mut input_scope_sensitive,
             direct_mode_cached,
             tm_opt,
             is_idle_start,
@@ -1076,6 +1155,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                 st.pending_clear_idle_context = false;
                 (
                     st.secure_mode,
+                    st.input_scope_sensitive,
                     st.direct_mode,
                     st.thread_mgr.clone(),
                     matches!(
@@ -1091,7 +1171,15 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             }
             Err(_) => return Ok(false.into()),
         };
+        if is_idle_start && !secure_mode {
+            input_scope_sensitive =
+                KaeruTextService::query_input_scope_sensitive(context, client_id_for_read);
+            if let Ok(mut st) = self.inner.try_borrow_mut() {
+                st.input_scope_sensitive = input_scope_sensitive;
+            }
+        }
         if secure_mode
+            || input_scope_sensitive
             || KaeruTextService::is_context_disabled(tm_opt.as_ref(), Some(context))
         {
             return Ok(false.into());
@@ -1825,6 +1913,66 @@ impl ITfEditSession_Impl for ReadSurroundingSession_Impl {
                     if got_any {
                         *self.out.borrow_mut() = Some((left, right));
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lightweight read-only `ITfEditSession` querying `GUID_PROP_INPUTSCOPE` (`ITfInputScope`)
+/// to detect password / PIN / private fields (`IS_PASSWORD`, `IS_PRIVATE`, `IS_NUMERIC_PASSWORD`).
+#[implement(ITfEditSession)]
+struct ReadInputScopeSession {
+    context: ITfContext,
+    out: Rc<RefCell<bool>>,
+    _dll_guard: crate::DllObjectGuard,
+}
+
+impl ITfEditSession_Impl for ReadInputScopeSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> WinResult<()> {
+        unsafe {
+            let Ok(prop) = self.context.GetProperty(&GUID_PROP_INPUTSCOPE) else {
+                return Ok(());
+            };
+            let mut target_range = None;
+            let mut sels = [TF_SELECTION::default()];
+            let mut fetched = 0u32;
+            if self
+                .context
+                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sels, &mut fetched)
+                .is_ok()
+                && fetched > 0
+            {
+                target_range = std::mem::ManuallyDrop::take(&mut sels[0].range);
+            }
+            if target_range.is_none() {
+                target_range = self.context.GetStart(ec).ok();
+            }
+            let Some(range) = target_range else {
+                return Ok(());
+            };
+            let Ok(val) = prop.GetValue(ec, &range) else {
+                return Ok(());
+            };
+            let Ok(unk) = IUnknown::try_from(&val) else {
+                return Ok(());
+            };
+            let Ok(scope) = unk.cast::<ITfInputScope>() else {
+                return Ok(());
+            };
+            let mut scopes_ptr: *mut InputScope = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            if scope.GetInputScopes(&mut scopes_ptr, &mut count).is_ok() && !scopes_ptr.is_null() {
+                // `InputScope(57)` is `IS_NUMERIC_PASSWORD` (Windows 10+ PIN / passcode fields).
+                const IS_NUMERIC_PASSWORD_VAL: i32 = 57;
+                let slice = std::slice::from_raw_parts(scopes_ptr, count as usize);
+                let sensitive = slice.iter().any(|&s| {
+                    s == IS_PASSWORD || s == IS_PRIVATE || s.0 == IS_NUMERIC_PASSWORD_VAL
+                });
+                CoTaskMemFree(Some(scopes_ptr as *const _));
+                if sensitive {
+                    *self.out.borrow_mut() = true;
                 }
             }
         }

@@ -28,7 +28,6 @@ DefaultDirName={commonappdata}\KaeruIME
 DisableDirPage=yes
 DefaultGroupName=Kaeru IME
 DisableProgramGroupPage=yes
-LicenseFile={#StageDir}\LICENSE
 OutputDir={#OutputDir}
 OutputBaseFilename=KaeruIME-Setup-{#AppVersion}-x64
 SetupIconFile={#IconFile}

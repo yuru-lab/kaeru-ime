@@ -1637,10 +1637,12 @@ impl IbusBridge {
             ctx.left_context.clear();
             ctx.right_context.clear();
             ctx.last_chain_surface = None;
+            ctx.direct_english.clear_all();
             ctx.clear_zero_query();
             ctx.composition_id = ctx.composition_id.wrapping_add(1);
             ctx.mode = ContextMode::Idle;
         } else if private {
+            ctx.direct_english.clear_all();
             ctx.clear_zero_query();
             ctx.last_chain_surface = None;
         }

@@ -637,6 +637,7 @@ final class KaeruInputController: IMKInputController {
     }
 
     private func syncSurroundingText(client sender: Any!) {
+        guard !IsSecureEventInputEnabled() else { return }
         guard let textInput = sender as? IMKTextInput else { return }
         let sel = textInput.selectedRange()
         guard sel.location != NSNotFound else { return }
