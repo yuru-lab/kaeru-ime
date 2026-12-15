@@ -373,13 +373,18 @@ impl KaeruTextService {
             edit_action.preedit.spans.clear();
         }
         let effective_lookup = if is_pure_ghost && !action.lookup.visible {
+            let pill_text = action
+                .preedit
+                .ghost_display
+                .clone()
+                .unwrap_or_else(|| action.preedit.text.clone());
             crate::pipe_client::LookupView {
                 visible: true,
                 page_size: 1,
                 cursor_pos: 0,
                 cursor_visible: true,
                 compact_chip: true,
-                candidates: vec![action.preedit.text.clone()],
+                candidates: vec![pill_text],
                 annotations: vec!["Tab".to_string()],
                 phase: "inline_ghost".to_string(),
                 detail: String::new(),
@@ -1236,13 +1241,18 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                     if show_ghost_chip {
                         let anchor = ghost_anchor.or(st.last_anchor);
                         if let Some(ref popup) = st.popup {
+                            let pill_text = action
+                                .preedit
+                                .ghost_display
+                                .clone()
+                                .unwrap_or_else(|| action.preedit.text.clone());
                             let chip = crate::pipe_client::LookupView {
                                 visible: true,
                                 page_size: 1,
                                 cursor_pos: 0,
                                 cursor_visible: true,
                                 compact_chip: true,
-                                candidates: vec![action.preedit.text.clone()],
+                                candidates: vec![pill_text],
                                 annotations: vec!["Tab".to_string()],
                                 phase: "english_ghost".to_string(),
                                 detail: String::new(),

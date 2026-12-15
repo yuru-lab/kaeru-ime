@@ -65,6 +65,8 @@ pub struct PreeditView {
     pub cursor_chars: u32,
     #[serde(default)]
     pub spans: Vec<PreeditSpan>,
+    #[serde(default)]
+    pub ghost_display: Option<String>,
 }
 
 fn default_true() -> bool {

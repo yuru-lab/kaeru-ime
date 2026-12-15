@@ -38,6 +38,7 @@ swiftc -O \
   -framework Cocoa \
   -framework InputMethodKit \
   "$ROOT/platforms/macos/KaeruIME/KaeruBridge.swift" \
+  "$ROOT/platforms/macos/KaeruIME/KaeruCandidateWindow.swift" \
   "$ROOT/platforms/macos/KaeruIME/KaeruGhostOverlay.swift" \
   "$ROOT/platforms/macos/KaeruIME/KaeruInputController.swift" \
   "$ROOT/platforms/macos/KaeruIME/main.swift" \

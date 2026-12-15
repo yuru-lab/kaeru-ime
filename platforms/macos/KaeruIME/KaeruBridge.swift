@@ -13,6 +13,7 @@ struct KaeruPreeditView: Decodable {
     let text: String
     let cursor_chars: UInt32
     let spans: [KaeruPreeditSpan]
+    let ghost_display: String?
 }
 
 struct KaeruLookupView: Decodable {

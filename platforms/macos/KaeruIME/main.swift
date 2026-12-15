@@ -12,15 +12,6 @@ if server == nil {
     exit(1)
 }
 
-// Use macOS's native InputMethodKit candidate window (identical look & feel to Apple Japanese IM,
-// including Light/Dark Mode, Liquid Glass, fonts, shadows, and automatic caret placement).
-let kaeruCandidates = IMKCandidates(
-    server: server,
-    panelType: kIMKSingleColumnScrollingCandidatePanel
-)
-kaeruCandidates?.setDismissesAutomatically(false)
-kaeruCandidates?.setAttributes([IMKCandidatesSendServerKeyEventFirst: true])
-
 // Pre-warm the local Rust conversion engine asynchronously so input-source switching never stalls.
 KaeruBridge.shared.warmUpAsync()
 

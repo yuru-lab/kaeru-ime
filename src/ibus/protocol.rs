@@ -74,6 +74,9 @@ pub struct PreeditView {
     pub text: String,
     pub cursor_chars: u32,
     pub spans: Vec<PreeditSpan>,
+    /// Optional full-word label for below-caret micro-pills (e.g. `"humans"` when `text` is suffix `"ns"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ghost_display: Option<String>,
 }
 
 fn default_true() -> bool {

@@ -192,108 +192,45 @@ final class KaeruInputController: IMKInputController {
         return Int(NSEvent.EventTypeMask.keyDown.rawValue)
     }
 
-    // MARK: - Native Apple IMKCandidates Data Source & Delegate
-
-    override func candidates(_ sender: Any!) -> [Any]! {
-        return currentCandidates
-    }
-
-    override func candidateSelected(_ candidateString: NSAttributedString!) {
-        guard let text = candidateString?.string,
-              let idx = currentCandidates.firstIndex(of: text),
-              let client = lastClient else {
-            return
-        }
-        inputGeneration &+= 1
-        cancelPoll()
-        if let resp = KaeruBridge.shared.sendAction([
-            "type": "candidate_clicked",
-            "context_id": contextId,
-            "index": idx,
-        ]) {
-            applyAction(resp, client: client)
-        }
-    }
+    // MARK: - Native Frosted-Glass Candidate Window (`KaeruCandidateWindow`)
 
     private func hideCandidates() {
         if !currentCandidates.isEmpty {
             currentCandidates.removeAll(keepingCapacity: true)
         }
-        if kaeruCandidates?.isVisible() == true {
-            kaeruCandidates?.hide()
-        }
+        KaeruCandidateWindow.shared.hide()
     }
 
-    private func applyCandidateSelection(
-        panel: IMKCandidates,
-        displayItems: [String],
-        cursorPos: Int,
-        cursorVisible: Bool
-    ) {
-        guard cursorVisible, !displayItems.isEmpty else {
-            panel.clearSelection()
-            return
-        }
-        let idx = min(max(0, cursorPos), displayItems.count - 1)
-        let targetText = displayItems[idx]
-        var cid = panel.candidateStringIdentifier(targetText)
-        if cid == NSNotFound {
-            cid = panel.candidateIdentifier(atLineNumber: idx)
-        }
-        if cid != NSNotFound {
-            _ = panel.selectCandidate(withIdentifier: cid)
-        }
-    }
-
-    private func showCandidates(lookup: KaeruLookupView) {
-        guard lookup.visible, !lookup.candidates.isEmpty, let panel = kaeruCandidates else {
+    private func showCandidates(lookup: KaeruLookupView, client: IMKTextInput) {
+        guard lookup.visible, !lookup.candidates.isEmpty else {
             hideCandidates()
             return
         }
-
-        let displayItems = lookup.candidates
-        let wasVisible = panel.isVisible()
-        let dataChanged = (displayItems != currentCandidates)
-        let cursorVisible = lookup.cursor_visible ?? true
-        let cursorPos = Int(lookup.cursor_pos)
-
-        if dataChanged || !wasVisible {
-            currentCandidates = displayItems
-            panel.setCandidateData(displayItems)
-            panel.update()
-            if !wasVisible {
-                panel.show(kIMKLocateCandidatesBelowHint)
+        currentCandidates = lookup.candidates
+        KaeruCandidateWindow.shared.onSelect = { [weak self] idx in
+            guard let self = self, let cl = self.lastClient else { return }
+            self.inputGeneration &+= 1
+            self.cancelPoll()
+            if let resp = KaeruBridge.shared.sendAction([
+                "type": "candidate_clicked",
+                "context_id": self.contextId,
+                "index": idx,
+            ]) {
+                self.applyAction(resp, client: cl)
             }
-            applyCandidateSelection(
-                panel: panel,
-                displayItems: displayItems,
-                cursorPos: cursorPos,
-                cursorVisible: cursorVisible
-            )
-            // Re-apply after IMKCandidates completes its async layout pass on initial open/data reload
-            // so macOS never resets highlight back to row 0 (e.g. 2nd Space opening at index 1).
-            let gen = inputGeneration
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self,
-                      self.inputGeneration == gen,
-                      panel.isVisible(),
-                      self.currentCandidates == displayItems else { return }
-                self.applyCandidateSelection(
-                    panel: panel,
-                    displayItems: displayItems,
-                    cursorPos: cursorPos,
-                    cursorVisible: cursorVisible
-                )
-            }
-        } else {
-            // Candidate list unchanged (e.g. Space / Up / Down / Tab stepping): ONLY move selection!
-            applyCandidateSelection(
-                panel: panel,
-                displayItems: displayItems,
-                cursorPos: cursorPos,
-                cursorVisible: cursorVisible
-            )
         }
+        KaeruCandidateWindow.shared.onPage = { [weak self] delta in
+            guard let self = self, let cl = self.lastClient else { return }
+            self.inputGeneration &+= 1
+            self.cancelPoll()
+            if let resp = KaeruBridge.shared.sendAction([
+                "type": delta > 0 ? "page_down" : "page_up",
+                "context_id": self.contextId,
+            ]) {
+                self.applyAction(resp, client: cl)
+            }
+        }
+        KaeruCandidateWindow.shared.update(lookup: lookup, for: client)
     }
 
     // MARK: - Key Event Dispatch
@@ -499,7 +436,7 @@ final class KaeruInputController: IMKInputController {
                 hasMarkedText = false
                 isGhostAnchor = false
             }
-            let ghostText = action.preedit.text
+            let ghostText = action.preedit.ghost_display ?? action.preedit.text
             let gen = inputGeneration
             // Wait 1 frame (~16ms) so Chrome/Electron/AppKit finishes inserting committed or
             // passed-through characters, then plant the invisible `\u{200B}` anchor (so macOS
@@ -540,7 +477,7 @@ final class KaeruInputController: IMKInputController {
                 KaeruGhostOverlay.shared.hide()
             }
         } else {
-            showCandidates(lookup: action.lookup)
+            showCandidates(lookup: action.lookup, client: textInput)
         }
 
         if let delayMs = action.poll_after_ms, delayMs > 0 {

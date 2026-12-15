@@ -937,6 +937,7 @@ impl IbusBridge {
                         focused: false,
                         ghost: true,
                     }],
+                    ghost_display: None,
                 },
                 lookup: LookupView::default(),
                 poll_after_ms,
@@ -1240,6 +1241,7 @@ impl IbusBridge {
                 text: full_preedit,
                 cursor_chars,
                 spans,
+                ghost_display: None,
             },
             lookup: LookupView {
                 visible: conv.lookup_visible && !candidates.is_empty(),
@@ -1415,6 +1417,7 @@ impl IbusBridge {
                 text: preedit_text,
                 cursor_chars,
                 spans: preedit_spans,
+                ghost_display: None,
             },
             lookup,
             poll_after_ms,
@@ -2169,9 +2172,13 @@ impl IbusBridge {
     ) -> IbusAction {
         let mut act = self.empty_action(context_id, handled, None);
         if let Some(sugg) = suggestion {
-            let ghost_text = match sugg {
-                DirectEnglishSuggestion::Completion { suffix, .. } => suffix.clone(),
-                DirectEnglishSuggestion::Typo { corrected, .. } => format!("→ {corrected}"),
+            let (ghost_text, ghost_display) = match sugg {
+                DirectEnglishSuggestion::Completion { suffix, full_word } => {
+                    (suffix.clone(), Some(full_word.clone()))
+                }
+                DirectEnglishSuggestion::Typo { corrected, .. } => {
+                    (format!("→ {corrected}"), None)
+                }
             };
             act.preedit = PreeditView {
                 visible: true,
@@ -2182,6 +2189,7 @@ impl IbusBridge {
                     focused: false,
                     ghost: true,
                 }],
+                ghost_display,
             };
         } else if had_ghost_before {
             act.dismiss_ui = true;

@@ -50,13 +50,6 @@ final class KaeruGhostOverlay {
             let sz = attr.size()
             let drawY = max(0.0, (bounds.height - sz.height) * 0.5)
             attr.draw(at: NSPoint(x: 8.0, y: drawY))
-
-            // Subtle hairline border matching macOS native popovers
-            let borderRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-            let path = NSBezierPath(roundedRect: borderRect, xRadius: 6.0, yRadius: 6.0)
-            NSColor.separatorColor.withAlphaComponent(0.45).setStroke()
-            path.lineWidth = 0.75
-            path.stroke()
         }
 
         func idealSize() -> NSSize {
