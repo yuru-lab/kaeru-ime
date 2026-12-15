@@ -68,6 +68,31 @@ final class KaeruInputController: IMKInputController {
         super.setValue(value, forTag: tag, client: sender)
     }
 
+    private static func isUnsafeReplacementRangeApp(_ bundleId: String) -> Bool {
+        // Chromium / Electron `remote_cocoa` (`BridgedContentView`) has a known upstream bug where
+        // `insertText(_:replacementRange:)` with a non-NSNotFound range can wipe the entire input
+        // field (especially Chrome Omnibox & React inputs). Never invoke it on these hosts!
+        let low = bundleId.lowercased()
+        let unsafeTokens = [
+            "chrome",
+            "chromium",
+            "thebrowser", // Arc
+            "brave",
+            "edgemac",
+            "vivaldi",
+            "opera",
+            "slack",
+            "discord",
+            "notion",
+            "openai.chat",
+            "obsidian",
+            "electron",
+            "figma",
+            "linear",
+        ]
+        return unsafeTokens.contains { low.contains($0) }
+    }
+
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         lastClient = sender as AnyObject?
@@ -83,10 +108,12 @@ final class KaeruInputController: IMKInputController {
         }
         // Fire asynchronously so switching to Kaeru IME NEVER stalls macOS UI thread, even on cold start.
         let appId = (sender as? IMKTextInput)?.bundleIdentifier() ?? ""
+        let supportsReplace = !Self.isUnsafeReplacementRangeApp(appId)
         KaeruBridge.shared.sendFireAndForget([
             "type": "focus_in",
             "context_id": contextId,
             "app_id": appId,
+            "supports_surrounding_replace": supportsReplace,
         ])
         KaeruBridge.shared.sendFireAndForget([
             "type": "ime_key_event",
@@ -403,15 +430,32 @@ final class KaeruInputController: IMKInputController {
         var committedViaReplace = false
         if let del = action.delete_surrounding_chars, del > 0 {
             clearGhostAnchor(on: textInput)
+            let appId = textInput.bundleIdentifier() ?? ""
             let sel = textInput.selectedRange()
-            if sel.location != NSNotFound && sel.location >= del {
+            if !Self.isUnsafeReplacementRangeApp(appId),
+               sel.location != NSNotFound,
+               sel.length == 0,
+               sel.location >= del
+            {
                 let replaceRange = NSRange(location: sel.location - del, length: del)
-                let replacement = action.commit_text ?? ""
-                textInput.insertText(replacement, replacementRange: replaceRange)
-                hasMarkedText = false
-                isGhostAnchor = false
-                committedViaReplace = true
+                let existing = textInput.string(from: replaceRange, actualRange: nil)
+                    ?? textInput.attributedSubstring(from: replaceRange)?.string
+                let matchesExpected: Bool
+                if let expected = action.delete_expected_text, !expected.isEmpty {
+                    matchesExpected = (existing == expected)
+                } else {
+                    matchesExpected = (existing != nil)
+                }
+                if matchesExpected {
+                    let replacement = action.commit_text ?? ""
+                    textInput.insertText(replacement, replacementRange: replaceRange)
+                    hasMarkedText = false
+                    isGhostAnchor = false
+                }
             }
+            // Never fall through to unguarded `insertText` when a surrounding-delete action was
+            // aborted for safety (avoids duplicating words like `margemerge`).
+            committedViaReplace = true
         }
 
         if !committedViaReplace, let commit = action.commit_text, !commit.isEmpty {

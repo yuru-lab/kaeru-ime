@@ -105,6 +105,7 @@ pub(super) struct ContextState {
     hint_private: bool,
     direct_mode: bool,
     client_app_id: String,
+    surrounding_replace_unsupported: bool,
     direct_english: DirectEnglishState,
     pub(super) left_context: String,
     pub(super) right_context: String,
@@ -453,6 +454,7 @@ impl IbusBridge {
             .learn_retroactive_fix(&fix.reading, &fix.new_surface);
         let mut act = self.empty_action(context_id, true, Some(replacement));
         act.delete_surrounding_chars = del_chars;
+        act.delete_expected_text = Some(combined_old);
         act.dismiss_ui = true;
         Some(act)
     }
@@ -890,6 +892,7 @@ impl IbusBridge {
             handled,
             dismiss_ui: false,
             delete_surrounding_chars: 0,
+            delete_expected_text: None,
             commit_text,
             preedit: PreeditView::default(),
             lookup: LookupView::default(),
@@ -927,6 +930,7 @@ impl IbusBridge {
                 handled: true,
                 dismiss_ui: false,
                 delete_surrounding_chars: 0,
+            delete_expected_text: None,
                 commit_text,
                 preedit: PreeditView {
                     visible: true,
@@ -954,6 +958,7 @@ impl IbusBridge {
                 handled: true,
                 dismiss_ui: false,
                 delete_surrounding_chars: 0,
+            delete_expected_text: None,
                 commit_text,
                 preedit: PreeditView::default(),
                 lookup: LookupView {
@@ -984,6 +989,7 @@ impl IbusBridge {
             handled: true,
             dismiss_ui: false,
             delete_surrounding_chars: 0,
+            delete_expected_text: None,
             commit_text,
             preedit: PreeditView::default(),
             lookup: LookupView {
@@ -1235,6 +1241,7 @@ impl IbusBridge {
             handled: true,
             dismiss_ui: false,
             delete_surrounding_chars: 0,
+            delete_expected_text: None,
             commit_text,
             preedit: PreeditView {
                 visible: !full_preedit.is_empty(),
@@ -1411,6 +1418,7 @@ impl IbusBridge {
             handled: true,
             dismiss_ui: false,
             delete_surrounding_chars: 0,
+            delete_expected_text: None,
             commit_text,
             preedit: PreeditView {
                 visible: !preedit_text.is_empty(),
@@ -1437,6 +1445,16 @@ impl IbusBridge {
         self.ensure_active_context(context_id);
         if let Some(ctx) = self.contexts.get_mut(context_id) {
             ctx.client_app_id = app_id.trim().to_string();
+        }
+    }
+
+    /// Records whether the active host app safely supports surrounding-text replacement
+    /// (false for Chromium/Electron apps on macOS where `insertText:replacementRange:` can wipe
+    /// the entire input field). Prefix completion (`delete_surrounding_chars == 0`) stays active.
+    pub fn set_client_supports_surrounding_replace(&mut self, context_id: &str, supported: bool) {
+        self.ensure_active_context(context_id);
+        if let Some(ctx) = self.contexts.get_mut(context_id) {
+            ctx.surrounding_replace_unsupported = !supported;
         }
     }
 
@@ -2062,6 +2080,7 @@ impl IbusBridge {
         left_context: &str,
         word: &str,
         user_dict: &[crate::config::UserDictEntry],
+        allow_typo_replace: bool,
     ) -> Option<DirectEnglishSuggestion> {
         if word.len() < 3 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
             return None;
@@ -2133,29 +2152,33 @@ impl IbusBridge {
             }
         }
 
-        // 2. Check high-confidence typo (`definately`, `recieve`, `teh`, `wrold`).
-        //    If a valid prefix completion also exists, prefer completion UNLESS `word` is a known
-        //    human typo whose target is >=33x more frequent than the prefix word (e.g. `teh` -> `the`
-        //    beats rare proper noun `tehran`, while `imple` -> `implementation` beats `implies`).
-        let is_human = eng.is_known_human_typo(word);
-        if is_human || (best_completion.is_none() && eng.has_dist1_common_typo(prev_word.as_deref(), word)) {
-            let corrected = eng.correct_word(prev_word.as_deref(), word);
-            if !corrected.eq_ignore_ascii_case(word) {
-                let typo_wins = match &best_completion {
-                    None => true,
-                    Some((_, prefix_lf, matched_bigram)) => {
-                        !matched_bigram
-                            && is_human
-                            && eng
-                                .word_log_freq(&corrected)
-                                .is_some_and(|typo_lf| typo_lf >= *prefix_lf + 3.5)
+        // 2. High-confidence typo suggestion (`definately`, `recieve`, `teh`, `wrold`), accepted
+        //    explicitly via Tab (never forcibly rewritten on Space, and skipped on host apps
+        //    whose surrounding-text replacement API is known to be unsafe).
+        if allow_typo_replace {
+            let is_human = eng.is_known_human_typo(word);
+            if is_human
+                || (best_completion.is_none()
+                    && eng.has_dist1_common_typo(prev_word.as_deref(), word))
+            {
+                let corrected = eng.correct_word(prev_word.as_deref(), word);
+                if !corrected.eq_ignore_ascii_case(word) {
+                    let typo_wins = match &best_completion {
+                        None => true,
+                        Some((_, prefix_lf, matched_bigram)) => {
+                            !matched_bigram
+                                && is_human
+                                && eng
+                                    .word_log_freq(&corrected)
+                                    .is_some_and(|typo_lf| typo_lf >= *prefix_lf + 3.5)
+                        }
+                    };
+                    if typo_wins {
+                        return Some(DirectEnglishSuggestion::Typo {
+                            raw_word: word.to_string(),
+                            corrected,
+                        });
                     }
-                };
-                if typo_wins {
-                    return Some(DirectEnglishSuggestion::Typo {
-                        raw_word: word.to_string(),
-                        corrected,
-                    });
                 }
             }
         }
@@ -2259,10 +2282,12 @@ impl IbusBridge {
                             ctx.direct_english.word_buf = corrected.clone();
                             ctx.direct_english.suggestion = None;
                             ctx.direct_english.suppressed_word = None;
-                            ctx.direct_english.pending_undo = Some((raw_word, corrected.clone()));
+                            ctx.direct_english.pending_undo =
+                                Some((raw_word.clone(), corrected.clone()));
                         }
                         let mut act = self.empty_action(context_id, true, Some(corrected));
                         act.delete_surrounding_chars = del;
+                        act.delete_expected_text = Some(raw_word);
                         act.dismiss_ui = true;
                         Some(act)
                     }
@@ -2284,35 +2309,8 @@ impl IbusBridge {
                 }
             }
             ImeKey::Space => {
-                let typo_to_apply = self.contexts.get(context_id).and_then(|ctx| {
-                    match ctx.direct_english.suggestion.as_ref() {
-                        Some(DirectEnglishSuggestion::Typo {
-                            raw_word,
-                            corrected,
-                        }) if ctx.direct_english.suppressed_word.as_deref()
-                            != Some(raw_word.as_str()) =>
-                        {
-                            Some((raw_word.clone(), corrected.clone()))
-                        }
-                        _ => None,
-                    }
-                });
-                if let Some((raw_word, corrected)) = typo_to_apply {
-                    let del = raw_word.chars().count();
-                    let committed = format!("{corrected} ");
-                    if let Some(ctx) = self.contexts.get_mut(context_id) {
-                        ctx.append_context(&committed);
-                        ctx.direct_english.word_buf.clear();
-                        ctx.direct_english.poisoned_token = false;
-                        ctx.direct_english.suggestion = None;
-                        ctx.direct_english.suppressed_word = None;
-                        ctx.direct_english.pending_undo = Some((raw_word, committed.clone()));
-                    }
-                    let mut act = self.empty_action(context_id, true, Some(committed));
-                    act.delete_surrounding_chars = del;
-                    act.dismiss_ui = true;
-                    return Some(act);
-                }
+                // Space always passes through untouched (never silently rewrites words or risks
+                // deleting text behind the user's back; typo suggestions are accepted explicitly via Tab).
                 let had_ghost = if let Some(ctx) = self.contexts.get_mut(context_id) {
                     let had = ctx.direct_english.suggestion.is_some();
                     if !ctx.direct_english.word_buf.is_empty() {
@@ -2352,10 +2350,11 @@ impl IbusBridge {
                     }
                     let mut act = self.empty_action(context_id, true, Some(raw_word));
                     act.delete_surrounding_chars = del;
+                    act.delete_expected_text = Some(committed);
                     act.dismiss_ui = true;
                     return Some(act);
                 }
-                let (had_ghost, word_after, left_ctx, suppressed) = {
+                let (had_ghost, word_after, left_ctx, suppressed, allow_typo_replace) = {
                     let ctx = self.contexts.get_mut(context_id)?;
                     let had = ctx.direct_english.suggestion.is_some();
                     if !ctx.direct_english.word_buf.is_empty() {
@@ -2368,6 +2367,7 @@ impl IbusBridge {
                         ctx.direct_english.word_buf.clone(),
                         ctx.left_context.clone(),
                         ctx.direct_english.suppressed_word.clone(),
+                        !ctx.surrounding_replace_unsupported,
                     )
                 };
                 let next_sugg = if suppressed.as_deref() == Some(word_after.as_str()) {
@@ -2379,6 +2379,7 @@ impl IbusBridge {
                             &left_ctx,
                             &word_after,
                             &cfg.user_dictionary,
+                            allow_typo_replace,
                         )
                     })
                 };
@@ -2397,7 +2398,7 @@ impl IbusBridge {
                 }
             }
             ImeKey::Char(ch) => {
-                let (had_ghost, word_after, left_ctx, suppressed, poisoned) = {
+                let (had_ghost, word_after, left_ctx, suppressed, poisoned, allow_typo_replace) = {
                     let ctx = self.contexts.get_mut(context_id)?;
                     ctx.direct_english.pending_undo = None;
                     let had = ctx.direct_english.suggestion.is_some();
@@ -2438,6 +2439,7 @@ impl IbusBridge {
                         ctx.left_context.clone(),
                         ctx.direct_english.suppressed_word.clone(),
                         ctx.direct_english.poisoned_token,
+                        !ctx.surrounding_replace_unsupported,
                     )
                 };
                 let next_sugg = if poisoned
@@ -2452,6 +2454,7 @@ impl IbusBridge {
                             &left_ctx,
                             &word_after,
                             &cfg.user_dictionary,
+                            allow_typo_replace,
                         )
                     })
                 };

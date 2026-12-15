@@ -46,6 +46,7 @@ struct KaeruAction: Decodable {
     let handled: Bool
     let dismiss_ui: Bool?
     let delete_surrounding_chars: Int?
+    let delete_expected_text: String?
     let commit_text: String?
     let preedit: KaeruPreeditView
     let lookup: KaeruLookupView

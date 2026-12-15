@@ -108,6 +108,10 @@ pub struct IbusAction {
     pub dismiss_ui: bool,
     #[serde(default)]
     pub delete_surrounding_chars: usize,
+    /// Expected text immediately preceding the caret when `delete_surrounding_chars > 0`.
+    /// Frontends verify this matches before deleting so mismatched offsets can NEVER wipe text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_expected_text: Option<String>,
     pub commit_text: Option<String>,
     pub preedit: PreeditView,
     pub lookup: LookupView,

@@ -1456,23 +1456,43 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                         && fetched > 0
                     {
                         if let Some(sel_range) = std::mem::ManuallyDrop::take(&mut sels[0].range) {
-                            let del = self.action.delete_surrounding_chars.min(256) as i32;
-                            let _ = sel_range.Collapse(ec, TF_ANCHOR_START);
-                            let mut shifted = 0i32;
-                            let _ = sel_range.ShiftStart(ec, -del, &mut shifted, std::ptr::null());
-                            let _ = sel_range.SetText(ec, 0, &utf16);
-                            let _ = sel_range.Collapse(ec, TF_ANCHOR_END);
-                            let mut new_sel = TF_SELECTION {
-                                range: std::mem::ManuallyDrop::new(Some(sel_range)),
-                                style: TF_SELECTIONSTYLE {
-                                    ase: TF_AE_NONE,
-                                    fInterimChar: false.into(),
-                                },
-                            };
-                            let _ = self
-                                .context
-                                .SetSelection(ec, std::slice::from_ref(&new_sel));
-                            std::mem::ManuallyDrop::drop(&mut new_sel.range);
+                            let is_empty = sel_range.IsEmpty(ec).map(|b| b.as_bool()).unwrap_or(false);
+                            if is_empty {
+                                let del = self.action.delete_surrounding_chars.min(256) as i32;
+                                let _ = sel_range.Collapse(ec, TF_ANCHOR_START);
+                                let mut shifted = 0i32;
+                                let _ = sel_range.ShiftStart(ec, -del, &mut shifted, std::ptr::null());
+                                let mut matches_expected = shifted.unsigned_abs() as usize
+                                    == self.action.delete_surrounding_chars;
+                                if matches_expected {
+                                    if let Some(ref expected) = self.action.delete_expected_text {
+                                        let mut buf = [0u16; 256];
+                                        let mut got = 0u32;
+                                        if sel_range.GetText(ec, 0, &mut buf, &mut got).is_ok() {
+                                            let existing =
+                                                String::from_utf16_lossy(&buf[..got as usize]);
+                                            matches_expected = existing == *expected;
+                                        } else {
+                                            matches_expected = false;
+                                        }
+                                    }
+                                }
+                                if matches_expected {
+                                    let _ = sel_range.SetText(ec, 0, &utf16);
+                                    let _ = sel_range.Collapse(ec, TF_ANCHOR_END);
+                                    let mut new_sel = TF_SELECTION {
+                                        range: std::mem::ManuallyDrop::new(Some(sel_range)),
+                                        style: TF_SELECTIONSTYLE {
+                                            ase: TF_AE_NONE,
+                                            fInterimChar: false.into(),
+                                        },
+                                    };
+                                    let _ = self
+                                        .context
+                                        .SetSelection(ec, std::slice::from_ref(&new_sel));
+                                    std::mem::ManuallyDrop::drop(&mut new_sel.range);
+                                }
+                            }
                         }
                     }
                 }

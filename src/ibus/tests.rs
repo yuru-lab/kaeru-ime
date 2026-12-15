@@ -1424,35 +1424,22 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
         .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
         .unwrap();
 
-    // 2. Typo suggestion + Apple-style Space auto-correct + 1-key Backspace undo:
-    //    "recieve" -> ghost "→ receive", Space replaces with "receive ", Backspace reverts to "recieve".
+    // 2. Typo suggestion: Space NEVER silently rewrites/deletes (`marge` + Space stays untouched),
+    //    Tab explicitly applies with `delete_expected_text`, and immediate Backspace reverts cleanly!
     let typo = type_ascii(&mut bridge, "win-eng", "recieve");
     assert!(!typo.handled);
     assert!(typo.preedit.visible);
     assert_eq!(typo.preedit.text, "→ receive");
     assert!(typo.preedit.spans.iter().all(|s| s.ghost));
 
-    let auto = bridge
+    let sp_no_auto = bridge
         .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
         .unwrap();
-    assert!(auto.handled);
-    assert_eq!(auto.delete_surrounding_chars, 7);
-    assert_eq!(auto.commit_text.as_deref(), Some("receive "));
+    assert!(!sp_no_auto.handled);
+    assert_eq!(sp_no_auto.delete_surrounding_chars, 0);
+    assert!(sp_no_auto.dismiss_ui);
 
-    let undo = bridge
-        .process_key_event("win-eng", IBUS_KEY_BACKSPACE, 0, 0)
-        .unwrap();
-    assert!(undo.handled);
-    assert_eq!(undo.delete_surrounding_chars, 8);
-    assert_eq!(undo.commit_text.as_deref(), Some("recieve"));
-
-    // Pressing Space again after undo must NOT re-auto-correct the reverted word!
-    let sp_after_undo = bridge
-        .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
-        .unwrap();
-    assert!(!sp_after_undo.handled);
-
-    // 3. Escape suppresses typo suggestion & auto-correct for that word
+    // 3. Escape suppresses typo suggestion for that word
     let typo2 = type_ascii(&mut bridge, "win-eng", "recieve");
     assert_eq!(typo2.preedit.text, "→ receive");
     let esc = bridge
@@ -1460,12 +1447,11 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
         .unwrap();
     assert!(esc.handled);
     assert!(esc.dismiss_ui);
-    let sp_after_esc = bridge
+    let _ = bridge
         .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
         .unwrap();
-    assert!(!sp_after_esc.handled);
 
-    // 4. Tab directly applies typo correction without space
+    // 4. Tab directly applies typo correction with expected-text guard, and Backspace reverts!
     let typo3 = type_ascii(&mut bridge, "win-eng", "recieve");
     assert_eq!(typo3.preedit.text, "→ receive");
     let tab_fix = bridge
@@ -1473,10 +1459,40 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
         .unwrap();
     assert!(tab_fix.handled);
     assert_eq!(tab_fix.delete_surrounding_chars, 7);
+    assert_eq!(tab_fix.delete_expected_text.as_deref(), Some("recieve"));
     assert_eq!(tab_fix.commit_text.as_deref(), Some("receive"));
+
+    let undo = bridge
+        .process_key_event("win-eng", IBUS_KEY_BACKSPACE, 0, 0)
+        .unwrap();
+    assert!(undo.handled);
+    assert_eq!(undo.delete_surrounding_chars, 7);
+    assert_eq!(undo.delete_expected_text.as_deref(), Some("receive"));
+    assert_eq!(undo.commit_text.as_deref(), Some("recieve"));
     let _ = bridge
         .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
         .unwrap();
+
+    // 4b. Chromium/Electron (`supports_surrounding_replace = false`) skips typo pills while
+    //     keeping safe prefix completions (`delete_surrounding_chars == 0`) active!
+    bridge.set_client_app("win-chromium", "com.google.Chrome");
+    bridge.set_client_supports_surrounding_replace("win-chromium", false);
+    let _ = bridge.focus_in("win-chromium");
+    let _ = bridge.set_direct_mode("win-chromium", true);
+    let chr_typo = type_ascii(&mut bridge, "win-chromium", "recieve");
+    assert!(!chr_typo.preedit.visible);
+    let _ = bridge
+        .process_key_event("win-chromium", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    let chr_comp = type_ascii(&mut bridge, "win-chromium", "imple");
+    assert!(chr_comp.preedit.visible);
+    assert_eq!(chr_comp.preedit.ghost_display.as_deref(), Some("implementation"));
+    let chr_tab = bridge
+        .process_key_event("win-chromium", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert!(chr_tab.handled);
+    assert_eq!(chr_tab.delete_surrounding_chars, 0);
+    assert_eq!(chr_tab.commit_text.as_deref(), Some("mentation"));
 
     // 5. Safety guard: identifiers with underscores/digits NEVER trigger suggestions or auto-correct
     let code_tok = type_ascii(&mut bridge, "win-eng", "foo_recieve");

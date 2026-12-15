@@ -104,6 +104,8 @@ pub struct IbusAction {
     pub dismiss_ui: bool,
     #[serde(default)]
     pub delete_surrounding_chars: usize,
+    #[serde(default)]
+    pub delete_expected_text: Option<String>,
     pub commit_text: Option<String>,
     #[serde(default)]
     pub preedit: PreeditView,
