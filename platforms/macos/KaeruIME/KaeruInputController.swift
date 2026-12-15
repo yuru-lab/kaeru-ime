@@ -296,7 +296,7 @@ final class KaeruInputController: IMKInputController {
                 .markedClauseSegment: idx,
             ]
             if span.ghost == true {
-                attrs[.foregroundColor] = NSColor.secondaryLabelColor
+                attrs[.foregroundColor] = NSColor.placeholderTextColor
                 attrs[.underlineStyle] = NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue
             } else if span.focused {
                 attrs[.underlineStyle] = NSUnderlineStyle.thick.rawValue
@@ -360,8 +360,8 @@ final class KaeruInputController: IMKInputController {
                       let action = action else {
                     return
                 }
-                // Only update candidate popup/preedit when poll actually produced candidates or live conversion.
-                if action.lookup.visible || action.preedit.visible {
+                // Update candidate popup/preedit when poll produced candidates, live conversion, or timeout dismissal.
+                if action.lookup.visible || action.preedit.visible || action.dismiss_ui == true {
                     self.applyAction(action, client: client)
                 }
             }

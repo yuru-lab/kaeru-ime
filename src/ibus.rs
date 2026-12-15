@@ -59,6 +59,7 @@ pub const IBUS_INPUT_HINT_PRIVATE: u32 = 1 << 11;
 
 const PAGE_SIZE: usize = 8;
 const ZERO_QUERY_TTL_MS: u32 = 6000;
+const LIVE_CONV_DEBOUNCE_MS: u32 = 110;
 
 pub use kaeru_engine::{compose_sticky_live_preview, PreeditBuffer};
 use kaeru_engine::{
@@ -137,6 +138,9 @@ struct ComposingState {
     live_converted_reading: String,
     live_converted_text: Option<String>,
     live_conv_debounce: bool,
+    live_last_converted_chars: usize,
+    live_last_converted_at: Option<std::time::Instant>,
+    pred_pause_debounce: bool,
     pause_settled: bool,
     temp_ascii: bool,
     temp_ascii_mixed_mode: bool,
@@ -659,12 +663,15 @@ impl IbusBridge {
         comp.pred_ai_pending = false;
         comp.live_conversion_counted = false;
         comp.live_conv_debounce = false;
+        comp.pred_pause_debounce = false;
         comp.pause_settled = false;
         let cfg = self.config.get().clone();
         let want_v2_live = !comp.temp_ascii && self.session.is_v2() && cfg.live_conversion_enabled;
         if !want_v2_live {
             comp.live_converted_reading.clear();
             comp.live_converted_text = None;
+            comp.live_last_converted_chars = 0;
+            comp.live_last_converted_at = None;
         }
         if !cfg.prediction_enabled && !cfg.inline_prediction_enabled && !want_v2_live {
             comp.predictions.clear();
@@ -767,15 +774,19 @@ impl IbusBridge {
             comp.pred_reading.clear();
             comp.live_converted_reading.clear();
             comp.live_converted_text = None;
+            comp.live_last_converted_chars = 0;
+            comp.live_last_converted_at = None;
             return;
         }
         // Keep the sticky live-converted prefix intact whenever the user extends the reading,
-        // so the preedit NEVER flashes back to raw hiragana during the 140ms debounce window!
+        // so the preedit NEVER flashes back to raw hiragana while typing!
         if !comp.live_converted_reading.is_empty()
             && !kana.starts_with(&comp.live_converted_reading)
         {
             comp.live_converted_reading.clear();
             comp.live_converted_text = None;
+            comp.live_last_converted_chars = 0;
+            comp.live_last_converted_at = None;
         }
         let left_context = ctx.left_context.clone();
         let combined_context = ctx.combined_context();
@@ -783,13 +794,60 @@ impl IbusBridge {
         comp.pred_reading = kana.clone();
         let req = Request {
             reading: kana.clone(),
-            context: combined_context,
+            context: combined_context.clone(),
             kind: InputKind::Normal,
             private,
         };
         if self.session.is_v2() {
-            // Kaeru v2: ultra-fast (<0.5ms) prefix prediction while typing; leave live_snapshot=None
-            // so pressing Space always triggers full neural cursor-beam conversion + typo + rewriters!
+            comp.live_snapshot = None;
+            let kana_chars = kana.chars().count();
+            if want_v2_live {
+                // Live Conversion mode: convert incrementally AS YOU TYPE at clause boundaries
+                // or every few syllables, plus a snappy 110ms tail update — NO auto-popup!
+                if !private && cfg.ai_rerank_enabled && kana_chars >= 2 {
+                    let tail_len = comp
+                        .buf
+                        .pending_ascii_tail(!comp.buf.kana_prefix().is_empty())
+                        .len();
+                    let is_clause_boundary = tail_len == 0
+                        && kana_chars > comp.live_last_converted_chars
+                        && kana.chars().last().is_some_and(|c| {
+                            matches!(
+                                c,
+                                'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'も' | 'へ'
+                                    | 'か' | 'ね' | 'よ' | '、' | '。' | '！' | '？'
+                            )
+                        });
+                    let is_incremental_step = tail_len == 0
+                        && kana_chars >= comp.live_last_converted_chars + 3
+                        && comp.live_last_converted_at.is_none_or(|t| {
+                            t.elapsed() >= std::time::Duration::from_millis(120)
+                        });
+                    if is_clause_boundary || is_incremental_step {
+                        let raw_all = comp.buf.raw_ascii();
+                        let live_cands = self.session.live_convert_v2_with_raw_ascii(
+                            &kana,
+                            raw_all,
+                            &combined_context,
+                            private,
+                            &cfg.user_dictionary,
+                        );
+                        if let Some(top) = live_cands.first().cloned() {
+                            comp.live_converted_reading = kana.clone();
+                            comp.live_converted_text = Some(top);
+                            comp.live_last_converted_chars = kana_chars;
+                            comp.live_last_converted_at = Some(std::time::Instant::now());
+                            comp.predictions = live_cands;
+                        }
+                    }
+                    if comp.live_converted_reading != kana {
+                        comp.live_conv_debounce = true;
+                    }
+                }
+                return;
+            }
+            // Normal Conversion mode: keep preedit raw hiragana while typing; wait for a genuine
+            // typing pause (`prediction_debounce_ms`, default 500ms) before popping up candidates.
             if cfg.prediction_enabled || cfg.inline_prediction_enabled {
                 comp.predictions = self.session.predict(
                     &kana,
@@ -801,17 +859,11 @@ impl IbusBridge {
             } else {
                 comp.predictions.clear();
             }
-            comp.live_snapshot = None;
-            // Wait for a genuine typing pause (`prediction_debounce_ms`) before popping up
-            // multi-candidate predictions or triggering debounced live conversion across all OSes.
             let want_pause_popup = cfg.prediction_enabled
                 && (!comp.predictions.is_empty()
-                    || (cfg.ai_rerank_enabled
-                        && !private
-                        && (2..=32).contains(&kana.chars().count())));
-            let want_v2_live_call = !private && want_v2_live && kana.chars().count() >= 2;
-            if want_pause_popup || want_v2_live_call {
-                comp.live_conv_debounce = true;
+                    || (cfg.ai_rerank_enabled && !private && (2..=32).contains(&kana_chars)));
+            if want_pause_popup {
+                comp.pred_pause_debounce = true;
             }
             return;
         }
@@ -849,7 +901,7 @@ impl IbusBridge {
             {
                 comp.pred_ai_debounce = true;
             } else if !comp.predictions.is_empty() {
-                comp.live_conv_debounce = true;
+                comp.pred_pause_debounce = true;
             }
         } else if cfg.inline_prediction_enabled {
             comp.predictions = self.session.predict(
@@ -1330,7 +1382,9 @@ impl IbusBridge {
             .first()
             .filter(|p| p.as_str() != top_compare);
         let poll_after_ms = if comp.selected_pred.is_none() {
-            if comp.live_conv_debounce || comp.pred_ai_debounce {
+            if comp.live_conv_debounce {
+                Some(LIVE_CONV_DEBOUNCE_MS)
+            } else if comp.pred_pause_debounce || comp.pred_ai_debounce {
                 Some(cfg.prediction_debounce_ms)
             } else if comp.pred_ai_pending {
                 Some(15)
@@ -1353,9 +1407,17 @@ impl IbusBridge {
         };
         let mut lookup = LookupView::default();
 
+        let in_live_mode = cfg.live_conversion_enabled && !comp.temp_ascii;
         let show_inline_chip_or_ghost = comp.selected_pred.is_none()
+            && !in_live_mode
             && cfg.inline_prediction_enabled
             && (!cfg.prediction_enabled || comp.temp_ascii_mixed_mode);
+        let allow_multi_popup = if in_live_mode {
+            comp.selected_pred.is_some()
+        } else {
+            (cfg.prediction_enabled || comp.selected_pred.is_some())
+                && (comp.pause_settled || comp.selected_pred.is_some())
+        };
         if show_inline_chip_or_ghost {
             if let Some(top) = top_pred {
                 let ghost_suffix = if cfg.inline_prediction_style == "ghost"
@@ -1395,10 +1457,7 @@ impl IbusBridge {
                     };
                 }
             }
-        } else if (cfg.prediction_enabled || comp.selected_pred.is_some())
-            && has_preds
-            && (comp.pause_settled || comp.selected_pred.is_some())
-        {
+        } else if allow_multi_popup && has_preds {
             lookup = LookupView {
                 visible: true,
                 page_size: PAGE_SIZE as u32,
@@ -1658,13 +1717,57 @@ impl IbusBridge {
                 }
                 if comp.live_conv_debounce {
                     comp.live_conv_debounce = false;
+                    let mut changed = false;
+                    if self.session.is_v2()
+                        && !private
+                        && cfg.live_conversion_enabled
+                        && cfg.ai_rerank_enabled
+                        && comp.pred_reading.chars().count() >= 2
+                    {
+                        let tail_len = comp
+                            .buf
+                            .pending_ascii_tail(!comp.buf.kana_prefix().is_empty())
+                            .len();
+                        let raw_all = comp.buf.raw_ascii();
+                        let raw_for_live = if tail_len > 0 && raw_all.len() > tail_len {
+                            &raw_all[..raw_all.len() - tail_len]
+                        } else {
+                            raw_all
+                        };
+                        let live_cands = self.session.live_convert_v2_with_raw_ascii(
+                            &comp.pred_reading,
+                            raw_for_live,
+                            &combined_context,
+                            private,
+                            &cfg.user_dictionary,
+                        );
+                        if let Some(top) = live_cands.first().cloned() {
+                            comp.live_converted_reading = comp.pred_reading.clone();
+                            comp.live_converted_text = Some(top);
+                            comp.live_last_converted_chars = comp.pred_reading.chars().count();
+                            comp.live_last_converted_at = Some(std::time::Instant::now());
+                            comp.predictions = live_cands;
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        return Ok(Self::build_composing_action(
+                            context_id,
+                            comp_id,
+                            comp,
+                            None,
+                            &cfg,
+                        ));
+                    }
+                    return Ok(self.empty_action(context_id, false, None));
+                }
+                if comp.pred_pause_debounce {
+                    comp.pred_pause_debounce = false;
                     comp.pause_settled = true;
                     let mut changed = false;
                     if self.session.is_v2() && !private && cfg.ai_rerank_enabled {
                         let mut top_surface: Option<String> = None;
-                        if (cfg.live_conversion_enabled || cfg.prediction_enabled)
-                            && comp.pred_reading.chars().count() >= 2
-                        {
+                        if cfg.prediction_enabled && comp.pred_reading.chars().count() >= 2 {
                             let tail_len = comp
                                 .buf
                                 .pending_ascii_tail(!comp.buf.kana_prefix().is_empty())
@@ -1683,24 +1786,17 @@ impl IbusBridge {
                                 &cfg.user_dictionary,
                             );
                             if let Some(top) = live_cands.first().cloned() {
-                                top_surface = Some(top.clone());
-                                if cfg.live_conversion_enabled {
-                                    comp.live_converted_reading = comp.pred_reading.clone();
-                                    comp.live_converted_text = Some(top);
-                                    changed = true;
+                                top_surface = Some(top);
+                                let mut merged = live_cands;
+                                for p in comp.predictions.drain(..) {
+                                    if !merged.contains(&p) {
+                                        merged.push(p);
+                                    }
                                 }
-                                if cfg.prediction_enabled {
-                                    let mut merged = live_cands;
-                                    for p in comp.predictions.drain(..) {
-                                        if !merged.contains(&p) {
-                                            merged.push(p);
-                                        }
-                                    }
-                                    merged.truncate(cfg.prediction_limit.max(4));
-                                    if !merged.is_empty() {
-                                        comp.predictions = merged;
-                                        changed = true;
-                                    }
+                                merged.truncate(cfg.prediction_limit.max(4));
+                                if !merged.is_empty() {
+                                    comp.predictions = merged;
+                                    changed = true;
                                 }
                             }
                         }
@@ -1716,8 +1812,6 @@ impl IbusBridge {
                                 3,
                             );
                             if !conts.is_empty() {
-                                // Keep top exact/dictionary prefix matches at the top for short stems,
-                                // and place neural next-phrase continuations right after candidate #1 for phrases.
                                 let keep_top = if comp.pred_reading.chars().count() >= 5 {
                                     1
                                 } else {
@@ -2528,6 +2622,7 @@ impl IbusBridge {
                 if !comp.predictions.is_empty() {
                     self.session.engine.cancel_current();
                     comp.live_conv_debounce = false;
+                    comp.pred_pause_debounce = false;
                     comp.pred_ai_debounce = false;
                     comp.pred_ai_pending = false;
                     comp.pause_settled = true;
@@ -2552,6 +2647,7 @@ impl IbusBridge {
                 if !comp.predictions.is_empty() {
                     self.session.engine.cancel_current();
                     comp.live_conv_debounce = false;
+                    comp.pred_pause_debounce = false;
                     comp.pred_ai_debounce = false;
                     comp.pred_ai_pending = false;
                     comp.pause_settled = true;
@@ -2603,6 +2699,7 @@ impl IbusBridge {
                 };
                 self.session.engine.cancel_current();
                 comp.live_conv_debounce = false;
+                comp.pred_pause_debounce = false;
                 comp.pred_ai_debounce = false;
                 comp.pred_ai_pending = false;
                 comp.pause_settled = true;

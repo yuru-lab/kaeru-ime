@@ -290,7 +290,31 @@ function renderTabContent(s: AppState): string {
           </select>
         </div>
         <div class="toggle-row">
-          <div class="t">候補ウィンドウ表示</div>
+          <div>
+            <div class="t">変換方式</div>
+            <div class="desc">通常変換はSpace/停止時に候補表示、ライブ変換は入力中に順次変換（ポップアップ非表示）</div>
+          </div>
+          <select id="selConversionMode" style="min-width: 240px;">
+            <option value="normal" ${!c.live_conversion_enabled ? "selected" : ""}>通常変換（標準）</option>
+            <option value="live" ${c.live_conversion_enabled ? "selected" : ""}>ライブ変換（リアルタイム）</option>
+          </select>
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div class="t">入力停止時の予測候補</div>
+            <div class="desc">通常変換時のみ：タイピングが止まったら候補一覧を表示（Tabで1つずつ移動）</div>
+          </div>
+          ${toggleSwitch('data-bool="prediction_enabled"', c.prediction_enabled)}
+        </div>
+        <div class="toggle-row">
+          <div>
+            <div class="t">確定後の次ワード予測（インライン）</div>
+            <div class="desc">確定直後にカーソル位置へ1件だけ薄グレー表示し、Tabでそのまま展開</div>
+          </div>
+          ${toggleSwitch('data-bool="zero_query_prediction_enabled"', c.zero_query_prediction_enabled !== false)}
+        </div>
+        <div class="toggle-row">
+          <div class="t">候補ウィンドウ表示（Space変換時）</div>
           <select id="selCandPopupMode" style="min-width: 220px;">
             <option value="second" ${c.show_candidates_on_second_space !== false ? "selected" : ""}>2回目の変換で表示（標準）</option>
             <option value="first" ${c.show_candidates_on_second_space === false ? "selected" : ""}>1回目の変換ですぐ表示</option>
@@ -299,10 +323,6 @@ function renderTabContent(s: AppState): string {
         <div class="toggle-row">
           <div class="t">AI 変換</div>
           ${toggleSwitch('id="chkAiAll"', c.ai_rerank_enabled)}
-        </div>
-        <div class="toggle-row">
-          <div class="t">ライブ変換（入力中に自動変換）</div>
-          ${toggleSwitch('data-bool="live_conversion_enabled"', !!c.live_conversion_enabled)}
         </div>
         <div class="toggle-row">
           <div class="t">GPU オフロード（任意・GPU版 libllama 導入時）</div>
@@ -317,30 +337,8 @@ function renderTabContent(s: AppState): string {
           </select>
         </div>
         <div class="toggle-row">
-          <div class="t">予測変換</div>
-          ${toggleSwitch('data-bool="prediction_enabled"', c.prediction_enabled)}
-        </div>
-        <div class="toggle-row">
-          <div class="t">Tab インライン予測（Tab一発で予測確定）</div>
-          ${toggleSwitch('data-bool="inline_prediction_enabled"', c.inline_prediction_enabled !== false)}
-        </div>
-        <div class="toggle-row">
-          <div class="t">確定直後の次語句予測（ゼロクエリ）</div>
-          ${toggleSwitch('data-bool="zero_query_prediction_enabled"', c.zero_query_prediction_enabled !== false)}
-        </div>
-        <div class="toggle-row">
           <div class="t">大文字・URL入力時の自動一時英数（Shift+英字 / https:// / ./ 等）</div>
           ${toggleSwitch('data-bool="auto_ascii_enabled"', c.auto_ascii_enabled !== false)}
-        </div>
-        <div class="toggle-row">
-          <div>
-            <div class="t">インライン予測の表示スタイル</div>
-            <div class="desc">※ Preedit グレー表示は、アプリやエディタにより文字色が反映されない場合があります</div>
-          </div>
-          <select id="selInlinePredStyle" style="min-width: 240px;">
-            <option value="chip" ${c.inline_prediction_style !== "ghost" ? "selected" : ""}>1行ミニマルチップ（標準・推奨）</option>
-            <option value="ghost" ${c.inline_prediction_style === "ghost" ? "selected" : ""}>Preedit グレー表示（実験的・一部アプリ非対応）</option>
-          </select>
         </div>
         <div class="toggle-row">
           <div class="t">辞書登録の自動提案</div>
@@ -933,23 +931,23 @@ function render() {
     if (state) state.config.history_limit = n;
   });
 
+  document.getElementById("selConversionMode")?.addEventListener("change", (ev) => {
+    if (!state) return;
+    const live = (ev.target as HTMLSelectElement).value === "live";
+    state.config.live_conversion_enabled = live;
+    void saveConfig(
+      live
+        ? "ライブ変換（リアルタイム自動変換・ポップアップ非表示）に切り替えました"
+        : "通常変換（Space変換・停止時に予測候補）に切り替えました"
+    );
+  });
+
   document.getElementById("selCandPopupMode")?.addEventListener("change", (ev) => {
     if (!state) return;
     const second = (ev.target as HTMLSelectElement).value !== "first";
     state.config.show_candidates_on_second_space = second;
     void saveConfig(
       second ? "2回目の変換で候補を表示します" : "1回目の変換で候補を表示します"
-    );
-  });
-
-  document.getElementById("selInlinePredStyle")?.addEventListener("change", (ev) => {
-    if (!state) return;
-    const style = (ev.target as HTMLSelectElement).value === "ghost" ? "ghost" : "chip";
-    state.config.inline_prediction_style = style;
-    void saveConfig(
-      style === "ghost"
-        ? "実験的 Preedit グレー表示に切り替えました"
-        : "1行ミニマルチップ表示（標準）に切り替えました"
     );
   });
 

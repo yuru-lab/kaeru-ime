@@ -71,7 +71,7 @@ pub struct UserConfig {
     /// Enable Tab one-key inline prediction acceptance (while typing and post-commit zero-query).
     #[serde(default = "default_true")]
     pub inline_prediction_enabled: bool,
-    /// Inline prediction presentation style: `"chip"` (1-line minimal chip, default) or `"ghost"` (experimental preedit grey text).
+    /// Inline prediction presentation style: `"ghost"` (inline muted preedit text, default) or `"chip"` (1-line popup chip).
     #[serde(default = "default_inline_prediction_style")]
     pub inline_prediction_style: String,
     /// Enable post-commit zero-query next-phrase prediction before any new keystrokes.
@@ -137,7 +137,7 @@ impl Default for UserConfig {
             active_model: "kaeru_large".to_string(),
             live_conversion_enabled: false,
             inline_prediction_enabled: true,
-            inline_prediction_style: "chip".to_string(),
+            inline_prediction_style: "ghost".to_string(),
             zero_query_prediction_enabled: true,
             auto_ascii_enabled: true,
             show_candidates_on_second_space: true,
@@ -220,10 +220,10 @@ impl UserConfig {
         self.style_rules
             .retain(|r| !r.from.trim().is_empty() && !r.to.trim().is_empty() && r.from != r.to);
         self.extra_dictionaries.retain(|p| !p.trim().is_empty());
-        self.inline_prediction_style = if self.inline_prediction_style == "ghost" {
-            "ghost".to_string()
-        } else {
+        self.inline_prediction_style = if self.inline_prediction_style == "chip" {
             "chip".to_string()
+        } else {
+            "ghost".to_string()
         };
         self
     }
@@ -271,7 +271,7 @@ fn default_true() -> bool {
 }
 
 fn default_inline_prediction_style() -> String {
-    "chip".to_string()
+    "ghost".to_string()
 }
 
 pub fn default_style_profiles() -> Vec<StyleProfile> {
