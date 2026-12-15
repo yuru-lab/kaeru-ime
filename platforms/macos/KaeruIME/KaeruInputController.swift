@@ -450,20 +450,12 @@ final class KaeruInputController: IMKInputController {
             }
             let ghostText = action.preedit.text
             let gen = inputGeneration
-            if action.handled {
-                // Commit already happened synchronously; show now and re-align on next tick after layout settles.
+            // Wait 1 frame (~16ms) so Chrome/Electron/AppKit finishes inserting committed or
+            // passed-through characters and updates its caret `lineHeightRectangle` before showing!
+            KaeruGhostOverlay.shared.hide()
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+                guard let self = self, self.inputGeneration == gen else { return }
                 KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self = self, self.inputGeneration == gen, KaeruGhostOverlay.shared.isVisible else { return }
-                    KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
-                }
-            } else {
-                // Keystroke will be inserted by host app right after `handle` returns `false`;
-                // wait 1 runloop tick so `firstRect` reflects the post-insertion caret position!
-                DispatchQueue.main.async { [weak self] in
-                    guard let self = self, self.inputGeneration == gen else { return }
-                    KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
-                }
             }
         } else if action.preedit.visible {
             KaeruGhostOverlay.shared.hide()

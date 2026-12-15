@@ -904,6 +904,37 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
         );
         match cmd {
             InputCommand::PassThrough { clear_idle_context } => {
+                // In Direct (English) mode, let ASCII typing / Tab / Space / Backspace / Esc / nav
+                // reach `OnKeyDown` so the shared Rust core can provide <0.2ms inline English
+                // completion, typo auto-correction, and 1-key Backspace undo!
+                let want_direct_english = st.direct_mode
+                    && !mods.ctrl
+                    && !mods.alt
+                    && !mods.super_or_meta
+                    && matches!(
+                        key,
+                        ImeKey::Char(_)
+                            | ImeKey::Space
+                            | ImeKey::Backspace
+                            | ImeKey::Tab
+                            | ImeKey::Escape
+                            | ImeKey::Enter
+                            | ImeKey::Left
+                            | ImeKey::Right
+                            | ImeKey::Up
+                            | ImeKey::Down
+                            | ImeKey::Home
+                            | ImeKey::End
+                            | ImeKey::Delete
+                    );
+                if want_direct_english {
+                    let can_try = st
+                        .pipe
+                        .try_borrow()
+                        .map(|p| p.can_attempt_io())
+                        .unwrap_or(false);
+                    return Ok(can_try.into());
+                }
                 if clear_idle_context {
                     st.pending_clear_idle_context = true;
                 }
@@ -1131,11 +1162,52 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             KaeruTextService::apply_action_with_context(&self.inner, &comp_sink, context, &action);
             Ok(true.into())
         } else {
+            let show_ghost_chip = action.preedit.visible && !action.preedit.text.is_empty();
+            let mut ghost_anchor: Option<RECT> = None;
+            if show_ghost_chip {
+                let cap = Rc::new(RefCell::new(None::<RECT>));
+                let reader: ITfEditSession = ReadCaretRectSession {
+                    context: context.clone(),
+                    out: Rc::clone(&cap),
+                    _dll_guard: crate::DllObjectGuard::new(),
+                }
+                .into();
+                unsafe {
+                    let _ = context.RequestEditSession(
+                        client_id_for_read,
+                        &reader,
+                        TF_ES_SYNC | TF_ES_READ,
+                    );
+                }
+                ghost_anchor = cap
+                    .borrow_mut()
+                    .take()
+                    .or_else(|| unsafe { query_caret_fallback_rect() });
+            }
             let (lb_opt, need_clear_ghost, client_id) =
                 if let Ok(mut st) = self.inner.try_borrow_mut() {
                     st.mode_kind = action.state.mode;
                     st.direct_mode = action.state.direct_mode;
-                    if action.dismiss_ui {
+                    if let Some(rc) = ghost_anchor {
+                        st.last_anchor = Some(rc);
+                    }
+                    if show_ghost_chip {
+                        let anchor = ghost_anchor.or(st.last_anchor);
+                        if let Some(ref popup) = st.popup {
+                            let chip = crate::pipe_client::LookupView {
+                                visible: true,
+                                page_size: 1,
+                                cursor_pos: 0,
+                                cursor_visible: true,
+                                compact_chip: true,
+                                candidates: vec![action.preedit.text.clone()],
+                                annotations: vec!["Tab".to_string()],
+                                phase: "english_ghost".to_string(),
+                                detail: String::new(),
+                            };
+                            popup.update(&chip, anchor);
+                        }
+                    } else if action.dismiss_ui {
                         if let Some(ref popup) = st.popup {
                             popup.set_poll_timer(None);
                             popup.hide();
@@ -1287,8 +1359,16 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
         // 1. Handle commit_text first (ends active composition with committed text or inserts at caret).
         //    Drop `RefMut` before calling `EndComposition` so re-entrant `OnCompositionTerminated`
         //    callbacks never collide with an active `RefCell` borrow.
-        if let Some(ref commit_str) = self.action.commit_text {
-            let utf16: Vec<u16> = commit_str.encode_utf16().collect();
+        // 1. Handle atomic `delete_surrounding_chars` + `commit_text` (e.g. English typo replacement,
+        //    Space auto-correct, 1-key Backspace undo, or Japanese retroactive fix) as well as normal commits.
+        if self.action.delete_surrounding_chars > 0 || self.action.commit_text.is_some() {
+            let utf16: Vec<u16> = self
+                .action
+                .commit_text
+                .as_deref()
+                .unwrap_or("")
+                .encode_utf16()
+                .collect();
             let taken_comp = if let Ok(mut st) = self.inner.try_borrow_mut() {
                 st.last_preedit.clear();
                 st.composition.take()
@@ -1312,6 +1392,37 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                         std::mem::ManuallyDrop::drop(&mut sel.range);
                     }
                     let _ = comp.EndComposition(ec);
+                }
+            } else if self.action.delete_surrounding_chars > 0 {
+                unsafe {
+                    let mut sels = [TF_SELECTION::default()];
+                    let mut fetched = 0u32;
+                    if self
+                        .context
+                        .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sels, &mut fetched)
+                        .is_ok()
+                        && fetched > 0
+                    {
+                        if let Some(sel_range) = std::mem::ManuallyDrop::take(&mut sels[0].range) {
+                            let del = self.action.delete_surrounding_chars.min(256) as i32;
+                            let _ = sel_range.Collapse(ec, TF_ANCHOR_START);
+                            let mut shifted = 0i32;
+                            let _ = sel_range.ShiftStart(ec, -del, &mut shifted, std::ptr::null());
+                            let _ = sel_range.SetText(ec, 0, &utf16);
+                            let _ = sel_range.Collapse(ec, TF_ANCHOR_END);
+                            let mut new_sel = TF_SELECTION {
+                                range: std::mem::ManuallyDrop::new(Some(sel_range)),
+                                style: TF_SELECTIONSTYLE {
+                                    ase: TF_AE_NONE,
+                                    fInterimChar: false.into(),
+                                },
+                            };
+                            let _ = self
+                                .context
+                                .SetSelection(ec, std::slice::from_ref(&new_sel));
+                            std::mem::ManuallyDrop::drop(&mut new_sel.range);
+                        }
+                    }
                 }
             } else if !utf16.is_empty() {
                 if let Ok(insert) = self.context.cast::<ITfInsertAtSelection>() {
@@ -1520,6 +1631,43 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
 
         if let Ok(mut st) = self.inner.try_borrow_mut() {
             st.last_internal_edit_at = Some(std::time::Instant::now());
+        }
+        Ok(())
+    }
+}
+
+/// Lightweight read-only `ITfEditSession` querying the current caret screen RECT for floating
+/// direct-mode English inline ghosts without disturbing the host document.
+#[implement(ITfEditSession)]
+struct ReadCaretRectSession {
+    context: ITfContext,
+    out: Rc<RefCell<Option<RECT>>>,
+    _dll_guard: crate::DllObjectGuard,
+}
+
+impl ITfEditSession_Impl for ReadCaretRectSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> WinResult<()> {
+        unsafe {
+            if let Ok(view) = self.context.GetActiveView() {
+                let mut sels = [TF_SELECTION::default()];
+                let mut fetched = 0u32;
+                if self
+                    .context
+                    .GetSelection(ec, TF_DEFAULT_SELECTION, &mut sels, &mut fetched)
+                    .is_ok()
+                    && fetched > 0
+                {
+                    if let Some(sel_range) = std::mem::ManuallyDrop::take(&mut sels[0].range) {
+                        let mut rc = RECT::default();
+                        let mut clipped = BOOL::default();
+                        if view.GetTextExt(ec, &sel_range, &mut rc, &mut clipped).is_ok()
+                            && (rc.left != 0 || rc.right != 0 || rc.top != 0 || rc.bottom != 0)
+                        {
+                            *self.out.borrow_mut() = Some(rc);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

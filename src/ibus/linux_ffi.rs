@@ -188,6 +188,7 @@ mod native_ibus {
         engine_seq: u64,
         bridge: IbusBridge,
         pending_timers: HashMap<usize, c_uint>,
+        pending_ghosts: HashMap<usize, (c_uint, IbusAction)>,
     }
 
     static NATIVE_STATE: OnceLock<Mutex<NativeDaemonState>> = OnceLock::new();
@@ -337,7 +338,7 @@ mod native_ibus {
             if let Ok(mut st) = lock.lock() {
                 st.pending_timers.remove(&(engine as usize));
                 if let Ok(action) = st.bridge.poll(&ctx_id) {
-                    if action.handled {
+                    if action.handled || action.dismiss_ui {
                         let NativeDaemonState {
                             ffi,
                             pending_timers,
@@ -345,6 +346,23 @@ mod native_ibus {
                         } = &mut *st;
                         apply_action_to_engine(ffi, pending_timers, engine, &action);
                     }
+                }
+            }
+        }
+        0 // G_SOURCE_REMOVE
+    }
+
+    unsafe extern "C" fn on_deferred_ghost_timeout(user_data: *mut c_void) -> c_int {
+        let engine = user_data;
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                if let Some((_, action)) = st.pending_ghosts.remove(&(engine as usize)) {
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
                 }
             }
         }
@@ -442,12 +460,18 @@ mod native_ibus {
             return 0;
         };
         let was_direct = st.bridge.is_direct_mode(&ctx_id);
+        if let Some((old_gid, _)) = st.pending_ghosts.remove(&(engine as usize)) {
+            if old_gid != 0 {
+                (st.ffi.g_source_remove)(old_gid);
+            }
+        }
         match st.bridge.process_key_event(&ctx_id, keyval, keycode, state) {
             Ok(action) => {
                 let now_direct = st.bridge.is_direct_mode(&ctx_id);
                 let NativeDaemonState {
                     ffi,
                     pending_timers,
+                    pending_ghosts,
                     ..
                 } = &mut *st;
                 if now_direct != was_direct {
@@ -458,7 +482,18 @@ mod native_ibus {
                     apply_action_to_engine(ffi, pending_timers, engine, &action);
                     1
                 } else {
-                    if action.dismiss_ui {
+                    if action.preedit.visible && !action.preedit.text.is_empty() {
+                        // Defer pure-ghost rendering by 16ms so GTK/Qt/Chromium inserts the
+                        // passed-through English character before the muted-gray ghost appears!
+                        let gid = (ffi.g_timeout_add)(
+                            16,
+                            on_deferred_ghost_timeout as *mut c_void,
+                            engine,
+                        );
+                        if gid != 0 {
+                            pending_ghosts.insert(engine as usize, (gid, action));
+                        }
+                    } else if action.dismiss_ui {
                         if let Some(old_id) = pending_timers.remove(&(engine as usize)) {
                             if old_id != 0 {
                                 (ffi.g_source_remove)(old_id);
@@ -517,6 +552,11 @@ mod native_ibus {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
+                if let Some((old_gid, _)) = st.pending_ghosts.remove(&(engine as usize)) {
+                    if old_gid != 0 {
+                        (st.ffi.g_source_remove)(old_gid);
+                    }
+                }
                 let action = st.bridge.focus_out(&ctx_id);
                 let NativeDaemonState {
                     ffi,
@@ -532,6 +572,11 @@ mod native_ibus {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
+                if let Some((old_gid, _)) = st.pending_ghosts.remove(&(engine as usize)) {
+                    if old_gid != 0 {
+                        (st.ffi.g_source_remove)(old_gid);
+                    }
+                }
                 let action = st.bridge.reset(&ctx_id);
                 let NativeDaemonState {
                     ffi,
@@ -864,6 +909,7 @@ mod native_ibus {
                 engine_seq: 0,
                 bridge: IbusBridge::new_with_user_config(session),
                 pending_timers: HashMap::new(),
+                pending_ghosts: HashMap::new(),
             }));
             // Lightweight 30s idle check: unloads Stage-2 rescorer after 60s idle (~150+ MiB saved)
             if let Some(lock) = NATIVE_STATE.get() {
