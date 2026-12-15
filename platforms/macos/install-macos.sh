@@ -153,25 +153,42 @@ _ = TISRegisterInputSource(u)
 // On modern macOS, `TISEnableInputSource` silently ignores secondary modes of a third-party IM
 // (`rc=0`, `enabled` remains `false`). `IPInputSource.setEnabled(true)` writes every mode to
 // `com.apple.inputsources.plist` (`AppleEnabledThirdPartyInputSources`) just like System Settings.
-var enabledViaIntl = false
+// Retry briefly after `TISRegisterInputSource` so newly installed bundles are indexed first.
+var enabledCount = 0
 if let bundle = Bundle(path: "/System/Library/PrivateFrameworks/IntlPreferences.framework"),
    bundle.load(),
-   let ipClass: AnyObject = NSClassFromString("IPInputSource"),
-   let sorted = ipClass.perform(Selector(("sortedInputSources")))?.takeUnretainedValue() as? [NSObject]
+   let ipClass: AnyObject = NSClassFromString("IPInputSource")
 {
-    for src in sorted {
-        let id = src.value(forKey: "inputSourceID") as? String ?? ""
-        if id == "dev.kaeru.inputmethod.KaeruIME.Hiragana"
-            || id == "dev.kaeru.inputmethod.KaeruIME.Roman"
-        {
-            src.setValue(true, forKey: "enabled")
-            enabledViaIntl = true
+    let targets: Set<String> = [
+        "dev.kaeru.inputmethod.KaeruIME.Hiragana",
+        "dev.kaeru.inputmethod.KaeruIME.Roman",
+    ]
+    for attempt in 0..<8 {
+        if attempt > 0 {
+            Thread.sleep(forTimeInterval: 0.4)
+            _ = TISRegisterInputSource(u)
+        }
+        if let sorted = ipClass.perform(Selector(("sortedInputSources")))?.takeUnretainedValue() as? [NSObject] {
+            var found = 0
+            for src in sorted {
+                let id = src.value(forKey: "inputSourceID") as? String ?? ""
+                if targets.contains(id) {
+                    src.setValue(true, forKey: "enabled")
+                    found += 1
+                }
+            }
+            if found > enabledCount {
+                enabledCount = found
+            }
+            if found >= targets.count {
+                break
+            }
         }
     }
     CFPreferencesAppSynchronize("com.apple.inputsources" as CFString)
 }
 
-if !enabledViaIntl,
+if enabledCount < 2,
    let list = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource]
 {
     for src in list {
