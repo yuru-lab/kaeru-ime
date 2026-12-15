@@ -184,7 +184,6 @@ if !enabledViaIntl,
 }
 SWIFT
 fi
-killall KeyboardSettings >/dev/null 2>&1 || true
 killall -HUP TextInputMenuAgent >/dev/null 2>&1 || true
 # Pre-launch KaeruIME silently in the background so it registers its XPC endpoint with
 # imklaunchagent and pre-warms the local neural engine immediately after installation.
