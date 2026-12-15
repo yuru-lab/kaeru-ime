@@ -247,7 +247,7 @@ mod native_ibus {
                                     offset + len,
                                 );
                                 (ffi.ibus_attr_list_append)(attrs, fg);
-                            } else {
+                            } else if !span.no_underline {
                                 let ul_kind = if span.focused { 2 } else { 1 };
                                 let ul = (ffi.ibus_attr_underline_new)(
                                     ul_kind,
@@ -292,6 +292,15 @@ mod native_ibus {
             (ffi.ibus_engine_hide_preedit_text)(engine);
         }
 
+        let english_pill = if !action.lookup.visible && action.preedit.visible {
+            action
+                .preedit
+                .ghost_display
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
         if action.lookup.visible && !action.lookup.candidates.is_empty() {
             let page_size = if action.lookup.compact_chip {
                 1
@@ -317,6 +326,14 @@ mod native_ibus {
                     let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
                     (ffi.ibus_lookup_table_append_candidate)(tbl, txt);
                 }
+            }
+            (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
+        } else if let Some(pill) = english_pill {
+            let tbl = (ffi.ibus_lookup_table_new)(1, 0, 0, 1);
+            let display = format!("{pill}  [Tab]");
+            if let Ok(c_str) = CString::new(display.as_str()) {
+                let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
+                (ffi.ibus_lookup_table_append_candidate)(tbl, txt);
             }
             (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
         } else if !hide_preedit_first {
@@ -481,6 +498,11 @@ mod native_ibus {
                 if action.handled {
                     apply_action_to_engine(ffi, pending_timers, engine, &action);
                     1
+                } else if action.commit_text.is_some() {
+                    // Marked-word English commit + pass-through (e.g. Enter / Left / Right / Ctrl+A):
+                    // commit the active English word first, then let the app handle the key!
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    0
                 } else {
                     if action.preedit.visible && !action.preedit.text.is_empty() {
                         // Defer pure-ghost rendering by 16ms so GTK/Qt/Chromium inserts the

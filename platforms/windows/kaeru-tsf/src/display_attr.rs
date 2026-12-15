@@ -291,8 +291,14 @@ impl DisplayAttrAtoms {
                 return;
             };
             let _ = prop.Clear(ec, comp_range);
+            if !spans.is_empty() && spans.iter().all(|s| s.no_underline) {
+                // Direct-mode English word composition renders without underline so it looks
+                // identical to normal typed text while supporting zero-replacementRange typo fixes.
+                return;
+            }
             let has_ghost = spans.iter().any(|s| s.ghost);
-            if (!is_converting && !has_ghost) || spans.is_empty() {
+            let has_no_ul = spans.iter().any(|s| s.no_underline);
+            if (!is_converting && !has_ghost && !has_no_ul) || spans.is_empty() {
                 if self.input != 0 {
                     let var = VARIANT::from(self.input as i32);
                     let _ = prop.SetValue(ec, comp_range, &var);
@@ -313,7 +319,9 @@ impl DisplayAttrAtoms {
                 }
                 let mut shifted = 0i32;
                 let _ = span_range.ShiftEnd(ec, utf16_len, &mut shifted, std::ptr::null());
-                let atom = if sp.ghost {
+                let atom = if sp.no_underline {
+                    0
+                } else if sp.ghost {
                     self.ghost
                 } else if is_converting {
                     if sp.focused {

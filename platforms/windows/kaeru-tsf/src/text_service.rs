@@ -372,12 +372,25 @@ impl KaeruTextService {
             edit_action.preedit.text.clear();
             edit_action.preedit.spans.clear();
         }
-        let effective_lookup = if is_pure_ghost && !action.lookup.visible {
-            let pill_text = action
+        let ghost_pill_text = if is_pure_ghost && !action.lookup.visible {
+            Some(
+                action
+                    .preedit
+                    .ghost_display
+                    .clone()
+                    .unwrap_or_else(|| action.preedit.text.clone()),
+            )
+        } else if !is_pure_ghost && action.preedit.visible && !action.lookup.visible {
+            action
                 .preedit
                 .ghost_display
-                .clone()
-                .unwrap_or_else(|| action.preedit.text.clone());
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let effective_lookup = if let Some(pill_text) = ghost_pill_text {
             crate::pipe_client::LookupView {
                 visible: true,
                 page_size: 1,
@@ -942,29 +955,32 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
         );
         match cmd {
             InputCommand::PassThrough { clear_idle_context } => {
-                // In Direct (English) mode, let ASCII typing / Tab / Space / Backspace / Esc / nav
-                // reach `OnKeyDown` so the shared Rust core can provide <0.2ms inline English
-                // completion, typo auto-correction, and 1-key Backspace undo!
+                // In Direct (English) mode, let ASCII typing / digits / Tab / Space / Backspace / Esc / nav
+                // reach `OnKeyDown` so the shared Rust core can compose underline-free English words with
+                // <0.2ms inline completion, typo correction, and 1-key Backspace undo! Also forward
+                // modifier shortcuts while an English composition is active so it commits before passing through.
                 let want_direct_english = st.direct_mode
-                    && !mods.ctrl
-                    && !mods.alt
-                    && !mods.super_or_meta
-                    && matches!(
-                        key,
-                        ImeKey::Char(_)
-                            | ImeKey::Space
-                            | ImeKey::Backspace
-                            | ImeKey::Tab
-                            | ImeKey::Escape
-                            | ImeKey::Enter
-                            | ImeKey::Left
-                            | ImeKey::Right
-                            | ImeKey::Up
-                            | ImeKey::Down
-                            | ImeKey::Home
-                            | ImeKey::End
-                            | ImeKey::Delete
-                    );
+                    && ((st.composition.is_some() && (mods.ctrl || mods.alt || mods.super_or_meta))
+                        || (!mods.ctrl
+                            && !mods.alt
+                            && !mods.super_or_meta
+                            && matches!(
+                                key,
+                                ImeKey::Char(_)
+                                    | ImeKey::DigitSelect(_, _)
+                                    | ImeKey::Space
+                                    | ImeKey::Backspace
+                                    | ImeKey::Tab
+                                    | ImeKey::Escape
+                                    | ImeKey::Enter
+                                    | ImeKey::Left
+                                    | ImeKey::Right
+                                    | ImeKey::Up
+                                    | ImeKey::Down
+                                    | ImeKey::Home
+                                    | ImeKey::End
+                                    | ImeKey::Delete
+                            )));
                 if want_direct_english {
                     let can_try = st
                         .pipe
@@ -1065,7 +1081,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                     matches!(
                         st.mode_kind,
                         InputModeKind::Idle | InputModeKind::ZeroQuery { .. }
-                    ),
+                    ) && st.composition.is_none(),
                     st.client_id,
                     p_clear,
                     p_focus,
@@ -1208,6 +1224,11 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
         if action.handled {
             KaeruTextService::apply_action_with_context(&self.inner, &comp_sink, context, &action);
             Ok(true.into())
+        } else if action.commit_text.is_some() {
+            // Marked-word English commit + pass-through (e.g. Enter / Left / Right / Ctrl+A):
+            // commit the active English word synchronously first, then let the app handle the key!
+            KaeruTextService::apply_action_with_context(&self.inner, &comp_sink, context, &action);
+            Ok(false.into())
         } else {
             let show_ghost_chip = action.preedit.visible && !action.preedit.text.is_empty();
             let mut ghost_anchor: Option<RECT> = None;

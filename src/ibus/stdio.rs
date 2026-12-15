@@ -38,8 +38,6 @@ enum StdioCommand {
         context_id: String,
         #[serde(default)]
         app_id: Option<String>,
-        #[serde(default)]
-        supports_surrounding_replace: Option<bool>,
     },
     FocusOut {
         #[serde(default = "default_context_id")]
@@ -129,16 +127,9 @@ pub fn handle_stdio_command_json(
         StdioCommand::Poll { context_id } => {
             serde_json::to_value(bridge.poll(&context_id)?).unwrap()
         }
-        StdioCommand::FocusIn {
-            context_id,
-            app_id,
-            supports_surrounding_replace,
-        } => {
+        StdioCommand::FocusIn { context_id, app_id } => {
             if let Some(app) = app_id.as_deref() {
                 bridge.set_client_app(&context_id, app);
-            }
-            if let Some(supported) = supports_surrounding_replace {
-                bridge.set_client_supports_surrounding_replace(&context_id, supported);
             }
             serde_json::to_value(bridge.focus_in(&context_id)).unwrap()
         }

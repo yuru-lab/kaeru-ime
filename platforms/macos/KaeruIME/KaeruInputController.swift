@@ -31,66 +31,26 @@ final class KaeruInputController: IMKInputController {
                 cancelPoll()
                 KaeruGhostOverlay.shared.hide()
                 clearGhostAnchor(on: sender)
-                if wantRoman {
-                    if hasMarkedText {
-                        commitComposition(sender)
-                    } else {
-                        hideCandidates()
-                    }
-                    KaeruBridge.shared.sendFireAndForget([
-                        "type": "ime_key_event",
-                        "context_id": contextId,
-                        "key": ["kind": "switch_direct_mode"],
-                        "mods": [
-                            "shift": false,
-                            "ctrl": false,
-                            "alt": false,
-                            "super_or_meta": false,
-                            "is_release": false,
-                        ],
-                    ])
+                if hasMarkedText {
+                    commitComposition(sender)
                 } else {
-                    KaeruBridge.shared.sendFireAndForget([
-                        "type": "ime_key_event",
-                        "context_id": contextId,
-                        "key": ["kind": "switch_kana_mode"],
-                        "mods": [
-                            "shift": false,
-                            "ctrl": false,
-                            "alt": false,
-                            "super_or_meta": false,
-                            "is_release": false,
-                        ],
-                    ])
+                    hideCandidates()
                 }
+                KaeruBridge.shared.sendFireAndForget([
+                    "type": "ime_key_event",
+                    "context_id": contextId,
+                    "key": ["kind": wantRoman ? "switch_direct_mode" : "switch_kana_mode"],
+                    "mods": [
+                        "shift": false,
+                        "ctrl": false,
+                        "alt": false,
+                        "super_or_meta": false,
+                        "is_release": false,
+                    ],
+                ])
             }
         }
         super.setValue(value, forTag: tag, client: sender)
-    }
-
-    private static func isUnsafeReplacementRangeApp(_ bundleId: String) -> Bool {
-        // Chromium / Electron `remote_cocoa` (`BridgedContentView`) has a known upstream bug where
-        // `insertText(_:replacementRange:)` with a non-NSNotFound range can wipe the entire input
-        // field (especially Chrome Omnibox & React inputs). Never invoke it on these hosts!
-        let low = bundleId.lowercased()
-        let unsafeTokens = [
-            "chrome",
-            "chromium",
-            "thebrowser", // Arc
-            "brave",
-            "edgemac",
-            "vivaldi",
-            "opera",
-            "slack",
-            "discord",
-            "notion",
-            "openai.chat",
-            "obsidian",
-            "electron",
-            "figma",
-            "linear",
-        ]
-        return unsafeTokens.contains { low.contains($0) }
     }
 
     override func activateServer(_ sender: Any!) {
@@ -108,12 +68,10 @@ final class KaeruInputController: IMKInputController {
         }
         // Fire asynchronously so switching to Kaeru IME NEVER stalls macOS UI thread, even on cold start.
         let appId = (sender as? IMKTextInput)?.bundleIdentifier() ?? ""
-        let supportsReplace = !Self.isUnsafeReplacementRangeApp(appId)
         KaeruBridge.shared.sendFireAndForget([
             "type": "focus_in",
             "context_id": contextId,
             "app_id": appId,
-            "supports_surrounding_replace": supportsReplace,
         ])
         KaeruBridge.shared.sendFireAndForget([
             "type": "ime_key_event",
@@ -271,7 +229,11 @@ final class KaeruInputController: IMKInputController {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command) {
             KaeruGhostOverlay.shared.hide()
-            clearGhostAnchor(on: sender)
+            if hasMarkedText && !isGhostAnchor {
+                commitComposition(sender)
+            } else {
+                clearGhostAnchor(on: sender)
+            }
             return false
         }
 
@@ -297,6 +259,11 @@ final class KaeruInputController: IMKInputController {
         }
         if event.keyCode == 104 {
             if isRomanMode {
+                if hasMarkedText {
+                    commitComposition(sender)
+                } else {
+                    hideCandidates()
+                }
                 (sender as? IMKTextInput)?.selectMode(Self.kModeHiragana)
                 Self.selectTisInputSource(id: Self.kSourceIdHiragana)
                 isRomanMode = false
@@ -307,7 +274,11 @@ final class KaeruInputController: IMKInputController {
         // Never inspect keystrokes in macOS Secure Event Input (password fields).
         if IsSecureEventInputEnabled() {
             KaeruGhostOverlay.shared.hide()
-            clearGhostAnchor(on: sender)
+            if hasMarkedText && !isGhostAnchor {
+                commitComposition(sender)
+            } else {
+                clearGhostAnchor(on: sender)
+            }
             return false
         }
 
@@ -315,13 +286,21 @@ final class KaeruInputController: IMKInputController {
         // normal typing routes through the shared Rust core for <0.2ms inline English prediction & typo assist.
         if isRomanMode && (flags.contains(.control) || flags.contains(.option)) {
             KaeruGhostOverlay.shared.hide()
-            clearGhostAnchor(on: sender)
+            if hasMarkedText && !isGhostAnchor {
+                commitComposition(sender)
+            } else {
+                clearGhostAnchor(on: sender)
+            }
             return false
         }
 
         guard let (keyObj, modsObj) = mapEventToImeKey(event, flags: flags) else {
             KaeruGhostOverlay.shared.hide()
-            clearGhostAnchor(on: sender)
+            if hasMarkedText && !isGhostAnchor {
+                commitComposition(sender)
+            } else {
+                clearGhostAnchor(on: sender)
+            }
             return false
         }
 
@@ -430,10 +409,8 @@ final class KaeruInputController: IMKInputController {
         var committedViaReplace = false
         if let del = action.delete_surrounding_chars, del > 0 {
             clearGhostAnchor(on: textInput)
-            let appId = textInput.bundleIdentifier() ?? ""
             let sel = textInput.selectedRange()
-            if !Self.isUnsafeReplacementRangeApp(appId),
-               sel.location != NSNotFound,
+            if sel.location != NSNotFound,
                sel.length == 0,
                sel.location >= del
             {
@@ -454,7 +431,7 @@ final class KaeruInputController: IMKInputController {
                 }
             }
             // Never fall through to unguarded `insertText` when a surrounding-delete action was
-            // aborted for safety (avoids duplicating words like `margemerge`).
+            // aborted for safety (avoids duplicating text).
             committedViaReplace = true
         }
 
@@ -492,7 +469,6 @@ final class KaeruInputController: IMKInputController {
                 KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
             }
         } else if action.preedit.visible {
-            KaeruGhostOverlay.shared.hide()
             isGhostAnchor = false
             let attr = buildPreeditAttributedString(action.preedit)
             let utf16Cursor = utf16Offset(in: action.preedit.text, charOffset: Int(action.preedit.cursor_chars))
@@ -502,6 +478,11 @@ final class KaeruInputController: IMKInputController {
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
             hasMarkedText = true
+            if let ghostPill = action.preedit.ghost_display, !ghostPill.isEmpty {
+                KaeruGhostOverlay.shared.show(text: ghostPill, for: textInput)
+            } else {
+                KaeruGhostOverlay.shared.hide()
+            }
         } else {
             KaeruGhostOverlay.shared.hide()
             if hasMarkedText {
@@ -517,7 +498,9 @@ final class KaeruInputController: IMKInputController {
 
         if action.dismiss_ui == true || !action.lookup.visible {
             hideCandidates()
-            if action.dismiss_ui == true && !isPureGhost {
+            let hasGhostPill = isPureGhost
+                || (action.preedit.visible && !(action.preedit.ghost_display ?? "").isEmpty)
+            if action.dismiss_ui == true && !hasGhostPill {
                 KaeruGhostOverlay.shared.hide()
             }
         } else {
@@ -546,6 +529,8 @@ final class KaeruInputController: IMKInputController {
             if span.ghost == true {
                 attrs[.foregroundColor] = NSColor.placeholderTextColor
                 attrs[.underlineStyle] = NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue
+            } else if span.no_underline == true {
+                attrs[.underlineStyle] = 0
             } else if span.focused {
                 attrs[.underlineStyle] = NSUnderlineStyle.thick.rawValue
             } else {

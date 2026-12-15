@@ -66,6 +66,11 @@ pub struct PreeditSpan {
     pub focused: bool,
     #[serde(default)]
     pub ghost: bool,
+    /// Render active marked text without an underline (used for direct-mode English word
+    /// composition so typo fixes and completions work identically on every host app without
+    /// ever calling surrounding-text replacement APIs).
+    #[serde(default)]
+    pub no_underline: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

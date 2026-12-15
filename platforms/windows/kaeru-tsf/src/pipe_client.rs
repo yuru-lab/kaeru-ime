@@ -56,6 +56,8 @@ pub struct PreeditSpan {
     pub focused: bool,
     #[serde(default)]
     pub ghost: bool,
+    #[serde(default)]
+    pub no_underline: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

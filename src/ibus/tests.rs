@@ -1405,104 +1405,133 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
     let sw = bridge.set_direct_mode("win-eng", true);
     assert!(sw.state.direct_mode);
 
-    // 1. Prefix completion: "imple" passes keystrokes through (`handled == false`) and emits
-    //    pure-ghost suffix "mentation"; Tab commits "mentation".
+    // 1. Prefix completion: "imple" is held in underline-free marked text (`handled == true`,
+    //    `no_underline == true`, `ghost_display == Some("implementation")`); Tab commits
+    //    "implementation" with ZERO `delete_surrounding_chars`!
     let typed = type_ascii(&mut bridge, "win-eng", "imple");
-    assert!(!typed.handled);
+    assert!(typed.handled);
     assert!(typed.preedit.visible);
-    assert_eq!(typed.preedit.text, "mentation");
-    assert!(typed.preedit.spans.iter().all(|s| s.ghost));
+    assert_eq!(typed.preedit.text, "imple");
+    assert!(typed.preedit.spans.iter().all(|s| !s.ghost && s.no_underline));
+    assert_eq!(typed.preedit.ghost_display.as_deref(), Some("implementation"));
     let tab = bridge
         .process_key_event("win-eng", IBUS_KEY_TAB, 0, 0)
         .unwrap();
     assert!(tab.handled);
-    assert_eq!(tab.commit_text.as_deref(), Some("mentation"));
+    assert_eq!(tab.delete_surrounding_chars, 0);
+    assert_eq!(tab.commit_text.as_deref(), Some("implementation"));
+    assert!(!tab.preedit.visible);
     assert!(tab.dismiss_ui);
 
-    // Delimiter resets word buffer
-    let _ = bridge
+    // Space when word_buf is empty passes straight through untouched
+    let sp_empty = bridge
         .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
         .unwrap();
+    assert!(!sp_empty.handled);
+    assert_eq!(sp_empty.commit_text, None);
 
-    // 2. Typo suggestion: Space NEVER silently rewrites/deletes (`marge` + Space stays untouched),
-    //    Tab explicitly applies with `delete_expected_text`, and immediate Backspace reverts cleanly!
+    // 2. Typo suggestion: Space commits the typed word + space untouched (`delete_surrounding_chars == 0`,
+    //    NEVER rewrites or deletes); works identically on Chrome, Electron, Safari, Notes, Windows, Linux!
     let typo = type_ascii(&mut bridge, "win-eng", "recieve");
-    assert!(!typo.handled);
+    assert!(typo.handled);
     assert!(typo.preedit.visible);
-    assert_eq!(typo.preedit.text, "→ receive");
-    assert!(typo.preedit.spans.iter().all(|s| s.ghost));
+    assert_eq!(typo.preedit.text, "recieve");
+    assert_eq!(typo.preedit.ghost_display.as_deref(), Some("→ receive"));
 
     let sp_no_auto = bridge
         .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
         .unwrap();
-    assert!(!sp_no_auto.handled);
+    assert!(sp_no_auto.handled);
     assert_eq!(sp_no_auto.delete_surrounding_chars, 0);
+    assert_eq!(sp_no_auto.commit_text.as_deref(), Some("recieve "));
+    assert!(!sp_no_auto.preedit.visible);
     assert!(sp_no_auto.dismiss_ui);
 
-    // 3. Escape suppresses typo suggestion for that word
+    // 3. Escape suppresses typo suggestion while keeping the marked word intact
     let typo2 = type_ascii(&mut bridge, "win-eng", "recieve");
-    assert_eq!(typo2.preedit.text, "→ receive");
+    assert_eq!(typo2.preedit.ghost_display.as_deref(), Some("→ receive"));
     let esc = bridge
         .process_key_event("win-eng", IBUS_KEY_ESCAPE, 0, 0)
         .unwrap();
     assert!(esc.handled);
+    assert!(esc.preedit.visible);
+    assert_eq!(esc.preedit.text, "recieve");
+    assert_eq!(esc.preedit.ghost_display, None);
     assert!(esc.dismiss_ui);
-    let _ = bridge
+    let sp_esc = bridge
         .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
         .unwrap();
+    assert_eq!(sp_esc.commit_text.as_deref(), Some("recieve "));
 
-    // 4. Tab directly applies typo correction with expected-text guard, and Backspace reverts!
+    // 4. Tab applies typo correction in-place on marked text (`delete_surrounding_chars == 0`),
+    //    and immediate Backspace reverts in-place (`delete_surrounding_chars == 0`)!
     let typo3 = type_ascii(&mut bridge, "win-eng", "recieve");
-    assert_eq!(typo3.preedit.text, "→ receive");
+    assert_eq!(typo3.preedit.ghost_display.as_deref(), Some("→ receive"));
     let tab_fix = bridge
         .process_key_event("win-eng", IBUS_KEY_TAB, 0, 0)
         .unwrap();
     assert!(tab_fix.handled);
-    assert_eq!(tab_fix.delete_surrounding_chars, 7);
-    assert_eq!(tab_fix.delete_expected_text.as_deref(), Some("recieve"));
-    assert_eq!(tab_fix.commit_text.as_deref(), Some("receive"));
+    assert_eq!(tab_fix.delete_surrounding_chars, 0);
+    assert_eq!(tab_fix.commit_text, None);
+    assert!(tab_fix.preedit.visible);
+    assert_eq!(tab_fix.preedit.text, "receive");
 
     let undo = bridge
         .process_key_event("win-eng", IBUS_KEY_BACKSPACE, 0, 0)
         .unwrap();
     assert!(undo.handled);
-    assert_eq!(undo.delete_surrounding_chars, 7);
-    assert_eq!(undo.delete_expected_text.as_deref(), Some("receive"));
-    assert_eq!(undo.commit_text.as_deref(), Some("recieve"));
-    let _ = bridge
+    assert_eq!(undo.delete_surrounding_chars, 0);
+    assert_eq!(undo.commit_text, None);
+    assert!(undo.preedit.visible);
+    assert_eq!(undo.preedit.text, "recieve");
+    assert_eq!(undo.preedit.ghost_display, None);
+    let sp_undo = bridge
         .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
         .unwrap();
+    assert_eq!(sp_undo.commit_text.as_deref(), Some("recieve "));
 
-    // 4b. Chromium/Electron (`supports_surrounding_replace = false`) skips typo pills while
-    //     keeping safe prefix completions (`delete_surrounding_chars == 0`) active!
+    // 4b. Chrome / Electron / ANY host app gets FULL typo correction & 1-key Undo with ZERO
+    //     app-name blocklist and ZERO `delete_surrounding_chars`, and Enter commits + passes through!
     bridge.set_client_app("win-chromium", "com.google.Chrome");
-    bridge.set_client_supports_surrounding_replace("win-chromium", false);
     let _ = bridge.focus_in("win-chromium");
     let _ = bridge.set_direct_mode("win-chromium", true);
     let chr_typo = type_ascii(&mut bridge, "win-chromium", "recieve");
-    assert!(!chr_typo.preedit.visible);
-    let _ = bridge
-        .process_key_event("win-chromium", IBUS_KEY_SPACE, 0, 0)
-        .unwrap();
-    let chr_comp = type_ascii(&mut bridge, "win-chromium", "imple");
-    assert!(chr_comp.preedit.visible);
-    assert_eq!(chr_comp.preedit.ghost_display.as_deref(), Some("implementation"));
-    let chr_tab = bridge
+    assert!(chr_typo.preedit.visible);
+    assert_eq!(chr_typo.preedit.text, "recieve");
+    assert_eq!(chr_typo.preedit.ghost_display.as_deref(), Some("→ receive"));
+    let chr_fix = bridge
         .process_key_event("win-chromium", IBUS_KEY_TAB, 0, 0)
         .unwrap();
-    assert!(chr_tab.handled);
-    assert_eq!(chr_tab.delete_surrounding_chars, 0);
-    assert_eq!(chr_tab.commit_text.as_deref(), Some("mentation"));
+    assert!(chr_fix.handled);
+    assert_eq!(chr_fix.delete_surrounding_chars, 0);
+    assert_eq!(chr_fix.preedit.text, "receive");
+    let chr_enter = bridge
+        .process_key_event("win-chromium", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert!(!chr_enter.handled, "Enter commits word AND passes through on first press");
+    assert_eq!(chr_enter.commit_text.as_deref(), Some("receive"));
+    assert_eq!(chr_enter.delete_surrounding_chars, 0);
 
-    // 5. Safety guard: identifiers with underscores/digits NEVER trigger suggestions or auto-correct
+    // 4c. Switching to Kana mode or losing focus commits the active English word cleanly
+    let _ = type_ascii(&mut bridge, "win-chromium", "hello");
+    let sw_kana = bridge.set_direct_mode("win-chromium", false);
+    assert_eq!(sw_kana.commit_text.as_deref(), Some("hello"));
+    let _ = bridge.set_direct_mode("win-chromium", true);
+    let _ = type_ascii(&mut bridge, "win-chromium", "world");
+    let fo = bridge.focus_out("win-chromium");
+    assert_eq!(fo.commit_text.as_deref(), Some("world"));
+
+    // 5. Safety guard: identifiers with underscores/digits NEVER trigger suggestions;
+    //    `foo_` commits atomically and poisons the rest of the identifier to 0ms pass-through!
     let code_tok = type_ascii(&mut bridge, "win-eng", "foo_recieve");
+    assert!(!code_tok.handled);
     assert!(!code_tok.preedit.visible);
     let sp_code = bridge
         .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
         .unwrap();
     assert!(!sp_code.handled);
 
-    // 6. Safety guard: password fields NEVER trigger suggestions
+    // 6. Safety guard: password fields NEVER trigger suggestions or marked composition
     bridge.set_content_type("win-eng", IBUS_INPUT_PURPOSE_PASSWORD, 0);
     let pw = type_ascii(&mut bridge, "win-eng", "recieve");
     assert!(!pw.handled);
@@ -1532,5 +1561,6 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
     let _ = bridge.set_direct_mode("win-chrome", true);
     let chrome_typed = type_ascii(&mut bridge, "win-chrome", "imple");
     assert!(chrome_typed.preedit.visible);
-    assert_eq!(chrome_typed.preedit.text, "mentation");
+    assert_eq!(chrome_typed.preedit.text, "imple");
+    assert_eq!(chrome_typed.preedit.ghost_display.as_deref(), Some("implementation"));
 }

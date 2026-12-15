@@ -6,6 +6,7 @@ struct KaeruPreeditSpan: Decodable {
     let text: String
     let focused: Bool
     let ghost: Bool?
+    let no_underline: Bool?
 }
 
 struct KaeruPreeditView: Decodable {
