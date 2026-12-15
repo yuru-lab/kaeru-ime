@@ -52,7 +52,7 @@ pub fn should_break_chain(surface: &str) -> bool {
     trimmed.ends_with(['。', '！', '？', '!', '?', '.', '．', '…'])
 }
 
-fn can_trigger_zero_query(left_context: &str) -> bool {
+pub fn can_trigger_zero_query(left_context: &str) -> bool {
     let Some(last) = left_context.chars().next_back() else {
         return false;
     };

@@ -224,6 +224,43 @@ impl Session {
         };
         v2.predict_continuations(left_context, prefix_surface, max_items, 120)
     }
+
+    /// Context-aware Kaeru v2 neural Japanese prefix prediction (`\u{ee0a}`, ~12–20 ms).
+    pub fn predict_v2_japanese_neural(
+        &mut self,
+        prefix_reading: &str,
+        left_context: &str,
+        private: bool,
+        max_items: usize,
+    ) -> Vec<String> {
+        let Some(v2) = self.v2.as_mut() else {
+            return Vec::new();
+        };
+        if private || max_items == 0 {
+            return Vec::new();
+        }
+        v2.predict_japanese_neural(left_context, prefix_reading, max_items, 90)
+    }
+
+    /// Context-aware Kaeru v2 neural English prefix completion (`\u{ee0a}`, ~10–15 ms).
+    pub fn predict_v2_english_neural(
+        &mut self,
+        left_context: &str,
+        prefix: &str,
+        private: bool,
+        user_dict: &[crate::config::UserDictEntry],
+    ) -> Option<String> {
+        let v2 = self.v2.as_mut()?;
+        if private {
+            return None;
+        }
+        let user_words: Vec<&str> = user_dict
+            .iter()
+            .filter(|e| e.surface.is_ascii() && e.surface.bytes().all(|b| b.is_ascii_alphabetic()))
+            .map(|e| e.surface.as_str())
+            .collect();
+        v2.predict_english_neural(left_context, prefix, &user_words, 80)
+    }
     pub fn with_v2_engine(
         mut self,
         v2: kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>,
@@ -320,6 +357,23 @@ impl Session {
             }
         }
         out
+    }
+
+    /// Confidence-gated Kaeru v2 neural Zero-Query next-phrase predictions after a Japanese commit
+    /// (~15–20 ms, invoked only after a brief typing pause so fast typing stays 0ms).
+    pub fn zero_query_neural_predictions(
+        &mut self,
+        left_context: &str,
+        private: bool,
+        limit: usize,
+    ) -> Vec<String> {
+        if private || limit == 0 {
+            return Vec::new();
+        }
+        let Some(v2) = self.v2.as_mut() else {
+            return Vec::new();
+        };
+        v2.predict_zero_query_neural(left_context, limit, 90)
     }
 
     /// Exposes the loaded `EnglishAssist` spell-correction and bigram completion engine (if available).

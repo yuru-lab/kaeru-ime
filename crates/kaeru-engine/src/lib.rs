@@ -41,7 +41,8 @@ pub use lexicon::{
 };
 pub use llama_ffi::{LlamaConfig, LlamaRuntime};
 pub use personal::{
-    builtin_followup_predictions, frecency_score, should_break_chain, BigramRecord, PersonalIndex,
+    builtin_followup_predictions, can_trigger_zero_query, frecency_score, should_break_chain,
+    BigramRecord, PersonalIndex,
 };
 pub use reading_cursor::{AlignmentReport, CursorState, ReadingAligner};
 pub use rewriters::{run_rewriters, RewriterConfig, RewriterPlugin};

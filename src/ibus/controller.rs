@@ -87,6 +87,7 @@ struct DirectEnglishState {
     suggestion: Option<DirectEnglishSuggestion>,
     suppressed_word: Option<String>,
     pending_undo: Option<(String, String)>,
+    ai_pred_pending: bool,
 }
 
 impl DirectEnglishState {
@@ -96,6 +97,7 @@ impl DirectEnglishState {
         self.suggestion = None;
         self.suppressed_word = None;
         self.pending_undo = None;
+        self.ai_pred_pending = false;
     }
 }
 
@@ -116,6 +118,7 @@ pub(super) struct ContextState {
     pub(super) zero_query_preds: Vec<String>,
     zero_query_selected: Option<usize>,
     zero_query_expanded: bool,
+    zero_query_ai_pending: bool,
     pub(super) zero_query_expires_at: Option<std::time::Instant>,
     zero_query_anchor_tail: Option<String>,
     zero_query_pre_commit_tail: Option<String>,
@@ -165,6 +168,7 @@ impl ContextState {
         self.zero_query_preds.clear();
         self.zero_query_selected = None;
         self.zero_query_expanded = false;
+        self.zero_query_ai_pending = false;
         self.zero_query_expires_at = None;
         self.zero_query_anchor_tail = None;
         self.zero_query_pre_commit_tail = None;
@@ -1034,7 +1038,12 @@ impl IbusBridge {
         };
         let limit = cfg.prediction_limit.clamp(1, 6);
         let preds = self.session.zero_query_predictions(&left_ctx, private, limit);
-        if preds.is_empty() {
+        let want_ai_zero_query = self.session.is_v2()
+            && cfg.ai_rerank_enabled
+            && !private
+            && preds.len() < 3
+            && kaeru_engine::can_trigger_zero_query(&left_ctx);
+        if preds.is_empty() && !want_ai_zero_query {
             if let Some(ctx) = self.contexts.get_mut(context_id) {
                 ctx.clear_zero_query();
             }
@@ -1050,15 +1059,31 @@ impl IbusBridge {
             ctx.zero_query_preds = preds;
             ctx.zero_query_selected = None;
             ctx.zero_query_expanded = false;
+            ctx.zero_query_ai_pending = want_ai_zero_query;
             let now = std::time::Instant::now();
             ctx.zero_query_created_at = Some(now);
-            ctx.zero_query_expires_at = Some(
-                now + std::time::Duration::from_millis(u64::from(ZERO_QUERY_TTL_MS)),
-            );
+            ctx.zero_query_expires_at = if !ctx.zero_query_preds.is_empty() {
+                Some(now + std::time::Duration::from_millis(u64::from(ZERO_QUERY_TTL_MS)))
+            } else {
+                None
+            };
             ctx.zero_query_anchor_tail = Some(anchor_tail);
             ctx.zero_query_pre_commit_tail = pre_commit_tail;
         }
-        self.build_zero_query_action(context_id, Some(committed))
+        if self
+            .contexts
+            .get(context_id)
+            .is_some_and(|c| c.zero_query_preds.is_empty())
+        {
+            let mut act = self.empty_action(context_id, true, Some(committed));
+            act.poll_after_ms = Some(120);
+            return act;
+        }
+        let mut act = self.build_zero_query_action(context_id, Some(committed));
+        if want_ai_zero_query {
+            act.poll_after_ms = Some(120);
+        }
+        act
     }
 
     fn candidate_source_annotation(_source: &str) -> &'static str {
@@ -1563,7 +1588,8 @@ impl IbusBridge {
         let new_left = sanitize_context_text(&raw_before);
         let new_right = sanitize_context_text(&raw_after);
 
-        if !ctx.zero_query_preds.is_empty() {
+        if !ctx.zero_query_preds.is_empty() || ctx.zero_query_ai_pending {
+            let had_visible = !ctx.zero_query_preds.is_empty();
             let matches_tail = |expected: &str| {
                 if expected.is_empty() {
                     new_left.is_empty()
@@ -1597,7 +1623,7 @@ impl IbusBridge {
             ctx.last_chain_surface = None;
             ctx.left_context = new_left;
             ctx.right_context = new_right;
-            return true;
+            return had_visible;
         }
 
         // Always sync (including empty `""`) so clearing a text box / sending a chat message
@@ -1761,25 +1787,37 @@ impl IbusBridge {
                         }
                         if cfg.prediction_enabled
                             && cfg.prediction_ai_rerank
-                            && comp.pred_reading.chars().count() >= 3
+                            && comp.pred_reading.chars().count() >= 2
                         {
-                            let conts = self.session.predict_v2_continuations(
+                            let mut neural_preds = self.session.predict_v2_japanese_neural(
                                 &comp.pred_reading,
                                 &left_context,
-                                top_surface.as_deref(),
                                 private,
-                                3,
+                                2,
                             );
-                            if !conts.is_empty() {
+                            if comp.pred_reading.chars().count() >= 3 {
+                                for cont in self.session.predict_v2_continuations(
+                                    &comp.pred_reading,
+                                    &left_context,
+                                    top_surface.as_deref(),
+                                    private,
+                                    2,
+                                ) {
+                                    if !neural_preds.contains(&cont) {
+                                        neural_preds.push(cont);
+                                    }
+                                }
+                            }
+                            if !neural_preds.is_empty() {
                                 let keep_top = if comp.pred_reading.chars().count() >= 5 {
                                     1
                                 } else {
-                                    3
+                                    2
                                 };
                                 let mut insert_pos = comp.predictions.len().min(keep_top);
-                                for cont in conts {
-                                    if !comp.predictions.contains(&cont) {
-                                        comp.predictions.insert(insert_pos, cont);
+                                for cand in neural_preds {
+                                    if !comp.predictions.contains(&cand) {
+                                        comp.predictions.insert(insert_pos, cand);
                                         insert_pos += 1;
                                         changed = true;
                                     }
@@ -1871,21 +1909,106 @@ impl IbusBridge {
                 Ok(self.empty_action(context_id, false, None))
             }
             ContextMode::Idle => {
-                if !ctx.zero_query_preds.is_empty() {
-                    let now = std::time::Instant::now();
-                    if ctx.zero_query_expires_at.is_some_and(|exp| now >= exp) {
-                        ctx.clear_zero_query();
-                        let mut act = self.empty_action(context_id, true, None);
-                        act.dismiss_ui = true;
+                // 1. Debounced Kaeru v2 neural English contextual completion (`I am not huma` -> `human`,
+                //    `Please let me kn` -> `know`, `git com` -> `commit`) when typing pauses briefly.
+                if ctx.direct_mode && ctx.direct_english.ai_pred_pending {
+                    ctx.direct_english.ai_pred_pending = false;
+                    let word = ctx.direct_english.word_buf.clone();
+                    let suppressed = ctx.direct_english.suppressed_word.clone();
+                    let cur_sugg = ctx.direct_english.suggestion.clone();
+                    let is_typo = matches!(cur_sugg, Some(DirectEnglishSuggestion::Typo { .. }));
+                    if !purpose_sensitive
+                        && !private
+                        && cfg.ai_rerank_enabled
+                        && cfg.inline_prediction_enabled
+                        && !word.is_empty()
+                        && !is_typo
+                        && suppressed.as_deref() != Some(word.as_str())
+                    {
+                        if let Some(nn_word) = self.session.predict_v2_english_neural(
+                            &left_context,
+                            &word,
+                            private,
+                            &cfg.user_dictionary,
+                        ) {
+                            let next_sugg = DirectEnglishSuggestion::Completion { full_word: nn_word };
+                            if cur_sugg.as_ref() != Some(&next_sugg) {
+                                if let Some(c) = self.contexts.get_mut(context_id) {
+                                    c.direct_english.suggestion = Some(next_sugg.clone());
+                                }
+                                return Ok(self.build_direct_english_word_action(
+                                    context_id,
+                                    word,
+                                    Some(&next_sugg),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                    return Ok(self.empty_action(context_id, false, None));
+                }
+
+                // 2. Debounced Kaeru v2 neural Zero-Query next-phrase prediction after a Japanese commit
+                //    (`ご確認よろしく` -> `お願いします。`, `今日は天気が` -> `良かったので`).
+                if ctx.zero_query_ai_pending && !ctx.direct_mode {
+                    ctx.zero_query_ai_pending = false;
+                    let limit = cfg.prediction_limit.clamp(1, 6);
+                    if !purpose_sensitive
+                        && !private
+                        && cfg.ai_rerank_enabled
+                        && cfg.inline_prediction_enabled
+                        && cfg.zero_query_prediction_enabled
+                    {
+                        let nn_preds = self
+                            .session
+                            .zero_query_neural_predictions(&left_context, private, 3);
+                        let mut added = false;
+                        if let Some(c) = self.contexts.get_mut(context_id) {
+                            for p in nn_preds {
+                                if c.zero_query_preds.len() >= limit {
+                                    break;
+                                }
+                                if !c.zero_query_preds.contains(&p) {
+                                    c.zero_query_preds.push(p);
+                                    added = true;
+                                }
+                            }
+                            if added {
+                                let now = std::time::Instant::now();
+                                if c.zero_query_created_at.is_none() {
+                                    c.zero_query_created_at = Some(now);
+                                }
+                                c.zero_query_expires_at = Some(
+                                    now + std::time::Duration::from_millis(u64::from(
+                                        ZERO_QUERY_TTL_MS,
+                                    )),
+                                );
+                            }
+                        }
+                        if added {
+                            return Ok(self.build_zero_query_action(context_id, None));
+                        }
+                    }
+                }
+
+                // 3. Zero-query TTL expiration check
+                if let Some(c) = self.contexts.get_mut(context_id) {
+                    if !c.zero_query_preds.is_empty() {
+                        let now = std::time::Instant::now();
+                        if c.zero_query_expires_at.is_some_and(|exp| now >= exp) {
+                            c.clear_zero_query();
+                            let mut act = self.empty_action(context_id, true, None);
+                            act.dismiss_ui = true;
+                            return Ok(act);
+                        }
+                        let rem_ms = c.zero_query_expires_at.map(|exp| {
+                            (exp.saturating_duration_since(now).as_millis() as u32)
+                                .clamp(50, ZERO_QUERY_TTL_MS)
+                        });
+                        let mut act = self.empty_action(context_id, false, None);
+                        act.poll_after_ms = rem_ms;
                         return Ok(act);
                     }
-                    let rem_ms = ctx.zero_query_expires_at.map(|exp| {
-                        (exp.saturating_duration_since(now).as_millis() as u32)
-                            .clamp(50, ZERO_QUERY_TTL_MS)
-                    });
-                    let mut act = self.empty_action(context_id, false, None);
-                    act.poll_after_ms = rem_ms;
-                    return Ok(act);
                 }
                 Ok(self.empty_action(context_id, false, None))
             }
@@ -2403,21 +2526,36 @@ impl IbusBridge {
                         )
                     })
                 };
+                let want_ai_en = self.session.is_v2()
+                    && cfg.ai_rerank_enabled
+                    && word_after.len() >= 2
+                    && suppressed.as_deref() != Some(word_after.as_str())
+                    && !matches!(next_sugg, Some(DirectEnglishSuggestion::Typo { .. }))
+                    && self
+                        .contexts
+                        .get(context_id)
+                        .is_some_and(|c| !c.hint_private && !c.purpose_sensitive);
                 if let Some(ctx) = self.contexts.get_mut(context_id) {
                     ctx.direct_english.suggestion = next_sugg.clone();
+                    ctx.direct_english.ai_pred_pending = want_ai_en;
                 }
-                Some(self.build_direct_english_word_action(
+                let mut act = self.build_direct_english_word_action(
                     context_id,
                     word_after,
                     next_sugg.as_ref(),
                     next_sugg.is_none() && had_ghost,
-                ))
+                );
+                if want_ai_en {
+                    act.poll_after_ms = Some(90);
+                }
+                Some(act)
             }
             ImeKey::Char(ch) | ImeKey::DigitSelect(_, ch) => {
                 if ch.is_ascii_alphabetic() {
                     let (word_after, overflow_commit, left_ctx, suppressed, had_ghost) = {
                         let ctx = self.contexts.get_mut(context_id)?;
                         ctx.direct_english.pending_undo = None;
+                        ctx.direct_english.ai_pred_pending = false;
                         let had = ctx.direct_english.suggestion.is_some();
                         if ctx.direct_english.poisoned_token {
                             return None;
@@ -2463,15 +2601,29 @@ impl IbusBridge {
                             )
                         })
                     };
+                    let want_ai_en = self.session.is_v2()
+                        && cfg.ai_rerank_enabled
+                        && word_after.len() >= 2
+                        && suppressed.as_deref() != Some(word_after.as_str())
+                        && !matches!(next_sugg, Some(DirectEnglishSuggestion::Typo { .. }))
+                        && self
+                            .contexts
+                            .get(context_id)
+                            .is_some_and(|c| !c.hint_private && !c.purpose_sensitive);
                     if let Some(ctx) = self.contexts.get_mut(context_id) {
                         ctx.direct_english.suggestion = next_sugg.clone();
+                        ctx.direct_english.ai_pred_pending = want_ai_en;
                     }
-                    Some(self.build_direct_english_word_action(
+                    let mut act = self.build_direct_english_word_action(
                         context_id,
                         word_after,
                         next_sugg.as_ref(),
                         next_sugg.is_none() && had_ghost,
-                    ))
+                    );
+                    if want_ai_en {
+                        act.poll_after_ms = Some(90);
+                    }
+                    Some(act)
                 } else {
                     let is_poison_char = ch.is_ascii_alphanumeric()
                         || matches!(ch, '_' | '/' | '.' | ':' | '@' | '-' | '\'' | '~');

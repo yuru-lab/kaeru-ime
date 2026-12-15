@@ -3500,9 +3500,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         max_items: usize,
         budget_ms: u32,
     ) -> Vec<String> {
-        // Use Stage-2 rescorer if loaded; or for unified KaeruCoreV1, reuse the primary model itself!
+        // Use Stage-2 rescorer if loaded; or reuse the primary Kaeru model directly!
         let use_primary = self.rescorer.is_none()
-            && self.config.prompt_format == PromptFormat::KaeruCoreV1;
+            && (self.config.prompt_format == PromptFormat::KaeruCoreV1
+                || self.llama.is_kaeru_v2()
+                || self.llama.has_v2_pua_tags());
         let lm = if let Some(r) = self.rescorer.as_mut() {
             self.last_rescore_used = Instant::now();
             r
@@ -3627,6 +3629,405 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             Ok(out)
         })();
         lm.clear_deadline();
+        result.unwrap_or_default()
+    }
+
+    /// Context-aware neural English word completion using Kaeru v2's native `\u{ee0a}` tag
+    /// (~10–15 ms on CPU / ~5 ms on Metal). Validated against the loaded English lexicon or
+    /// user dictionary so it upgrades static-frequency guesses (`I am not huma` -> `human`,
+    /// `git com` -> `commit`, `Please let me kn` -> `know`) without inventing non-words.
+    pub fn predict_english_neural(
+        &mut self,
+        left_context: &str,
+        prefix: &str,
+        user_dict_words: &[&str],
+        budget_ms: u32,
+    ) -> Option<String> {
+        if !self.llama.has_v2_pua_tags() {
+            return None;
+        }
+        let trimmed = prefix.trim();
+        if trimmed.len() < 2
+            || trimmed.len() > 24
+            || !trimmed.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if trimmed.len() <= 10 && trimmed.bytes().all(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+
+        let prompt = Self::format_v2_pua_prompt(left_context, trimmed, Some('\u{ee0a}'), false, 64, 32);
+        self.llama
+            .set_deadline(Duration::from_millis(budget_ms.clamp(20, 150) as u64), None);
+        let raw_opt = (|| -> Option<(String, f32)> {
+            let pref = self.tokenize_prompt(&prompt).ok()?;
+            let mut idx = self.llama.eval_prefix_cached(&pref).ok()?;
+            let mut out = String::new();
+            let mut sum_lp = 0.0f32;
+            let mut n_tok = 0usize;
+            for pos in (pref.len() as i32..).take(6) {
+                if self.llama.is_aborted() {
+                    break;
+                }
+                let top = top_k_log_probs(self.llama.logits_slice(idx).ok()?, 1);
+                let &(tok, lp) = top.first()?;
+                if self.llama.is_stop_token(tok) {
+                    break;
+                }
+                let piece = self.llama.token_piece(tok);
+                if piece.contains('\n') {
+                    break;
+                }
+                // Stop once we have finished the first word
+                if !out.is_empty() && piece.starts_with(char::is_whitespace) {
+                    break;
+                }
+                out.push_str(piece);
+                sum_lp += lp;
+                n_tok += 1;
+                if out.trim_start().contains(char::is_whitespace) {
+                    break;
+                }
+                idx = self.llama.decode_step_multi(&[(0, tok, pos)]).ok()?[0];
+            }
+            if n_tok == 0 {
+                return None;
+            }
+            Some((out, sum_lp / n_tok as f32))
+        })();
+        self.llama.clear_deadline();
+
+        let (raw, avg_lp) = raw_opt?;
+        if avg_lp < -1.25 {
+            return None;
+        }
+        let first_word = raw
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_ascii_alphabetic());
+        if first_word.len() <= trimmed.len()
+            || !first_word.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        let low_pfx = trimmed.to_ascii_lowercase();
+        let low_cand = first_word.to_ascii_lowercase();
+        if !low_cand.starts_with(&low_pfx) {
+            return None;
+        }
+        let in_lexicon = self
+            .english
+            .as_ref()
+            .is_some_and(|e| e.contains_exact(&low_cand));
+        let in_user_dict = user_dict_words
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(&low_cand));
+        if !in_lexicon && !in_user_dict {
+            return None;
+        }
+        Some(crate::apply_word_case(trimmed, &low_cand))
+    }
+
+    /// Context-aware neural Japanese prefix prediction using Kaeru v2's native `\u{ee0a}` tag
+    /// (`\u{ee0a}\u{ee02}{left}\u{ee00}{KATAKANA}\u{ee01}`, ~12–20 ms). Generates up to `max_items`
+    /// natural contextual completions beyond the static trie (e.g. `今日は` + `てん` -> `天気が`,
+    /// `よろし` -> `よろしくお願いします`, `ありがとう` + `ござ` -> `ございます。`).
+    pub fn predict_japanese_neural(
+        &mut self,
+        left_context: &str,
+        prefix_reading: &str,
+        max_items: usize,
+        budget_ms: u32,
+    ) -> Vec<String> {
+        if !self.llama.has_v2_pua_tags() || max_items == 0 {
+            return Vec::new();
+        }
+        let norm = normalize_hiragana(prefix_reading);
+        let r_chars = norm.chars().count();
+        if !(2..=24).contains(&r_chars) {
+            return Vec::new();
+        }
+
+        let prompt = Self::format_v2_pua_prompt(left_context, &norm, Some('\u{ee0a}'), true, 64, 32);
+        self.llama
+            .set_deadline(Duration::from_millis(budget_ms.clamp(20, 180) as u64), None);
+        let result = (|| -> Result<Vec<String>, String> {
+            let pref = self.tokenize_prompt(&prompt)?;
+            if pref.is_empty() || pref.len() + 10 >= self.llama.n_ctx() as usize {
+                return Ok(Vec::new());
+            }
+            let first_idx = self.llama.eval_prefix_cached(&pref)?;
+            let pref_len = pref.len() as i32;
+            let top = top_k_log_probs(self.llama.logits_slice(first_idx)?, 6);
+
+            let is_clean_piece = |s: &str| -> bool {
+                !s.is_empty()
+                    && !s.chars().any(|c| {
+                        c.is_control()
+                            || c.is_whitespace()
+                            || (c as u32) >= 0x1F000
+                            || matches!(
+                                c,
+                                '「' | '」' | '『' | '』' | '（' | '）' | '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\''
+                            )
+                    })
+            };
+            let has_digit = |s: &str| -> bool {
+                s.chars()
+                    .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+            };
+            let allow_digits = has_digit(left_context) || has_digit(prefix_reading);
+
+            let mut seeds: Vec<(i32, f32, String)> = Vec::new();
+            for (tok, lp) in top {
+                if lp < -1.65 || self.llama.is_stop_token(tok) {
+                    continue;
+                }
+                let piece = self.llama.token_piece(tok).trim_start_matches(' ');
+                if !is_clean_piece(piece)
+                    || piece
+                        .chars()
+                        .all(|c| matches!(c, '。' | '、' | '！' | '？' | '!' | '?'))
+                {
+                    continue;
+                }
+                if !seeds.iter().any(|(_, _, p)| p == piece) {
+                    seeds.push((tok, lp, piece.to_string()));
+                    if seeds.len() >= max_items.min(2) {
+                        break;
+                    }
+                }
+            }
+
+            let mut out: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (bi, (first_tok, first_lp, first_piece)) in seeds.into_iter().enumerate() {
+                if self.llama.is_aborted() {
+                    break;
+                }
+                let seq_id = (bi + 1) as i32;
+                self.llama.rm_seq(seq_id, -1, -1);
+                self.llama.cp_seq(0, seq_id, 0, pref_len);
+                let mut text = first_piece;
+                let mut cur_tok = first_tok;
+                let mut sum_lp = first_lp;
+                let mut n_tok = 1usize;
+
+                for pos in pref_len..(pref_len + 6) {
+                    if self.llama.is_aborted()
+                        || text.chars().count() >= 14
+                        || text.ends_with(['。', '！', '？'])
+                    {
+                        break;
+                    }
+                    let Ok(idxs) = self.llama.decode_step_multi(&[(seq_id, cur_tok, pos)]) else {
+                        break;
+                    };
+                    let Ok(logits) = self.llama.logits_slice(idxs[0]) else {
+                        break;
+                    };
+                    let next_top = top_k_log_probs(logits, 1);
+                    let Some(&(ntok, nlp)) = next_top.first() else {
+                        break;
+                    };
+                    if nlp < -2.2 || self.llama.is_stop_token(ntok) {
+                        break;
+                    }
+                    let piece = self.llama.token_piece(ntok);
+                    if !is_clean_piece(piece) {
+                        break;
+                    }
+                    if piece.starts_with('、') {
+                        break;
+                    }
+                    let clean_part: String = piece.chars().take_while(|&c| c != '、').collect();
+                    if clean_part.is_empty() {
+                        break;
+                    }
+                    text.push_str(&clean_part);
+                    sum_lp += nlp;
+                    n_tok += 1;
+                    if clean_part.len() < piece.len() {
+                        break;
+                    }
+                    cur_tok = ntok;
+                }
+
+                let avg_lp = sum_lp / n_tok as f32;
+                let cand = text.trim_matches('、').trim();
+                let cand_chars = cand.chars().count();
+                if avg_lp >= -1.15
+                    && (1..=16).contains(&cand_chars)
+                    && cand != norm
+                    && (allow_digits || !has_digit(cand))
+                    && seen.insert(cand.to_string())
+                {
+                    out.push(cand.to_string());
+                }
+            }
+            self.llama.keep_only_seq(0);
+            Ok(out)
+        })();
+        self.llama.clear_deadline();
+        result.unwrap_or_default()
+    }
+
+    /// Confidence-gated neural Zero-Query next-phrase prediction immediately after a Japanese
+    /// commit (e.g. `ご確認よろしく` -> `お願いします。`, `ありがとう` -> `ございます。`,
+    /// `今日は天気が` -> `良かったので`). Uses Kaeru v2's causal continuation with strict
+    /// confidence and anti-hallucination guards (~15–20 ms, invoked only on a typing pause).
+    pub fn predict_zero_query_neural(
+        &mut self,
+        left_context: &str,
+        max_items: usize,
+        budget_ms: u32,
+    ) -> Vec<String> {
+        if max_items == 0 || !crate::personal::can_trigger_zero_query(left_context) {
+            return Vec::new();
+        }
+        let left_tail = Self::sanitize_zenz_left_context(left_context, 48);
+        let jp_chars = left_tail
+            .chars()
+            .filter(|&c| {
+                ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)
+            })
+            .count();
+        if jp_chars < 2 {
+            return Vec::new();
+        }
+
+        self.llama
+            .set_deadline(Duration::from_millis(budget_ms.clamp(20, 180) as u64), None);
+        let result = (|| -> Result<Vec<String>, String> {
+            let pref = self.llama.tokenize_prompt_str(&left_tail)?;
+            if pref.is_empty() || pref.len() + 10 >= self.llama.n_ctx() as usize {
+                return Ok(Vec::new());
+            }
+            let first_idx = self.llama.eval_prefix_cached(&pref)?;
+            let pref_len = pref.len() as i32;
+            let top = top_k_log_probs(self.llama.logits_slice(first_idx)?, 6);
+
+            let is_clean_piece = |s: &str| -> bool {
+                !s.is_empty()
+                    && !s.chars().any(|c| {
+                        c.is_control()
+                            || c.is_whitespace()
+                            || c.is_ascii_digit()
+                            || ('０'..='９').contains(&c)
+                            || (c as u32) >= 0x1F000
+                            || matches!(
+                                c,
+                                '「' | '」'
+                                    | '『'
+                                    | '』'
+                                    | '（'
+                                    | '）'
+                                    | '('
+                                    | ')'
+                                    | '['
+                                    | ']'
+                                    | '<'
+                                    | '>'
+                                    | '"'
+                                    | '\''
+                                    | '/'
+                                    | ':'
+                            )
+                    })
+            };
+
+            let mut seeds: Vec<(i32, f32, String)> = Vec::new();
+            for (tok, lp) in top {
+                if lp < -1.45 || self.llama.is_stop_token(tok) {
+                    continue;
+                }
+                let piece = self.llama.token_piece(tok).trim_start_matches(' ');
+                if !is_clean_piece(piece)
+                    || piece.starts_with(['、', '。', '！', '？', '!', '?'])
+                {
+                    continue;
+                }
+                if !seeds.iter().any(|(_, _, p)| p == piece) {
+                    seeds.push((tok, lp, piece.to_string()));
+                    if seeds.len() >= max_items.min(2) {
+                        break;
+                    }
+                }
+            }
+
+            let mut out: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for (bi, (first_tok, first_lp, first_piece)) in seeds.into_iter().enumerate() {
+                if self.llama.is_aborted() {
+                    break;
+                }
+                let seq_id = (bi + 1) as i32;
+                self.llama.rm_seq(seq_id, -1, -1);
+                self.llama.cp_seq(0, seq_id, 0, pref_len);
+                let mut text = first_piece;
+                let mut cur_tok = first_tok;
+                let mut sum_lp = first_lp;
+                let mut n_tok = 1usize;
+
+                for pos in pref_len..(pref_len + 6) {
+                    if self.llama.is_aborted()
+                        || text.chars().count() >= 10
+                        || text.ends_with(['。', '！', '？'])
+                    {
+                        break;
+                    }
+                    let Ok(idxs) = self.llama.decode_step_multi(&[(seq_id, cur_tok, pos)]) else {
+                        break;
+                    };
+                    let Ok(logits) = self.llama.logits_slice(idxs[0]) else {
+                        break;
+                    };
+                    let next_top = top_k_log_probs(logits, 1);
+                    let Some(&(ntok, nlp)) = next_top.first() else {
+                        break;
+                    };
+                    if nlp < -2.0 || self.llama.is_stop_token(ntok) {
+                        break;
+                    }
+                    let piece = self.llama.token_piece(ntok);
+                    if !is_clean_piece(piece) || piece.starts_with('、') {
+                        break;
+                    }
+                    let clean_part: String = piece.chars().take_while(|&c| c != '、').collect();
+                    if clean_part.is_empty() {
+                        break;
+                    }
+                    text.push_str(&clean_part);
+                    sum_lp += nlp;
+                    n_tok += 1;
+                    if clean_part.len() < piece.len() || text.ends_with(['。', '！', '？']) {
+                        break;
+                    }
+                    cur_tok = ntok;
+                }
+
+                let avg_lp = sum_lp / n_tok as f32;
+                let cand = text.trim_matches('、').trim();
+                let cand_chars = cand.chars().count();
+                let has_jp = cand.chars().any(|c| {
+                    ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)
+                });
+                let repeats_left_tail = left_tail.ends_with(cand);
+                if avg_lp >= -0.95
+                    && has_jp
+                    && (2..=12).contains(&cand_chars)
+                    && !repeats_left_tail
+                    && seen.insert(cand.to_string())
+                {
+                    out.push(cand.to_string());
+                }
+            }
+            self.llama.keep_only_seq(0);
+            Ok(out)
+        })();
+        self.llama.clear_deadline();
         result.unwrap_or_default()
     }
 

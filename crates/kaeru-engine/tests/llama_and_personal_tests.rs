@@ -204,3 +204,61 @@ fn kaeru_v2_qwen3_bosless_pua_and_stop_token_probe() {
     assert_eq!(scores.len(), 2);
     assert!(scores.iter().all(|s| s.is_finite()));
 }
+
+#[test]
+fn kaeru_v2_neural_japanese_english_and_zero_query_predictions_probe() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let dylib = root.join(".experiments/llama-build-v2/bin/libllama.so");
+    let model = root.join("models/kaeru-large-Q5_K_M.gguf");
+    let lex_dir = root.join(".experiments/v2-assets/lexicon");
+    if !dylib.exists() || !model.exists() || !lex_dir.join("vocab_trie.klex").exists() {
+        eprintln!("[skip] kaeru-large GGUF or lexicon assets not present");
+        return;
+    }
+
+    let rt = LlamaRuntime::load(
+        &dylib,
+        &model,
+        LlamaConfig {
+            n_ctx: 512,
+            n_batch: 192,
+            n_seq_max: 6,
+            n_threads: 4,
+            n_gpu_layers: 0,
+            gpt2_pretokenizer_compat: true,
+        },
+    )
+    .expect("load kaeru-large");
+    let trie = kaeru_engine::VocabTrie::open(&lex_dir.join("vocab_trie.klex")).expect("trie");
+    let kanji = kaeru_engine::KanjiReadingsTable::open(&lex_dir.join("kanji_readings.klex"))
+        .expect("kanji");
+    let mut eng_builder = kaeru_engine::ConversionEngine::new(
+        rt,
+        kanji,
+        trie,
+        kaeru_engine::PersonalIndex::new(1000),
+        kaeru_engine::EngineConfig::default(),
+    );
+    if let Ok(en) = kaeru_engine::EnglishAssist::load_from_dir(&lex_dir) {
+        eng_builder = eng_builder.with_english(en);
+    }
+
+    // 1. Contextual English neural prediction (`I am not huma` -> `human`, beats static `humans`!)
+    let en_pred = eng_builder.predict_english_neural("I am not ", "huma", &[], 120);
+    assert_eq!(en_pred.as_deref(), Some("human"));
+
+    // 2. Contextual Japanese neural prefix prediction (`明日の` + `よて` -> `予定`)
+    let jp_preds = eng_builder.predict_japanese_neural("明日の", "よて", 2, 120);
+    assert!(
+        jp_preds.iter().any(|p| p.starts_with("予定")),
+        "expected neural Japanese prefix prediction starting with 予定, got {jp_preds:?}"
+    );
+
+    // 3. Confidence-gated Zero-Query neural next-phrase prediction (`ご確認よろしく` -> `お願いします。`)
+    let zq_preds = eng_builder.predict_zero_query_neural("ご確認よろしく", 2, 120);
+    assert!(
+        zq_preds.iter().any(|p| p.contains("お願い")),
+        "expected neural zero-query prediction containing お願い, got {zq_preds:?}"
+    );
+}

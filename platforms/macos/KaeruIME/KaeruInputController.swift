@@ -583,19 +583,19 @@ final class KaeruInputController: IMKInputController {
         let item = DispatchWorkItem { [weak self] in
             guard let self = self,
                   self.inputGeneration == generation,
-                  (self.hasMarkedText || KaeruGhostOverlay.shared.isVisible) else { return }
+                  self.lastClient != nil else { return }
             KaeruBridge.shared.sendActionAsync([
                 "type": "poll",
                 "context_id": self.contextId,
             ]) { [weak self] action in
                 guard let self = self,
                       self.inputGeneration == generation,
-                      (self.hasMarkedText || KaeruGhostOverlay.shared.isVisible),
                       let client = self.lastClient,
                       let action = action else {
                     return
                 }
-                // Update candidate popup/preedit when poll produced candidates, live conversion, or timeout dismissal.
+                // Update candidate popup/preedit when poll produced candidates, live conversion,
+                // neural English/ZeroQuery predictions, or timeout dismissal.
                 if action.lookup.visible || action.preedit.visible || action.dismiss_ui == true {
                     self.applyAction(action, client: client)
                 }
