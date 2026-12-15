@@ -1,9 +1,48 @@
 //! Zero-copy mmap-friendly Apache-2.0 binary lexicon readers (`KRUKLX01` and `KRUVOC01`).
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 #[cfg(unix)]
 use std::fs::File;
 use std::path::Path;
+use std::sync::OnceLock;
+
+const EMBEDDED_EXTRA_DICT_TSV: &str = include_str!("../../../data/extra_dict.tsv");
+
+struct ExtraDictOverlay {
+    exact: HashMap<&'static str, Vec<(&'static str, i16)>>,
+    sorted: Vec<(&'static str, &'static str, i16)>,
+}
+
+fn extra_dict_overlay() -> &'static ExtraDictOverlay {
+    static OVERLAY: OnceLock<ExtraDictOverlay> = OnceLock::new();
+    OVERLAY.get_or_init(|| {
+        let mut exact: HashMap<&'static str, Vec<(&'static str, i16)>> = HashMap::new();
+        let mut sorted: Vec<(&'static str, &'static str, i16)> = Vec::new();
+        for line in EMBEDDED_EXTRA_DICT_TSV.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut cols = trimmed.split('\t');
+            let Some(reading) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(surface) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            // Keep native Japanese words ranked ahead of ASCII acronyms (e.g. `あい` -> `愛` before `AI`),
+            // while giving Japanese compounds (e.g. `たんかんじ` -> `単漢字`) a clean common-word cost.
+            let cost: i16 = if surface.is_ascii() { 6800 } else { 5200 };
+            let list = exact.entry(reading).or_default();
+            if !list.iter().any(|(s, _)| *s == surface) {
+                list.push((surface, cost));
+                sorted.push((reading, surface, cost));
+            }
+        }
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.2.cmp(&b.2)));
+        ExtraDictOverlay { exact, sorted }
+    })
+}
 
 /// Read-only memory-mapped file (falls back to heap buffer on non-Unix).
 pub struct MmapBlob {
@@ -490,14 +529,30 @@ impl VocabTrie {
 
 impl LexiconProvider for VocabTrie {
     fn exact_lookup(&self, reading: &str, limit: usize) -> Vec<LexiconEntry> {
-        let Some(node) = self.walk(reading) else {
-            return Vec::new();
+        let mut out = if let Some(node) = self.walk(reading) {
+            let (_, _, entry_count, entry_start, _) = self.node_fields(node);
+            let n = entry_count.min(limit);
+            let mut v = Vec::with_capacity(n);
+            for i in 0..n {
+                v.push(self.read_entry(entry_start + i));
+            }
+            v
+        } else {
+            Vec::new()
         };
-        let (_, _, entry_count, entry_start, _) = self.node_fields(node);
-        let n = entry_count.min(limit);
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            out.push(self.read_entry(entry_start + i));
+        if let Some(extras) = extra_dict_overlay().exact.get(reading) {
+            for &(surf, cost) in extras {
+                if !out.iter().any(|e| e.surface == surf) {
+                    out.push(LexiconEntry {
+                        surface: surf.to_string(),
+                        cost,
+                        pos_cat: 0,
+                        flags: 0,
+                    });
+                }
+            }
+            out.sort_by_key(|e| e.cost);
+            out.truncate(limit);
         }
         out
     }
@@ -506,48 +561,62 @@ impl LexiconProvider for VocabTrie {
         if reading_prefix.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let Some(start_node) = self.walk(reading_prefix) else {
-            return Vec::new();
-        };
-        let (_, _, _, _, bc) = self.node_fields(start_node);
-        let mut heap: BinaryHeap<(Reverse<i32>, usize, String)> = BinaryHeap::new();
-        heap.push((Reverse(bc), start_node, reading_prefix.to_string()));
-
         let mut results: Vec<PrefixEntry> = Vec::with_capacity(limit * 2);
-        let mut expanded = 0usize;
-        let max_expansions = (limit * 24).clamp(64, 512);
-        let b = self.blob.as_slice();
+        if let Some(start_node) = self.walk(reading_prefix) {
+            let (_, _, _, _, bc) = self.node_fields(start_node);
+            let mut heap: BinaryHeap<(Reverse<i32>, usize, String)> = BinaryHeap::new();
+            heap.push((Reverse(bc), start_node, reading_prefix.to_string()));
 
-        while let Some((_, node, path)) = heap.pop() {
-            expanded += 1;
-            let (edge_start, edge_count, entry_count, entry_start, _) = self.node_fields(node);
-            if entry_count > 0 {
-                // Take top-2 surfaces at each reading node for diversity
-                for i in 0..entry_count.min(2) {
-                    let e = self.read_entry(entry_start + i);
-                    if !e.surface.is_empty() && !results.iter().any(|r| r.surface == e.surface) {
-                        results.push(PrefixEntry {
-                            reading: path.clone(),
-                            surface: e.surface,
-                            cost: e.cost,
-                            pos_cat: e.pos_cat,
-                        });
+            let mut expanded = 0usize;
+            let max_expansions = (limit * 24).clamp(64, 512);
+            let b = self.blob.as_slice();
+
+            while let Some((_, node, path)) = heap.pop() {
+                expanded += 1;
+                let (edge_start, edge_count, entry_count, entry_start, _) = self.node_fields(node);
+                if entry_count > 0 {
+                    // Take top-2 surfaces at each reading node for diversity
+                    for i in 0..entry_count.min(2) {
+                        let e = self.read_entry(entry_start + i);
+                        if !e.surface.is_empty() && !results.iter().any(|r| r.surface == e.surface) {
+                            results.push(PrefixEntry {
+                                reading: path.clone(),
+                                surface: e.surface,
+                                cost: e.cost,
+                                pos_cat: e.pos_cat,
+                            });
+                        }
+                    }
+                }
+                if expanded >= max_expansions || results.len() >= limit * 3 {
+                    break;
+                }
+                for i in 0..edge_count {
+                    let eo = self.edges_off + (edge_start + i) * 8;
+                    let ch_u32 = read_u32(b, eo);
+                    let child = read_u32(b, eo + 4) as usize;
+                    if let Some(ch) = char::from_u32(ch_u32) {
+                        let (_, _, _, _, cbc) = self.node_fields(child);
+                        let mut next_path = path.clone();
+                        next_path.push(ch);
+                        heap.push((Reverse(cbc), child, next_path));
                     }
                 }
             }
-            if expanded >= max_expansions || results.len() >= limit * 3 {
+        }
+        let overlay = extra_dict_overlay();
+        let idx = overlay.sorted.partition_point(|(r, _, _)| *r < reading_prefix);
+        for &(r, surf, cost) in &overlay.sorted[idx..] {
+            if !r.starts_with(reading_prefix) {
                 break;
             }
-            for i in 0..edge_count {
-                let eo = self.edges_off + (edge_start + i) * 8;
-                let ch_u32 = read_u32(b, eo);
-                let child = read_u32(b, eo + 4) as usize;
-                if let Some(ch) = char::from_u32(ch_u32) {
-                    let (_, _, _, _, cbc) = self.node_fields(child);
-                    let mut next_path = path.clone();
-                    next_path.push(ch);
-                    heap.push((Reverse(cbc), child, next_path));
-                }
+            if !results.iter().any(|e| e.surface == surf) {
+                results.push(PrefixEntry {
+                    reading: r.to_string(),
+                    surface: surf.to_string(),
+                    cost,
+                    pos_cat: 0,
+                });
             }
         }
         results.sort_by_key(|r| (r.cost, r.reading.len()));
@@ -559,30 +628,59 @@ impl LexiconProvider for VocabTrie {
         let chars: Vec<char> = reading.chars().collect();
         let n = chars.len();
         let mut edges = Vec::new();
-        if n == 0 || self.num_nodes == 0 {
+        if n == 0 {
             return edges;
         }
+        if self.num_nodes > 0 {
+            for start in 0..n {
+                let mut node = 0usize;
+                for (offset, &ch) in chars[start..].iter().enumerate() {
+                    let Some(next) = self.step(node, ch) else {
+                        break;
+                    };
+                    node = next;
+                    let (_, _, entry_count, entry_start, _) = self.node_fields(node);
+                    if entry_count > 0 {
+                        let end = start + offset + 1;
+                        // Keep top 12 entries per span for rich yet fast lattice search
+                        for i in 0..entry_count.min(12) {
+                            let e = self.read_entry(entry_start + i);
+                            if !e.surface.is_empty() {
+                                edges.push(LatticeEdge {
+                                    start_char: start,
+                                    end_char: end,
+                                    surface: e.surface,
+                                    cost: e.cost,
+                                    pos_cat: e.pos_cat,
+                                    flags: e.flags,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let overlay = extra_dict_overlay();
+        let char_bytes: Vec<usize> = reading
+            .char_indices()
+            .map(|(bi, _)| bi)
+            .chain(std::iter::once(reading.len()))
+            .collect();
         for start in 0..n {
-            let mut node = 0usize;
-            for (offset, &ch) in chars[start..].iter().enumerate() {
-                let Some(next) = self.step(node, ch) else {
-                    break;
-                };
-                node = next;
-                let (_, _, entry_count, entry_start, _) = self.node_fields(node);
-                if entry_count > 0 {
-                    let end = start + offset + 1;
-                    // Keep top 12 entries per span for rich yet fast lattice search
-                    for i in 0..entry_count.min(12) {
-                        let e = self.read_entry(entry_start + i);
-                        if !e.surface.is_empty() {
+            for end in (start + 1)..=n.min(start + 16) {
+                let span = &reading[char_bytes[start]..char_bytes[end]];
+                if let Some(extras) = overlay.exact.get(span) {
+                    for &(surf, cost) in extras {
+                        if !edges.iter().any(|e| {
+                            e.start_char == start && e.end_char == end && e.surface == surf
+                        }) {
                             edges.push(LatticeEdge {
                                 start_char: start,
                                 end_char: end,
-                                surface: e.surface,
-                                cost: e.cost,
-                                pos_cat: e.pos_cat,
-                                flags: e.flags,
+                                surface: surf.to_string(),
+                                cost,
+                                pos_cat: 0,
+                                flags: 0,
                             });
                         }
                     }

@@ -110,13 +110,7 @@ final class KaeruInputController: IMKInputController {
             return
         }
 
-        let annotations = lookup.annotations ?? []
-        let displayItems: [String] = lookup.candidates.enumerated().map { idx, cand in
-            if idx < annotations.count && !annotations[idx].isEmpty {
-                return "\(cand)  (\(annotations[idx]))"
-            }
-            return cand
-        }
+        let displayItems = lookup.candidates
         currentCandidates = displayItems
 
         panel.setCandidateData(displayItems)

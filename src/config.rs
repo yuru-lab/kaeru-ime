@@ -55,7 +55,7 @@ pub struct UserConfig {
     pub prediction_ai_rerank: bool,
     /// Maximum number of prediction candidates to display (1..=16).
     pub prediction_limit: usize,
-    /// Debounce delay in milliseconds before AI reranks live predictions (20..=500).
+    /// Debounce delay in milliseconds after typing pauses before showing predictive candidates (60..=1500).
     pub prediction_debounce_ms: u32,
     /// Enable persistent local input learning history (`history.json`, sensitive inputs always excluded).
     pub learning_history_enabled: bool,
@@ -130,7 +130,7 @@ impl Default for UserConfig {
             prediction_enabled: true,
             prediction_ai_rerank: true,
             prediction_limit: 8,
-            prediction_debounce_ms: 150,
+            prediction_debounce_ms: 500,
             learning_history_enabled: true,
             history_limit: 1000,
             ai_rerank_enabled: true,
@@ -166,7 +166,7 @@ impl Default for UserConfig {
 impl UserConfig {
     pub fn sanitized(mut self) -> Self {
         self.prediction_limit = self.prediction_limit.clamp(1, 16);
-        self.prediction_debounce_ms = self.prediction_debounce_ms.clamp(20, 500);
+        self.prediction_debounce_ms = self.prediction_debounce_ms.clamp(60, 1500);
         self.max_candidates = self.max_candidates.clamp(4, 64);
         self.suggestion_limit = self.suggestion_limit.clamp(1, 50);
         self.history_limit = self.history_limit.clamp(100, 5000);

@@ -137,6 +137,7 @@ struct ComposingState {
     live_converted_reading: String,
     live_converted_text: Option<String>,
     live_conv_debounce: bool,
+    pause_settled: bool,
     temp_ascii: bool,
     temp_ascii_mixed_mode: bool,
 }
@@ -658,6 +659,7 @@ impl IbusBridge {
         comp.pred_ai_pending = false;
         comp.live_conversion_counted = false;
         comp.live_conv_debounce = false;
+        comp.pause_settled = false;
         let cfg = self.config.get().clone();
         let want_v2_live = !comp.temp_ascii && self.session.is_v2() && cfg.live_conversion_enabled;
         if !want_v2_live {
@@ -800,12 +802,15 @@ impl IbusBridge {
                 comp.predictions.clear();
             }
             comp.live_snapshot = None;
-            // Only schedule a single debounced neural call after a genuine typing pause when
-            // Live Conversion is ON, OR when predictive candidate display is ON (2..=32 chars).
-            let want_neural_pred = cfg.prediction_enabled
-                && cfg.ai_rerank_enabled
-                && (2..=32).contains(&kana.chars().count());
-            if !private && ((want_v2_live && kana.chars().count() >= 2) || want_neural_pred) {
+            // Wait for a genuine typing pause (`prediction_debounce_ms`) before popping up
+            // multi-candidate predictions or triggering debounced live conversion across all OSes.
+            let want_pause_popup = cfg.prediction_enabled
+                && (!comp.predictions.is_empty()
+                    || (cfg.ai_rerank_enabled
+                        && !private
+                        && (2..=32).contains(&kana.chars().count())));
+            let want_v2_live_call = !private && want_v2_live && kana.chars().count() >= 2;
+            if want_pause_popup || want_v2_live_call {
                 comp.live_conv_debounce = true;
             }
             return;
@@ -843,6 +848,8 @@ impl IbusBridge {
                 && comp.predictions.len() >= 2
             {
                 comp.pred_ai_debounce = true;
+            } else if !comp.predictions.is_empty() {
+                comp.live_conv_debounce = true;
             }
         } else if cfg.inline_prediction_enabled {
             comp.predictions = self.session.predict(
@@ -1075,16 +1082,8 @@ impl IbusBridge {
         self.build_zero_query_action(context_id, Some(committed))
     }
 
-    fn candidate_source_annotation(source: &str) -> &'static str {
-        match source {
-            "user_dictionary" => "辞書",
-            "personal_history" | "personal_bigram" | "history" => "履歴",
-            "delegate_calc" | "delegate_date" | "rewriter" => "変換",
-            "english_ascii" => "英字",
-            "symbol" => "記号",
-            "tankanji" => "単漢字",
-            _ => "",
-        }
+    fn candidate_source_annotation(_source: &str) -> &'static str {
+        ""
     }
 
     fn converting_display_candidates_and_annotations(
@@ -1331,9 +1330,7 @@ impl IbusBridge {
             .first()
             .filter(|p| p.as_str() != top_compare);
         let poll_after_ms = if comp.selected_pred.is_none() {
-            if comp.live_conv_debounce {
-                Some(cfg.prediction_debounce_ms.max(140))
-            } else if comp.pred_ai_debounce {
+            if comp.live_conv_debounce || comp.pred_ai_debounce {
                 Some(cfg.prediction_debounce_ms)
             } else if comp.pred_ai_pending {
                 Some(15)
@@ -1398,16 +1395,10 @@ impl IbusBridge {
                     };
                 }
             }
-        } else if (cfg.prediction_enabled || comp.selected_pred.is_some()) && has_preds {
-            let mut annotations = Vec::new();
-            if cfg.inline_prediction_enabled && !comp.predictions.is_empty() {
-                annotations = vec![String::new(); comp.predictions.len()];
-                let active_idx = comp
-                    .selected_pred
-                    .unwrap_or(0)
-                    .min(comp.predictions.len() - 1);
-                annotations[active_idx] = "Tab".to_string();
-            }
+        } else if (cfg.prediction_enabled || comp.selected_pred.is_some())
+            && has_preds
+            && (comp.pause_settled || comp.selected_pred.is_some())
+        {
             lookup = LookupView {
                 visible: true,
                 page_size: PAGE_SIZE as u32,
@@ -1415,7 +1406,7 @@ impl IbusBridge {
                 cursor_visible: comp.selected_pred.is_some(),
                 compact_chip: false,
                 candidates: comp.predictions.clone(),
-                annotations,
+                annotations: Vec::new(),
                 phase: if comp.live_converted_text.is_some() {
                     "live_conversion".to_string()
                 } else {
@@ -1667,8 +1658,9 @@ impl IbusBridge {
                 }
                 if comp.live_conv_debounce {
                     comp.live_conv_debounce = false;
-                    if self.session.is_v2() && !private {
-                        let mut changed = false;
+                    comp.pause_settled = true;
+                    let mut changed = false;
+                    if self.session.is_v2() && !private && cfg.ai_rerank_enabled {
                         let mut top_surface: Option<String> = None;
                         if (cfg.live_conversion_enabled || cfg.prediction_enabled)
                             && comp.pred_reading.chars().count() >= 2
@@ -1742,20 +1734,21 @@ impl IbusBridge {
                                 comp.predictions.truncate(cfg.prediction_limit.max(6));
                             }
                         }
-                        if changed {
-                            return Ok(Self::build_composing_action(
-                                context_id,
-                                comp_id,
-                                comp,
-                                None,
-                                &cfg,
-                            ));
-                        }
+                    }
+                    if changed || (cfg.prediction_enabled && !comp.predictions.is_empty()) {
+                        return Ok(Self::build_composing_action(
+                            context_id,
+                            comp_id,
+                            comp,
+                            None,
+                            &cfg,
+                        ));
                     }
                     return Ok(self.empty_action(context_id, false, None));
                 }
                 if comp.pred_ai_debounce {
                     comp.pred_ai_debounce = false;
+                    comp.pause_settled = true;
                     let raw_ascii = comp.buf.raw_ascii().to_string();
                     let req = Request {
                         reading: comp.pred_reading.clone(),
@@ -2507,7 +2500,10 @@ impl IbusBridge {
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                     return Ok(action);
                 }
-                if cfg.inline_prediction_enabled && !comp.predictions.is_empty() {
+                if cfg.inline_prediction_enabled
+                    && !cfg.prediction_enabled
+                    && !comp.predictions.is_empty()
+                {
                     self.session.engine.cancel_current();
                     let idx = comp
                         .selected_pred
@@ -2531,8 +2527,10 @@ impl IbusBridge {
                 }
                 if !comp.predictions.is_empty() {
                     self.session.engine.cancel_current();
+                    comp.live_conv_debounce = false;
                     comp.pred_ai_debounce = false;
                     comp.pred_ai_pending = false;
+                    comp.pause_settled = true;
                     let len = comp.predictions.len();
                     let next = match comp.selected_pred {
                         None => 0,
@@ -2553,8 +2551,10 @@ impl IbusBridge {
                 };
                 if !comp.predictions.is_empty() {
                     self.session.engine.cancel_current();
+                    comp.live_conv_debounce = false;
                     comp.pred_ai_debounce = false;
                     comp.pred_ai_pending = false;
+                    comp.pause_settled = true;
                     let len = comp.predictions.len();
                     let next = match comp.selected_pred {
                         None => {
@@ -2602,8 +2602,10 @@ impl IbusBridge {
                     return Ok(self.empty_action(context_id, false, None));
                 };
                 self.session.engine.cancel_current();
+                comp.live_conv_debounce = false;
                 comp.pred_ai_debounce = false;
                 comp.pred_ai_pending = false;
+                comp.pause_settled = true;
                 let next = match comp.selected_pred {
                     None => 0,
                     Some(i) => (i + 1) % comp.predictions.len(),
@@ -4927,25 +4929,38 @@ mod tests {
             prediction_ai_rerank: false,
             inline_prediction_enabled: true,
             zero_query_prediction_enabled: false,
-            user_dictionary: vec![crate::config::UserDictEntry {
-                reading: "かえる".into(),
-                surface: "KaeruIME".into(),
-            }],
+            user_dictionary: vec![
+                crate::config::UserDictEntry {
+                    reading: "かえる".into(),
+                    surface: "KaeruIME".into(),
+                },
+                crate::config::UserDictEntry {
+                    reading: "かえる".into(),
+                    surface: "蛙".into(),
+                },
+            ],
             ..crate::config::UserConfig::default()
         };
         bridge.session.apply_user_config(&cfg);
         bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
 
+        // 1. While actively typing, popup stays hidden and schedules a pause poll (~500ms)
         let typed = type_ascii(&mut bridge, "win-1", "kae");
         assert_eq!(typed.preedit.text, "かえ");
-        assert!(typed.lookup.visible);
-        assert!(!typed.lookup.cursor_visible);
+        assert!(!typed.lookup.visible);
+        assert_eq!(typed.poll_after_ms, Some(500));
+
+        // 2. Once typing pauses (poll fires), prediction popup appears cleanly with no parenthetical annotations
+        let settled = bridge.poll("win-1").unwrap();
+        assert!(settled.lookup.visible);
+        assert!(!settled.lookup.cursor_visible);
+        assert!(settled.lookup.annotations.is_empty());
         assert_eq!(
-            typed.lookup.candidates.first().map(String::as_str),
+            settled.lookup.candidates.first().map(String::as_str),
             Some("KaeruIME")
         );
 
-        // Pressing Down highlights prediction #1 and updates preedit, then Return commits
+        // 3. Pressing Down highlights prediction #1 and updates preedit, then Return commits
         let stepped = bridge
             .process_key_event("win-1", IBUS_KEY_DOWN, 0, 0)
             .unwrap();
@@ -4957,13 +4972,35 @@ mod tests {
         assert_eq!(committed.commit_text.as_deref(), Some("KaeruIME"));
         assert!(!committed.lookup.visible);
 
-        // Pressing Tab directly commits prediction #1 in a single keystroke
+        // 4. Pressing Tab steps down one candidate at a time (0 -> 1), Shift+Tab steps back up, Enter commits
         let _ = type_ascii(&mut bridge, "win-1", "kae");
-        let tabbed = bridge
+        let tab1 = bridge
             .process_key_event("win-1", IBUS_KEY_TAB, 0, 0)
             .unwrap();
-        assert_eq!(tabbed.commit_text.as_deref(), Some("KaeruIME"));
-        assert!(!tabbed.preedit.visible);
+        assert_eq!(tab1.commit_text, None);
+        assert!(tab1.lookup.visible);
+        assert!(tab1.lookup.cursor_visible);
+        assert_eq!(tab1.lookup.cursor_pos, 0);
+        assert_eq!(tab1.preedit.text, "KaeruIME");
+
+        let tab2 = bridge
+            .process_key_event("win-1", IBUS_KEY_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(tab2.commit_text, None);
+        assert_eq!(tab2.lookup.cursor_pos, 1);
+        assert_eq!(tab2.preedit.text, "蛙");
+
+        let back = bridge
+            .process_key_event("win-1", IBUS_KEY_ISO_LEFT_TAB, 0, 0)
+            .unwrap();
+        assert_eq!(back.lookup.cursor_pos, 0);
+        assert_eq!(back.preedit.text, "KaeruIME");
+
+        let tab_commit = bridge
+            .process_key_event("win-1", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(tab_commit.commit_text.as_deref(), Some("KaeruIME"));
+        assert!(!tab_commit.preedit.visible);
     }
 
     #[test]

@@ -831,15 +831,28 @@ impl ConversionPipelineFsm {
                     );
                 }
             }
-        } else if !ctx.is_chunked
-            && norm_chars <= 6
-            && engine.graph.is_some()
-            && !ctx.effective_req.left_context.is_empty()
-        {
-            // Lightweight top-12 common Kanji homophones (<0.05ms) so Micro-GraphRAG can disambiguate
-            // short words during LivePreview (`ラーメンを食べる` + `はし` -> `箸`) without Tankanji cost.
-            let (t1_kanji, _, _) = engine.ordered_lexicon_homophones(&norm, 12, 12500);
-            for (i, surf) in t1_kanji.into_iter().take(12).enumerate() {
+            // 5b+. Viterbi lattice compound coverage for multi-morpheme Kanji compounds
+            //      (e.g. `たんかんじ` -> `単`+`漢字`=`単漢字`) when neural beam only explored partial splits.
+            if !ctx.is_chunked && (3..=12).contains(&norm_chars) {
+                let is_kanji = |c: char| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}');
+                for item in engine.fallback_lattice_candidates(&norm, false, 6, base_score - 1.5) {
+                    if item.text.chars().any(is_kanji) {
+                        ctx.pool.push(CandidateLayer::LexiconCommonKanji, item);
+                    }
+                }
+            }
+        } else if !ctx.is_chunked && norm_chars <= 6 {
+            // Lightweight exact Kanji homophones (<0.05ms):
+            //   - With left_context + GraphRAG: top-12 homophones (`はし` -> `箸`/`橋`/`端`)
+            //   - Without left_context: top-4 common Kanji matches (`たんかんじ` -> `単漢字`)
+            let limit = if engine.graph.is_some() && !ctx.effective_req.left_context.is_empty() {
+                12
+            } else {
+                4
+            };
+            let cutoff = if limit == 12 { 12500 } else { 6000 };
+            let (t1_kanji, _, _) = engine.ordered_lexicon_homophones(&norm, limit, cutoff);
+            for (i, surf) in t1_kanji.into_iter().take(limit).enumerate() {
                 ctx.pool.push(
                     CandidateLayer::LexiconCommonKanji,
                     CandidateItem {
@@ -850,6 +863,38 @@ impl ConversionPipelineFsm {
                         reading_verified: true,
                     },
                 );
+            }
+        }
+
+        // Promote an exact all-Kanji common lexicon word (e.g. `単漢字`, `片仮名`) to PrimaryExact
+        // when neural Top-1 is NOT an exact lexicon word (e.g. `たん感じ`, `単冠地`).
+        if !ctx.is_chunked && (3..=8).contains(&norm_chars) {
+            if let Some(primary) = ctx.pool.primary_exact().cloned() {
+                let is_hira = |c: char| ('\u{3041}'..='\u{3096}').contains(&c);
+                let is_kanji =
+                    |c: char| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}');
+                let leading_hira = primary.text.chars().take_while(|&c| is_hira(c)).count();
+                let has_kanji_after =
+                    leading_hira >= 2 && primary.text.chars().skip(leading_hira).any(is_kanji);
+                if has_kanji_after || is_live {
+                    let exact_hits = engine.lexicon.exact_lookup(&norm, 8);
+                    let top_in_lex = exact_hits.iter().any(|e| e.surface == primary.text);
+                    if !top_in_lex {
+                        if let Some(kanji_word) = exact_hits.into_iter().find(|e| {
+                            e.cost <= 5500
+                                && e.surface.chars().count() >= 2
+                                && e.surface.chars().all(is_kanji)
+                        }) {
+                            ctx.pool.promote_to_primary(vec![CandidateItem {
+                                text: kanji_word.surface,
+                                source: "lexicon_exact".into(),
+                                score: primary.score + 0.5,
+                                edit_kind: EditKind::Exact,
+                                reading_verified: true,
+                            }]);
+                        }
+                    }
+                }
             }
         }
 

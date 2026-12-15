@@ -199,9 +199,9 @@ function cutoffLabel(val: number): string {
 }
 
 function debounceLabel(ms: number): string {
-  if (ms <= 60) return "短い";
-  if (ms <= 120) return "標準";
-  return "長い";
+  if (ms <= 250) return `${ms} ms（速め）`;
+  if (ms <= 600) return `${ms} ms（標準）`;
+  return `${ms} ms（ゆっくり）`;
 }
 
 function formatUnix(ts: number): string {
@@ -368,9 +368,9 @@ function renderTabContent(s: AppState): string {
           </div>
         </div>
         <div class="slider-row">
-          <div class="t">予測の待ち時間</div>
+          <div class="t">候補表示の待ち時間</div>
           <div class="slider-ctrl">
-            <input type="range" id="sl_debounce" min="40" max="240" step="20" value="${Math.min(240, Math.max(40, c.prediction_debounce_ms))}">
+            <input type="range" id="sl_debounce" min="150" max="1200" step="50" value="${Math.min(1200, Math.max(150, c.prediction_debounce_ms))}">
             <span class="slider-val" id="val_debounce">${debounceLabel(c.prediction_debounce_ms)}</span>
           </div>
         </div>
