@@ -19,6 +19,7 @@ let kaeruCandidates = IMKCandidates(
     panelType: kIMKSingleColumnScrollingCandidatePanel
 )
 kaeruCandidates?.setDismissesAutomatically(false)
+kaeruCandidates?.setAttributes([IMKCandidatesSendServerKeyEventFirst: true])
 
 // Pre-warm the local Rust conversion engine asynchronously so input-source switching never stalls.
 KaeruBridge.shared.warmUpAsync()

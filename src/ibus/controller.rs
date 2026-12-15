@@ -2482,6 +2482,44 @@ impl IbusBridge {
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
                     return Ok(action);
                 }
+                if cfg.live_conversion_enabled && !comp.temp_ascii {
+                    // In Live Conversion mode, Tab opens full conversion candidates instead of a
+                    // minimal 3-item LivePreview list.
+                    let reading = comp.buf.finish();
+                    let raw_ascii = comp.buf.raw_ascii().to_string();
+                    if reading.is_empty() {
+                        return Ok(self.empty_action(context_id, true, None));
+                    }
+                    let (combined_context, private, comp_id) = {
+                        let ctx = self.contexts.get(context_id).unwrap();
+                        (ctx.combined_context(), ctx.hint_private, ctx.composition_id)
+                    };
+                    let snap = self.session.submit_unified_with_raw_ascii(
+                        Request {
+                            reading: reading.clone(),
+                            context: combined_context,
+                            kind: InputKind::Normal,
+                            private,
+                        },
+                        &raw_ascii,
+                        &cfg.user_dictionary,
+                        false,
+                        true,
+                    )?;
+                    let revision = snap["revision"].as_u64().unwrap_or(0);
+                    let conv = ConvertingState {
+                        reading,
+                        raw_ascii,
+                        revision,
+                        snapshot: snap,
+                        selected: 0,
+                        navigating: true,
+                        lookup_visible: true,
+                    };
+                    let action = Self::build_converting_action(context_id, comp_id, &conv, None);
+                    self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);
+                    return Ok(action);
+                }
                 if cfg.inline_prediction_enabled
                     && !cfg.prediction_enabled
                     && !comp.predictions.is_empty()
@@ -3093,44 +3131,100 @@ impl IbusBridge {
                 else {
                     return Ok(self.empty_action(context_id, false, None));
                 };
-                let selected_text = Self::converting_selected_full_text(&conv, conv.selected);
-                let committed = match self.session.commit(conv.revision, &selected_text) {
-                    Ok(val) => val["text"]
-                        .as_str()
-                        .unwrap_or(&selected_text)
-                        .to_string(),
-                    Err(_) => {
-                        self.session.cancel();
-                        selected_text.clone()
-                    }
+                self.finish_converting_commit_all(context_id, conv)
+            }
+            InputCommand::ConvertingPartialCommit => {
+                let ContextMode::Converting(conv) =
+                    self.contexts.get(context_id).unwrap().mode.clone()
+                else {
+                    return Ok(self.empty_action(context_id, false, None));
                 };
-                let before_this = self
-                    .contexts
-                    .get(context_id)
-                    .map(|c| c.left_context.clone())
-                    .unwrap_or_default();
-                let alts: Vec<String> = conv.snapshot["candidates"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|c| c["text"].as_str().map(str::to_owned))
-                            .take(6)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let ctx = self.contexts.get_mut(context_id).unwrap();
-                ctx.append_context(&committed);
-                ctx.mode = ContextMode::Idle;
-                self.record_commit_side_effects(context_id, None, &committed, false);
-                self.maybe_record_compound_suggestion(context_id, &conv.reading, &committed);
-                self.update_retroactive_fix_state(
+                let detail = conv.snapshot["detail"].as_str().unwrap_or("");
+                let focused = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
+                let seg_arr_opt = if detail == "segment_editing" {
+                    conv.snapshot["segments"].as_array()
+                } else {
+                    conv.snapshot["candidate_segments"]
+                        .get(conv.selected)
+                        .and_then(|v| v.as_array())
+                        .or_else(|| conv.snapshot["segments"].as_array())
+                };
+                let Some(segs) = seg_arr_opt.filter(|s| s.len() > 1 && focused + 1 < s.len())
+                else {
+                    return self.finish_converting_commit_all(context_id, conv);
+                };
+
+                let mut committed_prefix = String::new();
+                let mut committed_reading = String::new();
+                for (i, seg) in segs.iter().enumerate().take(focused + 1) {
+                    let r = seg["reading"].as_str().unwrap_or("");
+                    committed_reading.push_str(r);
+                    let t = if detail == "segment_editing" && i == focused {
+                        seg["candidates"]
+                            .as_array()
+                            .and_then(|c| c.get(conv.selected))
+                            .and_then(|c| c["text"].as_str())
+                            .or_else(|| seg["selected_text"].as_str())
+                            .unwrap_or(r)
+                    } else {
+                        seg["selected_text"].as_str().unwrap_or(r)
+                    };
+                    committed_prefix.push_str(t);
+                }
+                let mut tail_reading = String::new();
+                for seg in segs.iter().skip(focused + 1) {
+                    if let Some(r) = seg["reading"].as_str() {
+                        tail_reading.push_str(r);
+                    }
+                }
+                if committed_prefix.is_empty() || tail_reading.is_empty() {
+                    return self.finish_converting_commit_all(context_id, conv);
+                }
+
+                self.session.cancel();
+                let (combined_context, private, comp_id) = {
+                    let ctx = self.contexts.get_mut(context_id).unwrap();
+                    ctx.append_context(&committed_prefix);
+                    ctx.composition_id = ctx.composition_id.wrapping_add(1);
+                    (ctx.combined_context(), ctx.hint_private, ctx.composition_id)
+                };
+                self.record_commit_side_effects(
                     context_id,
-                    &before_this,
-                    &conv.reading,
-                    &committed,
-                    alts,
+                    Some(&committed_reading),
+                    &committed_prefix,
+                    true,
                 );
-                Ok(self.finish_commit_to_idle(context_id, committed))
+                let next_snap = self.session.submit_unified_with_raw_ascii(
+                    Request {
+                        reading: tail_reading.clone(),
+                        context: combined_context,
+                        kind: InputKind::Normal,
+                        private,
+                    },
+                    "",
+                    &cfg.user_dictionary,
+                    false,
+                    true,
+                )?;
+                let next_rev = next_snap["revision"].as_u64().unwrap_or(0);
+                let next_conv = ConvertingState {
+                    reading: tail_reading,
+                    raw_ascii: String::new(),
+                    revision: next_rev,
+                    snapshot: next_snap,
+                    selected: 0,
+                    navigating: false,
+                    lookup_visible: false,
+                };
+                let action = Self::build_converting_action(
+                    context_id,
+                    comp_id,
+                    &next_conv,
+                    Some(committed_prefix),
+                );
+                self.contexts.get_mut(context_id).unwrap().mode =
+                    ContextMode::Converting(next_conv);
+                Ok(action)
             }
             InputCommand::ConvertingCommitAndStart(ch) => {
                 self.converting_commit_and_start(context_id, ch)
@@ -3147,6 +3241,51 @@ impl IbusBridge {
                 ))
             }
         }
+    }
+
+    fn finish_converting_commit_all(
+        &mut self,
+        context_id: &str,
+        conv: ConvertingState,
+    ) -> Result<IbusAction, String> {
+        let selected_text = Self::converting_selected_full_text(&conv, conv.selected);
+        let committed = match self.session.commit(conv.revision, &selected_text) {
+            Ok(val) => val["text"]
+                .as_str()
+                .unwrap_or(&selected_text)
+                .to_string(),
+            Err(_) => {
+                self.session.cancel();
+                selected_text.clone()
+            }
+        };
+        let before_this = self
+            .contexts
+            .get(context_id)
+            .map(|c| c.left_context.clone())
+            .unwrap_or_default();
+        let alts: Vec<String> = conv.snapshot["candidates"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| c["text"].as_str().map(str::to_owned))
+                    .take(6)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ctx = self.contexts.get_mut(context_id).unwrap();
+        ctx.append_context(&committed);
+        ctx.mode = ContextMode::Idle;
+        self.record_commit_side_effects(context_id, None, &committed, false);
+        self.maybe_record_compound_suggestion(context_id, &conv.reading, &committed);
+        self.update_retroactive_fix_state(
+            context_id,
+            &before_this,
+            &conv.reading,
+            &committed,
+            alts,
+        );
+        Ok(self.finish_commit_to_idle(context_id, committed))
     }
 
     /// Re-converts previously committed / selected text back into a conversion candidate menu.

@@ -5,14 +5,62 @@ import InputMethodKit
 
 @objc(KaeruInputController)
 final class KaeruInputController: IMKInputController {
+    private static let kModeHiragana = "dev.kaeru.inputmethod.KaeruIME.Hiragana"
+    private static let kModeRoman = "dev.kaeru.inputmethod.KaeruIME.Roman"
+
     private lazy var contextId: String = "mac-\(ObjectIdentifier(self).hashValue)"
     private var hasMarkedText = false
+    private var isRomanMode = false
     private var currentCandidates: [String] = []
     private var pollWorkItem: DispatchWorkItem?
     private var inputGeneration: UInt64 = 0
     private weak var lastClient: AnyObject?
 
     // MARK: - IMK Lifecycle (Strictly Non-Blocking on Main Thread!)
+
+    override func setValue(_ value: Any!, forTag tag: Int, client sender: Any!) {
+        if let modeId = value as? String {
+            let wantRoman = (modeId == Self.kModeRoman)
+            if wantRoman != isRomanMode {
+                isRomanMode = wantRoman
+                inputGeneration &+= 1
+                cancelPoll()
+                if wantRoman {
+                    if hasMarkedText {
+                        commitComposition(sender)
+                    } else {
+                        hideCandidates()
+                    }
+                    KaeruBridge.shared.sendFireAndForget([
+                        "type": "ime_key_event",
+                        "context_id": contextId,
+                        "key": ["kind": "switch_direct_mode"],
+                        "mods": [
+                            "shift": false,
+                            "ctrl": false,
+                            "alt": false,
+                            "super_or_meta": false,
+                            "is_release": false,
+                        ],
+                    ])
+                } else {
+                    KaeruBridge.shared.sendFireAndForget([
+                        "type": "ime_key_event",
+                        "context_id": contextId,
+                        "key": ["kind": "switch_kana_mode"],
+                        "mods": [
+                            "shift": false,
+                            "ctrl": false,
+                            "alt": false,
+                            "super_or_meta": false,
+                            "is_release": false,
+                        ],
+                    ])
+                }
+            }
+        }
+        super.setValue(value, forTag: tag, client: sender)
+    }
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
@@ -104,6 +152,27 @@ final class KaeruInputController: IMKInputController {
         }
     }
 
+    private func applyCandidateSelection(
+        panel: IMKCandidates,
+        displayItems: [String],
+        cursorPos: Int,
+        cursorVisible: Bool
+    ) {
+        guard cursorVisible, !displayItems.isEmpty else {
+            panel.clearSelection()
+            return
+        }
+        let idx = min(max(0, cursorPos), displayItems.count - 1)
+        let targetText = displayItems[idx]
+        var cid = panel.candidateStringIdentifier(targetText)
+        if cid == NSNotFound {
+            cid = panel.candidateIdentifier(atLineNumber: idx)
+        }
+        if cid != NSNotFound {
+            _ = panel.selectCandidate(withIdentifier: cid)
+        }
+    }
+
     private func showCandidates(lookup: KaeruLookupView) {
         guard lookup.visible, !lookup.candidates.isEmpty, let panel = kaeruCandidates else {
             hideCandidates()
@@ -111,23 +180,47 @@ final class KaeruInputController: IMKInputController {
         }
 
         let displayItems = lookup.candidates
-        currentCandidates = displayItems
-
-        panel.setCandidateData(displayItems)
-        panel.update()
-        if !panel.isVisible() {
-            panel.show(kIMKLocateCandidatesBelowHint)
-        }
-
+        let wasVisible = panel.isVisible()
+        let dataChanged = (displayItems != currentCandidates)
         let cursorVisible = lookup.cursor_visible ?? true
-        if cursorVisible {
-            let lineIdx = min(Int(lookup.cursor_pos), max(0, displayItems.count - 1))
-            let cid = panel.candidateIdentifier(atLineNumber: lineIdx)
-            if cid != NSNotFound {
-                panel.selectCandidate(withIdentifier: cid)
+        let cursorPos = Int(lookup.cursor_pos)
+
+        if dataChanged || !wasVisible {
+            currentCandidates = displayItems
+            panel.setCandidateData(displayItems)
+            panel.updateCandidates()
+            if !wasVisible {
+                panel.show(kIMKLocateCandidatesBelowHint)
+            }
+            applyCandidateSelection(
+                panel: panel,
+                displayItems: displayItems,
+                cursorPos: cursorPos,
+                cursorVisible: cursorVisible
+            )
+            // Re-apply after IMKCandidates completes its async layout pass on initial open/data reload
+            // so macOS never resets highlight back to row 0 (e.g. 2nd Space opening at index 1).
+            let gen = inputGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self,
+                      self.inputGeneration == gen,
+                      panel.isVisible(),
+                      self.currentCandidates == displayItems else { return }
+                self.applyCandidateSelection(
+                    panel: panel,
+                    displayItems: displayItems,
+                    cursorPos: cursorPos,
+                    cursorVisible: cursorVisible
+                )
             }
         } else {
-            panel.clearSelection()
+            // Candidate list unchanged (e.g. Space / Up / Down / Tab stepping): ONLY move selection!
+            applyCandidateSelection(
+                panel: panel,
+                displayItems: displayItems,
+                cursorPos: cursorPos,
+                cursorVisible: cursorVisible
+            )
         }
     }
 
@@ -141,6 +234,38 @@ final class KaeruInputController: IMKInputController {
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command) {
+            return false
+        }
+
+        // Swallow residual macOS Input Source switch hotkeys (`Ctrl+Space` / `Ctrl+Option+Space`)
+        // so switching to Kaeru IME NEVER inserts a stray half-width space into the active app!
+        if event.keyCode == 49 && flags.contains(.control) {
+            return true
+        }
+
+        // Handle JIS Eisu (102) / Kana (104) input-mode switches cleanly with macOS Menu Bar sync
+        if event.keyCode == 102 {
+            if !isRomanMode {
+                if hasMarkedText {
+                    commitComposition(sender)
+                } else {
+                    hideCandidates()
+                }
+                (sender as? IMKTextInput)?.selectMode(Self.kModeRoman)
+                isRomanMode = true
+            }
+            return true
+        }
+        if event.keyCode == 104 {
+            if isRomanMode {
+                (sender as? IMKTextInput)?.selectMode(Self.kModeHiragana)
+                isRomanMode = false
+            }
+            return true
+        }
+
+        // In Kaeru IME (English / Roman) input mode, pass all keys straight through at 0ms latency!
+        if isRomanMode {
             return false
         }
 

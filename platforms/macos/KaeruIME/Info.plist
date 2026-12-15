@@ -35,6 +35,7 @@
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array>
         <string>ja</string>
+        <string>en</string>
     </array>
     <key>tsInputMethodIconFileKey</key>
     <string>kaeru-menu.tiff</string>
@@ -57,10 +58,26 @@
                 <key>tsInputModeScriptKey</key>
                 <string>smJapanese</string>
             </dict>
+            <key>dev.kaeru.inputmethod.KaeruIME.Roman</key>
+            <dict>
+                <key>TISIntendedLanguage</key>
+                <string>en</string>
+                <key>tsInputModeDefaultStateKey</key>
+                <true/>
+                <key>tsInputModeIsVisibleKey</key>
+                <true/>
+                <key>tsInputModeMenuIconFileKey</key>
+                <string>kaeru-menu-en.tiff</string>
+                <key>tsInputModePrimaryInScriptKey</key>
+                <false/>
+                <key>tsInputModeScriptKey</key>
+                <string>smRoman</string>
+            </dict>
         </dict>
         <key>tsVisibleInputModeOrderedArrayKey</key>
         <array>
             <string>dev.kaeru.inputmethod.KaeruIME.Hiragana</string>
+            <string>dev.kaeru.inputmethod.KaeruIME.Roman</string>
         </array>
     </dict>
 </dict>

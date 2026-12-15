@@ -730,6 +730,8 @@ pub enum InputCommand {
     ConvertingTransform(KanaTransform),
     /// `Converting -> Idle`: commit selected candidate.
     ConvertingCommit,
+    /// `Converting -> Converting|Idle`: commit focused prefix segments `0..=focused` and continue converting the tail (`Shift+Enter` / `Ctrl+Enter` / `Ctrl+Down`).
+    ConvertingPartialCommit,
     /// `Converting -> Composing`: commit selected candidate and immediately start new composition with `ch`.
     ConvertingCommitAndStart(char),
     /// `Converting`: absorb unrecognized keys without closing candidate window.
@@ -822,6 +824,12 @@ impl InputKeyFsm {
                 };
             }
             match key {
+                ImeKey::Enter if matches!(mode, InputModeKind::Converting) => {
+                    return InputCommand::ConvertingPartialCommit;
+                }
+                ImeKey::Down if matches!(mode, InputModeKind::Converting) => {
+                    return InputCommand::ConvertingPartialCommit;
+                }
                 ImeKey::Char('h' | 'H') => ImeKey::Backspace,
                 ImeKey::Char('m' | 'M' | 'j' | 'J') => ImeKey::Enter,
                 ImeKey::Char('g' | 'G') => ImeKey::Escape,
@@ -954,6 +962,7 @@ impl InputKeyFsm {
                     }
                 }
                 ImeKey::DigitSelect(idx, _) => InputCommand::ConvertingSelectNumber(idx),
+                ImeKey::Enter if mods.shift => InputCommand::ConvertingPartialCommit,
                 ImeKey::Enter => InputCommand::ConvertingCommit,
                 ImeKey::Char(ch) if ch.is_ascii_graphic() => {
                     InputCommand::ConvertingCommitAndStart(ch)

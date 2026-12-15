@@ -63,8 +63,9 @@ for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
   [[ -f "$ROOT/data/$f" ]] && cp -f "$ROOT/data/$f" "$APP_DIR/Contents/Resources/data/"
 done
 
-# 3. Generate Apple-standard 18x16pt monochrome alpha-cutout template icon (`kaeru-menu.tiff`, @1x + @2x).
-#    Matches macOS native `あ` / `A` badges pixel-for-pixel in Light Mode, Dark Mode, and the cursor switcher pill!
+# 3. Generate Apple-standard 18x16pt monochrome alpha-cutout template icons (`kaeru-menu.tiff` for か,
+#    `kaeru-menu-en.tiff` for A; @1x + @2x). Uses true CGContext `.destinationOut` glyph punchout so macOS
+#    Menu Bar & Input Source Switcher Balloon render crisp `か` / `A` glyphs instead of a solid white square!
 TMP_ICON_DIR="$(mktemp -d)"
 swift - "$TMP_ICON_DIR" <<'SWIFT'
 import Cocoa
@@ -72,7 +73,7 @@ import CoreGraphics
 
 let outDir = CommandLine.arguments[1]
 
-func renderTemplate(scale: Int, outPath: String) {
+func renderTemplate(glyph: String, fontSize: CGFloat, yOffset: CGFloat, scale: Int, outPath: String) {
     let ptW: CGFloat = 18
     let ptH: CGFloat = 16
     let pxW = Int(ptW) * scale
@@ -89,58 +90,81 @@ func renderTemplate(scale: Int, outPath: String) {
         colorSpaceName: .calibratedRGB,
         bytesPerRow: 0,
         bitsPerPixel: 0
+    ), let glyphRep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: pxW,
+        pixelsHigh: pxH,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .calibratedRGB,
+        bytesPerRow: 0,
+        bitsPerPixel: 0
     ) else { exit(1) }
     rep.size = NSSize(width: ptW, height: ptH)
+    glyphRep.size = NSSize(width: ptW, height: ptH)
 
+    // Render glyph onto offscreen alpha bitmap
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: glyphRep)
+    let font = NSFont(name: "HiraginoSans-W6", size: fontSize) ?? NSFont.boldSystemFont(ofSize: fontSize)
+    let str = NSAttributedString(string: glyph, attributes: [
+        .font: font,
+        .foregroundColor: NSColor.black,
+    ])
+    let sz = str.size()
+    let drawPoint = NSPoint(x: (ptW - sz.width) / 2.0, y: (ptH - sz.height) / 2.0 + yOffset)
+    str.draw(at: drawPoint)
+    NSGraphicsContext.restoreGraphicsState()
+
+    // Draw solid black rounded badge and punch out glyph alpha using `.destinationOut`
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     let ctx = NSGraphicsContext.current!.cgContext
-
-    // Solid black rounded badge (macOS treats Input Menu icons as monochrome template masks)
     let badgeRect = CGRect(x: 0.5, y: 0.5, width: ptW - 1.0, height: ptH - 1.0)
     let path = CGPath(roundedRect: badgeRect, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
     ctx.setFillColor(NSColor.black.cgColor)
     ctx.addPath(path)
     ctx.fillPath()
-
-    // Punch out crisp "か" with transparent alpha=0 so macOS renders the glyph cleanly in Light/Dark/Blue-Pill!
-    ctx.setBlendMode(.clear)
-    let font = NSFont(name: "HiraginoSans-W6", size: 11.5) ?? NSFont.boldSystemFont(ofSize: 11.5)
-    let str = NSAttributedString(string: "か", attributes: [
-        .font: font,
-        .foregroundColor: NSColor.black,
-    ])
-    let sz = str.size()
-    let drawPoint = NSPoint(x: (ptW - sz.width) / 2.0, y: (ptH - sz.height) / 2.0 - 0.5)
-    str.draw(at: drawPoint)
-
+    ctx.setBlendMode(.destinationOut)
+    if let cgGlyph = glyphRep.cgImage {
+        ctx.draw(cgGlyph, in: CGRect(x: 0, y: 0, width: ptW, height: ptH))
+    }
     NSGraphicsContext.restoreGraphicsState()
 
     guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
     try! png.write(to: URL(fileURLWithPath: outPath))
 }
 
-renderTemplate(scale: 1, outPath: outDir + "/menu_1x.png")
-renderTemplate(scale: 2, outPath: outDir + "/menu_2x.png")
+renderTemplate(glyph: "か", fontSize: 11.5, yOffset: -0.5, scale: 1, outPath: outDir + "/ja_1x.png")
+renderTemplate(glyph: "か", fontSize: 11.5, yOffset: -0.5, scale: 2, outPath: outDir + "/ja_2x.png")
+renderTemplate(glyph: "A",  fontSize: 12.0, yOffset: -0.5, scale: 1, outPath: outDir + "/en_1x.png")
+renderTemplate(glyph: "A",  fontSize: 12.0, yOffset: -0.5, scale: 2, outPath: outDir + "/en_2x.png")
 SWIFT
 if command -v tiffutil >/dev/null 2>&1; then
-  tiffutil -cathidpicheck "$TMP_ICON_DIR/menu_1x.png" "$TMP_ICON_DIR/menu_2x.png" \
+  tiffutil -cathidpicheck "$TMP_ICON_DIR/ja_1x.png" "$TMP_ICON_DIR/ja_2x.png" \
     -out "$APP_DIR/Contents/Resources/kaeru-menu.tiff" >/dev/null 2>&1
+  tiffutil -cathidpicheck "$TMP_ICON_DIR/en_1x.png" "$TMP_ICON_DIR/en_2x.png" \
+    -out "$APP_DIR/Contents/Resources/kaeru-menu-en.tiff" >/dev/null 2>&1
 else
-  cp -f "$TMP_ICON_DIR/menu_1x.png" "$APP_DIR/Contents/Resources/kaeru-menu.tiff"
+  cp -f "$TMP_ICON_DIR/ja_1x.png" "$APP_DIR/Contents/Resources/kaeru-menu.tiff"
+  cp -f "$TMP_ICON_DIR/en_1x.png" "$APP_DIR/Contents/Resources/kaeru-menu-en.tiff"
 fi
 rm -rf "$TMP_ICON_DIR"
 
-# 4. Localized display names so macOS Input Menu shows "Kaeru IME" cleanly
+# 4. Localized display names so macOS Input Menu shows both Japanese and English modes cleanly
 cat > "$APP_DIR/Contents/Resources/ja.lproj/InfoPlist.strings" <<'EOF'
 CFBundleName = "Kaeru IME";
 CFBundleDisplayName = "Kaeru IME";
-"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME（日本語）";
+"dev.kaeru.inputmethod.KaeruIME.Roman" = "Kaeru IME（英字）";
 EOF
 cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
 CFBundleName = "Kaeru IME";
 CFBundleDisplayName = "Kaeru IME";
-"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME (Japanese)";
+"dev.kaeru.inputmethod.KaeruIME.Roman" = "Kaeru IME (English)";
 EOF
 
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/"

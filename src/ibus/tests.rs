@@ -1336,3 +1336,47 @@ fn zero_query_cursor_move_dismissal_via_surrounding_text() {
         .unwrap();
     assert!(!tab_idle.handled);
 }
+
+#[test]
+fn partial_segment_commit_commits_prefix_and_continues_tail_conversion() {
+    let mut bridge = make_bridge(false);
+    // "きょうははれ" -> 2 segments: ["きょうは" ("今日は"), "はれ" ("晴れ")]
+    let _ = type_ascii(&mut bridge, "win-pc", "kyouhahare");
+    let conv = bridge
+        .process_key_event("win-pc", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert_eq!(conv.state.mode, InputModeKind::Converting);
+    assert!(conv.preedit.spans.len() >= 2);
+
+    // Shift+Enter commits ONLY segment 0 ("今日は") and keeps the tail ("晴れ") in Converting!
+    let partial = bridge
+        .process_key_event("win-pc", IBUS_KEY_RETURN, 0, IBUS_SHIFT_MASK)
+        .unwrap();
+    assert_eq!(partial.commit_text.as_deref(), Some("今日は"));
+    assert_eq!(partial.state.mode, InputModeKind::Converting);
+    assert!(partial.preedit.visible);
+    assert_eq!(partial.preedit.text, "晴れ");
+
+    // Pressing Enter now commits the remaining tail ("晴れ") to Idle!
+    let rest = bridge
+        .process_key_event("win-pc", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(rest.commit_text.as_deref(), Some("晴れ"));
+    assert_eq!(rest.state.mode, InputModeKind::Idle);
+
+    // Also verify Shift+Left resize + Ctrl+Down partial commit
+    let _ = type_ascii(&mut bridge, "win-pc", "kyouhahare");
+    let _ = bridge
+        .process_key_event("win-pc", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    let resized = bridge
+        .process_key_event("win-pc", IBUS_KEY_LEFT, 0, IBUS_SHIFT_MASK)
+        .unwrap();
+    assert_eq!(resized.preedit.spans[0].text, "今日");
+    let partial2 = bridge
+        .process_key_event("win-pc", IBUS_KEY_DOWN, 0, IBUS_CONTROL_MASK)
+        .unwrap();
+    assert_eq!(partial2.commit_text.as_deref(), Some("今日"));
+    assert_eq!(partial2.state.mode, InputModeKind::Converting);
+    assert!(partial2.preedit.visible);
+}
