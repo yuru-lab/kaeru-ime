@@ -479,8 +479,7 @@ final class KaeruInputController: IMKInputController {
                sel.location >= del
             {
                 let replaceRange = NSRange(location: sel.location - del, length: del)
-                let existing = textInput.string(from: replaceRange, actualRange: nil)
-                    ?? textInput.attributedSubstring(from: replaceRange)?.string
+                let existing = safeReadSubstring(from: textInput, range: replaceRange)
                 let matchesExpected: Bool
                 if let expected = action.delete_expected_text, !expected.isEmpty {
                     matchesExpected = (existing == expected)
@@ -619,6 +618,17 @@ final class KaeruInputController: IMKInputController {
 
     // MARK: - Bidirectional Surrounding Text Sync (Left + Right Context)
 
+    /// Safely reads text at `range` from `IMKTextInput`. NEVER passes `actualRange: nil` to
+    /// `string(from:actualRange:)` because Apple's `_IPMDServerClientWrapperLegacy` unconditionally
+    /// dereferences `actualRange` and segfaults (`KERN_INVALID_ADDRESS at 0x0`) if `nil`!
+    private func safeReadSubstring(from textInput: IMKTextInput, range: NSRange) -> String? {
+        if let attrStr = textInput.attributedSubstring(from: range)?.string {
+            return attrStr
+        }
+        var actual = NSRange(location: NSNotFound, length: 0)
+        return textInput.string(from: range, actualRange: &actual)
+    }
+
     private func syncSurroundingText(client sender: Any!) {
         guard let textInput = sender as? IMKTextInput else { return }
         let sel = textInput.selectedRange()
@@ -630,9 +640,7 @@ final class KaeruInputController: IMKInputController {
             leftStr = ""
         } else {
             let leftRange = NSRange(location: sel.location - leftLen, length: leftLen)
-            guard let fetched = textInput.string(from: leftRange, actualRange: nil)
-                ?? textInput.attributedSubstring(from: leftRange)?.string
-            else {
+            guard let fetched = safeReadSubstring(from: textInput, range: leftRange) else {
                 // Host app does not implement surrounding-text retrieval: keep Rust core's
                 // internally accumulated `left_context` instead of wiping it with "".
                 return
@@ -641,9 +649,7 @@ final class KaeruInputController: IMKInputController {
         }
 
         let rightRange = NSRange(location: sel.location + sel.length, length: 32)
-        let rightStr = textInput.string(from: rightRange, actualRange: nil)
-            ?? textInput.attributedSubstring(from: rightRange)?.string
-            ?? ""
+        let rightStr = safeReadSubstring(from: textInput, range: rightRange) ?? ""
 
         let combined = leftStr + rightStr
         let cursorChars = leftStr.count
