@@ -8,7 +8,7 @@ use std::time::Duration;
 
 fn demo_bridge() -> IbusBridge {
     let engine = Engine::new(Dictionary::demo(), None, Duration::from_millis(50));
-    IbusBridge::new(Session::new(engine, None, Duration::from_millis(50)))
+    IbusBridge::new(Session::new(engine))
 }
 
 const KEY_BACKSPACE: u32 = 0xff08;

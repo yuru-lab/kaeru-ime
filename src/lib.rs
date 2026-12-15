@@ -1,16 +1,11 @@
-//! Kaeru IME: local-first Japanese/Bilingual AI IME (Pure Rust FSM core + Linux IBus + Windows TSF).
+//! Kaeru IME: local-first Japanese/Bilingual AI IME (Pure Rust FSM core + macOS IMK + Windows TSF + Linux IBus).
 pub mod config;
 pub mod dictionary;
 pub mod engine;
 pub mod history;
 pub mod ibus;
 pub mod interaction;
-pub mod ipc;
 pub mod model;
-pub mod native;
-pub mod onnx_reranker;
-pub mod pipeline;
-pub mod resident;
 pub mod stats;
 pub mod tsf_server;
 

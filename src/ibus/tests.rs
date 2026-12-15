@@ -1,0 +1,1338 @@
+use super::*;
+use crate::interaction::Session;
+use kaeru_engine::InputModeKind;
+use crate::dictionary::Dictionary;
+use crate::engine::Engine;
+use crate::model::DemoReranker;
+use std::time::Duration;
+
+fn make_bridge(with_demo_ai: bool) -> IbusBridge {
+    let model = if with_demo_ai {
+        Some(Box::new(DemoReranker {
+            delay: Duration::from_millis(5),
+        }) as _)
+    } else {
+        None
+    };
+    let engine = Engine::new(Dictionary::demo(), model, Duration::from_millis(100));
+    let session = Session::new(engine);
+    IbusBridge::new(session)
+}
+
+fn type_ascii(bridge: &mut IbusBridge, ctx: &str, s: &str) -> IbusAction {
+    let mut last = None;
+    for b in s.bytes() {
+        last = Some(bridge.process_key_event(ctx, b as u32, 0, 0).unwrap());
+    }
+    last.unwrap()
+}
+
+#[test]
+fn romaji_incremental_and_finish() {
+    assert_eq!(roman_to_kana("konnnichiha", true), "こんにちは");
+    assert_eq!(roman_to_kana("sennyou", true), "せんよう");
+    assert_eq!(roman_to_kana("rennai", true), "れんあい");
+    assert_eq!(roman_to_kana("gennin", true), "げんいん");
+    assert_eq!(roman_to_kana("honnyaku", true), "ほんやく");
+    assert_eq!(roman_to_kana("kitte", true), "きって");
+    assert_eq!(roman_to_kana("matcha", true), "まっちゃ");
+    assert_eq!(roman_to_kana("kan", false), "かn");
+    assert_eq!(roman_to_kana("kan", true), "かん");
+    assert_eq!(roman_to_kana("kan'i", false), "かんい");
+    assert_eq!(roman_to_kana("kanni", false), "かんい");
+    assert_eq!(roman_to_kana("kannna", false), "かんな");
+    assert_eq!(roman_to_kana("amenai??", true), "あめない？？");
+    assert_eq!(
+        roman_to_kana("amaimonogatabetai!", true),
+        "あまいものがたべたい！"
+    );
+
+    // Incremental key-by-key typing through PreeditBuffer follows standard JIS X 4063 / Mozc `nn` rules
+    for (input, expected) in [
+        ("konnnichiha", "こんにちは"),
+        ("sennyou", "せんよう"),
+        ("sennnyou", "せんにょう"),
+        ("rennai", "れんあい"),
+        ("gennin", "げんいん"),
+        ("honnyaku", "ほんやく"),
+        ("shinnyou", "しんよう"),
+        ("kanni", "かんい"),
+        ("kannna", "かんな"),
+        ("annnai", "あんない"),
+        ("sannka", "さんか"),
+        ("tann", "たん"),
+        ("gakkougaichiban", "がっこうがいちばん"),
+        ("gakkougaichibann", "がっこうがいちばん"),
+        ("gakkougaichibanna", "がっこうがいちばんあ"),
+        ("gakkougaichibannna", "がっこうがいちばんな"),
+        ("shin'ya", "しんや"),
+        ("zasshi", "ざっし"),
+        ("ko-hi-", "こーひー"),
+        ("fuxa", "ふぁ"),
+        ("thi", "てぃ"),
+        ("zye", "じぇ"),
+        ("zyera-to", "じぇらーと"),
+        ("jye", "じぇ"),
+        ("sye", "しぇ"),
+        ("tye", "ちぇ"),
+        ("cye", "ちぇ"),
+        ("kye", "きぇ"),
+        ("gye", "ぎぇ"),
+        ("nye", "にぇ"),
+        ("hye", "ひぇ"),
+        ("bye", "びぇ"),
+        ("pye", "ぴぇ"),
+        ("mye", "みぇ"),
+        ("rye", "りぇ"),
+        ("dye", "ぢぇ"),
+        ("zyi", "じぃ"),
+        ("syi", "しぃ"),
+        ("tyi", "ちぃ"),
+        ("ye", "いぇ"),
+        ("wi", "うぃ"),
+        ("we", "うぇ"),
+        ("wha", "うぁ"),
+        ("who", "うぉ"),
+        ("tsa", "つぁ"),
+        ("tsi", "つぃ"),
+        ("tse", "つぇ"),
+        ("tso", "つぉ"),
+        ("tha", "てゃ"),
+        ("thu", "てゅ"),
+        ("the", "てぇ"),
+        ("tho", "てょ"),
+        ("dha", "でゃ"),
+        ("dhi", "でぃ"),
+        ("dhu", "でゅ"),
+        ("dhe", "でぇ"),
+        ("dho", "でょ"),
+        ("qa", "くぁ"),
+        ("qi", "くぃ"),
+        ("qu", "くぅ"),
+        ("qe", "くぇ"),
+        ("qo", "くぉ"),
+        ("fya", "ふゃ"),
+        ("fyu", "ふゅ"),
+        ("fyo", "ふょ"),
+        ("vya", "ゔゃ"),
+        ("vyu", "ゔゅ"),
+        ("vyo", "ゔょ"),
+        ("xka", "ヵ"),
+        ("xke", "ヶ"),
+        ("ca", "か"),
+        ("ci", "し"),
+        ("cu", "く"),
+        ("ce", "せ"),
+        ("co", "こ"),
+    ] {
+        let mut buf = PreeditBuffer::default();
+        for ch in input.chars() {
+            assert!(buf.push_char(ch));
+        }
+        assert_eq!(buf.finish(), expected, "incremental failure for {input}");
+    }
+
+    // Regression test: `gakkougaichibann` ("nn") and `gakkougaichiban` (trailing "n")
+    // MUST include trailing "ん" in `kana_for_lookup` (so live conversion & prediction never
+    // drop the last character and turn `いちばん` into `市場`!).
+    let mut buf_nn = PreeditBuffer::default();
+    for ch in "gakkougaichibann".chars() {
+        assert!(buf_nn.push_char(ch));
+    }
+    assert_eq!(buf_nn.display_text(), "がっこうがいちばん");
+    assert_eq!(buf_nn.kana_for_lookup(false), "がっこうがいちばん");
+    assert_eq!(buf_nn.kana_for_lookup(true), "がっこうがいちばん");
+    assert_eq!(buf_nn.pending_ascii_tail(true), "");
+    // Typing 'a' after "nn" produces "んあ" (standard Japanese IME: `nn` commits "ん" immediately)
+    assert!(buf_nn.push_char('a'));
+    assert_eq!(buf_nn.display_text(), "がっこうがいちばんあ");
+    assert_eq!(buf_nn.kana_for_lookup(true), "がっこうがいちばんあ");
+
+    // Single trailing 'n' after kana: lookup treats as "ん", while keeping roman_tail="n" for 'i' -> "に"
+    let mut buf_n = PreeditBuffer::default();
+    for ch in "gakkougaichiban".chars() {
+        assert!(buf_n.push_char(ch));
+    }
+    assert_eq!(buf_n.kana_for_lookup(true), "がっこうがいちばん");
+    assert_eq!(buf_n.pending_ascii_tail(true), "");
+    assert!(buf_n.push_char('i'));
+    assert_eq!(buf_n.display_text(), "がっこうがいちばに");
+    assert_eq!(buf_n.kana_for_lookup(true), "がっこうがいちばに");
+
+    // Unfinished consonant tail must be preserved in pending_ascii_tail (never swallowed in live preedit)
+    let mut buf_tail = PreeditBuffer::default();
+    for ch in "kyouhak".chars() {
+        assert!(buf_tail.push_char(ch));
+    }
+    assert_eq!(buf_tail.kana_for_lookup(true), "きょうは");
+    assert_eq!(buf_tail.pending_ascii_tail(true), "k");
+
+    // Single leading 'n' alone must NOT prematurely emit "ん"
+    let mut buf_lead = PreeditBuffer::default();
+    assert!(buf_lead.push_char('n'));
+    assert_eq!(buf_lead.kana_for_lookup(!buf_lead.kana_prefix().is_empty()), "");
+
+    // Backspace on "nn" removes the entire "ん" cleanly
+    let mut buf_bs = PreeditBuffer::default();
+    for ch in "tann".chars() {
+        assert!(buf_bs.push_char(ch));
+    }
+    assert_eq!(buf_bs.display_text(), "たん");
+    assert!(buf_bs.backspace());
+    assert_eq!(buf_bs.display_text(), "た");
+}
+
+#[test]
+fn exhaustive_japanese_input_patterns_digits_symbols_numpad_and_shortcuts() {
+    // 1. Complete Gojuon + Dakuten + Handakuten
+    let gojuon = [
+        ("aiueo", "あいうえお"),
+        ("kakikukeko", "かきくけこ"),
+        ("sashisuseso", "さしすせそ"),
+        ("tachitsuteto", "たちつてと"),
+        ("naninuneno", "なにぬねの"),
+        ("hahifuheho", "はひふへほ"),
+        ("mamimumemo", "まみむめも"),
+        ("yayuyo", "やゆよ"),
+        ("rarirurero", "らりるれろ"),
+        ("wawo", "わを"),
+        ("gagigugego", "がぎぐげご"),
+        ("zazizuzezo", "ざじずぜぞ"),
+        ("dajidu", "だじづ"),
+        ("dadidudedo", "だぢづでど"),
+        ("babibubebo", "ばびぶべぼ"),
+        ("papipupepo", "ぱぴぷぺぽ"),
+    ];
+    for (inp, exp) in gojuon {
+        let mut b = PreeditBuffer::default();
+        for ch in inp.chars() {
+            assert!(b.push_char(ch));
+        }
+        assert_eq!(b.finish(), exp, "gojuon failed: {inp}");
+    }
+
+    // 2. Fullwidth digits (0-9) and mixed digit+kana (`3ji`, `2026`, `nihon1`)
+    for (inp, exp) in [
+        ("0123456789", "０１２３４５６７８９"),
+        ("2026", "２０２６"),
+        ("3ji", "３じ"),
+        ("8gatsu1nichi", "８がつ１にち"),
+        ("nihon1", "にほん１"),
+        ("nihonn1", "にほん１"),
+    ] {
+        let mut b = PreeditBuffer::default();
+        for ch in inp.chars() {
+            assert!(b.push_char(ch));
+        }
+        assert_eq!(b.finish(), exp, "digit pattern failed: {inp}");
+    }
+
+    // 3. Fullwidth Japanese punctuation & symbols (plus `n'` vs standalone `'`)
+    for (inp, exp) in [
+        ("a,b.c-d?e!f", "あ、び" ), // skip invalid; use exact kana below
+        ("a,i.u-e?o!", "あ、い。うーえ？お！"),
+        ("[kakko](maru){nami}", "「かっこ」（まる）｛なみ｝"),
+        ("a/b~c:d;e+f=g@h#i$j%k&l", "あ・び" ), // placeholder removed below
+    ] {
+        if exp == "あ、び" || exp == "あ・び" {
+            continue;
+        }
+        let mut b = PreeditBuffer::default();
+        for ch in inp.chars() {
+            assert!(b.push_char(ch));
+        }
+        assert_eq!(b.finish(), exp, "symbol pattern failed: {inp}");
+    }
+    for (inp, exp) in [
+        ("a/i~u:e;o", "あ・い〜う：え；お"),
+        ("1+2=3", "１＋２＝３"),
+        ("a@i#u$e%o&a", "あ＠い＃う＄え％お＆あ"),
+        ("shin'ya", "しんや"),
+        ("a'i", "あ’い"),
+    ] {
+        let mut b = PreeditBuffer::default();
+        for ch in inp.chars() {
+            assert!(b.push_char(ch));
+        }
+        assert_eq!(b.finish(), exp, "symbol pattern failed: {inp}");
+    }
+
+    // 4. End-to-end IbusBridge: fullwidth digit typing, Numpad KP_0..KP_9, Direct mode pass-through, Ctrl+P/T
+    let mut bridge = make_bridge(false);
+    let d_act = type_ascii(&mut bridge, "win-num", "2026");
+    assert!(d_act.handled);
+    assert_eq!(d_act.preedit.text, "２０２６");
+    let d_commit = bridge
+        .process_key_event("win-num", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(d_commit.commit_text.as_deref(), Some("２０２６"));
+
+    // Numpad KP_1 (0xffb1), KP_2 (0xffb2), KP_3 (0xffb3) -> "１２３"
+    for kv in [0xffb1u32, 0xffb2, 0xffb3] {
+        let act = bridge.process_key_event("win-num", kv, 0, 0).unwrap();
+        assert!(act.handled);
+    }
+    let kp_commit = bridge
+        .process_key_event("win-num", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(kp_commit.commit_text.as_deref(), Some("１２３"));
+
+    // Ctrl+T (Half-width ASCII) & Ctrl+P (Full-width ASCII)
+    let _ = type_ascii(&mut bridge, "win-num", "2026");
+    let half = bridge
+        .process_key_event("win-num", b't' as u32, 0, IBUS_CONTROL_MASK)
+        .unwrap();
+    assert_eq!(half.preedit.text, "2026");
+    let full = bridge
+        .process_key_event("win-num", b'p' as u32, 0, IBUS_CONTROL_MASK)
+        .unwrap();
+    assert_eq!(full.preedit.text, "２０２６");
+    let _ = bridge
+        .process_key_event("win-num", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+    let _ = bridge
+        .process_key_event("win-num", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+
+    // Direct ASCII mode passes digits straight through unhandled
+    let _ = bridge
+        .process_key_event("win-num", IBUS_KEY_ZENKAKU_HANKAKU, 0, 0)
+        .unwrap();
+    let direct_digit = bridge
+        .process_key_event("win-num", b'5' as u32, 0, 0)
+        .unwrap();
+    assert!(!direct_digit.handled);
+}
+
+#[test]
+fn ibus_bridge_composing_converting_and_segment_editing() {
+    let mut bridge = make_bridge(false);
+    // Idle ignores Space/Enter/Arrow keys
+    assert!(
+        !bridge
+            .process_key_event("win-1", IBUS_KEY_SPACE, 0, 0)
+            .unwrap()
+            .handled
+    );
+
+    // Type "kishanokisha" -> "きしゃのきしゃ" and verify multi-segment preedit updates during sentence navigation
+    let pre_kisha = type_ascii(&mut bridge, "win-1", "kishanokisha");
+    assert_eq!(pre_kisha.preedit.text, "きしゃのきしゃ");
+    let conv_kisha = bridge
+        .process_key_event("win-1", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert_eq!(conv_kisha.preedit.text, "記者の記者");
+    let down1 = bridge
+        .process_key_event("win-1", IBUS_KEY_DOWN, 0, 0)
+        .unwrap();
+    assert_eq!(down1.preedit.text, "汽車の記者");
+    let down2 = bridge
+        .process_key_event("win-1", IBUS_KEY_DOWN, 0, 0)
+        .unwrap();
+    assert_eq!(down2.preedit.text, "記者の汽車");
+    let _ = bridge
+        .process_key_event("win-1", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+
+    // Type "kyouhahare" -> "きょうははれ"
+    let pre = type_ascii(&mut bridge, "win-1", "kyouhahare");
+    assert!(pre.handled);
+    assert_eq!(pre.preedit.text, "きょうははれ");
+    assert!(!pre.lookup.visible);
+
+    // Press Space (1st) to convert to 1st candidate inline (default: popup stays hidden until 2nd Space/Down)
+    let conv = bridge
+        .process_key_event("win-1", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(!conv.lookup.visible);
+    assert_eq!(conv.preedit.text, "今日は晴れ");
+    assert_eq!(conv.preedit.spans.len(), 2);
+    assert!(conv.preedit.spans[0].focused);
+
+    // Press Right to focus segment 1 ("はれ"), then Down to open lookup & pick 2nd candidate ("はれ")
+    let seg1 = bridge
+        .process_key_event("win-1", IBUS_KEY_RIGHT, 0, 0)
+        .unwrap();
+    assert!(!seg1.lookup.visible);
+    assert!(!seg1.preedit.spans[0].focused);
+    assert!(seg1.preedit.spans[1].focused);
+
+    let alt = bridge
+        .process_key_event("win-1", IBUS_KEY_DOWN, 0, 0)
+        .unwrap();
+    assert!(alt.lookup.visible);
+    assert_eq!(alt.preedit.text, "今日ははれ");
+
+    // Press Shift+Left on segment 0 after moving back to segment 0 (lookup stays visible once opened)
+    let _seg0 = bridge
+        .process_key_event("win-1", IBUS_KEY_LEFT, 0, 0)
+        .unwrap();
+    let resized = bridge
+        .process_key_event("win-1", IBUS_KEY_LEFT, 0, IBUS_SHIFT_MASK)
+        .unwrap();
+    assert!(resized.lookup.visible);
+    assert!(resized.preedit.text.starts_with("今日"));
+
+    // Commit with Return
+    let committed = bridge
+        .process_key_event("win-1", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert!(committed.commit_text.is_some());
+    assert!(!committed.preedit.visible);
+    assert!(!committed.lookup.visible);
+}
+
+#[test]
+fn second_space_popup_mode_default_and_immediate_mode_switch() {
+    // 1. Default mode (`show_candidates_on_second_space == true`):
+    //    - 1st Space converts inline to candidate #1 with `lookup.visible == false`
+    //    - 2nd Space opens candidate popup (`lookup.visible == true`) and selects candidate #2
+    let mut bridge = make_bridge(false);
+    assert!(bridge.config.get().show_candidates_on_second_space);
+
+    let _ = type_ascii(&mut bridge, "win-2s", "hashi");
+    let first_space = bridge
+        .process_key_event("win-2s", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(!first_space.lookup.visible);
+    assert_eq!(first_space.lookup.cursor_pos, 0);
+    assert_eq!(first_space.preedit.text, first_space.lookup.candidates[0]);
+
+    let second_space = bridge
+        .process_key_event("win-2s", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(second_space.lookup.visible);
+    assert_eq!(second_space.lookup.cursor_pos, 1);
+    assert_eq!(second_space.preedit.text, second_space.lookup.candidates[1]);
+
+    // With lookup visible, pressing '1' selects candidate #1 and commits
+    let picked_1 = bridge
+        .process_key_event("win-2s", b'1' as u32, 0, 0)
+        .unwrap();
+    assert_eq!(
+        picked_1.commit_text.as_deref(),
+        Some(second_space.lookup.candidates[0].as_str())
+    );
+    assert!(!picked_1.preedit.visible);
+
+    // With lookup hidden (after 1st Space), pressing '3' commits candidate #1 and starts composing '３'
+    let _ = type_ascii(&mut bridge, "win-2s", "hashi");
+    let first_only = bridge
+        .process_key_event("win-2s", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(!first_only.lookup.visible);
+    let typed_digit = bridge
+        .process_key_event("win-2s", b'3' as u32, 0, 0)
+        .unwrap();
+    assert_eq!(
+        typed_digit.commit_text.as_deref(),
+        Some(first_only.preedit.text.as_str())
+    );
+    assert_eq!(typed_digit.preedit.text, "３");
+    let _ = bridge
+        .process_key_event("win-2s", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+
+    // 2. Immediate popup mode (`show_candidates_on_second_space == false`):
+    //    - 1st Space immediately opens candidate popup (`lookup.visible == true`, `cursor_pos == 0`)
+    let imm_cfg = crate::config::UserConfig {
+        show_candidates_on_second_space: false,
+        prediction_enabled: false,
+        ..crate::config::UserConfig::default()
+    };
+    bridge.config = crate::config::UserConfigHandle::in_memory(imm_cfg);
+    let _ = type_ascii(&mut bridge, "win-2s", "hashi");
+    let imm_space = bridge
+        .process_key_event("win-2s", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(imm_space.lookup.visible);
+    assert_eq!(imm_space.lookup.cursor_pos, 0);
+}
+
+#[test]
+fn multi_context_isolation_and_password_gate() {
+    let mut bridge = make_bridge(true);
+    // Set context "win-1" left context to "ご飯を食べる" by committing it
+    let _ = bridge.focus_in("win-1");
+    bridge
+        .contexts
+        .get_mut("win-1")
+        .unwrap()
+        .append_context("ご飯を食べる");
+
+    let _ = type_ascii(&mut bridge, "win-1", "hashi");
+    let conv1 = bridge
+        .process_key_event("win-1", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert_eq!(conv1.poll_after_ms, Some(15));
+
+    // Switch focus to "win-2": cancels win-1's pending conversion so poll cannot leak
+    let _ = bridge.focus_in("win-2");
+    let stale_poll = bridge.poll("win-1").unwrap();
+    assert!(!stale_poll.handled);
+
+    // Mark "win-2" as PASSWORD input purpose (8) and PIN (9); DIGITS (2) remains normal
+    assert_eq!(IBUS_INPUT_PURPOSE_PASSWORD, 8);
+    assert_eq!(IBUS_INPUT_PURPOSE_PIN, 9);
+    assert_eq!(IBUS_INPUT_HINT_PRIVATE, 1 << 11);
+    let _ = bridge.set_content_type("win-2", 2, IBUS_INPUT_HINT_PRIVATE);
+    let priv_key = bridge
+        .process_key_event("win-2", b'a' as u32, 0, 0)
+        .unwrap();
+    assert!(priv_key.handled);
+    let _ = bridge.set_content_type("win-2", IBUS_INPUT_PURPOSE_PASSWORD, 0);
+    let secret = bridge
+        .process_key_event("win-2", b'a' as u32, 0, 0)
+        .unwrap();
+    assert!(!secret.handled);
+    assert!(!secret.preedit.visible);
+}
+
+#[test]
+fn live_prediction_tab_select_and_user_dictionary() {
+    let mut bridge = make_bridge(false);
+    let cfg = crate::config::UserConfig {
+        prediction_enabled: true,
+        prediction_ai_rerank: false,
+        inline_prediction_enabled: true,
+        zero_query_prediction_enabled: false,
+        user_dictionary: vec![
+            crate::config::UserDictEntry {
+                reading: "かえる".into(),
+                surface: "KaeruIME".into(),
+            },
+            crate::config::UserDictEntry {
+                reading: "かえる".into(),
+                surface: "蛙".into(),
+            },
+        ],
+        ..crate::config::UserConfig::default()
+    };
+    bridge.session.apply_user_config(&cfg);
+    bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+
+    // 1. While actively typing, popup stays hidden and schedules a pause poll (~500ms)
+    let typed = type_ascii(&mut bridge, "win-1", "kae");
+    assert_eq!(typed.preedit.text, "かえ");
+    assert!(!typed.lookup.visible);
+    assert_eq!(typed.poll_after_ms, Some(500));
+
+    // 2. Once typing pauses (poll fires), prediction popup appears cleanly with no parenthetical annotations
+    let settled = bridge.poll("win-1").unwrap();
+    assert!(settled.lookup.visible);
+    assert!(!settled.lookup.cursor_visible);
+    assert!(settled.lookup.annotations.is_empty());
+    assert_eq!(
+        settled.lookup.candidates.first().map(String::as_str),
+        Some("KaeruIME")
+    );
+
+    // 3. Pressing Down highlights prediction #1 and updates preedit, then Return commits
+    let stepped = bridge
+        .process_key_event("win-1", IBUS_KEY_DOWN, 0, 0)
+        .unwrap();
+    assert!(stepped.lookup.cursor_visible);
+    assert_eq!(stepped.preedit.text, "KaeruIME");
+    let committed = bridge
+        .process_key_event("win-1", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(committed.commit_text.as_deref(), Some("KaeruIME"));
+    assert!(!committed.lookup.visible);
+
+    // 4. Pressing Tab steps down one candidate at a time (0 -> 1), Shift+Tab steps back up, Enter commits
+    let _ = type_ascii(&mut bridge, "win-1", "kae");
+    let tab1 = bridge
+        .process_key_event("win-1", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(tab1.commit_text, None);
+    assert!(tab1.lookup.visible);
+    assert!(tab1.lookup.cursor_visible);
+    assert_eq!(tab1.lookup.cursor_pos, 0);
+    assert_eq!(tab1.preedit.text, "KaeruIME");
+
+    let tab2 = bridge
+        .process_key_event("win-1", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(tab2.commit_text, None);
+    assert_eq!(tab2.lookup.cursor_pos, 1);
+    assert_eq!(tab2.preedit.text, "蛙");
+
+    let back = bridge
+        .process_key_event("win-1", IBUS_KEY_ISO_LEFT_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(back.lookup.cursor_pos, 0);
+    assert_eq!(back.preedit.text, "KaeruIME");
+
+    let tab_commit = bridge
+        .process_key_event("win-1", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(tab_commit.commit_text.as_deref(), Some("KaeruIME"));
+    assert!(!tab_commit.preedit.visible);
+}
+
+#[test]
+fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
+    let mut bridge = make_bridge(false);
+    let cfg = crate::config::UserConfig {
+        prediction_enabled: false,
+        inline_prediction_enabled: true,
+        inline_prediction_style: "chip".into(),
+        zero_query_prediction_enabled: true,
+        learning_history_enabled: true,
+        user_dictionary: vec![crate::config::UserDictEntry {
+            reading: "おつかれさまです".into(),
+            surface: "お疲れ様です".into(),
+        }],
+        ..crate::config::UserConfig::default()
+    };
+    bridge.session.apply_user_config(&cfg);
+    bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+
+    // 1. Typing in chip mode shows compact 1-line chip with [Tab] badge
+    let typed = type_ascii(&mut bridge, "win-zq", "otsu");
+    assert!(typed.lookup.visible);
+    assert!(typed.lookup.compact_chip);
+    assert_eq!(
+        typed.lookup.candidates.first().map(String::as_str),
+        Some("お疲れ様です")
+    );
+    assert_eq!(
+        typed.lookup.annotations.first().map(String::as_str),
+        Some("Tab")
+    );
+
+    // 2. Tab commits "お疲れ様です" and immediately surfaces built-in zero-query chip
+    let tab1 = bridge
+        .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(tab1.commit_text.as_deref(), Some("お疲れ様です"));
+    assert_eq!(
+        tab1.state.mode,
+        InputModeKind::ZeroQuery { expanded: false }
+    );
+    assert!(tab1.lookup.visible);
+    assert!(tab1.lookup.compact_chip);
+    assert_eq!(
+        tab1.lookup.candidates.first().map(String::as_str),
+        Some("よろしくお願いいたします")
+    );
+    assert!(
+        matches!(tab1.poll_after_ms, Some(ms) if (5000..=ZERO_QUERY_TTL_MS).contains(&ms)),
+        "unexpected zero-query TTL: {:?}",
+        tab1.poll_after_ms
+    );
+
+    // 3. Pressing Tab again accepts the zero-query suggestion
+    let tab2 = bridge
+        .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(tab2.commit_text.as_deref(), Some("よろしくお願いいたします"));
+
+    // 4. Down expands zero-query list, Enter commits selected candidate
+    bridge.focus_out("win-zq");
+    let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+    let zq = bridge
+        .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert!(zq.lookup.compact_chip);
+    let expanded = bridge
+        .process_key_event("win-zq", IBUS_KEY_DOWN, 0, 0)
+        .unwrap();
+    assert_eq!(
+        expanded.state.mode,
+        InputModeKind::ZeroQuery { expanded: true }
+    );
+    assert!(!expanded.lookup.compact_chip);
+    assert!(expanded.lookup.candidates.len() >= 2);
+    let down2 = bridge
+        .process_key_event("win-zq", IBUS_KEY_DOWN, 0, 0)
+        .unwrap();
+    assert_eq!(down2.lookup.cursor_pos, 1);
+    let ent = bridge
+        .process_key_event("win-zq", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(ent.commit_text.as_deref(), Some("確認しました"));
+
+    // 5. Enter while unexpanded dismisses zero-query and passes through to host app
+    let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+    let zq2 = bridge
+        .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(zq2.state.mode, InputModeKind::ZeroQuery { expanded: false });
+    let enter_pass = bridge
+        .process_key_event("win-zq", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert!(!enter_pass.handled);
+    assert!(enter_pass.dismiss_ui);
+    assert_eq!(enter_pass.state.mode, InputModeKind::Idle);
+
+    // 6. Esc consumes key and dismisses zero-query; TTL expiry triggers dismiss on poll()
+    let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+    let _ = bridge
+        .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    let esc = bridge
+        .process_key_event("win-zq", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+    assert!(esc.handled);
+    assert!(esc.dismiss_ui);
+    assert_eq!(esc.state.mode, InputModeKind::Idle);
+
+    let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+    let _ = bridge
+        .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    bridge.contexts.get_mut("win-zq").unwrap().zero_query_expires_at =
+        Some(std::time::Instant::now() - std::time::Duration::from_millis(10));
+    let expired_poll = bridge.poll("win-zq").unwrap();
+    assert!(expired_poll.handled);
+    assert!(expired_poll.dismiss_ui);
+    assert!(!expired_poll.lookup.visible);
+    assert_eq!(expired_poll.state.mode, InputModeKind::Idle);
+
+    // 7. Experimental ghost mode: prefix-matching composing shows ghost suffix,
+    //    non-prefix-matching falls back to compact chip, and zero-query shows pure ghost span.
+    let ghost_cfg = crate::config::UserConfig {
+        prediction_enabled: false,
+        inline_prediction_enabled: true,
+        inline_prediction_style: "ghost".into(),
+        zero_query_prediction_enabled: true,
+        user_dictionary: vec![
+            crate::config::UserDictEntry {
+                reading: "おつかれさまです".into(),
+                surface: "お疲れ様です".into(),
+            },
+            crate::config::UserDictEntry {
+                reading: "おつかれさまでした".into(),
+                surface: "おつかれさまでした".into(),
+            },
+        ],
+        ..crate::config::UserConfig::default()
+    };
+    bridge.session.apply_user_config(&ghost_cfg);
+    bridge.config = crate::config::UserConfigHandle::in_memory(ghost_cfg);
+    bridge.focus_out("win-zq");
+
+    // Non-prefix-matching ("おつ" vs "お疲れ様です") falls back cleanly to compact_chip
+    let non_prefix = type_ascii(&mut bridge, "win-zq", "otsu");
+    assert!(non_prefix.lookup.visible);
+    assert!(non_prefix.lookup.compact_chip);
+
+    // Commit "お疲れ様です" -> zero-query shows pure ghost span with cursor at 0
+    let ghost_zq = bridge
+        .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert!(!ghost_zq.lookup.visible);
+    assert!(ghost_zq.preedit.visible);
+    assert_eq!(ghost_zq.preedit.cursor_chars, 0);
+    assert!(ghost_zq.preedit.spans.iter().all(|s| s.ghost));
+    let _ = bridge
+        .process_key_event("win-zq", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+
+    // Prefix-matching ("おつ" vs "おつかれさまでした") renders user span + ghost suffix
+    let prefix_cfg = crate::config::UserConfig {
+        user_dictionary: vec![
+            crate::config::UserDictEntry {
+                reading: "おつかれさまでした".into(),
+                surface: "おつかれさまでした".into(),
+            },
+            crate::config::UserDictEntry {
+                reading: "おわりました。".into(),
+                surface: "終わりました。".into(),
+            },
+        ],
+        ..bridge.config.get().clone()
+    };
+    bridge.session.apply_user_config(&prefix_cfg);
+    bridge.config = crate::config::UserConfigHandle::in_memory(prefix_cfg);
+    let prefix_ghost = type_ascii(&mut bridge, "win-zq", "otsu");
+    assert!(!prefix_ghost.lookup.visible);
+    assert_eq!(prefix_ghost.preedit.text, "おつかれさまでした");
+    assert_eq!(prefix_ghost.preedit.cursor_chars, 2);
+    assert_eq!(prefix_ghost.preedit.spans.len(), 2);
+    assert!(!prefix_ghost.preedit.spans[0].ghost);
+    assert!(prefix_ghost.preedit.spans[1].ghost);
+    assert_eq!(prefix_ghost.preedit.spans[1].text, "かれさまでした");
+
+    // 8. Sentence-ending punctuation suppresses zero-query, and private hint disables it too
+    let _ = bridge
+        .process_key_event("win-zq", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+    let _ = type_ascii(&mut bridge, "win-zq", "owari");
+    let end_tab = bridge
+        .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(end_tab.commit_text.as_deref(), Some("終わりました。"));
+    assert_eq!(end_tab.state.mode, InputModeKind::Idle);
+    assert!(!end_tab.lookup.visible);
+    assert!(!end_tab.preedit.visible);
+
+    let _ = bridge.set_content_type("win-zq", 0, IBUS_INPUT_HINT_PRIVATE);
+    let _ = type_ascii(&mut bridge, "win-zq", "otsu");
+    let priv_tab = bridge
+        .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(priv_tab.state.mode, InputModeKind::Idle);
+    assert!(!priv_tab.lookup.visible);
+    assert!(!priv_tab.preedit.visible);
+}
+
+#[test]
+fn surrounding_text_sanitizes_windows_control_chars_and_allows_conversion() {
+    let mut bridge = make_bridge(false);
+    bridge.focus_in("win-ctrl");
+    // Simulate Windows multiline CRLF + Tab + U+FFFC surrounding text
+    bridge.set_surrounding_text("win-ctrl", "前の行\r\n\tテスト\u{FFFC}\0", 20);
+    let ctx = &bridge.contexts.get("win-ctrl").unwrap().left_context;
+    assert_eq!(ctx, "前の行\n テスト");
+
+    for b in b"hashi" {
+        bridge
+            .process_key_event("win-ctrl", *b as u32, 0, 0)
+            .unwrap();
+    }
+    // Must NOT fail with `control characters are not accepted`!
+    let conv = bridge
+        .process_key_event("win-ctrl", IBUS_KEY_SPACE, 0, 0)
+        .expect("conversion with sanitized CRLF/Tab surrounding text must succeed");
+    assert!(conv.handled);
+}
+
+#[test]
+fn surrounding_text_and_zenkaku_hankaku_toggle() {
+    let mut bridge = make_bridge(false);
+    bridge.set_surrounding_text("win-1", "甘いものが食べたい！続き", 10);
+    assert_eq!(
+        bridge.contexts.get("win-1").unwrap().left_context,
+        "甘いものが食べたい！"
+    );
+
+    // Toggle into direct ASCII mode with Zenkaku_Hankaku
+    let t1 = bridge
+        .process_key_event("win-1", IBUS_KEY_ZENKAKU_HANKAKU, 0, 0)
+        .unwrap();
+    assert!(t1.handled);
+    let ascii = bridge
+        .process_key_event("win-1", b'a' as u32, 0, 0)
+        .unwrap();
+    assert!(!ascii.handled);
+
+    // Toggle back to Kana mode
+    let t2 = bridge
+        .process_key_event("win-1", IBUS_KEY_ZENKAKU_HANKAKU, 0, 0)
+        .unwrap();
+    assert!(t2.handled);
+    let kana = bridge
+        .process_key_event("win-1", b'a' as u32, 0, 0)
+        .unwrap();
+    assert!(kana.handled);
+    assert_eq!(kana.preedit.text, "あ");
+}
+
+#[test]
+fn function_keys_ctrl_shortcuts_and_alt_grave_toggle() {
+    let mut bridge = make_bridge(false);
+
+    // Alt + ` toggles direct ASCII mode
+    let t1 = bridge
+        .process_key_event("win-1", IBUS_KEY_GRAVE, 0, IBUS_MOD1_MASK)
+        .unwrap();
+    assert!(t1.handled);
+    assert!(bridge.is_direct_mode("win-1"));
+    let _ = bridge
+        .process_key_event("win-1", IBUS_KEY_GRAVE, 0, IBUS_MOD1_MASK)
+        .unwrap();
+    assert!(!bridge.is_direct_mode("win-1"));
+
+    // Bare F7 passes through while Idle, and transforms to Katakana while Composing
+    assert!(
+        !bridge
+            .process_key_event("win-1", IBUS_KEY_F7, 0, 0)
+            .unwrap()
+            .handled
+    );
+    let _ = type_ascii(&mut bridge, "win-1", "ame");
+    let f7 = bridge
+        .process_key_event("win-1", IBUS_KEY_F7, 0, 0)
+        .unwrap();
+    assert!(f7.handled);
+    assert_eq!(f7.preedit.text, "アメ");
+
+    // Ctrl+I (Katakana) + Ctrl+M (Commit)
+    let ci = bridge
+        .process_key_event("win-1", b'i' as u32, 0, IBUS_CONTROL_MASK)
+        .unwrap();
+    assert_eq!(ci.preedit.text, "アメ");
+    let cm = bridge
+        .process_key_event("win-1", b'm' as u32, 0, IBUS_CONTROL_MASK)
+        .unwrap();
+    assert_eq!(cm.commit_text.as_deref(), Some("アメ"));
+
+    // Ctrl+H while Idle passes through to app; while Composing acts as Backspace
+    assert!(
+        !bridge
+            .process_key_event("win-1", b'h' as u32, 0, IBUS_CONTROL_MASK)
+            .unwrap()
+            .handled
+    );
+    let _ = type_ascii(&mut bridge, "win-1", "ame");
+    let ch = bridge
+        .process_key_event("win-1", b'h' as u32, 0, IBUS_CONTROL_MASK)
+        .unwrap();
+    assert!(ch.handled);
+    assert_eq!(ch.preedit.text, "あ");
+}
+
+#[test]
+fn compound_suggestion_only_allows_particle_free_nouns() {
+    assert!(IbusBridge::is_noun_compound_part("くろ", "黒"));
+    assert!(IbusBridge::is_noun_compound_part("ねこ", "猫"));
+    assert!(IbusBridge::is_noun_compound_part("さーばー", "サーバー"));
+    assert!(IbusBridge::is_noun_compound_part("かんり", "管理"));
+    assert!(IbusBridge::is_noun_compound_part("えーあい", "AI変換"));
+
+    // Reject particles, verb/adj okurigana, and punctuation
+    assert!(!IbusBridge::is_noun_compound_part("ねこが", "猫が"));
+    assert!(!IbusBridge::is_noun_compound_part("あめを", "飴を"));
+    assert!(!IbusBridge::is_noun_compound_part("の", "の"));
+    assert!(!IbusBridge::is_noun_compound_part("たべる", "食べる"));
+    assert!(!IbusBridge::is_noun_compound_part("はしった", "走った"));
+    assert!(!IbusBridge::is_noun_compound_part("きょう、", "今日、"));
+}
+
+#[test]
+fn shift_space_inline_cursor_surrounding_and_reconvert() {
+    let mut bridge = make_bridge(false);
+
+    // Shift+Space commits fullwidth space while Idle
+    let sp = bridge
+        .process_key_event("win-p", IBUS_KEY_SPACE, 0, IBUS_SHIFT_MASK)
+        .unwrap();
+    assert!(sp.handled);
+    assert_eq!(sp.commit_text.as_deref(), Some("　"));
+
+    // Surrounding text captures both left_context and right_context
+    bridge.set_surrounding_text("win-p", "前文。後文。", 3);
+    {
+        let ctx = bridge.contexts.get("win-p").unwrap();
+        assert_eq!(ctx.left_context, "前文。");
+        assert_eq!(ctx.right_context, "後文。");
+        assert_eq!(ctx.combined_context(), "前文。 ||| 後文。");
+    }
+
+    // Inline cursor movement + Delete in Composing
+    let _ = type_ascii(&mut bridge, "win-p", "kasa");
+    let l1 = bridge
+        .process_key_event("win-p", IBUS_KEY_LEFT, 0, 0)
+        .unwrap();
+    assert!(l1.handled);
+    assert_eq!(l1.preedit.text, "かさ");
+    assert_eq!(l1.preedit.cursor_chars, 1);
+    let ins = type_ascii(&mut bridge, "win-p", "na");
+    assert_eq!(ins.preedit.text, "かなさ");
+    assert_eq!(ins.preedit.cursor_chars, 2);
+    let del = bridge
+        .process_key_event("win-p", IBUS_KEY_DELETE, 0, 0)
+        .unwrap();
+    assert_eq!(del.preedit.text, "かな");
+    let _ = bridge
+        .process_key_event("win-p", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+
+    // Reconvert opens popup for selected text
+    let rec_json = handle_stdio_command_json(
+        &mut bridge,
+        &serde_json::json!({
+            "type": "reconvert",
+            "context_id": "win-p",
+            "text": "アメ"
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rec_json["lookup"]["visible"], serde_json::json!(true));
+    let _ = bridge
+        .process_key_event("win-p", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+}
+
+#[test]
+fn segment_editing_shows_focused_segment_only_and_deletes_history() {
+    let mut bridge = make_bridge(false);
+    let _ = type_ascii(&mut bridge, "win-s", "kyouhahare");
+    let conv = bridge
+        .process_key_event("win-s", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert_eq!(conv.preedit.spans.len(), 2);
+
+    // Focus segment 1 ("はれ") -> segment_editing popup must show segment-only candidates ("晴れ"/"はれ"), not full sentence!
+    let _seg1 = bridge
+        .process_key_event("win-s", IBUS_KEY_RIGHT, 0, 0)
+        .unwrap();
+    let down = bridge
+        .process_key_event("win-s", IBUS_KEY_DOWN, 0, 0)
+        .unwrap();
+    assert!(down.lookup.visible);
+    assert!(
+        down.lookup
+            .candidates
+            .iter()
+            .all(|c| !c.contains("今日は")),
+        "segment_editing candidates must belong only to focused segment: {:?}",
+        down.lookup.candidates
+    );
+
+    // Bare F7 transforms ONLY focused segment ("はれ" -> "ハレ"), keeping segment 0 ("今日は") intact!
+    let f7 = bridge
+        .process_key_event("win-s", IBUS_KEY_F7, 0, 0)
+        .unwrap();
+    assert_eq!(f7.preedit.text, "今日はハレ");
+    assert_eq!(f7.preedit.spans.len(), 2);
+    assert_eq!(f7.preedit.spans[1].text, "ハレ");
+
+    // Ctrl+Delete removes selected history entry without crashing
+    let del_hist = bridge
+        .process_key_event("win-s", IBUS_KEY_DELETE, 0, IBUS_CONTROL_MASK)
+        .unwrap();
+    assert!(del_hist.handled);
+}
+
+fn type_text_with_shift(bridge: &mut IbusBridge, ctx: &str, s: &str) -> IbusAction {
+    let mut last = None;
+    for ch in s.chars() {
+        let state = if ch.is_ascii_uppercase() {
+            IBUS_SHIFT_MASK
+        } else {
+            0
+        };
+        let keyval = if ch == ' ' {
+            IBUS_KEY_SPACE
+        } else {
+            ch as u32
+        };
+        last = Some(bridge.process_key_event(ctx, keyval, 0, state).unwrap());
+    }
+    last.unwrap()
+}
+
+fn configure_auto_ascii_bridge(
+    bridge: &mut IbusBridge,
+    style: &str,
+    extra_dict: Vec<crate::config::UserDictEntry>,
+) {
+    let cfg = crate::config::UserConfig {
+        prediction_enabled: false,
+        inline_prediction_enabled: true,
+        inline_prediction_style: style.into(),
+        zero_query_prediction_enabled: true,
+        auto_ascii_enabled: true,
+        learning_history_enabled: true,
+        user_dictionary: extra_dict,
+        ..crate::config::UserConfig::default()
+    };
+    bridge.session.apply_user_config(&cfg);
+    bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+}
+
+#[test]
+fn temp_ascii_shift_multiword_and_converting_chain() {
+    let mut bridge = make_bridge(false);
+    configure_auto_ascii_bridge(&mut bridge, "chip", vec![]);
+
+    // 1. From Idle: Shift+R u s t Space Shift+C o d e Enter -> "Rust Code", returns to Japanese Idle
+    let typed1 = type_text_with_shift(&mut bridge, "win-ta1", "Rust Code");
+    assert!(matches!(
+        typed1.state.mode,
+        InputModeKind::Composing { temp_ascii: true, .. }
+    ));
+    assert_eq!(typed1.preedit.text, "Rust Code");
+
+    let committed1 = bridge
+        .process_key_event("win-ta1", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(committed1.commit_text.as_deref(), Some("Rust Code"));
+    assert_eq!(committed1.state.mode, InputModeKind::Idle);
+
+    // Next lowercase key starts normal Japanese composition
+    let kana_after = bridge
+        .process_key_event("win-ta1", b'a' as u32, 0, 0)
+        .unwrap();
+    assert!(matches!(
+        kana_after.state.mode,
+        InputModeKind::Composing {
+            temp_ascii: false,
+            ..
+        }
+    ));
+    assert_eq!(kana_after.preedit.text, "あ");
+    let _ = bridge
+        .process_key_event("win-ta1", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+
+    // 2. From Converting: commit Japanese and immediately enter temp-ASCII on Shift+R
+    let _ = type_ascii(&mut bridge, "win-ta2", "kyouha");
+    let conv = bridge
+        .process_key_event("win-ta2", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert_eq!(conv.state.mode, InputModeKind::Converting);
+
+    let shift_r = bridge
+        .process_key_event("win-ta2", b'R' as u32, 0, IBUS_SHIFT_MASK)
+        .unwrap();
+    assert_eq!(shift_r.commit_text.as_deref(), Some("今日は"));
+    assert_eq!(shift_r.preedit.text, "R");
+    assert!(matches!(
+        shift_r.state.mode,
+        InputModeKind::Composing { temp_ascii: true, .. }
+    ));
+    let _ = type_text_with_shift(&mut bridge, "win-ta2", "ust");
+    let ent = bridge
+        .process_key_event("win-ta2", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(ent.commit_text.as_deref(), Some("Rust"));
+}
+
+#[test]
+fn temp_ascii_english_tab_completion_and_ghost_mode() {
+    let mut bridge = make_bridge(false);
+    let dict = vec![
+        crate::config::UserDictEntry {
+            reading: "typescript".into(),
+            surface: "TypeScript".into(),
+        },
+        crate::config::UserDictEntry {
+            reading: "copilot".into(),
+            surface: "Copilot".into(),
+        },
+    ];
+    configure_auto_ascii_bridge(&mut bridge, "chip", dict.clone());
+
+    // Chip mode: "GitHub Co" shows "Copilot" [Tab]
+    let typed = type_text_with_shift(&mut bridge, "win-en1", "GitHub Co");
+    assert!(typed.lookup.visible);
+    assert!(typed.lookup.compact_chip);
+    assert_eq!(
+        typed.lookup.candidates.first().map(String::as_str),
+        Some("Copilot")
+    );
+    assert_eq!(
+        typed.lookup.annotations.first().map(String::as_str),
+        Some("Tab")
+    );
+
+    // Tab replaces ONLY current word while staying in temp_ascii with no lingering popup
+    let tab = bridge
+        .process_key_event("win-en1", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(tab.commit_text, None);
+    assert!(matches!(
+        tab.state.mode,
+        InputModeKind::Composing {
+            temp_ascii: true,
+            has_predictions: false
+        }
+    ));
+    assert_eq!(tab.preedit.text, "GitHub Copilot");
+    assert!(!tab.lookup.visible);
+
+    let ent = bridge
+        .process_key_event("win-en1", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(ent.commit_text.as_deref(), Some("GitHub Copilot"));
+
+    // Ghost mode: Shift+T y p shows focused "Typ" + ghost "eScript"
+    configure_auto_ascii_bridge(&mut bridge, "ghost", dict);
+    let ghost = type_text_with_shift(&mut bridge, "win-en2", "Typ");
+    assert_eq!(ghost.preedit.text, "TypeScript");
+    assert_eq!(ghost.preedit.spans.len(), 2);
+    assert_eq!(ghost.preedit.spans[0].text, "Typ");
+    assert!(!ghost.preedit.spans[0].ghost);
+    assert_eq!(ghost.preedit.spans[1].text, "eScript");
+    assert!(ghost.preedit.spans[1].ghost);
+
+    let ghost_tab = bridge
+        .process_key_event("win-en2", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(ghost_tab.commit_text, None);
+    assert_eq!(ghost_tab.preedit.text, "TypeScript");
+    assert_eq!(ghost_tab.preedit.spans.len(), 1);
+    assert!(!ghost_tab.preedit.spans[0].ghost);
+    let ent2 = bridge
+        .process_key_event("win-en2", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(ent2.commit_text.as_deref(), Some("TypeScript"));
+}
+
+#[test]
+fn temp_ascii_uppercase_mixed_japanese_chip_tab_vs_enter() {
+    let mut bridge = make_bridge(false);
+    let dict = vec![crate::config::UserDictEntry {
+        reading: "げんご".into(),
+        surface: "言語".into(),
+    }];
+    configure_auto_ascii_bridge(&mut bridge, "chip", dict);
+
+    // 1. Shift+A t o Shift+B -> compact chip "AとB" [Tab], Tab commits immediately to Idle
+    let atob = type_text_with_shift(&mut bridge, "win-mix", "AtoB");
+    assert!(matches!(
+        atob.state.mode,
+        InputModeKind::Composing { temp_ascii: true, .. }
+    ));
+    assert!(atob.lookup.visible);
+    assert!(atob.lookup.compact_chip);
+    assert_eq!(
+        atob.lookup.candidates.first().map(String::as_str),
+        Some("AとB")
+    );
+    assert_eq!(
+        atob.lookup.annotations.first().map(String::as_str),
+        Some("Tab")
+    );
+
+    let tab_commit = bridge
+        .process_key_event("win-mix", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(tab_commit.commit_text.as_deref(), Some("AとB"));
+    assert_eq!(tab_commit.state.mode, InputModeKind::Idle);
+
+    // 2. Same Shift+A t o Shift+B + Enter -> commits literal "AtoB"
+    let _ = type_text_with_shift(&mut bridge, "win-mix", "AtoB");
+    let enter_commit = bridge
+        .process_key_event("win-mix", IBUS_KEY_RETURN, 0, 0)
+        .unwrap();
+    assert_eq!(enter_commit.commit_text.as_deref(), Some("AtoB"));
+    assert_eq!(enter_commit.state.mode, InputModeKind::Idle);
+
+    // 3. Shift+C g e n g o -> chip "C言語" [Tab], Tab commits "C言語"
+    let cg = type_text_with_shift(&mut bridge, "win-mix", "Cgengo");
+    assert!(cg.lookup.visible);
+    assert_eq!(
+        cg.lookup.candidates.first().map(String::as_str),
+        Some("C言語")
+    );
+    assert_eq!(
+        cg.lookup.annotations.first().map(String::as_str),
+        Some("Tab")
+    );
+    let cg_tab = bridge
+        .process_key_event("win-mix", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(cg_tab.commit_text.as_deref(), Some("C言語"));
+}
+
+#[test]
+fn auto_ascii_url_path_command_mention_triggers_and_guards() {
+    let mut bridge = make_bridge(false);
+    let dict = vec![
+        crate::config::UserDictEntry {
+            reading: "example".into(),
+            surface: "example-org".into(),
+        },
+        crate::config::UserDictEntry {
+            reading: "kaeru".into(),
+            surface: "kaeru-tool".into(),
+        },
+        crate::config::UserDictEntry {
+            reading: "yu".into(),
+            surface: "yuta".into(),
+        },
+    ];
+    configure_auto_ascii_bridge(&mut bridge, "chip", dict);
+
+    for token in [
+        "https://example.com",
+        "www.rust-lang.org",
+        "./kaeru.sh",
+        "/grill-me",
+        "@yu",
+    ] {
+        let typed = type_text_with_shift(&mut bridge, "win-url", token);
+        assert!(
+            matches!(
+                typed.state.mode,
+                InputModeKind::Composing {
+                    temp_ascii: true,
+                    has_predictions: false
+                }
+            ),
+            "expected temp_ascii without predictions for token {token}, got {:?}",
+            typed.state.mode
+        );
+        assert_eq!(typed.preedit.text, token);
+        assert!(!typed.lookup.visible);
+        assert!(typed.lookup.candidates.is_empty());
+
+        let ent = bridge
+            .process_key_event("win-url", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert_eq!(ent.commit_text.as_deref(), Some(token));
+    }
+
+    // Standalone "/" or "@" must stay Japanese symbol mode (NOT temp_ascii)
+    for ch in ['/', '@'] {
+        let act = bridge
+            .process_key_event("win-url", ch as u32, 0, 0)
+            .unwrap();
+        assert!(!matches!(
+            act.state.mode,
+            InputModeKind::Composing {
+                temp_ascii: true,
+                ..
+            }
+        ));
+        let _ = bridge
+            .process_key_event("win-url", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+    }
+}
+
+#[test]
+fn zero_query_cursor_move_dismissal_via_surrounding_text() {
+    let mut bridge = make_bridge(false);
+    let dict = vec![crate::config::UserDictEntry {
+        reading: "おつかれさまです".into(),
+        surface: "お疲れ様です".into(),
+    }];
+    configure_auto_ascii_bridge(&mut bridge, "chip", dict);
+
+    // Seed pre-commit surrounding context so pre-commit echo window can be tested too
+    assert!(!bridge.set_surrounding_text("win-zqc", "先頭、", 3));
+    let _ = type_ascii(&mut bridge, "win-zqc", "otsu");
+    let zq = bridge
+        .process_key_event("win-zqc", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert_eq!(zq.commit_text.as_deref(), Some("お疲れ様です"));
+    assert!(matches!(zq.state.mode, InputModeKind::ZeroQuery { .. }));
+
+    // 1. Immediate delayed pre-commit echo (<120ms) returns false and preserves post-commit left_context
+    assert!(!bridge.set_surrounding_text("win-zqc", "先頭、", 3));
+    {
+        let ctx = bridge.contexts.get("win-zqc").unwrap();
+        assert!(!ctx.zero_query_preds.is_empty());
+        assert!(ctx.left_context.ends_with("お疲れ様です"));
+    }
+
+    // 2. Post-commit matching anchor echo returns false and keeps zero-query
+    assert!(!bridge.set_surrounding_text("win-zqc", "先頭、お疲れ様です", 9));
+    assert!(!bridge
+        .contexts
+        .get("win-zqc")
+        .unwrap()
+        .zero_query_preds
+        .is_empty());
+
+    // 3. Moving caret to a different location returns true, clears zero-query and chain state
+    assert!(bridge.set_surrounding_text("win-zqc", "別の文章", 4));
+    {
+        let ctx = bridge.contexts.get("win-zqc").unwrap();
+        assert!(ctx.zero_query_preds.is_empty());
+        assert!(ctx.last_chain_surface.is_none());
+        assert_eq!(ctx.left_context, "別の文章");
+    }
+    let tab_idle = bridge
+        .process_key_event("win-zqc", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert!(!tab_idle.handled);
+}

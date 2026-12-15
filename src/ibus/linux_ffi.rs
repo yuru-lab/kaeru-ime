@@ -1,0 +1,934 @@
+//! Linux IBus C-FFI adapter (dynamically loads `libibus-1.0` and `libglib-2.0`).
+#[cfg(unix)]
+use super::controller::IbusBridge;
+#[cfg(unix)]
+use super::protocol::*;
+#[cfg(unix)]
+use super::stdio::detect_system_xkb_layout;
+use crate::interaction::Session;
+#[cfg(unix)]
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
+#[cfg(unix)]
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(unix)]
+mod native_ibus {
+    use super::*;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_LAZY: c_int = 1;
+    const RTLD_GLOBAL: c_int = 0x100;
+
+    struct IbusFfi {
+        ibus_init: unsafe extern "C" fn(),
+        ibus_main: unsafe extern "C" fn(),
+        ibus_bus_new: unsafe extern "C" fn() -> *mut c_void,
+        ibus_bus_is_connected: unsafe extern "C" fn(*mut c_void) -> c_int,
+        ibus_bus_get_connection: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        ibus_bus_register_component: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+        ibus_bus_request_name: unsafe extern "C" fn(*mut c_void, *const c_char, u32) -> u32,
+        ibus_component_new: unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> *mut c_void,
+        ibus_engine_desc_new: unsafe extern "C" fn(
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> *mut c_void,
+        ibus_component_add_engine: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_factory_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        ibus_engine_new:
+            unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> *mut c_void,
+        ibus_text_new_from_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        ibus_text_get_text: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+        ibus_attr_list_new: unsafe extern "C" fn() -> *mut c_void,
+        ibus_attr_underline_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
+        ibus_attr_background_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
+        ibus_attr_foreground_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
+        ibus_attr_list_append: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_text_set_attributes: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_update_preedit_text_with_mode:
+            unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, c_int, c_uint),
+        ibus_engine_hide_preedit_text: unsafe extern "C" fn(*mut c_void),
+        ibus_engine_commit_text: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_get_surrounding_text:
+            unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut c_uint, *mut c_uint),
+        ibus_engine_delete_surrounding_text: unsafe extern "C" fn(*mut c_void, c_int, c_uint),
+        ibus_lookup_table_new: unsafe extern "C" fn(c_uint, c_uint, c_int, c_int) -> *mut c_void,
+        ibus_lookup_table_append_candidate: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_update_lookup_table: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int),
+        ibus_engine_hide_lookup_table: unsafe extern "C" fn(*mut c_void),
+        ibus_prop_list_new: unsafe extern "C" fn() -> *mut c_void,
+        ibus_prop_list_append: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_property_new: unsafe extern "C" fn(
+            *const c_char,
+            c_uint,
+            *mut c_void,
+            *const c_char,
+            *mut c_void,
+            c_int,
+            c_int,
+            c_uint,
+            *mut c_void,
+        ) -> *mut c_void,
+        ibus_property_set_symbol: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_register_properties: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_update_property: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        g_signal_connect_data: unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            c_int,
+        ) -> c_ulong,
+        g_signal_stop_emission_by_name: unsafe extern "C" fn(*mut c_void, *const c_char),
+        g_timeout_add: unsafe extern "C" fn(c_uint, *mut c_void, *mut c_void) -> c_uint,
+        g_source_remove: unsafe extern "C" fn(c_uint) -> c_int,
+    }
+
+    unsafe impl Send for IbusFfi {}
+    unsafe impl Sync for IbusFfi {}
+
+    unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
+        let c_name = CString::new(name).unwrap();
+        let ptr = dlsym(handle, c_name.as_ptr());
+        if ptr.is_null() {
+            return Err(format!("missing symbol {name}"));
+        }
+        Ok(std::mem::transmute_copy(&ptr))
+    }
+
+    unsafe fn load_ibus_ffi() -> Result<IbusFfi, String> {
+        let ibus = dlopen(c"libibus-1.0.so.5".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+        if ibus.is_null() {
+            return Err("libibus-1.0.so.5 is not available on this system".into());
+        }
+        let gobj = dlopen(c"libgobject-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+        if gobj.is_null() {
+            return Err("libgobject-2.0.so.0 is not available on this system".into());
+        }
+        let glib = dlopen(c"libglib-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+        if glib.is_null() {
+            return Err("libglib-2.0.so.0 is not available on this system".into());
+        }
+        Ok(IbusFfi {
+            ibus_init: load_sym(ibus, "ibus_init")?,
+            ibus_main: load_sym(ibus, "ibus_main")?,
+            ibus_bus_new: load_sym(ibus, "ibus_bus_new")?,
+            ibus_bus_is_connected: load_sym(ibus, "ibus_bus_is_connected")?,
+            ibus_bus_get_connection: load_sym(ibus, "ibus_bus_get_connection")?,
+            ibus_bus_register_component: load_sym(ibus, "ibus_bus_register_component")?,
+            ibus_bus_request_name: load_sym(ibus, "ibus_bus_request_name")?,
+            ibus_component_new: load_sym(ibus, "ibus_component_new")?,
+            ibus_engine_desc_new: load_sym(ibus, "ibus_engine_desc_new")?,
+            ibus_component_add_engine: load_sym(ibus, "ibus_component_add_engine")?,
+            ibus_factory_new: load_sym(ibus, "ibus_factory_new")?,
+            ibus_engine_new: load_sym(ibus, "ibus_engine_new")?,
+            ibus_text_new_from_string: load_sym(ibus, "ibus_text_new_from_string")?,
+            ibus_text_get_text: load_sym(ibus, "ibus_text_get_text")?,
+            ibus_attr_list_new: load_sym(ibus, "ibus_attr_list_new")?,
+            ibus_attr_underline_new: load_sym(ibus, "ibus_attr_underline_new")?,
+            ibus_attr_background_new: load_sym(ibus, "ibus_attr_background_new")?,
+            ibus_attr_foreground_new: load_sym(ibus, "ibus_attr_foreground_new")?,
+            ibus_attr_list_append: load_sym(ibus, "ibus_attr_list_append")?,
+            ibus_text_set_attributes: load_sym(ibus, "ibus_text_set_attributes")?,
+            ibus_engine_update_preedit_text_with_mode: load_sym(
+                ibus,
+                "ibus_engine_update_preedit_text_with_mode",
+            )?,
+            ibus_engine_hide_preedit_text: load_sym(ibus, "ibus_engine_hide_preedit_text")?,
+            ibus_engine_commit_text: load_sym(ibus, "ibus_engine_commit_text")?,
+            ibus_engine_get_surrounding_text: load_sym(ibus, "ibus_engine_get_surrounding_text")?,
+            ibus_engine_delete_surrounding_text: load_sym(
+                ibus,
+                "ibus_engine_delete_surrounding_text",
+            )?,
+            ibus_lookup_table_new: load_sym(ibus, "ibus_lookup_table_new")?,
+            ibus_lookup_table_append_candidate: load_sym(
+                ibus,
+                "ibus_lookup_table_append_candidate",
+            )?,
+            ibus_engine_update_lookup_table: load_sym(ibus, "ibus_engine_update_lookup_table")?,
+            ibus_engine_hide_lookup_table: load_sym(ibus, "ibus_engine_hide_lookup_table")?,
+            ibus_prop_list_new: load_sym(ibus, "ibus_prop_list_new")?,
+            ibus_prop_list_append: load_sym(ibus, "ibus_prop_list_append")?,
+            ibus_property_new: load_sym(ibus, "ibus_property_new")?,
+            ibus_property_set_symbol: load_sym(ibus, "ibus_property_set_symbol")?,
+            ibus_engine_register_properties: load_sym(ibus, "ibus_engine_register_properties")?,
+            ibus_engine_update_property: load_sym(ibus, "ibus_engine_update_property")?,
+            g_signal_connect_data: load_sym(gobj, "g_signal_connect_data")?,
+            g_signal_stop_emission_by_name: load_sym(gobj, "g_signal_stop_emission_by_name")?,
+            g_timeout_add: load_sym(glib, "g_timeout_add")?,
+            g_source_remove: load_sym(glib, "g_source_remove")?,
+        })
+    }
+
+    struct NativeDaemonState {
+        ffi: IbusFfi,
+        connection: usize,
+        engine_seq: u64,
+        bridge: IbusBridge,
+        pending_timers: HashMap<usize, c_uint>,
+    }
+
+    static NATIVE_STATE: OnceLock<Mutex<NativeDaemonState>> = OnceLock::new();
+
+    fn context_id_for_engine(engine: *mut c_void) -> String {
+        format!("engine-{:x}", engine as usize)
+    }
+
+    unsafe fn apply_action_to_engine(
+        ffi: &IbusFfi,
+        pending_timers: &mut HashMap<usize, c_uint>,
+        engine: *mut c_void,
+        action: &IbusAction,
+    ) {
+        if let Some(old_id) = pending_timers.remove(&(engine as usize)) {
+            if old_id != 0 {
+                (ffi.g_source_remove)(old_id);
+            }
+        }
+        // Hide stale preedit & lookup BEFORE committing when returning to Idle (canonical ibus-mozc order
+        // for GTK4 / Wayland / Chromium / Electron compatibility).
+        let hide_preedit_first =
+            action.commit_text.is_some() && (!action.preedit.visible || action.preedit.text.is_empty());
+        if hide_preedit_first {
+            (ffi.ibus_engine_hide_lookup_table)(engine);
+            (ffi.ibus_engine_hide_preedit_text)(engine);
+        }
+        if action.delete_surrounding_chars > 0 {
+            let n = action.delete_surrounding_chars as u32;
+            (ffi.ibus_engine_delete_surrounding_text)(engine, -(n as c_int), n);
+        }
+        if let Some(commit) = &action.commit_text {
+            if let Ok(c_str) = CString::new(commit.as_str()) {
+                let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
+                (ffi.ibus_engine_commit_text)(engine, txt);
+            }
+        }
+        if action.preedit.visible && !action.preedit.text.is_empty() {
+            if let Ok(c_str) = CString::new(action.preedit.text.as_str()) {
+                let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
+                let attrs = (ffi.ibus_attr_list_new)();
+                if action.preedit.spans.is_empty() {
+                    let total_chars = action.preedit.text.chars().count() as c_uint;
+                    // IBUS_ATTR_UNDERLINE_SINGLE = 1, IBUS_ATTR_UNDERLINE_DOUBLE = 2
+                    let base_ul = (ffi.ibus_attr_underline_new)(1, 0, total_chars);
+                    (ffi.ibus_attr_list_append)(attrs, base_ul);
+                } else {
+                    let mut offset = 0u32;
+                    for span in &action.preedit.spans {
+                        let len = span.text.chars().count() as u32;
+                        if len > 0 {
+                            if span.ghost {
+                                let fg = (ffi.ibus_attr_foreground_new)(
+                                    0x00888888,
+                                    offset,
+                                    offset + len,
+                                );
+                                (ffi.ibus_attr_list_append)(attrs, fg);
+                            } else {
+                                let ul_kind = if span.focused { 2 } else { 1 };
+                                let ul = (ffi.ibus_attr_underline_new)(
+                                    ul_kind,
+                                    offset,
+                                    offset + len,
+                                );
+                                (ffi.ibus_attr_list_append)(attrs, ul);
+                                if span.focused {
+                                    let bg = (ffi.ibus_attr_background_new)(
+                                        0x00eaf2e8,
+                                        offset,
+                                        offset + len,
+                                    );
+                                    let fg = (ffi.ibus_attr_foreground_new)(
+                                        0x00245438,
+                                        offset,
+                                        offset + len,
+                                    );
+                                    (ffi.ibus_attr_list_append)(attrs, bg);
+                                    (ffi.ibus_attr_list_append)(attrs, fg);
+                                }
+                            }
+                        }
+                        offset += len;
+                    }
+                }
+                (ffi.ibus_text_set_attributes)(txt, attrs);
+                let all_ghost = !action.preedit.spans.is_empty()
+                    && action.preedit.spans.iter().all(|s| s.ghost);
+                // mode 0 = IBUS_ENGINE_PREEDIT_CLEAR (safe for pure-ghost text so focus loss never commits)
+                // mode 1 = IBUS_ENGINE_PREEDIT_COMMIT
+                let mode = if all_ghost { 0 } else { 1 };
+                (ffi.ibus_engine_update_preedit_text_with_mode)(
+                    engine,
+                    txt,
+                    action.preedit.cursor_chars,
+                    1,
+                    mode,
+                );
+            }
+        } else if !hide_preedit_first {
+            (ffi.ibus_engine_hide_preedit_text)(engine);
+        }
+
+        if action.lookup.visible && !action.lookup.candidates.is_empty() {
+            let page_size = if action.lookup.compact_chip {
+                1
+            } else {
+                action.lookup.page_size.max(1)
+            };
+            let tbl = (ffi.ibus_lookup_table_new)(
+                page_size,
+                action.lookup.cursor_pos,
+                c_int::from(action.lookup.cursor_visible),
+                1,
+            );
+            for (i, cand) in action.lookup.candidates.iter().enumerate() {
+                let display = if action.lookup.compact_chip {
+                    match action.lookup.annotations.get(i).map(String::as_str) {
+                        Some(ann) if !ann.is_empty() => format!("{cand}  [{ann}]"),
+                        _ => cand.clone(),
+                    }
+                } else {
+                    cand.clone()
+                };
+                if let Ok(c_str) = CString::new(display.as_str()) {
+                    let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
+                    (ffi.ibus_lookup_table_append_candidate)(tbl, txt);
+                }
+            }
+            (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
+        } else if !hide_preedit_first {
+            (ffi.ibus_engine_hide_lookup_table)(engine);
+        }
+
+        if let Some(ms) = action.poll_after_ms {
+            let tid = (ffi.g_timeout_add)(ms, on_poll_timeout as *mut c_void, engine);
+            if tid != 0 {
+                pending_timers.insert(engine as usize, tid);
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_poll_timeout(user_data: *mut c_void) -> c_int {
+        let engine = user_data;
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                st.pending_timers.remove(&(engine as usize));
+                if let Ok(action) = st.bridge.poll(&ctx_id) {
+                    if action.handled {
+                        let NativeDaemonState {
+                            ffi,
+                            pending_timers,
+                            ..
+                        } = &mut *st;
+                        apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    }
+                }
+            }
+        }
+        0 // G_SOURCE_REMOVE
+    }
+
+    unsafe fn register_mode_properties(ffi: &IbusFfi, engine: *mut c_void, direct_mode: bool) {
+        let props = (ffi.ibus_prop_list_new)();
+        let (label_str, sym_str) = if direct_mode {
+            (c"入力モード: 半角英数 (A)", c"A")
+        } else {
+            (c"入力モード: ひらがな (あ)", c"あ")
+        };
+        let label = (ffi.ibus_text_new_from_string)(label_str.as_ptr());
+        let tip = (ffi.ibus_text_new_from_string)(c"クリックでひらがな / 半角英数を切替".as_ptr());
+        let mode_prop = (ffi.ibus_property_new)(
+            c"InputMode".as_ptr(),
+            0, // PROP_TYPE_NORMAL
+            label,
+            c"".as_ptr(),
+            tip,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+        );
+        let sym = (ffi.ibus_text_new_from_string)(sym_str.as_ptr());
+        (ffi.ibus_property_set_symbol)(mode_prop, sym);
+        (ffi.ibus_prop_list_append)(props, mode_prop);
+
+        let cfg_label = (ffi.ibus_text_new_from_string)(c"Kaeru IME 設定を開く...".as_ptr());
+        let cfg_tip = (ffi.ibus_text_new_from_string)(c"辞書・文字校・AI設定画面を開く".as_ptr());
+        let cfg_prop = (ffi.ibus_property_new)(
+            c"OpenSettings".as_ptr(),
+            0,
+            cfg_label,
+            c"preferences-system".as_ptr(),
+            cfg_tip,
+            1,
+            1,
+            0,
+            std::ptr::null_mut(),
+        );
+        (ffi.ibus_prop_list_append)(props, cfg_prop);
+        (ffi.ibus_engine_register_properties)(engine, props);
+        (ffi.ibus_engine_update_property)(engine, mode_prop);
+    }
+
+    unsafe extern "C" fn on_property_activate(
+        engine: *mut c_void,
+        prop_name: *const c_char,
+        _prop_state: c_uint,
+        _user_data: *mut c_void,
+    ) {
+        if prop_name.is_null() {
+            return;
+        }
+        let Ok(name) = CStr::from_ptr(prop_name).to_str() else {
+            return;
+        };
+        if name == "OpenSettings" {
+            std::thread::spawn(crate::config::launch_settings_app);
+            return;
+        }
+        if name == "InputMode" {
+            let ctx_id = context_id_for_engine(engine);
+            if let Some(lock) = NATIVE_STATE.get() {
+                if let Ok(mut st) = lock.lock() {
+                    let action = st.bridge.toggle_direct_mode(&ctx_id);
+                    let direct = st.bridge.is_direct_mode(&ctx_id);
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    register_mode_properties(ffi, engine, direct);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_process_key_event(
+        engine: *mut c_void,
+        keyval: c_uint,
+        keycode: c_uint,
+        state: c_uint,
+        _user_data: *mut c_void,
+    ) -> c_int {
+        let ctx_id = context_id_for_engine(engine);
+        let Some(lock) = NATIVE_STATE.get() else {
+            return 0;
+        };
+        let Ok(mut st) = lock.lock() else {
+            return 0;
+        };
+        let was_direct = st.bridge.is_direct_mode(&ctx_id);
+        match st.bridge.process_key_event(&ctx_id, keyval, keycode, state) {
+            Ok(action) => {
+                let now_direct = st.bridge.is_direct_mode(&ctx_id);
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                if now_direct != was_direct {
+                    register_mode_properties(ffi, engine, now_direct);
+                }
+                (ffi.g_signal_stop_emission_by_name)(engine, c"process-key-event".as_ptr());
+                if action.handled {
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    1
+                } else {
+                    if action.dismiss_ui {
+                        if let Some(old_id) = pending_timers.remove(&(engine as usize)) {
+                            if old_id != 0 {
+                                (ffi.g_source_remove)(old_id);
+                            }
+                        }
+                        (ffi.ibus_engine_hide_lookup_table)(engine);
+                        (ffi.ibus_engine_hide_preedit_text)(engine);
+                    }
+                    0
+                }
+            }
+            Err(err) => {
+                eprintln!("Kaeru IME key event error: {err}");
+                0
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_focus_in(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.focus_in(&ctx_id);
+                let direct = st.bridge.is_direct_mode(&ctx_id);
+                let mut surr_text: *mut c_void = std::ptr::null_mut();
+                let mut cur_pos: c_uint = 0;
+                let mut anc_pos: c_uint = 0;
+                // Calling `ibus_engine_get_surrounding_text` signals IBus (`RequireSurroundingText`)
+                // so GTK/Qt/Chrome/Wayland clients actively deliver `set-surrounding-text` updates!
+                (st.ffi.ibus_engine_get_surrounding_text)(
+                    engine,
+                    &mut surr_text,
+                    &mut cur_pos,
+                    &mut anc_pos,
+                );
+                if !surr_text.is_null() {
+                    let c_ptr = (st.ffi.ibus_text_get_text)(surr_text);
+                    if !c_ptr.is_null() {
+                        if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
+                            st.bridge.set_surrounding_text(&ctx_id, s, cur_pos);
+                        }
+                    }
+                }
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                apply_action_to_engine(ffi, pending_timers, engine, &action);
+                register_mode_properties(ffi, engine, direct);
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_focus_out(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.focus_out(&ctx_id);
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                apply_action_to_engine(ffi, pending_timers, engine, &action);
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_reset(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.reset(&ctx_id);
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                apply_action_to_engine(ffi, pending_timers, engine, &action);
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_set_surrounding_text(
+        engine: *mut c_void,
+        text: *mut c_void,
+        cursor_pos: c_uint,
+        _anchor_pos: c_uint,
+        _user_data: *mut c_void,
+    ) {
+        if text.is_null() {
+            return;
+        }
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let c_ptr = (st.ffi.ibus_text_get_text)(text);
+                if !c_ptr.is_null() {
+                    if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
+                        if st.bridge.set_surrounding_text(&ctx_id, s, cursor_pos) {
+                            if let Some(old_id) = st.pending_timers.remove(&(engine as usize)) {
+                                if old_id != 0 {
+                                    (st.ffi.g_source_remove)(old_id);
+                                }
+                            }
+                            (st.ffi.ibus_engine_hide_lookup_table)(engine);
+                            (st.ffi.ibus_engine_hide_preedit_text)(engine);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_set_content_type(
+        engine: *mut c_void,
+        purpose: c_uint,
+        hints: c_uint,
+        _user_data: *mut c_void,
+    ) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.set_content_type(&ctx_id, purpose, hints);
+                let NativeDaemonState {
+                    ffi,
+                    pending_timers,
+                    ..
+                } = &mut *st;
+                apply_action_to_engine(ffi, pending_timers, engine, &action);
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_candidate_clicked(
+        engine: *mut c_void,
+        index: c_uint,
+        _button: c_uint,
+        _state: c_uint,
+        _user_data: *mut c_void,
+    ) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                if let Ok(action) = st.bridge.candidate_clicked(&ctx_id, index as usize) {
+                    if action.handled {
+                        let NativeDaemonState {
+                            ffi,
+                            pending_timers,
+                            ..
+                        } = &mut *st;
+                        apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_page_up(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.page_step(&ctx_id, -1);
+                if action.handled {
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_page_down(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.page_step(&ctx_id, 1);
+                if action.handled {
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_cursor_up(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.cursor_step(&ctx_id, -1);
+                if action.handled {
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_cursor_down(engine: *mut c_void, _user_data: *mut c_void) {
+        let ctx_id = context_id_for_engine(engine);
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let action = st.bridge.cursor_step(&ctx_id, 1);
+                if action.handled {
+                    let NativeDaemonState {
+                        ffi,
+                        pending_timers,
+                        ..
+                    } = &mut *st;
+                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_create_engine(
+        factory: *mut c_void,
+        engine_name: *const c_char,
+        _user_data: *mut c_void,
+    ) -> *mut c_void {
+        let Some(lock) = NATIVE_STATE.get() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(mut st) = lock.lock() else {
+            return std::ptr::null_mut();
+        };
+        st.engine_seq += 1;
+        let seq = st.engine_seq;
+        let path = CString::new(format!("/org/freedesktop/IBus/Engine/Kaeru/{seq}")).unwrap();
+        let name_c = if engine_name.is_null() {
+            c"kaeru-ime".as_ptr()
+        } else {
+            let s = CStr::from_ptr(engine_name).to_string_lossy();
+            if s.is_empty() {
+                c"kaeru-ime".as_ptr()
+            } else {
+                engine_name
+            }
+        };
+        let eng = (st.ffi.ibus_engine_new)(name_c, path.as_ptr(), st.connection as *mut c_void);
+        if eng.is_null() {
+            return std::ptr::null_mut();
+        }
+        let connect = st.ffi.g_signal_connect_data;
+        connect(
+            eng,
+            c"process-key-event".as_ptr(),
+            on_process_key_event as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"enable".as_ptr(),
+            on_focus_in as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"focus-in".as_ptr(),
+            on_focus_in as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"focus-out".as_ptr(),
+            on_focus_out as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"reset".as_ptr(),
+            on_reset as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"set-content-type".as_ptr(),
+            on_set_content_type as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"set-surrounding-text".as_ptr(),
+            on_set_surrounding_text as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"candidate-clicked".as_ptr(),
+            on_candidate_clicked as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"page-up".as_ptr(),
+            on_page_up as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"page-down".as_ptr(),
+            on_page_down as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"cursor-up".as_ptr(),
+            on_cursor_up as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"cursor-down".as_ptr(),
+            on_cursor_down as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"property-activate".as_ptr(),
+            on_property_activate as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        (st.ffi.g_signal_stop_emission_by_name)(factory, c"create-engine".as_ptr());
+        eng
+    }
+
+    unsafe extern "C" fn on_idle_gc_tick(_user_data: *mut c_void) -> c_int {
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                let _ = st.bridge.maybe_unload_idle_models(60);
+            }
+        }
+        1 // G_SOURCE_CONTINUE
+    }
+
+    pub fn run_ibus_daemon_component(session: Session) -> Result<(), String> {
+        unsafe {
+            let ffi = load_ibus_ffi()?;
+            (ffi.ibus_init)();
+            let bus = (ffi.ibus_bus_new)();
+            if bus.is_null() || (ffi.ibus_bus_is_connected)(bus) == 0 {
+                return Err(
+                    "cannot connect to ibus-daemon (check IBUS_ADDRESS or running session)".into(),
+                );
+            }
+            let conn = (ffi.ibus_bus_get_connection)(bus);
+            if conn.is_null() {
+                return Err("ibus-daemon D-Bus connection unavailable".into());
+            }
+            let factory = (ffi.ibus_factory_new)(conn);
+            if factory.is_null() {
+                return Err("failed to create IBusFactory".into());
+            }
+            let connect = ffi.g_signal_connect_data;
+            let register_comp = ffi.ibus_bus_register_component;
+            let request_name = ffi.ibus_bus_request_name;
+            let comp_new = ffi.ibus_component_new;
+            let desc_new = ffi.ibus_engine_desc_new;
+            let comp_add_engine = ffi.ibus_component_add_engine;
+            let main_loop = ffi.ibus_main;
+
+            let _ = NATIVE_STATE.set(Mutex::new(NativeDaemonState {
+                ffi,
+                connection: conn as usize,
+                engine_seq: 0,
+                bridge: IbusBridge::new_with_user_config(session),
+                pending_timers: HashMap::new(),
+            }));
+            // Lightweight 30s idle check: unloads Stage-2 rescorer after 60s idle (~150+ MiB saved)
+            if let Some(lock) = NATIVE_STATE.get() {
+                if let Ok(st) = lock.lock() {
+                    (st.ffi.g_timeout_add)(
+                        30_000,
+                        on_idle_gc_tick as *mut c_void,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+
+            connect(
+                factory,
+                c"create-engine".as_ptr(),
+                on_create_engine as *mut c_void,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            );
+
+            let comp = comp_new(
+                c"org.freedesktop.IBus.KaeruIme".as_ptr(),
+                c"Kaeru IME".as_ptr(),
+                c"0.1.0".as_ptr(),
+                c"BSD-3-Clause".as_ptr(),
+                c"Kaeru IME".as_ptr(),
+                c"https://github.com/yuru-lab/kaeru-ime".as_ptr(),
+                c"kaeru-ime".as_ptr(),
+                c"kaeru-ime".as_ptr(),
+            );
+            let runtime_layout = if detect_system_xkb_layout() == "jp" {
+                c"jp"
+            } else {
+                c"default"
+            };
+            let desc = desc_new(
+                c"kaeru-ime".as_ptr(),
+                c"Kaeru IME".as_ptr(),
+                c"Local-first Japanese AI IME".as_ptr(),
+                c"ja".as_ptr(),
+                c"BSD-3-Clause".as_ptr(),
+                c"Kaeru IME".as_ptr(),
+                c"kaeru-settings".as_ptr(),
+                runtime_layout.as_ptr(),
+            );
+            comp_add_engine(comp, desc);
+            if register_comp(bus, comp) == 0 {
+                return Err("ibus_bus_register_component failed".into());
+            }
+            request_name(bus, c"org.freedesktop.IBus.KaeruIme".as_ptr(), 0);
+            eprintln!("IBus component ready: org.freedesktop.IBus.KaeruIme (engine: kaeru-ime)");
+            main_loop();
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn run_ibus_daemon_component(session: Session) -> Result<(), String> {
+    native_ibus::run_ibus_daemon_component(session)
+}
+
+#[cfg(not(unix))]
+pub fn run_ibus_daemon_component(_session: Session) -> Result<(), String> {
+    Err("IBus daemon component is only supported on Linux/Unix".into())
+}
+
