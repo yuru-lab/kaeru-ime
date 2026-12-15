@@ -1231,6 +1231,9 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             Ok(false.into())
         } else {
             let show_ghost_chip = action.preedit.visible && !action.preedit.text.is_empty();
+            if show_ghost_chip || action.poll_after_ms.is_some() {
+                KaeruTextService::ensure_popup(&self.inner, &comp_sink);
+            }
             let mut ghost_anchor: Option<RECT> = None;
             if show_ghost_chip {
                 let cap = Rc::new(RefCell::new(None::<RECT>));
@@ -1279,11 +1282,16 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                                 detail: String::new(),
                             };
                             popup.update(&chip, anchor);
+                            popup.set_poll_timer(action.poll_after_ms);
                         }
                     } else if action.dismiss_ui {
                         if let Some(ref popup) = st.popup {
-                            popup.set_poll_timer(None);
                             popup.hide();
+                            popup.set_poll_timer(action.poll_after_ms);
+                        }
+                    } else if action.poll_after_ms.is_some() {
+                        if let Some(ref popup) = st.popup {
+                            popup.set_poll_timer(action.poll_after_ms);
                         }
                     }
                     let cg = action.dismiss_ui && st.pure_ghost_composition;

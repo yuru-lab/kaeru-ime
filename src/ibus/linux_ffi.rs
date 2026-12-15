@@ -515,14 +515,26 @@ mod native_ibus {
                         if gid != 0 {
                             pending_ghosts.insert(engine as usize, (gid, action));
                         }
-                    } else if action.dismiss_ui {
+                    } else {
                         if let Some(old_id) = pending_timers.remove(&(engine as usize)) {
                             if old_id != 0 {
                                 (ffi.g_source_remove)(old_id);
                             }
                         }
-                        (ffi.ibus_engine_hide_lookup_table)(engine);
-                        (ffi.ibus_engine_hide_preedit_text)(engine);
+                        if action.dismiss_ui {
+                            (ffi.ibus_engine_hide_lookup_table)(engine);
+                            (ffi.ibus_engine_hide_preedit_text)(engine);
+                        }
+                        if let Some(ms) = action.poll_after_ms {
+                            let tid = (ffi.g_timeout_add)(
+                                ms,
+                                on_poll_timeout as *mut c_void,
+                                engine,
+                            );
+                            if tid != 0 {
+                                pending_timers.insert(engine as usize, tid);
+                            }
+                        }
                     }
                     0
                 }

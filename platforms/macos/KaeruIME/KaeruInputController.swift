@@ -22,11 +22,27 @@ final class KaeruInputController: IMKInputController {
 
     // MARK: - IMK Lifecycle (Strictly Non-Blocking on Main Thread!)
 
+    private func syncModeToCore(roman: Bool) {
+        KaeruBridge.shared.sendFireAndForget([
+            "type": "ime_key_event",
+            "context_id": contextId,
+            "key": ["kind": roman ? "switch_direct_mode" : "switch_kana_mode"],
+            "mods": [
+                "shift": false,
+                "ctrl": false,
+                "alt": false,
+                "super_or_meta": false,
+                "is_release": false,
+            ],
+        ])
+    }
+
     override func setValue(_ value: Any!, forTag tag: Int, client sender: Any!) {
         if let modeId = value as? String {
             let wantRoman = modeId.hasSuffix(".Roman")
-            if wantRoman != isRomanMode {
-                isRomanMode = wantRoman
+            let modeChanged = wantRoman != isRomanMode
+            isRomanMode = wantRoman
+            if modeChanged {
                 inputGeneration &+= 1
                 cancelPoll()
                 KaeruGhostOverlay.shared.hide()
@@ -36,19 +52,10 @@ final class KaeruInputController: IMKInputController {
                 } else {
                     hideCandidates()
                 }
-                KaeruBridge.shared.sendFireAndForget([
-                    "type": "ime_key_event",
-                    "context_id": contextId,
-                    "key": ["kind": wantRoman ? "switch_direct_mode" : "switch_kana_mode"],
-                    "mods": [
-                        "shift": false,
-                        "ctrl": false,
-                        "alt": false,
-                        "super_or_meta": false,
-                        "is_release": false,
-                    ],
-                ])
             }
+            // Always push authoritative mode to Rust core (idempotent) so JIS Eisu/Kana + macOS
+            // Menu Bar can NEVER drift out of sync with Rust `direct_mode` (prevents `/` -> `・`).
+            syncModeToCore(roman: wantRoman)
         }
         super.setValue(value, forTag: tag, client: sender)
     }
@@ -243,31 +250,41 @@ final class KaeruInputController: IMKInputController {
             return true
         }
 
-        // Handle JIS Eisu (102) / Kana (104) input-mode switches cleanly with macOS Menu Bar sync
+        // Handle JIS Eisu (102) / Kana (104) input-mode switches cleanly with macOS Menu Bar + Rust sync
         if event.keyCode == 102 {
+            inputGeneration &+= 1
+            cancelPoll()
+            KaeruGhostOverlay.shared.hide()
+            clearGhostAnchor(on: sender)
+            if hasMarkedText {
+                commitComposition(sender)
+            } else {
+                hideCandidates()
+            }
             if !isRomanMode {
-                if hasMarkedText {
-                    commitComposition(sender)
-                } else {
-                    hideCandidates()
-                }
                 (sender as? IMKTextInput)?.selectMode(Self.kModeRoman)
                 Self.selectTisInputSource(id: Self.kSourceIdRoman)
                 isRomanMode = true
             }
+            syncModeToCore(roman: true)
             return true
         }
         if event.keyCode == 104 {
+            inputGeneration &+= 1
+            cancelPoll()
+            KaeruGhostOverlay.shared.hide()
+            clearGhostAnchor(on: sender)
+            if hasMarkedText {
+                commitComposition(sender)
+            } else {
+                hideCandidates()
+            }
             if isRomanMode {
-                if hasMarkedText {
-                    commitComposition(sender)
-                } else {
-                    hideCandidates()
-                }
                 (sender as? IMKTextInput)?.selectMode(Self.kModeHiragana)
                 Self.selectTisInputSource(id: Self.kSourceIdHiragana)
                 isRomanMode = false
             }
+            syncModeToCore(roman: false)
             return true
         }
 
@@ -318,13 +335,36 @@ final class KaeruInputController: IMKInputController {
         inputGeneration &+= 1
         cancelPoll()
         // Delegate 100% of IME key handling & mode/prediction decisions to the shared Rust core (`src/ibus.rs`).
-        guard let action = KaeruBridge.shared.sendAction([
+        guard var action = KaeruBridge.shared.sendAction([
             "type": "ime_key_event",
             "context_id": contextId,
             "key": keyObj,
             "mods": modsObj,
         ]) else {
             return false
+        }
+        // Self-heal mode drift (e.g. after engine reload) so Roman mode NEVER turns `/` into `・`!
+        if let coreDirect = action.state?.direct_mode, coreDirect != isRomanMode {
+            _ = KaeruBridge.shared.sendAction([
+                "type": "ime_key_event",
+                "context_id": contextId,
+                "key": ["kind": isRomanMode ? "switch_direct_mode" : "switch_kana_mode"],
+                "mods": [
+                    "shift": false,
+                    "ctrl": false,
+                    "alt": false,
+                    "super_or_meta": false,
+                    "is_release": false,
+                ],
+            ])
+            if let retry = KaeruBridge.shared.sendAction([
+                "type": "ime_key_event",
+                "context_id": contextId,
+                "key": keyObj,
+                "mods": modsObj,
+            ]) {
+                action = retry
+            }
         }
 
         applyAction(action, client: sender)
@@ -446,27 +486,33 @@ final class KaeruInputController: IMKInputController {
             && action.preedit.spans.allSatisfy { $0.ghost == true }
 
         if isPureGhost {
-            // Synchronously clear any existing marked text (including old `\u{200B}` ghost anchor)
-            // BEFORE returning `false` on pass-through keys so `\u{200B}` NEVER leaks into the doc!
-            if hasMarkedText {
-                textInput.setMarkedText(
-                    "",
-                    selectionRange: NSRange(location: 0, length: 0),
-                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
-                )
-                hasMarkedText = false
-                isGhostAnchor = false
-            }
             let ghostText = action.preedit.ghost_display ?? action.preedit.text
-            let gen = inputGeneration
-            // Wait 1 frame (~16ms) so Chrome/Electron/AppKit finishes inserting committed or
-            // passed-through characters, then plant the invisible `\u{200B}` anchor (so macOS
-            // ALWAYS delivers `Tab` / `Esc` / `Space` / `Backspace`) and show the muted-gray overlay!
-            KaeruGhostOverlay.shared.hide()
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
-                guard let self = self, self.inputGeneration == gen else { return }
-                self.setGhostAnchor(on: textInput)
+            if isGhostAnchor && action.handled && (action.commit_text ?? "").isEmpty {
+                // In-place async poll upgrade (e.g. Kaeru neural `humans` -> `human`) while the
+                // 0px `\u{200B}` anchor is already planted: update the pill immediately with 0ms flicker!
                 KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
+            } else {
+                // Synchronously clear any existing marked text (including old `\u{200B}` ghost anchor)
+                // BEFORE returning `false` on pass-through keys so `\u{200B}` NEVER leaks into the doc!
+                if hasMarkedText {
+                    textInput.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                    )
+                    hasMarkedText = false
+                    isGhostAnchor = false
+                }
+                let gen = inputGeneration
+                // Wait 1 frame (~16ms) so Chrome/Electron/AppKit finishes inserting committed or
+                // passed-through characters, then plant the invisible `\u{200B}` anchor (so macOS
+                // ALWAYS delivers `Tab` / `Esc` / `Space` / `Backspace`) and show the muted-gray overlay!
+                KaeruGhostOverlay.shared.hide()
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+                    guard let self = self, self.inputGeneration == gen else { return }
+                    self.setGhostAnchor(on: textInput)
+                    KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
+                }
             }
         } else if action.preedit.visible {
             isGhostAnchor = false
