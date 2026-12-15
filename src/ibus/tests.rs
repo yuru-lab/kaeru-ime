@@ -1526,10 +1526,17 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
     assert!(!term_tab.handled);
 
     // Normal browser app (Chrome) STILL gets inline English assist & ZeroQuery!
+    // Also verify pre-existing committed text synced via `set_surrounding_text` is preserved
+    // without duplicating mid-word letters into `left_context`!
     bridge.set_client_app("win-chrome", "com.google.Chrome");
     let _ = bridge.focus_in("win-chrome");
     let _ = bridge.set_direct_mode("win-chrome", true);
-    let chrome_typed = type_ascii(&mut bridge, "win-chrome", "imple");
+    bridge.set_surrounding_text("win-chrome", "Open a pull ", 12);
+    let _ = type_ascii(&mut bridge, "win-chrome", "imp");
+    // Mid-word surrounding-text echo must NOT pollute `left_context` with partial word `"imp"`
+    bridge.set_surrounding_text("win-chrome", "Open a pull imp", 15);
+    assert_eq!(bridge.contexts["win-chrome"].left_context, "Open a pull ");
+    let chrome_typed = type_ascii(&mut bridge, "win-chrome", "le");
     assert!(!chrome_typed.handled);
     assert!(chrome_typed.preedit.visible);
     assert_eq!(chrome_typed.preedit.text, "mentation");

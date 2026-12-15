@@ -15,6 +15,7 @@ final class KaeruInputController: IMKInputController {
     private var hasMarkedText = false
     private var isGhostAnchor = false
     private var isRomanMode = false
+    private var needsRomanContextSync = true
     private var currentCandidates: [String] = []
     private var pollWorkItem: DispatchWorkItem?
     private var inputGeneration: UInt64 = 0
@@ -42,6 +43,7 @@ final class KaeruInputController: IMKInputController {
             let wantRoman = modeId.hasSuffix(".Roman")
             let modeChanged = wantRoman != isRomanMode
             isRomanMode = wantRoman
+            needsRomanContextSync = true
             if modeChanged {
                 inputGeneration &+= 1
                 cancelPoll()
@@ -63,6 +65,7 @@ final class KaeruInputController: IMKInputController {
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         lastClient = sender as AnyObject?
+        needsRomanContextSync = true
         // Defensively sync Roman/English mode from TIS in case macOS activates directly into `.Roman`
         // without first sending `setValue(_:forTag:client:)`.
         if let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
@@ -235,6 +238,7 @@ final class KaeruInputController: IMKInputController {
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command) {
+            needsRomanContextSync = true
             KaeruGhostOverlay.shared.hide()
             if hasMarkedText && !isGhostAnchor {
                 commitComposition(sender)
@@ -322,14 +326,34 @@ final class KaeruInputController: IMKInputController {
         }
 
         let keyKind = keyObj["kind"] as? String ?? ""
-        // Sync bidirectional surrounding text ONLY when starting a new Japanese composition or triggering conversion.
-        if !isRomanMode
-            && (((!hasMarkedText || isGhostAnchor) && (keyKind == "char" || keyKind == "digit_select"))
+        // Sync bidirectional surrounding text when starting a new Japanese composition / conversion,
+        // OR when starting a new English word after focus/paste/space/navigation so Kaeru model
+        // always sees pre-existing committed text before the caret!
+        if !isRomanMode {
+            if ((!hasMarkedText || isGhostAnchor) && (keyKind == "char" || keyKind == "digit_select"))
                 || keyKind == "space"
-                || keyKind == "convert")
-        {
-            clearGhostAnchor(on: sender)
-            syncSurroundingText(client: sender)
+                || keyKind == "convert"
+            {
+                clearGhostAnchor(on: sender)
+                syncSurroundingText(client: sender)
+            }
+        } else {
+            if needsRomanContextSync && (keyKind == "char" || keyKind == "digit_select") {
+                needsRomanContextSync = false
+                clearGhostAnchor(on: sender)
+                syncSurroundingText(client: sender)
+            } else if keyKind == "space"
+                || keyKind == "enter"
+                || keyKind == "left"
+                || keyKind == "right"
+                || keyKind == "up"
+                || keyKind == "down"
+                || keyKind == "home"
+                || keyKind == "end"
+                || keyKind == "delete"
+            {
+                needsRomanContextSync = true
+            }
         }
 
         inputGeneration &+= 1
@@ -600,12 +624,26 @@ final class KaeruInputController: IMKInputController {
         let sel = textInput.selectedRange()
         guard sel.location != NSNotFound else { return }
 
-        let leftLen = min(sel.location, 48)
-        let leftRange = NSRange(location: sel.location - leftLen, length: leftLen)
-        let leftStr = (textInput.attributedSubstring(from: leftRange)?.string) ?? ""
+        let leftLen = min(sel.location, 64)
+        let leftStr: String
+        if leftLen == 0 {
+            leftStr = ""
+        } else {
+            let leftRange = NSRange(location: sel.location - leftLen, length: leftLen)
+            guard let fetched = textInput.string(from: leftRange, actualRange: nil)
+                ?? textInput.attributedSubstring(from: leftRange)?.string
+            else {
+                // Host app does not implement surrounding-text retrieval: keep Rust core's
+                // internally accumulated `left_context` instead of wiping it with "".
+                return
+            }
+            leftStr = fetched
+        }
 
-        let rightRange = NSRange(location: sel.location + sel.length, length: 24)
-        let rightStr = (textInput.attributedSubstring(from: rightRange)?.string) ?? ""
+        let rightRange = NSRange(location: sel.location + sel.length, length: 32)
+        let rightStr = textInput.string(from: rightRange, actualRange: nil)
+            ?? textInput.attributedSubstring(from: rightRange)?.string
+            ?? ""
 
         let combined = leftStr + rightStr
         let cursorChars = leftStr.count

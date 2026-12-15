@@ -1566,8 +1566,9 @@ impl IbusBridge {
             ctx.right_context.clear();
             return false;
         }
-        // Only sync surrounding text while Idle so we don't overwrite active composition state.
-        if !matches!(ctx.mode, ContextMode::Idle) {
+        // Only sync surrounding text while Idle and not mid-word in Direct English mode
+        // (avoids duplicating an in-progress English word like `hum` into `left_context`).
+        if !matches!(ctx.mode, ContextMode::Idle) || !ctx.direct_english.word_buf.is_empty() {
             return false;
         }
         let chars: Vec<char> = text.chars().collect();
