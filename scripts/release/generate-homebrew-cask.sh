@@ -29,7 +29,7 @@ cask "kaeru-ime" do
   desc "Local-first Japanese/Bilingual AI IME written in Pure Rust"
   homepage "https://github.com/${REPO}"
 
-  depends_on macos: ">= :sonoma"
+  depends_on macos: :sonoma
 
   installer script: {
     executable: "#{staged_path}/kaeru-ime-macos-#{arch}/install.sh",
