@@ -5,8 +5,8 @@ import InputMethodKit
 
 @objc(KaeruInputController)
 final class KaeruInputController: IMKInputController {
-    private static let kModeHiragana = "com.apple.inputmethod.Japanese"
-    private static let kModeRoman = "com.apple.inputmethod.Roman"
+    private static let kModeHiragana = "dev.kaeru.inputmethod.KaeruIME.Hiragana"
+    private static let kModeRoman = "dev.kaeru.inputmethod.KaeruIME.Roman"
 
     private lazy var contextId: String = "mac-\(ObjectIdentifier(self).hashValue)"
     private var hasMarkedText = false

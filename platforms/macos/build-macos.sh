@@ -157,14 +157,14 @@ rm -rf "$TMP_ICON_DIR"
 cat > "$APP_DIR/Contents/Resources/ja.lproj/InfoPlist.strings" <<'EOF'
 CFBundleName = "Kaeru IME";
 CFBundleDisplayName = "Kaeru IME";
-"com.apple.inputmethod.Japanese" = "Kaeru IME（日本語）";
-"com.apple.inputmethod.Roman" = "Kaeru IME（英字）";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME（日本語）";
+"dev.kaeru.inputmethod.KaeruIME.Roman" = "Kaeru IME（英字）";
 EOF
 cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
 CFBundleName = "Kaeru IME";
 CFBundleDisplayName = "Kaeru IME";
-"com.apple.inputmethod.Japanese" = "Kaeru IME (Japanese)";
-"com.apple.inputmethod.Roman" = "Kaeru IME (English)";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME (Japanese)";
+"dev.kaeru.inputmethod.KaeruIME.Roman" = "Kaeru IME (English)";
 EOF
 
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/"
