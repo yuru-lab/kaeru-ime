@@ -447,6 +447,26 @@ fn second_space_popup_mode_default_and_immediate_mode_switch() {
         .unwrap();
     assert!(imm_space.lookup.visible);
     assert_eq!(imm_space.lookup.cursor_pos, 0);
+    let _ = bridge
+        .process_key_event("win-2s", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+
+    // 3. Live Conversion mode (`live_conversion_enabled == true`):
+    //    Text is already converted inline while typing, so 1st Space ALWAYS opens the candidate
+    //    popup immediately even when `show_candidates_on_second_space == true`!
+    let live_cfg = crate::config::UserConfig {
+        live_conversion_enabled: true,
+        show_candidates_on_second_space: true,
+        prediction_enabled: false,
+        ..crate::config::UserConfig::default()
+    };
+    bridge.config = crate::config::UserConfigHandle::in_memory(live_cfg);
+    let _ = type_ascii(&mut bridge, "win-2s", "hashi");
+    let live_space = bridge
+        .process_key_event("win-2s", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(live_space.lookup.visible);
+    assert_eq!(live_space.lookup.cursor_pos, 0);
 }
 
 #[test]

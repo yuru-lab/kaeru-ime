@@ -314,7 +314,10 @@ function renderTabContent(s: AppState): string {
           ${toggleSwitch('data-bool="zero_query_prediction_enabled"', c.zero_query_prediction_enabled !== false)}
         </div>
         <div class="toggle-row">
-          <div class="t">候補ウィンドウ表示（Space変換時）</div>
+          <div>
+            <div class="t">候補ウィンドウ表示（Space変換時）</div>
+            <div class="desc">ライブ変換時は常に1回目のSpaceですぐ表示します</div>
+          </div>
           <select id="selCandPopupMode" style="min-width: 220px;">
             <option value="second" ${c.show_candidates_on_second_space !== false ? "selected" : ""}>2回目の変換で表示（標準）</option>
             <option value="first" ${c.show_candidates_on_second_space === false ? "selected" : ""}>1回目の変換ですぐ表示</option>

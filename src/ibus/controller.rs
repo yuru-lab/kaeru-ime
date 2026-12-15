@@ -3447,7 +3447,9 @@ impl IbusBridge {
                         comp.selected_pred.unwrap_or(0)
                     },
                     navigating: false,
-                    lookup_visible: !cfg.show_candidates_on_second_space || key == ImeKey::Down,
+                    lookup_visible: cfg.live_conversion_enabled
+                        || !cfg.show_candidates_on_second_space
+                        || key == ImeKey::Down,
                 };
                 let action = Self::build_converting_action(context_id, comp_id, &conv, None);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);
