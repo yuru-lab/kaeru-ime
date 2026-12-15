@@ -358,6 +358,39 @@ impl KaeruTextService {
             }
         }
 
+        // Treat pure-ghost preedit (post-commit Japanese next-word prediction & English inline assist)
+        // as a sleek below-caret compact micro-pill so Dark Mode Chromium/Terminal never turns it
+        // bright white and baseline alignment never drifts across Windows apps.
+        let is_pure_ghost = action.preedit.visible
+            && !action.preedit.text.is_empty()
+            && !action.preedit.spans.is_empty()
+            && action.preedit.spans.iter().all(|s| s.ghost);
+
+        let mut edit_action = action.clone();
+        if is_pure_ghost {
+            edit_action.preedit.visible = false;
+            edit_action.preedit.text.clear();
+            edit_action.preedit.spans.clear();
+        }
+        let effective_lookup = if is_pure_ghost && !action.lookup.visible {
+            crate::pipe_client::LookupView {
+                visible: true,
+                page_size: 1,
+                cursor_pos: 0,
+                cursor_visible: true,
+                compact_chip: true,
+                candidates: vec![action.preedit.text.clone()],
+                annotations: vec!["Tab".to_string()],
+                phase: "inline_ghost".to_string(),
+                detail: String::new(),
+            }
+        } else {
+            action.lookup.clone()
+        };
+        if is_pure_ghost {
+            edit_action.lookup = effective_lookup.clone();
+        }
+
         // Run synchronous ITfEditSession to commit text / update inline composition / query caret RECT
         {
             let _edit_guard = InternalEditGuard::new(inner);
@@ -365,7 +398,7 @@ impl KaeruTextService {
                 inner: Rc::clone(inner),
                 comp_sink: comp_sink.clone(),
                 context: context.clone(),
-                action: action.clone(),
+                action: edit_action,
                 _dll_guard: crate::DllObjectGuard::new(),
             }
             .into();
@@ -385,7 +418,7 @@ impl KaeruTextService {
         }
 
         // Lazily create popup ONLY when candidates are visible or a poll timer is requested
-        let need_popup = (action.lookup.visible && !action.lookup.candidates.is_empty())
+        let need_popup = (effective_lookup.visible && !effective_lookup.candidates.is_empty())
             || action.poll_after_ms.is_some();
         if need_popup {
             Self::ensure_popup(inner, comp_sink);
@@ -394,7 +427,7 @@ impl KaeruTextService {
         // Update candidate popup & poll timer
         if let Ok(st) = inner.try_borrow() {
             if let Some(ref popup) = st.popup {
-                popup.update(&action.lookup, st.last_anchor);
+                popup.update(&effective_lookup, st.last_anchor);
                 popup.set_poll_timer(action.poll_after_ms);
             }
         }
