@@ -404,10 +404,11 @@ final class KaeruInputController: IMKInputController {
         }
     }
 
-    // MARK: - Input Menu
+    // MARK: - Input Menu (Strongly retained so InputMethodKit's cached menu reference never deallocates!)
 
-    override func menu() -> NSMenu! {
-        let menu = NSMenu(title: "Kaeru IME")
+    private lazy var inputMenu: NSMenu = {
+        let menu = NSMenu(title: "Kaeru")
+        menu.autoenablesItems = false
 
         let settingsItem = NSMenuItem(
             title: "Kaeru IME 設定を開く...",
@@ -415,6 +416,7 @@ final class KaeruInputController: IMKInputController {
             keyEquivalent: ""
         )
         settingsItem.target = self
+        settingsItem.isEnabled = true
         menu.addItem(settingsItem)
 
         let reloadItem = NSMenuItem(
@@ -423,12 +425,17 @@ final class KaeruInputController: IMKInputController {
             keyEquivalent: ""
         )
         reloadItem.target = self
+        reloadItem.isEnabled = true
         menu.addItem(reloadItem)
 
         return menu
+    }()
+
+    override func menu() -> NSMenu! {
+        return inputMenu
     }
 
-    @objc private func openSettings(_ sender: Any?) {
+    @objc func openSettings(_ sender: Any?) {
         let fm = FileManager.default
         let bundleRes = Bundle.main.resourceURL?.appendingPathComponent("Kaeru Settings.app").path ?? ""
         let appCandidates = [
@@ -461,7 +468,7 @@ final class KaeruInputController: IMKInputController {
         NSLog("[KaeruIME] Kaeru Settings app not found")
     }
 
-    @objc private func reloadEngine(_ sender: Any?) {
+    @objc func reloadEngine(_ sender: Any?) {
         KaeruBridge.shared.reload()
     }
 
