@@ -56,8 +56,33 @@ for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
   [[ -f "$ROOT/data/$f" ]] && cp -f "$ROOT/data/$f" "$APP_DIR/Contents/Resources/data/"
 done
 if [[ -f "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" ]]; then
-  cp -f "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" "$APP_DIR/Contents/Resources/kaeru-icon.png"
+  # macOS Input Menu renders menu icons at their native point size; create a crisp 16x16pt (@1x 16px + @2x 32px) TIFF!
+  TMP_ICON_DIR="$(mktemp -d)"
+  sips -z 16 16 "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" --out "$TMP_ICON_DIR/icon_16.png" >/dev/null 2>&1
+  sips -z 32 32 "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" --out "$TMP_ICON_DIR/icon_32.png" >/dev/null 2>&1
+  sips -s dpiWidth 72 -s dpiHeight 72 "$TMP_ICON_DIR/icon_16.png" >/dev/null 2>&1
+  sips -s dpiWidth 144 -s dpiHeight 144 "$TMP_ICON_DIR/icon_32.png" >/dev/null 2>&1
+  if command -v tiffutil >/dev/null 2>&1; then
+    tiffutil -cathidpicheck "$TMP_ICON_DIR/icon_16.png" "$TMP_ICON_DIR/icon_32.png" \
+      -out "$APP_DIR/Contents/Resources/kaeru-menu.tiff" >/dev/null 2>&1
+  else
+    cp -f "$TMP_ICON_DIR/icon_16.png" "$APP_DIR/Contents/Resources/kaeru-menu.tiff"
+  fi
+  rm -rf "$TMP_ICON_DIR"
 fi
+
+# Localized input-mode display names so macOS Input Menu shows "Kaeru IME (ひらがな)" instead of raw bundle IDs
+mkdir -p "$APP_DIR/Contents/Resources/ja.lproj" "$APP_DIR/Contents/Resources/en.lproj"
+cat > "$APP_DIR/Contents/Resources/ja.lproj/InfoPlist.strings" <<'EOF'
+CFBundleName = "Kaeru IME";
+CFBundleDisplayName = "Kaeru IME";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME (ひらがな)";
+EOF
+cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
+CFBundleName = "Kaeru IME";
+CFBundleDisplayName = "Kaeru IME";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru IME (Hiragana)";
+EOF
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/"
 cp -f "$ROOT/licenses/"* "$APP_DIR/Contents/Resources/licenses/" 2>/dev/null || true
 

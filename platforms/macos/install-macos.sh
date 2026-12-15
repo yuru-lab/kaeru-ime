@@ -83,7 +83,12 @@ if [[ ! -f "$MODEL_DST" ]]; then
   fi
 fi
 
+# Register KaeruIME.app with macOS Text Input Services immediately so no logout is required
+if command -v swift >/dev/null 2>&1; then
+  swift -e 'import Carbon; import Foundation; let u = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Input Methods/KaeruIME.app") as CFURL; _ = TISRegisterInputSource(u)' >/dev/null 2>&1 || true
+fi
+
 echo ""
 echo "[OK] Kaeru IME installed to $APP_DST"
-echo "     1. Log out & log back in (or run: killall -HUP TextInputMenuAgent) if this is a first-time install."
-echo "     2. Open System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> '+' -> Japanese -> Kaeru IME."
+echo "     1. Open System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> '+' -> Japanese -> Kaeru IME."
+echo "     2. If the menu icon looks cached, run: killall -HUP TextInputMenuAgent"

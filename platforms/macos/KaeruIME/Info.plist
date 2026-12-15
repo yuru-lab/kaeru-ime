@@ -37,7 +37,7 @@
         <string>ja</string>
     </array>
     <key>tsInputMethodIconFileKey</key>
-    <string>kaeru-icon.png</string>
+    <string>kaeru-menu.tiff</string>
     <key>ComponentInputModeDict</key>
     <dict>
         <key>tsInputModeListKey</key>
@@ -51,7 +51,7 @@
                 <key>tsInputModeIsVisibleKey</key>
                 <true/>
                 <key>tsInputModeMenuIconFileKey</key>
-                <string>kaeru-icon.png</string>
+                <string>kaeru-menu.tiff</string>
                 <key>tsInputModePrimaryInScriptKey</key>
                 <true/>
                 <key>tsInputModeScriptKey</key>
