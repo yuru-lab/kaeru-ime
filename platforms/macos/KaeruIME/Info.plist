@@ -19,7 +19,7 @@
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSBackgroundOnly</key>
     <true/>
     <key>LSUIElement</key>
@@ -30,12 +30,17 @@
     <string>KaeruIME_Connection</string>
     <key>InputMethodServerControllerClass</key>
     <string>KaeruInputController</string>
+    <key>TICapsLockLanguageSwitchCapable</key>
+    <true/>
+    <key>TISIconIsTemplate</key>
+    <true/>
+    <key>TISInputSourceID</key>
+    <string>dev.kaeru.inputmethod.KaeruIME</string>
     <key>TISIntendedLanguage</key>
     <string>ja</string>
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array>
         <string>ja</string>
-        <string>en</string>
     </array>
     <key>tsInputMethodIconFileKey</key>
     <string>kaeru-menu.tiff</string>
@@ -45,33 +50,51 @@
         <dict>
             <key>dev.kaeru.inputmethod.KaeruIME.Hiragana</key>
             <dict>
+                <key>TISInputSourceID</key>
+                <string>dev.kaeru.inputmethod.KaeruIME.Hiragana</string>
                 <key>TISIntendedLanguage</key>
                 <string>ja</string>
+                <key>TISIconLabels</key>
+                <dict>
+                    <key>Primary</key>
+                    <string>か</string>
+                </dict>
                 <key>tsInputModeDefaultStateKey</key>
                 <true/>
                 <key>tsInputModeIsVisibleKey</key>
                 <true/>
                 <key>tsInputModeMenuIconFileKey</key>
                 <string>kaeru-menu.tiff</string>
+                <key>tsInputModePaletteIconFileKey</key>
+                <string>kaeru-menu.tiff</string>
                 <key>tsInputModePrimaryInScriptKey</key>
                 <true/>
                 <key>tsInputModeScriptKey</key>
-                <string>smJapanese</string>
+                <string>smUnicodeScript</string>
             </dict>
             <key>dev.kaeru.inputmethod.KaeruIME.Roman</key>
             <dict>
+                <key>TISInputSourceID</key>
+                <string>dev.kaeru.inputmethod.KaeruIME.Roman</string>
                 <key>TISIntendedLanguage</key>
                 <string>ja</string>
+                <key>TISIconLabels</key>
+                <dict>
+                    <key>Primary</key>
+                    <string>A</string>
+                </dict>
                 <key>tsInputModeDefaultStateKey</key>
                 <true/>
                 <key>tsInputModeIsVisibleKey</key>
                 <true/>
                 <key>tsInputModeMenuIconFileKey</key>
                 <string>kaeru-menu-en.tiff</string>
+                <key>tsInputModePaletteIconFileKey</key>
+                <string>kaeru-menu-en.tiff</string>
                 <key>tsInputModePrimaryInScriptKey</key>
-                <true/>
+                <false/>
                 <key>tsInputModeScriptKey</key>
-                <string>smRoman</string>
+                <string>smUnicodeScript</string>
             </dict>
         </dict>
         <key>tsVisibleInputModeOrderedArrayKey</key>
