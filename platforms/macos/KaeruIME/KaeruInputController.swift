@@ -1,3 +1,4 @@
+import Carbon
 import Cocoa
 import InputMethodKit
 
@@ -65,6 +66,16 @@ final class KaeruInputController: IMKInputController {
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         lastClient = sender as AnyObject?
+        // Defensively sync Roman/English mode from TIS in case macOS activates directly into `.Roman`
+        // without first sending `setValue(_:forTag:client:)`.
+        if let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+           let ptr = TISGetInputSourceProperty(cur, kTISPropertyInputSourceID)
+        {
+            let curId = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+            if curId.hasPrefix("dev.kaeru.inputmethod.KaeruIME.") {
+                isRomanMode = curId.hasSuffix(".Roman")
+            }
+        }
         // Fire asynchronously so switching to Kaeru IME NEVER stalls macOS UI thread, even on cold start.
         KaeruBridge.shared.sendFireAndForget([
             "type": "focus_in",

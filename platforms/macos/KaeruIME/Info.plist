@@ -19,7 +19,7 @@
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>5</string>
     <key>LSBackgroundOnly</key>
     <true/>
     <key>LSUIElement</key>
@@ -70,7 +70,7 @@
                 <key>tsInputModePrimaryInScriptKey</key>
                 <true/>
                 <key>tsInputModeScriptKey</key>
-                <string>smUnicodeScript</string>
+                <string>smJapanese</string>
             </dict>
             <key>dev.kaeru.inputmethod.KaeruIME.Roman</key>
             <dict>
@@ -92,9 +92,9 @@
                 <key>tsInputModePaletteIconFileKey</key>
                 <string>kaeru-menu-en.tiff</string>
                 <key>tsInputModePrimaryInScriptKey</key>
-                <false/>
+                <true/>
                 <key>tsInputModeScriptKey</key>
-                <string>smUnicodeScript</string>
+                <string>smRoman</string>
             </dict>
         </dict>
         <key>tsVisibleInputModeOrderedArrayKey</key>

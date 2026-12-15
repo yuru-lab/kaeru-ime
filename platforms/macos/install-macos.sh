@@ -96,14 +96,41 @@ if [[ ! -f "$MODEL_DST" ]]; then
   fi
 fi
 
-# Register KaeruIME.app with macOS Text Input Services and enable both Japanese & English modes immediately
+# Refresh LaunchServices & Text Input Services and enable both Japanese & English modes immediately
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+[[ -x "$LSREG" ]] && "$LSREG" -f "$APP_DST" >/dev/null 2>&1 || true
+
 if command -v swift >/dev/null 2>&1; then
   swift - <<'SWIFT' >/dev/null 2>&1 || true
 import Carbon
 import Foundation
+
 let u = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Input Methods/KaeruIME.app") as CFURL
 _ = TISRegisterInputSource(u)
-if let list = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource] {
+
+// On modern macOS, `TISEnableInputSource` silently ignores secondary modes of a third-party IM
+// (`rc=0`, `enabled` remains `false`). `IPInputSource.setEnabled(true)` writes every mode to
+// `com.apple.inputsources.plist` (`AppleEnabledThirdPartyInputSources`) just like System Settings.
+var enabledViaIntl = false
+if let bundle = Bundle(path: "/System/Library/PrivateFrameworks/IntlPreferences.framework"),
+   bundle.load(),
+   let ipClass: AnyObject = NSClassFromString("IPInputSource"),
+   let sorted = ipClass.perform(Selector(("sortedInputSources")))?.takeUnretainedValue() as? [NSObject]
+{
+    for src in sorted {
+        let id = src.value(forKey: "inputSourceID") as? String ?? ""
+        if id == "dev.kaeru.inputmethod.KaeruIME.Hiragana"
+            || id == "dev.kaeru.inputmethod.KaeruIME.Roman"
+        {
+            src.setValue(true, forKey: "enabled")
+            enabledViaIntl = true
+        }
+    }
+}
+
+if !enabledViaIntl,
+   let list = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource]
+{
     for src in list {
         guard let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) else { continue }
         let id = Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
@@ -114,6 +141,7 @@ if let list = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISI
 }
 SWIFT
 fi
+killall KeyboardSettings >/dev/null 2>&1 || true
 killall -HUP TextInputMenuAgent >/dev/null 2>&1 || true
 
 echo ""

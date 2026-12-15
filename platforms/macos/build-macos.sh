@@ -34,6 +34,7 @@ mkdir -p \
 
 # 1. Compile native Swift InputMethodKit host executable (uses native macOS IMKCandidates)
 swiftc -O \
+  -framework Carbon \
   -framework Cocoa \
   -framework InputMethodKit \
   "$ROOT/platforms/macos/KaeruIME/KaeruBridge.swift" \
