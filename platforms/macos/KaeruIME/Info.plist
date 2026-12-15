@@ -19,7 +19,7 @@
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>LSBackgroundOnly</key>
     <true/>
     <key>LSUIElement</key>
@@ -41,6 +41,7 @@
     <key>tsInputMethodCharacterRepertoireKey</key>
     <array>
         <string>ja</string>
+        <string>en</string>
     </array>
     <key>tsInputMethodIconFileKey</key>
     <string>kaeru-menu.tiff</string>
@@ -48,7 +49,7 @@
     <dict>
         <key>tsInputModeListKey</key>
         <dict>
-            <key>dev.kaeru.inputmethod.KaeruIME.Hiragana</key>
+            <key>com.apple.inputmethod.Japanese</key>
             <dict>
                 <key>TISInputSourceID</key>
                 <string>dev.kaeru.inputmethod.KaeruIME.Hiragana</string>
@@ -72,12 +73,12 @@
                 <key>tsInputModeScriptKey</key>
                 <string>smJapanese</string>
             </dict>
-            <key>dev.kaeru.inputmethod.KaeruIME.Roman</key>
+            <key>com.apple.inputmethod.Roman</key>
             <dict>
                 <key>TISInputSourceID</key>
                 <string>dev.kaeru.inputmethod.KaeruIME.Roman</string>
                 <key>TISIntendedLanguage</key>
-                <string>ja</string>
+                <string>en</string>
                 <key>TISIconLabels</key>
                 <dict>
                     <key>Primary</key>
@@ -99,8 +100,8 @@
         </dict>
         <key>tsVisibleInputModeOrderedArrayKey</key>
         <array>
-            <string>dev.kaeru.inputmethod.KaeruIME.Hiragana</string>
-            <string>dev.kaeru.inputmethod.KaeruIME.Roman</string>
+            <string>com.apple.inputmethod.Japanese</string>
+            <string>com.apple.inputmethod.Roman</string>
         </array>
     </dict>
 </dict>

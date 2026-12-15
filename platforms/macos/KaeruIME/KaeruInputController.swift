@@ -6,8 +6,10 @@ import InputMethodKit
 
 @objc(KaeruInputController)
 final class KaeruInputController: IMKInputController {
-    private static let kModeHiragana = "dev.kaeru.inputmethod.KaeruIME.Hiragana"
-    private static let kModeRoman = "dev.kaeru.inputmethod.KaeruIME.Roman"
+    private static let kModeHiragana = "com.apple.inputmethod.Japanese"
+    private static let kModeRoman = "com.apple.inputmethod.Roman"
+    private static let kSourceIdHiragana = "dev.kaeru.inputmethod.KaeruIME.Hiragana"
+    private static let kSourceIdRoman = "dev.kaeru.inputmethod.KaeruIME.Roman"
 
     private lazy var contextId: String = "mac-\(ObjectIdentifier(self).hashValue)"
     private var hasMarkedText = false
@@ -263,6 +265,7 @@ final class KaeruInputController: IMKInputController {
                     hideCandidates()
                 }
                 (sender as? IMKTextInput)?.selectMode(Self.kModeRoman)
+                Self.selectTisInputSource(id: Self.kSourceIdRoman)
                 isRomanMode = true
             }
             return true
@@ -270,6 +273,7 @@ final class KaeruInputController: IMKInputController {
         if event.keyCode == 104 {
             if isRomanMode {
                 (sender as? IMKTextInput)?.selectMode(Self.kModeHiragana)
+                Self.selectTisInputSource(id: Self.kSourceIdHiragana)
                 isRomanMode = false
             }
             return true
@@ -307,6 +311,15 @@ final class KaeruInputController: IMKInputController {
 
         applyAction(action, client: sender)
         return action.handled
+    }
+
+    private static func selectTisInputSource(id targetId: String) {
+        let filter = [kTISPropertyInputSourceID as String: targetId] as CFDictionary
+        if let list = TISCreateInputSourceList(filter, false)?.takeRetainedValue() as? [TISInputSource],
+           let src = list.first
+        {
+            _ = TISSelectInputSource(src)
+        }
     }
 
     // MARK: - Input Menu

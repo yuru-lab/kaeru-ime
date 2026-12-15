@@ -96,6 +96,35 @@ if [[ ! -f "$MODEL_DST" ]]; then
   fi
 fi
 
+# Clean any stale KaeruIME mode entries from com.apple.inputsources (prevents IPInputSource nil-entry
+# crashes if legacy mode IDs remain from older installs) before re-registering and enabling both modes.
+python3 - <<'PY' >/dev/null 2>&1 || true
+import os, plistlib, subprocess, time
+p = os.path.expanduser("~/Library/Preferences/com.apple.inputsources.plist")
+valid_modes = {"com.apple.inputmethod.Japanese", "com.apple.inputmethod.Roman"}
+if os.path.exists(p):
+    with open(p, "rb") as f:
+        data = plistlib.load(f)
+    arr = data.get("AppleEnabledThirdPartyInputSources")
+    if isinstance(arr, list):
+        has_stale = any(
+            isinstance(item, dict)
+            and item.get("Bundle ID") == "dev.kaeru.inputmethod.KaeruIME"
+            and item.get("InputSourceKind") == "Input Mode"
+            and item.get("Input Mode") not in valid_modes
+            for item in arr
+        )
+        if has_stale:
+            data["AppleEnabledThirdPartyInputSources"] = [
+                item for item in arr
+                if not (isinstance(item, dict) and item.get("Bundle ID") == "dev.kaeru.inputmethod.KaeruIME")
+            ]
+            with open(p, "wb") as f:
+                plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+            subprocess.run(["defaults", "import", "com.apple.inputsources", p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.5)
+PY
+
 # Refresh LaunchServices & Text Input Services and enable both Japanese & English modes immediately
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 [[ -x "$LSREG" ]] && "$LSREG" -f "$APP_DST" >/dev/null 2>&1 || true
@@ -126,6 +155,7 @@ if let bundle = Bundle(path: "/System/Library/PrivateFrameworks/IntlPreferences.
             enabledViaIntl = true
         }
     }
+    CFPreferencesAppSynchronize("com.apple.inputsources" as CFString)
 }
 
 if !enabledViaIntl,
