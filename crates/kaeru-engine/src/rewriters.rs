@@ -473,10 +473,9 @@ fn parse_kana_number_prefix(s: &str) -> Option<(u32, NumForm)> {
         (70, r)
     } else if let Some(r) = s.strip_prefix("はちじゅう") {
         (80, r)
-    } else if let Some(r) = s.strip_prefix("きゅうじゅう") {
-        (90, r)
     } else {
-        return None;
+        let r = s.strip_prefix("きゅうじゅう")?;
+        (90, r)
     };
 
     if rest.is_empty() {
@@ -635,7 +634,8 @@ pub fn japanese_counter_candidates(norm_reading: &str) -> Vec<String> {
 
     // 2. Sino-Japanese (kango) numeral + counter suffix table (longest suffix first)
     //    (reading_suffix, display_counters, allows_sokuon, allows_yo, allows_alt_time, min_n, max_n)
-    const COUNTERS: &[(&str, &[&str], bool, bool, bool, u32, u32)] = &[
+    type CounterSpec = (&'static str, &'static [&'static str], bool, bool, bool, u32, u32);
+    const COUNTERS: &[CounterSpec] = &[
         ("ぱーせんと", &["%"], true, false, false, 0, 1000),
         ("しゅうかん", &["週間"], true, false, false, 1, 100),
         ("ねんかん", &["年間"], false, true, false, 1, 1000),

@@ -52,6 +52,7 @@ echo "[2/4] Installing KaeruIME.app into $IM_DIR..."
 mkdir -p "$IM_DIR" "$LEX_DST" "$(dirname "$MODEL_DST")" "$HOME/Applications"
 rm -rf "$APP_DST"
 cp -R "$APP_SRC" "$APP_DST"
+xattr -dr com.apple.quarantine "$APP_DST" >/dev/null 2>&1 || true
 if [[ -d "$APP_SRC/Contents/Resources/Kaeru Settings.app" ]]; then
   rm -rf "$HOME/Applications/Kaeru Settings.app"
   cp -R "$APP_SRC/Contents/Resources/Kaeru Settings.app" "$HOME/Applications/Kaeru Settings.app"
@@ -59,25 +60,34 @@ elif [[ -d "$(dirname "$APP_SRC")/Kaeru Settings.app" ]]; then
   rm -rf "$HOME/Applications/Kaeru Settings.app"
   cp -R "$(dirname "$APP_SRC")/Kaeru Settings.app" "$HOME/Applications/Kaeru Settings.app"
 fi
-if [[ -d "$HOME/Applications/Kaeru Settings.app" ]] && command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$HOME/Applications/Kaeru Settings.app" >/dev/null 2>&1 || true
+if [[ -d "$HOME/Applications/Kaeru Settings.app" ]]; then
+  xattr -dr com.apple.quarantine "$HOME/Applications/Kaeru Settings.app" >/dev/null 2>&1 || true
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$HOME/Applications/Kaeru Settings.app" >/dev/null 2>&1 || true
+  fi
 fi
 [[ -f "$DL_SCRIPT" ]] && cp -f "$DL_SCRIPT" "$APP_SUPPORT/download-model.sh" && chmod +x "$APP_SUPPORT/download-model.sh"
 
 echo "[3/4] Setting up lexicon & Micro-GraphRAG assets in $LEX_DST..."
 if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
   FOUND_LEX=""
-  for cand in "$LEXICON_ARCHIVE" "$HERE/kaeru-lexicon-v2.tar.gz" "$(dirname "$HERE")/kaeru-lexicon-v2.tar.gz"; do
+  for cand in "$LEXICON_ARCHIVE" "$HERE/kaeru-lexicon.tar.gz" "$(dirname "$HERE")/kaeru-lexicon.tar.gz" "$HERE/kaeru-lexicon-v2.tar.gz" "$(dirname "$HERE")/kaeru-lexicon-v2.tar.gz"; do
     if [[ -n "$cand" && -f "$cand" ]]; then
       FOUND_LEX="$cand"
       break
     fi
   done
-  if [[ -n "$FOUND_LEX" ]]; then
+  if [[ -f "$APP_DST/Contents/Resources/lexicon/vocab_trie.klex" ]]; then
+    cp -f "$APP_DST/Contents/Resources/lexicon"/* "$LEX_DST/"
+  elif [[ -f "$HERE/lexicon/vocab_trie.klex" ]]; then
+    cp -f "$HERE/lexicon"/* "$LEX_DST/"
+  elif [[ -n "$FOUND_LEX" ]]; then
     echo "  Extracting $FOUND_LEX..."
     TMP_LEX="$(mktemp -d)"
     tar -xzf "$FOUND_LEX" -C "$TMP_LEX"
-    if [[ -d "$TMP_LEX/kaeru-lexicon-v2" ]]; then
+    if [[ -d "$TMP_LEX/kaeru-lexicon" ]]; then
+      cp -rf "$TMP_LEX/kaeru-lexicon"/* "$LEX_DST/"
+    elif [[ -d "$TMP_LEX/kaeru-lexicon-v2" ]]; then
       cp -rf "$TMP_LEX/kaeru-lexicon-v2"/* "$LEX_DST/"
     else
       cp -rf "$TMP_LEX"/* "$LEX_DST/"
@@ -86,7 +96,7 @@ if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
   elif [[ -n "$REPO_LEX_SRC" && -f "$REPO_LEX_SRC/vocab_trie.klex" ]]; then
     cp -f "$REPO_LEX_SRC"/* "$LEX_DST/"
   else
-    echo "WARNING: kaeru-lexicon-v2.tar.gz not found; extract it into $LEX_DST." >&2
+    echo "WARNING: kaeru-lexicon.tar.gz not found; extract it into $LEX_DST." >&2
   fi
 fi
 

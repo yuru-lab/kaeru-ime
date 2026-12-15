@@ -97,7 +97,9 @@ fn resolve_dpi(mon: Option<HMONITOR>, hwnd: HWND) -> i32 {
         if let Some(hmon) = mon {
             let shcore = to_wide("shcore.dll");
             if let Ok(hmod) = GetModuleHandleW(PCWSTR(shcore.as_ptr())) {
-                if let Some(p) = GetProcAddress(hmod, PCSTR(b"GetDpiForMonitor\0".as_ptr())) {
+                if let Some(p) =
+                    GetProcAddress(hmod, PCSTR(c"GetDpiForMonitor".as_ptr() as *const u8))
+                {
                     type FnDpiMon =
                         unsafe extern "system" fn(HMONITOR, u32, *mut u32, *mut u32) -> HRESULT;
                     let f: FnDpiMon = std::mem::transmute(p);
@@ -111,7 +113,9 @@ fn resolve_dpi(mon: Option<HMONITOR>, hwnd: HWND) -> i32 {
         if !hwnd.0.is_null() {
             let user32 = to_wide("user32.dll");
             if let Ok(hmod) = GetModuleHandleW(PCWSTR(user32.as_ptr())) {
-                if let Some(p) = GetProcAddress(hmod, PCSTR(b"GetDpiForWindow\0".as_ptr())) {
+                if let Some(p) =
+                    GetProcAddress(hmod, PCSTR(c"GetDpiForWindow".as_ptr() as *const u8))
+                {
                     type FnDpiWin = unsafe extern "system" fn(HWND) -> u32;
                     let f: FnDpiWin = std::mem::transmute(p);
                     let d = f(hwnd);

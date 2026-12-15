@@ -7,9 +7,9 @@ set -euo pipefail
 VERSION="${1:-0.1.0}"
 ARCH="amd64"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LLAMA_DIR="${2:-$ROOT/.experiments/llama-build-v2/bin}"
+LLAMA_DIR="${2:-${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}}"
 [[ -f "$LLAMA_DIR/libllama.so" ]] || LLAMA_DIR="$ROOT/.experiments/llama-build/bin"
-LEX_DIR="${3:-$ROOT/.experiments/v2-assets/lexicon}"
+LEX_DIR="${3:-${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}}"
 
 OUT_DIR="$ROOT/dist"
 PKG_NAME="kaeru-ime_${VERSION}_${ARCH}"
@@ -123,6 +123,29 @@ if [ "$1" = "configure" ]; then
   command -v ibus >/dev/null 2>&1 && ibus write-cache || true
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true
   command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+
+  # Best-effort GNOME Input Sources registration & user ibus restart for desktop sudo installs
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    TARGET_UID="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+    BUS_SOCK="/run/user/${TARGET_UID}/bus"
+    if [ -n "$TARGET_UID" ] && [ -S "$BUS_SOCK" ]; then
+      if command -v gsettings >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        su - "$SUDO_USER" -s /bin/sh -c "
+          export DBUS_SESSION_BUS_ADDRESS='unix:path=${BUS_SOCK}'
+          export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
+          CUR=\$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null || true)
+          case \"\$CUR\" in
+            *\"'kaeru-ime'\"*) ;;
+            \"[\"*)
+              NEW=\$(python3 -c 'import ast,sys; s=ast.literal_eval(sys.argv[1]); s.append((\"ibus\",\"kaeru-ime\")); print(repr(s))' \"\$CUR\" 2>/dev/null || true)
+              [ -n \"\$NEW\" ] && gsettings set org.gnome.desktop.input-sources sources \"\$NEW\" || true
+              ;;
+          esac
+          command -v ibus >/dev/null 2>&1 && ibus restart >/dev/null 2>&1 || true
+        " >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
 fi
 exit 0
 EOF
@@ -131,7 +154,7 @@ cat > "$PKG/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
-  pkill -f "kaeru-ime ibus" >/dev/null 2>&1 || true
+  pkill -f "[k]aeru-ime ibus" >/dev/null 2>&1 || true
 fi
 exit 0
 EOF
@@ -141,6 +164,26 @@ cat > "$PKG/DEBIAN/postrm" <<'EOF'
 set -e
 if [ "$1" = "purge" ]; then
   rm -rf /usr/share/kaeru-ime/models
+fi
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    TARGET_UID="$(id -u "$SUDO_USER" 2>/dev/null || true)"
+    BUS_SOCK="/run/user/${TARGET_UID}/bus"
+    if [ -n "$TARGET_UID" ] && [ -S "$BUS_SOCK" ] && command -v gsettings >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+      su - "$SUDO_USER" -s /bin/sh -c "
+        export DBUS_SESSION_BUS_ADDRESS='unix:path=${BUS_SOCK}'
+        export XDG_RUNTIME_DIR='/run/user/${TARGET_UID}'
+        CUR=\$(gsettings get org.gnome.desktop.input-sources sources 2>/dev/null || true)
+        case \"\$CUR\" in
+          *\"'kaeru-ime'\"*)
+            NEW=\$(python3 -c 'import ast,sys; s=[x for x in ast.literal_eval(sys.argv[1]) if x!=(\"ibus\",\"kaeru-ime\")]; s=s or [(\"xkb\",\"jp\")]; print(repr(s))' \"\$CUR\" 2>/dev/null || true)
+            [ -n \"\$NEW\" ] && gsettings set org.gnome.desktop.input-sources sources \"\$NEW\" || true
+            ;;
+        esac
+        command -v ibus >/dev/null 2>&1 && ibus restart >/dev/null 2>&1 || true
+      " >/dev/null 2>&1 || true
+    fi
+  fi
 fi
 command -v ibus >/dev/null 2>&1 && ibus write-cache || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true

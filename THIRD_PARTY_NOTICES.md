@@ -10,15 +10,15 @@ All binary release archives produced by `scripts/release/` bundle **only permiss
 
 - **llama.cpp** (`ggml-org/llama.cpp`)
   - **License**: MIT (`licenses/llama.cpp-LICENSE.txt`)
-  - **Usage**: Local CPU/GPU inference runtime (`libllama.so` / `llama.dll` + `ggml*`) dynamically loaded via `dlopen` / `LoadLibraryExW` (`crates/kaeru-engine/src/llama_ffi.rs`).
+  - **Usage**: Local CPU/GPU inference runtime (`libllama.so` / `libllama.dylib` / `llama.dll` + `ggml*`) dynamically loaded via `dlopen` / `LoadLibraryExW` (`crates/kaeru-engine/src/llama_ffi.rs`).
 
 - **SudachiDict** (`WorksApplications/SudachiDict`)
   - **License**: Apache-2.0 (`licenses/Apache-2.0.txt`) + upstream `LEGAL` notices (`licenses/SudachiDict-LEGAL.txt`, including UniDic BSD-3-Clause and NEologd / Hatena Keyword / Japan Post / Station / Personal Name attributions).
-  - **Usage**: Compiled offline by `tools/build_lexicon.py` into zero-copy binary indexes (`vocab_trie.klex`, `kanji_readings.klex`) distributed in `kaeru-lexicon-v2`.
+  - **Usage**: Compiled offline by `tools/build_lexicon.py` into zero-copy binary indexes (`vocab_trie.klex`, `kanji_readings.klex`) distributed in `kaeru-lexicon`.
 
 - **FineWeb-2 (`jpn_Jpan`)** (`HuggingFaceFW/fineweb-2`)
   - **License**: ODC-By 1.0 (`licenses/ODC-By-1.0.txt`)
-  - **Usage**: Used offline by `tools/build_knowledge_graph.py` (with SudachiPy, Apache-2.0) to construct the compact co-occurrence Micro-GraphRAG index (`knowledge.kgraph`) distributed in `kaeru-lexicon-v2`.
+  - **Usage**: Used offline by `tools/build_knowledge_graph.py` (with SudachiPy, Apache-2.0) to construct the compact co-occurrence Micro-GraphRAG index (`knowledge.kgraph`) distributed in `kaeru-lexicon`.
 
 - **SymSpell English Frequency & Bigram Dictionaries** (`wolfgarbe/SymSpell`)
   - **License**: MIT (`licenses/SymSpell-LICENSE.txt`, Copyright (c) 2018 Wolf Garbe)
@@ -31,11 +31,11 @@ All binary release archives produced by `scripts/release/` bundle **only permiss
 
 - **IBus** (`libibus-1.0.so.5`, Linux)
   - **License**: LGPL-2.1-or-later
-  - **Usage**: Dynamically loaded at runtime via `dlopen` on Linux (`src/ibus.rs`); not linked or redistributed.
+  - **Usage**: Dynamically loaded at runtime via `dlopen` on Linux (`src/ibus/linux_ffi.rs`); not linked or redistributed.
 
 ## External Model Weights (Downloaded Separately — Not Redistributed)
 
-- **Kaeru Models (`kaeru-tonosama` / `kaeru-amagaeru` / `kaeru-otama`)**
+- **Kaeru Models (`kaeru-large` / `kaeru-medium` / `kaeru-small`)**
   - **License**: **CC-BY-SA 4.0**
   - **Training Data & Attributions**: Trained from scratch on Japanese Wikipedia (CC-BY-SA 4.0), `HuggingFaceFW/fineweb-2` & `fineweb-edu` (ODC-By 1.0), `Miwa-Keita/zenz-v2.5-dataset` (CC-BY-SA 4.0, Keita Miwa), Japanese Wikipedia Typo Dataset v2 (CC-BY-SA 3.0, Kyoto University), `nu-dialogue/real-persona-chat` (CC-BY-SA 4.0), Tatoeba (CC-BY 2.0), `OpenAssistant/oasst1` (Apache-2.0), StackExchange (CC-BY-SA 4.0), Wikipedia Common Misspellings (CC-BY-SA 4.0), and Birkbeck/Aspell spelling error corpora (Roger Mitton).
   - **Usage**: Downloaded directly from Hugging Face via `scripts/release/download-model.sh` or `scripts/release/download-model.ps1`. Kaeru IME source code and lexicon archives remain strictly separate under their respective permissive licenses.

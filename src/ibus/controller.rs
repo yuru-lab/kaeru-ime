@@ -3817,7 +3817,7 @@ impl IbusBridge {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|c| c["text"].as_str().map(str::to_owned))
-                    .take(6)
+                    .take(10)
                     .collect()
             })
             .unwrap_or_default();

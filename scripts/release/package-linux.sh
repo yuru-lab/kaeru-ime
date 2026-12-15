@@ -4,8 +4,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LLAMA_DIR="${1:-$ROOT/.experiments/llama-build-v2/bin}"
+LLAMA_DIR="${1:-${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}}"
 [[ -f "$LLAMA_DIR/libllama.so" ]] || LLAMA_DIR="$ROOT/.experiments/llama-build/bin"
+LEX_DIR="${2:-${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}}"
 OUT_DIR="$ROOT/dist"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -20,6 +21,13 @@ fi
 cp -a "$LLAMA_DIR"/libllama.so* "$LLAMA_DIR"/libggml*.so* "$PACK_DIR/lib/"
 cp -f "$ROOT/data/symbols.tsv" "$ROOT/data/itaiji_variants.tsv" "$ROOT/data/extra_dict.tsv" "$PACK_DIR/data/"
 
+if [[ -f "$LEX_DIR/vocab_trie.klex" ]]; then
+  mkdir -p "$PACK_DIR/lexicon"
+  for f in vocab_trie.klex kanji_readings.klex knowledge.kgraph english_freq.tsv english_bigram.tsv english_extra_freq.tsv english_extra_bigram.tsv english_typos.tsv; do
+    [[ -f "$LEX_DIR/$f" ]] && cp -f "$LEX_DIR/$f" "$PACK_DIR/lexicon/"
+  done
+fi
+
 cp -f "$ROOT/platforms/linux/kaeru-ibus.sh" "$PACK_DIR/kaeru-ibus.sh"
 cp -f "$ROOT/platforms/linux/install-ibus.sh" "$PACK_DIR/install.sh"
 cp -f "$ROOT/platforms/linux/uninstall-ibus.sh" "$PACK_DIR/uninstall.sh"
@@ -30,7 +38,7 @@ fi
 chmod +x "$PACK_DIR/kaeru-ibus.sh" "$PACK_DIR/install.sh" "$PACK_DIR/uninstall.sh" "$PACK_DIR/download-model.sh"
 
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$PACK_DIR/"
-cp -f "$ROOT/licenses/llama.cpp-LICENSE.txt" "$PACK_DIR/licenses/"
+cp -f "$ROOT/licenses/"* "$PACK_DIR/licenses/"
 
 tar -C "$STAGE" -czf "$OUT_DIR/kaeru-ime-linux-x64.tar.gz" kaeru-ime-linux-x64
 (cd "$OUT_DIR" && sha256sum kaeru-ime-linux-x64.tar.gz > kaeru-ime-linux-x64.sha256)

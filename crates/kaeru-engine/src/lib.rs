@@ -1,7 +1,8 @@
-//! `kaeru-engine`: OS-agnostic Pure-Rust next-generation Japanese conversion & prediction engine.
+//! `kaeru-engine`: OS-agnostic Pure-Rust Japanese/Bilingual conversion & prediction engine.
 //!
-//! Zero hard dependencies on IBus, Tauri, or Mozc. Uses `dlopen` `libllama.so` (MIT) and
-//! mmap-friendly Apache-2.0 SudachiDict binary lexicons (`KRUKLX01` / `KRUVOC01`).
+//! Zero hard dependencies on IBus, Tauri, or Mozc. Dynamically loads `llama.cpp`
+//! (`libllama.so` / `libllama.dylib` / `llama.dll`, MIT) and mmap-friendly Apache-2.0
+//! SudachiDict binary lexicons (`KRUKLX01` / `KRUVOC01`).
 pub mod candidate_fsm;
 pub mod candidate_pool;
 pub mod conversion_fsm;

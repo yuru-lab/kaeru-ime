@@ -75,7 +75,12 @@ if [[ -x "$HERE/kaeru-ime" && -d "$HERE/../Resources" ]]; then
   BIN="$HERE/kaeru-ime"
   LLAMA_DIR="$(find_first_dir_with libllama.dylib "$CONTENTS/Frameworks" "$APP_SUPPORT/lib" || echo "$CONTENTS/Frameworks")"
   LEX_DIR="$(find_first_dir_with vocab_trie.klex "$APP_SUPPORT/lexicon" "$CONTENTS/Resources/lexicon" || echo "$APP_SUPPORT/lexicon")"
-  V2_MODEL="${KAERU_MODEL:-$(find_first_model "$APP_SUPPORT/models" "$CONTENTS/Resources/models" "$HOME/.local/share/kaeru-ime/models" || echo "$APP_SUPPORT/models/kaeru-large-Q5_K_M.gguf")}"
+  V2_MODEL="${KAERU_MODEL:-$(find_first_model "$APP_SUPPORT/models" "$CONTENTS/Resources/models" "$HOME/.local/share/kaeru-ime/models" || true)}"
+  if [[ -z "$V2_MODEL" && -x "$APP_SUPPORT/download-model.sh" ]]; then
+    "$APP_SUPPORT/download-model.sh" large "$APP_SUPPORT/models/kaeru-large-Q5_K_M.gguf" || true
+    V2_MODEL="$(find_first_model "$APP_SUPPORT/models" "$CONTENTS/Resources/models" "$HOME/.local/share/kaeru-ime/models" || echo "$APP_SUPPORT/models/kaeru-large-Q5_K_M.gguf")"
+  fi
+  [[ -n "$V2_MODEL" ]] || V2_MODEL="$APP_SUPPORT/models/kaeru-large-Q5_K_M.gguf"
 else
   # Source repository layout
   ROOT="$(cd "$HERE/../.." && pwd)"
@@ -96,9 +101,9 @@ fi
 export DYLD_LIBRARY_PATH="$LLAMA_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 exec "$BIN" ibus-stdio \
   --user-config \
-  --v2-llama-dylib "$LLAMA_DIR/libllama.dylib" \
-  --v2-model "$V2_MODEL" \
-  --v2-lexicon-dir "$LEX_DIR" \
-  --v2-beam-width 1 \
-  --v2-threads "$V2_THREADS" \
-  --v2-gpu-layers "$GPU_LAYERS"
+  --llama-dylib "$LLAMA_DIR/libllama.dylib" \
+  --model "$V2_MODEL" \
+  --lexicon-dir "$LEX_DIR" \
+  --beam-width 1 \
+  --threads "$V2_THREADS" \
+  --gpu-layers "$GPU_LAYERS"

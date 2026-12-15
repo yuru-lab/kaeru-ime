@@ -106,15 +106,6 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
         .flat_map(|r| [r.join("lexicon"), r.join(".experiments/v2-assets/lexicon")])
         .collect();
     let data_dirs: Vec<PathBuf> = roots.iter().map(|r| r.join("data")).collect();
-    let model_dirs: Vec<PathBuf> = roots
-        .iter()
-        .flat_map(|r| {
-            [
-                r.join("models"),
-                r.join(".experiments/v2-assets/models/zenz-v3.2-small-gguf"),
-            ]
-        })
-        .collect();
 
     let mut out = Vec::new();
 
@@ -195,68 +186,6 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
             installed: true,
             detail: format!("導入済み ({cnt} 項目)"),
         });
-    }
-
-    // 6. Neural conversion models (Kaeru Large / Medium / Small, fallback to zenz-v3.2-small)
-    let official_tiers: &[(&str, &[&str])] = &[
-        (
-            "Kaeru Large ★★★ (98M)",
-            &[
-                "kaeru-large-Q5_K_M.gguf",
-                "kaeru-large-Q4_K_M.gguf",
-                "kaeru-large-Q8_0.gguf",
-            ],
-        ),
-        (
-            "Kaeru Medium ★★☆ (56M)",
-            &[
-                "kaeru-medium-Q5_K_M.gguf",
-                "kaeru-medium-Q4_K_M.gguf",
-                "kaeru-medium-Q8_0.gguf",
-            ],
-        ),
-        (
-            "Kaeru Small ★☆☆ (34M)",
-            &[
-                "kaeru-small-Q4_K_M.gguf",
-                "kaeru-small-Q5_K_M.gguf",
-                "kaeru-small-Q8_0.gguf",
-            ],
-        ),
-    ];
-    let mut found_official = false;
-    for (display_name, candidates) in official_tiers {
-        if let Some(mp) = candidates.iter().find_map(|f| find_first_existing(&model_dirs, f)) {
-            found_official = true;
-            let sz = mp.metadata().map(|m| m.len()).unwrap_or(0);
-            let fname = mp.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            out.push(InstalledAssetInfo {
-                name: format!("AI モデル: {display_name}"),
-                license: "Kaeru Custom (CC-BY-SA 4.0)".into(),
-                installed: true,
-                detail: format!("導入済み ({fname}, {})", format_bytes(sz)),
-            });
-        }
-    }
-    if !found_official {
-        if let Some(mp) = find_first_existing(&model_dirs, "ggml-model-Q5_K_M.gguf")
-            .or_else(|| find_first_existing(&model_dirs, "zenz-v3.2-small-Q5_K_M.gguf"))
-        {
-            let sz = mp.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push(InstalledAssetInfo {
-                name: "AI 変換モデル (zenz-v3.2-small)".into(),
-                license: "CC-BY-SA 4.0 (Keita Miwa)".into(),
-                installed: true,
-                detail: format!("導入済み ({})", format_bytes(sz)),
-            });
-        } else {
-            out.push(InstalledAssetInfo {
-                name: "AI モデル: Kaeru Large ★★★ (98M)".into(),
-                license: "Kaeru Custom (CC-BY-SA 4.0)".into(),
-                installed: false,
-                detail: "未導入 (scripts/release/download-model を実行)".into(),
-            });
-        }
     }
 
     out
@@ -641,6 +570,18 @@ mod tests {
             .expect("dist/index.html must be embedded in kaeru-settings binary");
         let html = std::str::from_utf8(index.as_ref()).unwrap();
         assert!(html.contains("Kaeru IME"), "embedded index.html mismatch");
+        for path in [
+            "icon.png",
+            "pond.webp",
+            "icons/keyboard.png",
+            "icons/keyboard-active.png",
+            "icons/book.png",
+            "icons/letter-case.png",
+            "icons/clock.png",
+            "icons/adjustments-horizontal.png",
+        ] {
+            assert!(ctx.assets().get(&path.into()).is_some(), "missing {path}");
+        }
     }
 
     #[test]
@@ -654,13 +595,23 @@ mod tests {
 
         let initial = get_state();
         assert_eq!(initial.config.active_model, "kaeru_large");
+        assert!(initial
+            .installed_assets
+            .iter()
+            .all(|asset| !asset.name.contains("モデル")));
         assert!(!initial.config.style_profiles.is_empty());
 
         // Save updated config
         let mut cfg = initial.config;
+        cfg.live_conversion_enabled = true;
+        cfg.show_candidates_on_second_space = false;
+        cfg.zero_query_prediction_enabled = false;
         cfg.active_style_preset = "tech".into();
         cfg.theme = "dark".into();
         let saved = save_config(cfg).unwrap();
+        assert!(saved.config.live_conversion_enabled);
+        assert!(!saved.config.show_candidates_on_second_space);
+        assert!(!saved.config.zero_query_prediction_enabled);
         assert_eq!(saved.config.active_style_preset, "tech");
         assert_eq!(saved.config.theme, "dark");
         assert!(!saved.preset_rules.is_empty());

@@ -1,4 +1,4 @@
-"""Build Kaeru Diagnostic Benchmark v1 (`cases_v11_diag_dev.json` & `cases_v11_diag_blind.json`).
+"""Build Kaeru-Bench v1 (`kaeru_bench_dev.json` & `kaeru_bench_blind.json`).
 
 Uses SudachiPy (`sudachipy`) to verify/generate exact hiragana readings for every item
 and `AntiLeakageIndex` to guarantee 0% overlap with all 7 existing frozen suites.
@@ -12,7 +12,8 @@ Axes:
   - D (`bilingual_stress`): EN-in-JP, EN spell correction, EN clean guard, JP typo recovery & guard.
 
 Usage:
-  .experiments/gpu-venv/bin/python benchmarks/build_diag_bench_v1.py
+  ./scripts/kaeru-bench rebuild
+  python3 -m benchmarks.kaeru_bench.builder
 """
 
 from __future__ import annotations
@@ -25,29 +26,29 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from sudachipy import Dictionary, SplitMode
 
-from benchmarks.diag_v1_data_bidir import (
+from benchmarks.kaeru_bench.data_bidir import (
     LEFT_AND_RIGHT_CONTRAST_GROUPS,
     RIGHT_ONLY_CONTRAST_GROUPS,
 )
-from benchmarks.diag_v1_data_domains import (
+from benchmarks.kaeru_bench.data_domains import (
     D1_EN_IN_JP,
     D2_EN_SPELL,
     D3_EN_GUARD,
     D4_JP_TYPO_GUARD,
     DOMAIN_CASES,
 )
-from benchmarks.diag_v1_data_homophones import (
+from benchmarks.kaeru_bench.data_homophones import (
     COMPOUND_CONTRAST_GROUPS,
     HOMOPHONE_RECALL_SETS,
     PREDICATE_CONTRAST_GROUPS,
 )
-from training.common import AntiLeakageIndex
+from benchmarks.kaeru_bench.prompting import AntiLeakageIndex
 
 
 _KATA_TO_HIRA = str.maketrans(
@@ -116,8 +117,8 @@ def _assign_split(key: str, blind_ratio: float = 0.35) -> str:
 
 def build() -> None:
     bench_dir = ROOT / "benchmarks"
-    # Remove any prior v11 diag files before loading AntiLeakageIndex from the 7 frozen suites
-    for old_p in bench_dir.glob("cases_v11_diag_*.json"):
+    # Remove any prior Kaeru-Bench files before loading AntiLeakageIndex from the 7 frozen suites
+    for old_p in bench_dir.glob("kaeru_bench_*.json"):
         old_p.unlink()
     leak_idx = AntiLeakageIndex.from_benchmark_dir(bench_dir, ngram_size=10)
     print(f"[build_diag] Loaded AntiLeakageIndex from existing benchmark files in {bench_dir}.")
@@ -422,7 +423,7 @@ def build() -> None:
             },
             "axes": data,
         }
-        out_path = bench_dir / f"cases_v11_diag_{sp_name}.json"
+        out_path = bench_dir / f"kaeru_bench_{sp_name}.json"
         out_path.write_text(json.dumps(out_obj, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[build_diag] Wrote {out_path.name}: {json.dumps(out_obj['summary'], ensure_ascii=False)}")
 

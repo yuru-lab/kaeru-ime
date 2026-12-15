@@ -261,4 +261,26 @@ fn kaeru_v2_neural_japanese_english_and_zero_query_predictions_probe() {
         zq_preds.iter().any(|p| p.contains("お願い")),
         "expected neural zero-query prediction containing お願い, got {zq_preds:?}"
     );
+
+    // 4. Post-commit retroactive BOR context fix (`箸` + `を渡る` -> `橋`)
+    let retro = eng_builder.check_retroactive_fix(
+        "",
+        "はし",
+        "箸",
+        &[
+            "走".into(),
+            "端".into(),
+            "は市".into(),
+            "は死".into(),
+            "橋".into(),
+            "箸".into(),
+        ],
+        "を渡る",
+        1.1,
+    );
+    assert_eq!(
+        retro.as_ref().map(|r| r.new_surface.as_str()),
+        Some("橋"),
+        "expected retroactive fix to suggest 橋, got {retro:?}"
+    );
 }

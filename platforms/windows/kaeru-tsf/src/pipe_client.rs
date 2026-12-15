@@ -315,9 +315,7 @@ impl WorkerState {
                 let raw: Vec<u8> = self.read_buf.drain(..=nl).collect();
                 return String::from_utf8(raw).ok();
             }
-            if Self::remaining_ms(deadline).is_none() {
-                return None;
-            }
+            Self::remaining_ms(deadline)?;
             let mut ov = OVERLAPPED {
                 hEvent: self.io_event,
                 ..Default::default()
@@ -511,9 +509,8 @@ impl PipeClient {
             // Worker queue is full (previous call still unwinding): never block UI thread!
             return None;
         }
-        match rep_rx.recv_timeout(Duration::from_millis(timeout_ms.max(20) as u64 + 25)) {
-            Ok(act) => act,
-            Err(_) => None,
-        }
+        rep_rx
+            .recv_timeout(Duration::from_millis(timeout_ms.max(20) as u64 + 25))
+            .unwrap_or_default()
     }
 }

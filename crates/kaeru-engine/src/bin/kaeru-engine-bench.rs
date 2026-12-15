@@ -1,4 +1,4 @@
-//! Real-hardware benchmark & interactive REPL for Kaeru v2 (`crates/kaeru-engine`).
+//! Real-hardware benchmark & interactive REPL for Kaeru IME (`crates/kaeru-engine`).
 use kaeru_engine::{
     ConversionEngine, ConvertRequest, DecoderMode, EngineConfig, EnglishAssist,
     KanjiReadingsTable, KnowledgeGraph, LlamaConfig, LlamaRuntime, PersonalIndex, PredictRequest,
@@ -531,7 +531,7 @@ fn main() -> Result<(), String> {
 
     if args.iter().any(|a| a == "--repl") {
         eprintln!(
-            "Kaeru v2 REPL ready (mode={mode:?}, RSS={:.1} MiB). Format: [context |] reading  (prefix with '?' for predict)",
+            "Kaeru IME REPL ready (mode={mode:?}, RSS={:.1} MiB). Format: [context |] reading  (prefix with '?' for predict)",
             read_rss_mib().0
         );
         let stdin = std::io::stdin();
@@ -747,9 +747,9 @@ fn main() -> Result<(), String> {
 
     // 2. Extended multi-domain + typo + hallucination + prediction suite
     let mut ext_report = json!({});
-    if run_ext && Path::new("benchmarks/cases_v2_extended.json").is_file() {
+    if run_ext && Path::new("benchmarks/suite_extended.json").is_file() {
         let ext: ExtendedBench = serde_json::from_str(
-            &std::fs::read_to_string("benchmarks/cases_v2_extended.json")
+            &std::fs::read_to_string("benchmarks/suite_extended.json")
                 .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
@@ -934,10 +934,10 @@ fn main() -> Result<(), String> {
     // 4. Optional Bilingual JP+EN benchmark (runs for both ZenzV3+EnglishAssist and KaeruCoreV3!)
     let mut bilingual_report = json!({});
     if matches!(prompt_format, PromptFormat::KaeruCoreV3 | PromptFormat::ZenzV3)
-        && Path::new("benchmarks/cases_v7_bilingual.json").is_file()
+        && Path::new("benchmarks/suite_bilingual.json").is_file()
     {
         let bi: BilingualBench = serde_json::from_str(
-            &std::fs::read_to_string("benchmarks/cases_v7_bilingual.json")
+            &std::fs::read_to_string("benchmarks/suite_bilingual.json")
                 .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
@@ -1018,9 +1018,9 @@ fn main() -> Result<(), String> {
 
     // 5. Sweet-zenz aligned + Kaeru-alpha practical suite (330 cases, exact & relaxed scoring)
     let mut sweet_plus_report = json!({});
-    if run_sweet_plus && Path::new("benchmarks/cases_v8_sweet_plus.json").is_file() {
+    if run_sweet_plus && Path::new("benchmarks/suite_sweet_plus.json").is_file() {
         let sp: SweetPlusBench = serde_json::from_str(
-            &std::fs::read_to_string("benchmarks/cases_v8_sweet_plus.json")
+            &std::fs::read_to_string("benchmarks/suite_sweet_plus.json")
                 .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
@@ -1138,9 +1138,9 @@ fn main() -> Result<(), String> {
         });
     }
 
-    // 6. Optional 260-case Unseen Generalization Holdout (`benchmarks/cases_v9_unseen_holdout.json`)
+    // 6. Optional 260-case Unseen Generalization Holdout (`benchmarks/suite_unseen_holdout.json`)
     let mut unseen_report = json!({});
-    let unseen_path = Path::new("benchmarks/cases_v9_unseen_holdout.json");
+    let unseen_path = Path::new("benchmarks/suite_unseen_holdout.json");
     if run_unseen && unseen_path.exists() {
         let uh: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(unseen_path).map_err(|e| e.to_string())?,
@@ -1207,7 +1207,7 @@ fn main() -> Result<(), String> {
                         };
                         let res = engine.convert(&req)?;
                         let top1 = res.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
-                        let ok = exps.iter().any(|e| *e == top1);
+                        let ok = exps.contains(&top1);
                         if ok {
                             hits += 1;
                         } else if misses.len() < 5 {
@@ -1253,9 +1253,9 @@ fn main() -> Result<(), String> {
         });
     }
 
-    // 7. Frozen 200-case v2 Blind Holdout (`benchmarks/cases_v10_v2_blind.json`)
+    // 7. Frozen 200-case Blind Holdout (`benchmarks/suite_blind_holdout.json`)
     let mut v2_blind_report = json!({});
-    let v2_blind_path = Path::new("benchmarks/cases_v10_v2_blind.json");
+    let v2_blind_path = Path::new("benchmarks/suite_blind_holdout.json");
     if run_v2_blind && v2_blind_path.exists() {
         let vb: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(v2_blind_path).map_err(|e| e.to_string())?,
@@ -1290,7 +1290,7 @@ fn main() -> Result<(), String> {
                             ..Default::default()
                         })?;
                         let top1 = res.candidates.first().map(|c| c.text.as_str()).unwrap_or("");
-                        if exps.iter().any(|e| *e == top1) {
+                        if exps.contains(&top1) {
                             hits += 1;
                         }
                     } else if cat == "en_phrase_predict" {

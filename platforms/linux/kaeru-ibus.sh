@@ -73,7 +73,12 @@ elif [[ -x "$HERE/bin/kaeru-ime" ]]; then
   LLAMA_DIR="$HERE/lib"
   LEX_DIR="$HERE/lexicon"
   [[ -f "$LEX_DIR/vocab_trie.klex" ]] || LEX_DIR="$DATA_HOME/lexicon"
-  V2_MODEL="${KAERU_MODEL:-$(find_first_model "$HERE/models" "$DATA_HOME/models" || echo "$HERE/models/kaeru-large-Q5_K_M.gguf")}"
+  V2_MODEL="${KAERU_MODEL:-$(find_first_model "$HERE/models" "$DATA_HOME/models" || true)}"
+  if [[ -z "$V2_MODEL" && -x "$HERE/download-model.sh" ]]; then
+    "$HERE/download-model.sh" large "$DATA_HOME/models/kaeru-large-Q5_K_M.gguf" || true
+    V2_MODEL="$(find_first_model "$HERE/models" "$DATA_HOME/models" || echo "$DATA_HOME/models/kaeru-large-Q5_K_M.gguf")"
+  fi
+  [[ -n "$V2_MODEL" ]] || V2_MODEL="$HERE/models/kaeru-large-Q5_K_M.gguf"
 else
   # Source repository layout
   ROOT="$(cd "$HERE/../.." && pwd)"
@@ -100,9 +105,9 @@ fi
 
 export LD_LIBRARY_PATH="$LLAMA_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$BIN" ibus \
-  --v2-llama-dylib "$LLAMA_DIR/libllama.so" \
-  --v2-model "$V2_MODEL" \
-  --v2-lexicon-dir "$LEX_DIR" \
-  --v2-beam-width 1 \
-  --v2-threads "$V2_THREADS" \
-  --v2-gpu-layers "$GPU_LAYERS"
+  --llama-dylib "$LLAMA_DIR/libllama.so" \
+  --model "$V2_MODEL" \
+  --lexicon-dir "$LEX_DIR" \
+  --beam-width 1 \
+  --threads "$V2_THREADS" \
+  --gpu-layers "$GPU_LAYERS"

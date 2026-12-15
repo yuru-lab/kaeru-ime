@@ -1,5 +1,5 @@
 """Structured Japanese Homophone Recall (Axis A) and Contrastive Context Pairs (Axis B)
-for Kaeru Diagnostic Benchmark v1 (`cases_v11_diag`).
+for Kaeru-Bench v1 (`kaeru_bench`).
 
 Design principles:
 - Axis A (`homophone_recall`): Exhaustive candidate coverage for context-free readings

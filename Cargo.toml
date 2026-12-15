@@ -7,7 +7,7 @@ name = "kaeru-ime"
 version = "0.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
-description = "Local-first Japanese/Bilingual AI IME (Pure Rust FSM core + Linux IBus + Windows TSF)"
+description = "Local-first Japanese/Bilingual AI IME (Pure Rust FSM core + macOS IMK + Windows TSF + Linux IBus)"
 publish = false
 
 [dependencies]

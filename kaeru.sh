@@ -96,12 +96,12 @@ case "$cmd" in
   install)
     if [[ "$OS" == "Darwin" ]]; then
       if [[ ! -d "$ROOT/dist/KaeruIME.app" ]]; then
-        "$0" build --ime-only
+        "$0" build
       fi
       exec "$ROOT/platforms/macos/install-macos.sh" "$@"
     else
-      if [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
-        "$0" build --ime-only
+      if [[ ! -x "$ROOT/target/release/kaeru-ime" || ! -x "$ROOT/target/release/kaeru-settings" ]]; then
+        "$0" build
       fi
       exec "$ROOT/platforms/linux/install-ibus.sh" "$@"
     fi
@@ -115,13 +115,13 @@ case "$cmd" in
     ;;
   package)
     if [[ "$OS" == "Darwin" ]]; then
-      if [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
-        "$0" build --ime-only
+      if [[ ! -x "$ROOT/target/release/kaeru-ime" || ! -x "$ROOT/target/release/kaeru-settings" ]]; then
+        "$0" build
       fi
       "$ROOT/scripts/release/package-macos.sh"
     else
-      if [[ ! -x "$ROOT/target/release/kaeru-ime" ]]; then
-        "$0" build --ime-only
+      if [[ ! -x "$ROOT/target/release/kaeru-ime" || ! -x "$ROOT/target/release/kaeru-settings" ]]; then
+        "$0" build
       fi
       "$ROOT/scripts/release/package-linux.sh"
       "$ROOT/scripts/release/build-linux-deb.sh"

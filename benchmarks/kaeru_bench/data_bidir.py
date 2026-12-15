@@ -1,5 +1,5 @@
 """Axis E: Bidirectional Context Pairs (`E1_right_only` & `E2_left_and_right`)
-for Kaeru Diagnostic Benchmark v1 (`cases_v11_diag`).
+for Kaeru-Bench v1 (`kaeru_bench`).
 
 Specifically tests mid-sentence cursor editing & right-context disambiguation (`BOR` \uEE03):
 - `E1_right_only`: `left_context=""` and `right_context != ""` — ONLY the right context

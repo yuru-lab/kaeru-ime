@@ -1,6 +1,6 @@
 {
   "ckpt": "Yurup/kaeru-models/kaeru_small",
-  "bench": "benchmarks/cases_v11_diag_dev.json",
+  "bench": "benchmarks/kaeru_bench_dev.json",
   "split": "dev",
   "elapsed_s": 6.3,
   "axis_a_homophone_recall": {

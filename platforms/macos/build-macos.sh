@@ -8,6 +8,10 @@ APP_DIR="$OUT_DIR/KaeruIME.app"
 SETTINGS_APP="$OUT_DIR/Kaeru Settings.app"
 LLAMA_DIR="${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}"
 [[ -f "$LLAMA_DIR/libllama.dylib" ]] || LLAMA_DIR="$ROOT/.experiments/llama-build/bin"
+[[ -f "$LLAMA_DIR/libllama.dylib" ]] || LLAMA_DIR="$HOME/Library/Application Support/kaeru-ime/lib"
+[[ -f "$LLAMA_DIR/libllama.dylib" ]] || LLAMA_DIR="$HOME/Library/Input Methods/KaeruIME.app/Contents/Frameworks"
+LEX_DIR="${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}"
+[[ -f "$LEX_DIR/vocab_trie.klex" ]] || LEX_DIR="$HOME/Library/Application Support/kaeru-ime/lexicon"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "build-macos.sh must run on macOS (Darwin)." >&2
@@ -32,7 +36,7 @@ mkdir -p \
   "$APP_DIR/Contents/Resources/ja.lproj" \
   "$APP_DIR/Contents/Resources/en.lproj"
 
-# 1. Compile native Swift InputMethodKit host executable (uses native macOS IMKCandidates)
+# 1. Compile native Swift InputMethodKit host executable (native frosted-glass candidate panel & ghost overlay)
 swiftc -O \
   -framework Carbon \
   -framework Cocoa \
@@ -65,6 +69,12 @@ fi
 for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
   [[ -f "$ROOT/data/$f" ]] && cp -f "$ROOT/data/$f" "$APP_DIR/Contents/Resources/data/"
 done
+if [[ -f "$LEX_DIR/vocab_trie.klex" ]]; then
+  mkdir -p "$APP_DIR/Contents/Resources/lexicon"
+  for f in vocab_trie.klex kanji_readings.klex knowledge.kgraph english_freq.tsv english_bigram.tsv english_extra_freq.tsv english_extra_bigram.tsv english_typos.tsv; do
+    [[ -f "$LEX_DIR/$f" ]] && cp -f "$LEX_DIR/$f" "$APP_DIR/Contents/Resources/lexicon/"
+  done
+fi
 
 # 3. Generate Apple-standard 18x16pt monochrome alpha-cutout template icons (`kaeru-menu.tiff` for か,
 #    `kaeru-menu-en.tiff` for A; @1x + @2x). Uses true CGContext `.destinationOut` glyph punchout so macOS

@@ -2,8 +2,8 @@
 
 **Kaeru-Bench v1** は、既存ベンチマーク（AJIMEE 等の Wikipedia 偏重・左文脈のみ・Top-1 のみ）では見えにくい **「実際の IME として困る弱点」** を 5 軸・全 **1,668 問**（Dev `1,073` 問 / Blind `595` 問）で網羅的に可視化するためのオープン診断ベンチマークです。
 
-- **Dev 分割（公開・弱点分析用）**: [`benchmarks/cases_v11_diag_dev.json`](../cases_v11_diag_dev.json) — **1,073 問**
-- **Blind 分割（非公開検証用・リーク防止）**: [`benchmarks/cases_v11_diag_blind.json`](../cases_v11_diag_blind.json) — **595 問**
+- **Dev 分割（公開・弱点分析用）**: [`benchmarks/kaeru_bench_dev.json`](../kaeru_bench_dev.json) — **1,073 問**
+- **Blind 分割（非公開検証用・リーク防止）**: [`benchmarks/kaeru_bench_blind.json`](../kaeru_bench_blind.json) — **595 問**
 - **最新リーダーボード（Greedy & Beam 両対応）**: [`LEADERBOARD.md`](./LEADERBOARD.md)
 
 ---
@@ -69,5 +69,5 @@
 
 1. **Sudachi-Full 読み検証**: 全問題の読み（カタカナ/ひらがな）を `sudachidict_full` + 難読語オーバーライド辞書で機械検証し、読み不一致を排除。
 2. **グループ単位の厳密分割**: 対比ペア（Axis B1 / B2 / E）は同じ同音グループが Dev と Blind にまたがらないよう、グループ ID 単位の決定的ハッシュで 65% Dev / 35% Blind に分割。
-3. **既存ベンチとの 0% 重複保証**: `ajimee_bench_v1.json` / `cases_v8_sweet_plus.json` / `cases_v9_unseen_holdout.json` / `cases_v10_v2_blind.json` との重複をビルド時に自動検証。
+3. **既存ベンチとの 0% 重複保証**: AJIMEE-Bench（上流 `azooKey/AJIMEE-Bench`）および内部評価スイートとの重複をビルド時に `AntiLeakageIndex` で自動検証（外部データセットはライセンス分離のため本リポジトリに非同梱）。
 4. **Blind 保護**: `kaeru-bench inspect` は `split == "blind"` のレポートの誤答閲覧をコード側で拒否し、チューニング汚染を防止。

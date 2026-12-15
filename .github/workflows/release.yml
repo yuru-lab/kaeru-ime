@@ -1,0 +1,269 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 0.1.0)"
+        required: true
+        default: "0.1.0"
+      lexicon_url:
+        description: "Optional URL to kaeru-lexicon.tar.gz to bundle inside OS installers"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  LLAMA_CPP_TAG: b5092
+
+jobs:
+  build-linux:
+    name: Linux (x64 .deb & .tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build build-essential libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build llama.cpp shared libraries (MIT)
+        run: |
+          git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DGGML_NATIVE=OFF
+          cmake --build /tmp/llama-build --target llama -j"$(nproc)"
+          echo "KAERU_LLAMA_DIR=/tmp/llama-build/bin" >> "$GITHUB_ENV"
+
+      - name: Fetch permissive lexicon pack (if provided)
+        run: |
+          LEX_URL="${{ inputs.lexicon_url }}"
+          if [[ -n "$LEX_URL" ]]; then
+            mkdir -p /tmp/kaeru-lexicon-dl
+            curl -fL --retry 3 "$LEX_URL" -o /tmp/kaeru-lexicon.tar.gz
+            tar -xzf /tmp/kaeru-lexicon.tar.gz -C /tmp/kaeru-lexicon-dl
+            if [[ -d /tmp/kaeru-lexicon-dl/kaeru-lexicon ]]; then
+              echo "KAERU_LEXICON_DIR=/tmp/kaeru-lexicon-dl/kaeru-lexicon" >> "$GITHUB_ENV"
+            else
+              echo "KAERU_LEXICON_DIR=/tmp/kaeru-lexicon-dl" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Build Kaeru Settings frontend & Rust release workspace
+        run: |
+          (cd apps/kaeru-settings && npm ci && npm run build)
+          cargo build --release --workspace
+
+      - name: Package Linux release archives
+        run: |
+          ./scripts/release/package-linux.sh "$KAERU_LLAMA_DIR" "${KAERU_LEXICON_DIR:-}"
+          if [[ -n "${KAERU_LEXICON_DIR:-}" && -f "${KAERU_LEXICON_DIR}/vocab_trie.klex" ]]; then
+            ./scripts/release/build-linux-deb.sh "${{ steps.ver.outputs.version }}" "$KAERU_LLAMA_DIR" "$KAERU_LEXICON_DIR"
+          fi
+
+      - name: Verify Linux clean install (isolated sandbox)
+        run: |
+          SANDBOX="$(mktemp -d)"
+          tar -xzf dist/kaeru-ime-linux-x64.tar.gz -C "$SANDBOX"
+          XDG_DATA_HOME="$SANDBOX/xdg_data" "$SANDBOX/kaeru-ime-linux-x64/install.sh" --no-system-ibus --skip-model-download
+          "$SANDBOX/xdg_data/kaeru-ime/bin/kaeru-ime" --help
+          test -f "$SANDBOX/xdg_data/kaeru-ime/lib/libllama.so"
+          test -f "$SANDBOX/xdg_data/kaeru-ime/kaeru-ime.xml"
+          rm -rf "$SANDBOX"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            dist/kaeru-ime-linux-x64.tar.gz
+            dist/kaeru-ime-linux-x64.sha256
+            dist/kaeru-ime_*.deb
+            dist/kaeru-ime_*.deb.sha256
+
+  build-macos:
+    name: macOS (arm64 InputMethodKit bundle)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build llama.cpp shared libraries with Metal (MIT)
+        run: |
+          git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_NATIVE=OFF
+          cmake --build /tmp/llama-build --target llama -j"$(sysctl -n hw.ncpu)"
+          echo "KAERU_LLAMA_DIR=/tmp/llama-build/bin" >> "$GITHUB_ENV"
+
+      - name: Fetch permissive lexicon pack (if provided)
+        run: |
+          LEX_URL="${{ inputs.lexicon_url }}"
+          if [[ -n "$LEX_URL" ]]; then
+            mkdir -p /tmp/kaeru-lexicon-dl
+            curl -fL --retry 3 "$LEX_URL" -o /tmp/kaeru-lexicon.tar.gz
+            tar -xzf /tmp/kaeru-lexicon.tar.gz -C /tmp/kaeru-lexicon-dl
+            if [[ -d /tmp/kaeru-lexicon-dl/kaeru-lexicon ]]; then
+              echo "KAERU_LEXICON_DIR=/tmp/kaeru-lexicon-dl/kaeru-lexicon" >> "$GITHUB_ENV"
+            else
+              echo "KAERU_LEXICON_DIR=/tmp/kaeru-lexicon-dl" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Build Kaeru Settings frontend, Rust workspace & macOS bundle
+        run: |
+          (cd apps/kaeru-settings && npm ci && npm run build)
+          cargo build --release --workspace
+          ./platforms/macos/build-macos.sh dist
+          ./scripts/release/package-macos.sh
+
+      - name: Verify macOS bundle integrity & Swift bridge compilation
+        run: |
+          codesign --verify --deep --strict dist/KaeruIME.app
+          dist/KaeruIME.app/Contents/MacOS/kaeru-ime --help
+          test -f dist/KaeruIME.app/Contents/Frameworks/libllama.dylib
+          swiftc -O platforms/macos/KaeruIME/KaeruBridge.swift platforms/macos/test_macos_bridge.swift -o /tmp/test_macos_bridge
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            dist/kaeru-ime-macos-*.tar.gz
+            dist/kaeru-ime-macos-*.sha256
+
+  build-windows:
+    name: Windows (x64 Setup EXE & ZIP)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "version=${{ inputs.version }}" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+            "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build llama.cpp shared libraries (MIT)
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "$env:LLAMA_CPP_TAG" https://github.com/ggml-org/llama.cpp.git C:\llama.cpp
+          cmake -S C:\llama.cpp -B C:\llama-build `
+            -DBUILD_SHARED_LIBS=ON `
+            -DLLAMA_CURL=OFF `
+            -DLLAMA_BUILD_TESTS=OFF `
+            -DLLAMA_BUILD_EXAMPLES=OFF `
+            -DLLAMA_BUILD_SERVER=OFF `
+            -DGGML_NATIVE=OFF
+          cmake --build C:\llama-build --config Release --target llama --parallel
+          "KAERU_LLAMA_DIR=C:\llama-build\bin\Release" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Fetch permissive lexicon pack (if provided)
+        shell: pwsh
+        run: |
+          $lexUrl = "${{ inputs.lexicon_url }}"
+          if ($lexUrl) {
+            New-Item -ItemType Directory -Force -Path C:\kaeru-lexicon-dl | Out-Null
+            Invoke-WebRequest -Uri $lexUrl -OutFile C:\kaeru-lexicon.tar.gz -UseBasicParsing
+            tar -xzf C:\kaeru-lexicon.tar.gz -C C:\kaeru-lexicon-dl
+            if (Test-Path C:\kaeru-lexicon-dl\kaeru-lexicon) {
+              "KAERU_LEXICON_DIR=C:\kaeru-lexicon-dl\kaeru-lexicon" | Out-File -FilePath $env:GITHUB_ENV -Append
+            } else {
+              "KAERU_LEXICON_DIR=C:\kaeru-lexicon-dl" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
+          }
+
+      - name: Build Kaeru Settings frontend, Rust workspace & TSF DLL
+        shell: pwsh
+        run: |
+          Push-Location apps\kaeru-settings
+          npm ci
+          npm run build
+          Pop-Location
+          cargo build --release --workspace
+          cargo build --release --manifest-path platforms\windows\kaeru-tsf\Cargo.toml
+
+      - name: Package Windows ZIP & Inno Setup GUI Installer
+        shell: pwsh
+        run: |
+          .\scripts\release\package-windows.ps1 -LlamaDir "$env:KAERU_LLAMA_DIR" -LexDir "$env:KAERU_LEXICON_DIR"
+          if ($env:KAERU_LEXICON_DIR -and (Test-Path (Join-Path $env:KAERU_LEXICON_DIR "vocab_trie.klex"))) {
+            choco install innosetup -y --no-progress
+            .\scripts\release\build-windows-installer.ps1 -Version "${{ steps.ver.outputs.version }}" -LlamaDir "$env:KAERU_LLAMA_DIR" -LexDir "$env:KAERU_LEXICON_DIR"
+          }
+
+      - name: Verify Windows release binaries
+        shell: pwsh
+        run: |
+          .\target\release\kaeru-ime.exe --help
+          Test-Path dist\kaeru-ime-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            dist/kaeru-ime-windows-x64.zip
+            dist/kaeru-ime-windows-x64.sha256
+            dist/KaeruIME-Setup-*.exe
+            dist/KaeruIME-Setup-*.exe.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish installers to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

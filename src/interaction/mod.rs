@@ -102,7 +102,7 @@ impl Session {
             prev_committed,
             prev_alternatives,
             right_context,
-            2.2,
+            1.1,
         )
     }
     /// Records the user-accepted retroactive fix into both v2 PersonalIndex and persistent history.
@@ -381,7 +381,7 @@ impl Session {
         let loaded = self.v2.as_ref().and_then(|v2| v2.english.as_ref());
         #[cfg(test)]
         {
-            return loaded.or(self.test_english.as_ref());
+            loaded.or(self.test_english.as_ref())
         }
         #[cfg(not(test))]
         loaded
@@ -896,7 +896,6 @@ impl Session {
                                 reading: request.reading.clone(),
                                 text: c.text.clone(),
                             }],
-                            ..Default::default()
                         }
                     }
                 })
@@ -1168,7 +1167,7 @@ impl Session {
                 candidates,
                 user_surfaces,
             });
-            return Ok(self.project(snapshot));
+            Ok(self.project(snapshot))
         }
     }
     pub fn select_segment(
@@ -1516,7 +1515,6 @@ impl Session {
                             reading: active.segments.iter().map(|s| s.reading.as_str()).collect(),
                             text: candidate.text.clone(),
                         }],
-                        ..Default::default()
                     });
                 }
             }

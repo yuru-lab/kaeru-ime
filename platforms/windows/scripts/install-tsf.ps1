@@ -97,28 +97,35 @@ icacls $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)" 
 Write-Host "[3/6] Setting up lexicon & Micro-GraphRAG assets in $LexDst..."
 New-Item -ItemType Directory -Force -Path $LexDst, $ModelDir | Out-Null
 if (-not (Test-Path (Join-Path $LexDst "vocab_trie.klex"))) {
-    # Locate kaeru-lexicon-v2.zip beside installer or parent folder
+    # Locate bundled lexicon directory or kaeru-lexicon.zip beside installer
     $ZipCandidates = @()
     if (-not [string]::IsNullOrEmpty($LexiconZip)) { $ZipCandidates += $LexiconZip }
+    $ZipCandidates += (Join-Path $Here "kaeru-lexicon.zip")
+    $ZipCandidates += (Join-Path (Split-Path -Parent $Here) "kaeru-lexicon.zip")
     $ZipCandidates += (Join-Path $Here "kaeru-lexicon-v2.zip")
     $ZipCandidates += (Join-Path (Split-Path -Parent $Here) "kaeru-lexicon-v2.zip")
 
     $FoundZip = $ZipCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if ($FoundZip) {
+    if (Test-Path (Join-Path $Here "lexicon\vocab_trie.klex")) {
+        Copy-Item -Force (Join-Path $Here "lexicon\*") $LexDst
+    } elseif ($FoundZip) {
         Write-Host "  Extracting lexicon pack: $FoundZip"
         $TmpExt = Join-Path $env:TEMP ("kaeru_lex_" + [Guid]::NewGuid().ToString("N"))
         Expand-Archive -Path $FoundZip -DestinationPath $TmpExt -Force
-        $Inner = Join-Path $TmpExt "kaeru-lexicon-v2"
-        $CopyFrom = if (Test-Path $Inner) { $Inner } else { $TmpExt }
-        Copy-Item -Recurse -Force (Join-Path $CopyFrom "*") $LexDst
+        $Inner = if (Test-Path (Join-Path $TmpExt "kaeru-lexicon")) {
+            Join-Path $TmpExt "kaeru-lexicon"
+        } elseif (Test-Path (Join-Path $TmpExt "kaeru-lexicon-v2")) {
+            Join-Path $TmpExt "kaeru-lexicon-v2"
+        } else {
+            $TmpExt
+        }
+        Copy-Item -Recurse -Force (Join-Path $Inner "*") $LexDst
         Remove-Item -Recurse -Force $TmpExt
     } elseif ($RepoLexSrc -and (Test-Path (Join-Path $RepoLexSrc "vocab_trie.klex"))) {
         Write-Host "  Copying lexicon assets from repository..."
         Copy-Item -Force (Join-Path $RepoLexSrc "*") $LexDst
-    } elseif (Test-Path (Join-Path $Here "lexicon\vocab_trie.klex")) {
-        Copy-Item -Force (Join-Path $Here "lexicon\*") $LexDst
     } else {
-        Write-Warning "Lexicon pack (kaeru-lexicon-v2.zip) not found beside installer. Extract it into $LexDst before starting the server."
+        Write-Warning "Lexicon pack (kaeru-lexicon.zip) not found beside installer. Extract it into $LexDst before starting the server."
     }
 }
 

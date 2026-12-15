@@ -1,6 +1,6 @@
 {
   "ckpt": "sweet-zenz-v1.2-small",
-  "bench": "benchmarks/cases_v11_diag_dev.json",
+  "bench": "benchmarks/kaeru_bench_dev.json",
   "split": "dev",
   "elapsed_s": 5.6,
   "axis_a_homophone_recall": {

@@ -358,7 +358,7 @@ final class KaeruInputController: IMKInputController {
 
         inputGeneration &+= 1
         cancelPoll()
-        // Delegate 100% of IME key handling & mode/prediction decisions to the shared Rust core (`src/ibus.rs`).
+        // Delegate 100% of IME key handling & mode/prediction decisions to the shared Rust core (`src/ibus/controller.rs`).
         guard var action = KaeruBridge.shared.sendAction([
             "type": "ime_key_event",
             "context_id": contextId,

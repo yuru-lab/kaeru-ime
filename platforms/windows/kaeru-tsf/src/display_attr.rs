@@ -237,7 +237,9 @@ pub struct DisplayAttrAtoms {
 unsafe fn create_category_mgr() -> Option<ITfCategoryMgr> {
     let mod_name: Vec<u16> = "msctf.dll\0".encode_utf16().collect();
     if let Ok(hmod) = GetModuleHandleW(PCWSTR(mod_name.as_ptr())) {
-        if let Some(proc_addr) = GetProcAddress(hmod, PCSTR(b"TF_CreateCategoryMgr\0".as_ptr())) {
+        if let Some(proc_addr) =
+            GetProcAddress(hmod, PCSTR(c"TF_CreateCategoryMgr".as_ptr() as *const u8))
+        {
             type CreateCatFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
             let f: CreateCatFn = std::mem::transmute(proc_addr);
             let mut raw: *mut c_void = std::ptr::null_mut();

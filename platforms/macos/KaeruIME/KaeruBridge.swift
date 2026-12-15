@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Rust `ibus-stdio` Wire Types (100% parity with `src/ibus.rs` & `kaeru_engine::input_fsm`)
+// MARK: - Rust `ibus-stdio` Wire Types (100% parity with `src/ibus/protocol.rs` & `kaeru_engine::input_fsm`)
 
 struct KaeruPreeditSpan: Decodable {
     let text: String

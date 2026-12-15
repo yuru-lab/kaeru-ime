@@ -24,7 +24,7 @@ cp -f "$ROOT/scripts/release/download-model.sh" "$PACK_DIR/download-model.sh"
 chmod +x "$PACK_DIR/install.sh" "$PACK_DIR/uninstall.sh" "$PACK_DIR/download-model.sh"
 
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$PACK_DIR/"
-cp -f "$ROOT/licenses/llama.cpp-LICENSE.txt" "$PACK_DIR/licenses/" 2>/dev/null || true
+cp -f "$ROOT/licenses/"* "$PACK_DIR/licenses/" 2>/dev/null || true
 
 tar -C "$STAGE" -czf "$OUT_DIR/${PKG_NAME}.tar.gz" "$PKG_NAME"
 if command -v shasum >/dev/null 2>&1; then

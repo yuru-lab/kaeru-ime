@@ -170,7 +170,7 @@ fn create_glyph_icon(glyph: &str) -> WinResult<HICON> {
         let _ = GdiFlush();
 
         // 1bpp AND-mask: WORD-aligned rows; bit=1 means transparent, bit=0 means opaque stroke.
-        let mask_row_bytes = (size_usize + 15) / 16 * 2;
+        let mask_row_bytes = size_usize.div_ceil(16) * 2;
         let mut mask_bits = vec![0xFFu8; mask_row_bytes * size_usize];
 
         // Convert RGB coverage into crisp premultiplied alpha + stroke AND-mask.

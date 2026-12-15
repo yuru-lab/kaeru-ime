@@ -684,7 +684,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             if let Ok(nn_raw) = self.run_kaeru_en_greedy(left_context, trimmed, true, max_tokens, budget_ms) {
                 let cleaned = nn_raw
                     .trim()
-                    .trim_end_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'))
+                    .trim_end_matches(['.', ',', '!', '?', ';', ':'])
                     .trim();
                 if !cleaned.is_empty() {
                     return Ok(cleaned.to_string());
@@ -2644,7 +2644,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             return None;
         }
         // Build clean distinct candidate list starting with `old_s` at index 0
-        let mut cands: Vec<String> = Vec::with_capacity(5);
+        let mut cands: Vec<String> = Vec::with_capacity(9);
         cands.push(old_s.to_string());
         for alt in prev_alternatives {
             let a = alt.trim();
@@ -2665,7 +2665,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 continue;
             }
             cands.push(a.to_string());
-            if cands.len() >= 5 {
+            if cands.len() >= 9 {
                 break;
             }
         }
@@ -2684,7 +2684,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let prompt = if before_tail.is_empty() {
             "日本語の文章：".to_string()
         } else {
-            before_tail
+            before_tail.clone()
         };
 
         // Prefer Stage-2 Japanese LM (`llm-jp-3`) if loaded (do not wake idle-unloaded rescorer if absent,
@@ -2717,6 +2717,29 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 lm.score_suffixes_against_prefix(&pref, &sufs, false).ok()
             })();
             lm.clear_deadline();
+            r
+        } else if self.llama.is_kaeru_v2() {
+            let reading_kata = crate::typo::to_katakana(prev_reading);
+            let z_prompt = if before_tail.is_empty() {
+                format!("\u{ee07}{right_s}\u{ee00}{reading_kata}\u{ee01}")
+            } else {
+                format!("\u{ee02}{before_tail}\u{ee07}{right_s}\u{ee00}{reading_kata}\u{ee01}")
+            };
+            self.llama.set_deadline(Duration::from_millis(300), None);
+            let r = (|| -> Option<Vec<f32>> {
+                let pref = self.llama.tokenize_prompt_str(&z_prompt).ok()?;
+                let mut sufs = Vec::with_capacity(cands.len());
+                for c in &cands {
+                    sufs.push(self.llama.tokenize(c, false, false).ok()?);
+                }
+                if sufs.iter().any(|s| s.is_empty()) {
+                    return None;
+                }
+                self.llama
+                    .score_suffixes_against_prefix(&pref, &sufs, true)
+                    .ok()
+            })();
+            self.llama.clear_deadline();
             r
         } else {
             let z_prompt = match self.config.prompt_format {

@@ -93,7 +93,7 @@ Name: "{commonstartup}\Kaeru IME Server"; Filename: "powershell.exe"; Parameters
 
 [Run]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\post-install.ps1"""; StatusMsg: "{cm:PostInstallStatus}"; Flags: runhidden waituntilterminated
-Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\start-kaeru-server.ps1"""; Flags: runhidden nowait
+Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\start-kaeru-server.ps1"""; Flags: runhidden nowait runasoriginaluser
 Filename: "{app}\kaeru-settings.exe"; Description: "{cm:LaunchSettings}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]

@@ -2,13 +2,17 @@
 # Bundles ONLY permissive-licensed binaries (`kaeru-ime.exe`, `kaeru_tsf.dll`, `kaeru-settings.exe`,
 # `llama.dll` + `ggml*.dll`), `data\*.tsv`, one-click Install/Uninstall BATs, setup scripts, and licenses.
 param(
-    [string]$LlamaDir = ""
+    [string]$LlamaDir = "",
+    [string]$LexDir = ""
 )
 $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 if ([string]::IsNullOrEmpty($LlamaDir)) {
-    $LlamaDir = Join-Path $Root ".experiments\llama-build-v2\bin\Release"
+    $LlamaDir = if ($env:KAERU_LLAMA_DIR) { $env:KAERU_LLAMA_DIR } else { Join-Path $Root ".experiments\llama-build-v2\bin\Release" }
+}
+if ([string]::IsNullOrEmpty($LexDir)) {
+    $LexDir = if ($env:KAERU_LEXICON_DIR) { $env:KAERU_LEXICON_DIR } else { Join-Path $Root ".experiments\v2-assets\lexicon" }
 }
 $OutDir = Join-Path $Root "dist"
 $Stage = Join-Path $OutDir "kaeru-ime-windows-x64"
@@ -29,6 +33,14 @@ Copy-Item -Force (Join-Path $Root "data\symbols.tsv") (Join-Path $Stage "data")
 Copy-Item -Force (Join-Path $Root "data\itaiji_variants.tsv") (Join-Path $Stage "data")
 Copy-Item -Force (Join-Path $Root "data\extra_dict.tsv") (Join-Path $Stage "data")
 
+if (Test-Path (Join-Path $LexDir "vocab_trie.klex")) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $Stage "lexicon") | Out-Null
+    foreach ($f in @("vocab_trie.klex", "kanji_readings.klex", "knowledge.kgraph", "english_freq.tsv", "english_bigram.tsv", "english_extra_freq.tsv", "english_extra_bigram.tsv", "english_typos.tsv")) {
+        $src = Join-Path $LexDir $f
+        if (Test-Path $src) { Copy-Item -Force $src (Join-Path $Stage "lexicon") }
+    }
+}
+
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\Install-KaeruIME.bat") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\Uninstall-KaeruIME.bat") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\install-tsf.ps1") $Stage
@@ -38,7 +50,7 @@ Copy-Item -Force (Join-Path $Root "scripts\release\download-model.ps1") $Stage
 
 Copy-Item -Force (Join-Path $Root "LICENSE") $Stage
 Copy-Item -Force (Join-Path $Root "THIRD_PARTY_NOTICES.md") $Stage
-Copy-Item -Force (Join-Path $Root "licenses\llama.cpp-LICENSE.txt") (Join-Path $Stage "licenses")
+Copy-Item -Force (Join-Path $Root "licenses\*") (Join-Path $Stage "licenses")
 
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path $Stage -DestinationPath $ZipPath -CompressionLevel Optimal

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build clean Apache-2.0 binary lexicon assets for Kaeru v2 (crates/kaeru-engine).
+"""Build clean Apache-2.0 binary lexicon assets for Kaeru IME (crates/kaeru-engine).
 
 Inputs (100% permissive license, zero CC-BY-SA):
   - SudachiDict CSV (Apache-2.0, Works Applications)

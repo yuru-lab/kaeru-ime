@@ -8,8 +8,8 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 RESULTS_DIR = PACKAGE_DIR / "results"
 
 SPLIT_PATHS = {
-    "dev": BENCHMARKS_DIR / "cases_v11_diag_dev.json",
-    "blind": BENCHMARKS_DIR / "cases_v11_diag_blind.json",
+    "dev": BENCHMARKS_DIR / "kaeru_bench_dev.json",
+    "blind": BENCHMARKS_DIR / "kaeru_bench_blind.json",
 }
 
 DOMAIN_LABELS = {

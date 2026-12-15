@@ -3,7 +3,7 @@
 
 100% Clean Permissive Stack:
   - Corpus: ODC-By 1.0 FineWeb-2 (`jpn_Jpan/train/000_00000.parquet`), strictly anti-leakage filtered
-    against ALL 3 frozen benchmarks (`ajimee_bench_v1.json`, `cases_v2_extended.json`, `candidate_ranking_cases.json`).
+    against ALL frozen benchmarks (`ajimee_bench_v1.json`, `suite_extended.json`, `candidate_ranking_cases.json`, `suite_bilingual.json`).
   - Analyzer: Apache-2.0 SudachiPy (`SplitMode.C`) + adjacent noun/proper-noun compound merging.
 
 Memory-Safe 2-Pass Design (<800 MiB RAM, GPU-free so it runs safely alongside GPU training):
@@ -34,9 +34,9 @@ FINEWEB_TRAIN = ROOT / ".experiments/v2-data/fineweb2/data/jpn_Jpan/train/000_00
 FINEWEB_EDU_JP_DIR = ROOT / ".experiments/v2-data/fineweb2_edu_jp/sample_10BT"
 EVAL_FILES = [
     ROOT / "benchmarks/ajimee_bench_v1.json",
-    ROOT / "benchmarks/cases_v2_extended.json",
+    ROOT / "benchmarks/suite_extended.json",
     ROOT / "benchmarks/candidate_ranking_cases.json",
-    ROOT / "benchmarks/cases_v7_bilingual.json",
+    ROOT / "benchmarks/suite_bilingual.json",
 ]
 
 URL_RE = re.compile(r"https?://|www\.|@[A-Za-z0-9_]+")

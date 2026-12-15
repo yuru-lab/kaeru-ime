@@ -2,11 +2,15 @@
 platforms/windows/kaeru-tsf/target/
 platforms/windows/kaeru-tsf/Cargo.lock
 /dist/
+/release/
 /.toolchain/
 /artifacts/
 /history.json
 /models/
 /.experiments/
+/training/
+
+.DS_Store
 
 *.gguf
 *.onnx
@@ -25,3 +29,9 @@ apps/kaeru-settings/src-tauri/gen/
 
 # Internal session handoff notes (local only)
 /docs/ANTIGRAVITY_HANDOFF.md
+
+# External / non-bundled benchmark suites (CC BY-SA upstream AJIMEE-Bench & internal holdout suites)
+/benchmarks/ajimee_bench_v1.json
+/benchmarks/candidate_ranking_cases.json
+/benchmarks/suite_*.json
+/benchmarks/cases_v*.json

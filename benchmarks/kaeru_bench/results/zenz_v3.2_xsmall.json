@@ -1,6 +1,6 @@
 {
   "ckpt": "Miwa-Keita/zenz-v3.2-xsmall",
-  "bench": "benchmarks/cases_v11_diag_dev.json",
+  "bench": "benchmarks/kaeru_bench_dev.json",
   "split": "dev",
   "elapsed_s": 13.1,
   "axis_a_homophone_recall": {

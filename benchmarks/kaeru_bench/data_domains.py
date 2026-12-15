@@ -1,10 +1,10 @@
 """10-Domain Specialist Terminology & Long Sentences (Axis C) + Bilingual / Stress (Axis D)
-for Kaeru Diagnostic Benchmark v1 (`cases_v11_diag`).
+for Kaeru-Bench v1 (`kaeru_bench`).
 
 Every case is carefully written in natural modern Japanese/English with explicit
 acceptable notation variants where appropriate, and zero overlap with existing
-frozen benchmarks (`ajimee`, `v2_extended`, `v7_bilingual`, `v8_sweet_plus`,
-`v9_unseen_holdout`, `v10_v2_blind`).
+frozen benchmarks (`ajimee`, `suite_extended`, `suite_bilingual`, `suite_sweet_plus`,
+`suite_unseen_holdout`, `suite_blind_holdout`).
 """
 
 from __future__ import annotations

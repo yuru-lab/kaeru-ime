@@ -37,9 +37,11 @@ Evaluated identically with zero external reranker or lexicon assist across 5 axe
 
 ## 2. 7-Suite Production Evaluation (1,200 Cases, CPU 4-Thread, `--budget-ms 5000`)
 
-Evaluated across **1,200 cases** (`ajimee_bench_v1.json` 200 + `cases_v2_extended.json` 140 + `cases_v7_bilingual.json` 50 + `candidate_ranking_cases.json` 20 + `cases_v8_sweet_plus.json` 330 + `cases_v9_unseen_holdout.json` 260 + `cases_v10_v2_blind.json` 200 strictly blind cases including JIS Level-2 rare kanji, bilingual IT/code, slang, and English stress).
+Evaluated across **1,200 cases** (upstream `azooKey/AJIMEE-Bench` 200 + 6 internal CPU evaluation suites totaling 1,000 cases covering colloquial/tech/typo, bilingual IT/code, candidate ranking, practical Japanese, unseen holdout, and strictly blind JIS Level-2 rare kanji / slang / English stress).
 
-| Model / Quant | Mode | Params / Size | AJIMEE Top-1 (Top-3) | CER / MinCER ↓ | Long (`>25`) | Sweet9 (Exact / Relax) | EnJP / EnSp | **v9 Blind** (JP / EN) | **v10 Blind** (JP [JIS2] / EN) | p50 / p95 (4T) |
+> Note: Only **Kaeru-Bench v1.0** (`benchmarks/kaeru_bench/` + `benchmarks/kaeru_bench_{dev,blind}.json`) is bundled in this BSD-3-Clause repository. Upstream `azooKey/AJIMEE-Bench` (`JWTD_v2/v1/evaluation_items.json`, CC BY-SA 3.0) is not redistributed here; place it at `benchmarks/ajimee_bench_v1.json` locally if reproducing the AJIMEE column with `kaeru-engine-bench`.
+
+| Model / Quant | Mode | Params / Size | AJIMEE Top-1 (Top-3) | CER / MinCER ↓ | Long (`>25`) | Sweet9 (Exact / Relax) | EnJP / EnSp | **Unseen Holdout** (JP / EN) | **Blind Holdout** (JP [JIS2] / EN) | p50 / p95 (4T) |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: |
 | **`kaeru-large` Q8_0** | `beam_a35` | 97.7M / 99.6 MiB | **89.5%** (**94.5%**) | **0.90 / 1.03%** | 82.3% | 93.7 / **96.7%** | **100 / 95%** | 85.0 / **70.6%** | 84.0% [**100.0**] / 70.0% | 99.0 / 325.5ms |
 | **`kaeru-large` Q5_K_M** ★Default | `beam_a35` | 97.7M / **67.3 MiB** | **89.0%** (93.5%) | **0.97 / 1.03%** | 82.3% | **94.0 / 96.7%** | **100** / 90% | **88.0** / 69.4% | **85.0%** [**100.0**] / 69.0% | 96.4 / 310.6ms |
@@ -59,7 +61,7 @@ Evaluated across **1,200 cases** (`ajimee_bench_v1.json` 200 + `cases_v2_extende
 | *`sweet-zenz-v1.2-xsmall` Q8_0* *(Ref)* | `cursor-beam` | ~23M / 24.6 MiB | 73.5% (—) | — / 3.92% | — | 84.0 / 90.3% | *(JP only)* | 85.0 / — | — | 18.3 / 70.0ms |
 | *`zenz-v3.2-xsmall` Q5_K_M* *(Ref)* | `cursor-beam` | ~23M / 20.0 MiB | 72.0% (—) | — / 5.29% | — | 84.0 / 91.0% | *(JP only)* | 82.0 / — | — | 20.6 / 78.1ms |
 
-> Both our dataset (`benchmarks/ajimee_bench_v1.json`) and our `MinCER` macro-average formula match upstream `azooKey/AJIMEE-Bench` (`JWTD_v2/v1/evaluation_items.json` and `utils.py`) identically.
+> Both the AJIMEE evaluation items (`JWTD_v2/v1/evaluation_items.json`, CC BY-SA 3.0, fetched separately from upstream `azooKey/AJIMEE-Bench`) and our `MinCER` macro-average formula match upstream `azooKey/AJIMEE-Bench` (`utils.py`) identically.
 
 ---
 
@@ -78,7 +80,7 @@ Evaluated across **1,200 cases** (`ajimee_bench_v1.json` 200 + `cases_v2_extende
 
 ## 4. Key Takeaways
 
-- **Flagship (`kaeru-large`, 97.7M)**: Ranks **#1 overall on `Kaeru-Bench v1.0`** in BOTH **JP-Core (`87.0` vs `zenz-v3.2-small 82.5`, `+4.5pt`; vs `sweet-zenz-v1.2-small 81.0`, `+6.0pt`)** and **Bilingual-All (`84.2` vs `72.5`, `+11.7pt`)**, hits **89.0–90.0% AJIMEE Top-1 / 1.03% MinCER**, **94.0% / 96.7% Sweet9**, and **100.0% JIS Level-2 rare kanji** on the strictly blind `v10` suite.
+- **Flagship (`kaeru-large`, 97.7M)**: Ranks **#1 overall on `Kaeru-Bench v1.0`** in BOTH **JP-Core (`87.0` vs `zenz-v3.2-small 82.5`, `+4.5pt`; vs `sweet-zenz-v1.2-small 81.0`, `+6.0pt`)** and **Bilingual-All (`84.2` vs `72.5`, `+11.7pt`)**, hits **89.0–90.0% AJIMEE Top-1 / 1.03% MinCER**, **94.0% / 96.7% Sweet9**, and **100.0% JIS Level-2 rare kanji** on the strictly blind holdout suite.
 - **Balanced (`kaeru-medium`, 55.9M)**: At **34.7–39.3 MiB** (`27–54ms`), beats 90M-class `sweet-zenz-v1.2-small` on **JP-Core (`82.1` vs `81.0`)** and beats BOTH 90M `zenz` models on **Bilingual-All (`80.5` vs `72.5`, `+8.0pt`)** while achieving **99.2% Top-3** on predicate disambiguation and **97.8% Top-3** on right-context (`BOR`).
 - **Ultra-Light (`kaeru-small`, 33.6M)**: At **21.2–23.9 MiB** (`15.2ms` raw-greedy / `36.0ms` beam), outperforms `sweet-zenz-v1.2-xsmall` (`74.2 / 65.1`) and `zenz-v3.2-xsmall` (`65.8 / 58.3`) by **`+4.0 to +12.4pt` JP-Core** and **`+11.7 to +18.5pt` Bilingual-All** with **100% English spell recovery** on Kaeru-Bench Axis D.
 
@@ -93,9 +95,11 @@ Evaluated across **1,200 cases** (`ajimee_bench_v1.json` 200 + `cases_v2_extende
 
 # 2. 7-Suite CPU Production Evaluation (1,200 cases)
 cargo build --release -p kaeru-engine --bin kaeru-engine-bench
-LD_LIBRARY_PATH=.experiments/llama-build-v2/bin \
+LLAMA_LIB_DIR="${KAERU_LLAMA_DIR:-/usr/lib/kaeru-ime/lib}"
+LD_LIBRARY_PATH="$LLAMA_LIB_DIR" \
   ./target/release/kaeru-engine-bench \
-  --llama-dylib .experiments/llama-build-v2/bin/libllama.so \
+  --llama-dylib "$LLAMA_LIB_DIR/libllama.so" \
+  --lexicon-dir "${KAERU_LEXICON_DIR:-/usr/share/kaeru-ime/lexicon}" \
   --model models/kaeru-large-Q5_K_M.gguf \
   --mode cursor-beam --self-rescore-alpha 0.35 --prompt-format zenz --threads 4
 ```

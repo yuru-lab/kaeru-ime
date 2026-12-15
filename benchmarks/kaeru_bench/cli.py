@@ -177,7 +177,7 @@ def _render_single_markdown(name: str, report: dict[str, Any]) -> str:
 
 
 def cmd_eval(args: argparse.Namespace) -> None:
-    from training.eval_diag_bench import evaluate_diag
+    from benchmarks.kaeru_bench.evaluator import evaluate_diag
 
     bench_path = Path(args.bench_json) if args.bench_json else SPLIT_PATHS[args.split]
     ckpt = Path(args.model)
@@ -408,7 +408,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
 
 
 def cmd_rebuild(_args: argparse.Namespace) -> None:
-    builder = BENCHMARKS_DIR / "build_diag_bench_v1.py"
+    builder = PACKAGE_DIR / "builder.py"
     subprocess.run([sys.executable, str(builder)], check=True)
 
 

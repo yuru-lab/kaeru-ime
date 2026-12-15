@@ -18,9 +18,9 @@ fn emit_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 fn help() {
     println!(
         "kaeru-ime 0.1.0 • Local-first Japanese/Bilingual AI IME (Pure Rust FSM core)\n\n\
-  kaeru-ime ibus       --v2-model MODEL.gguf --v2-lexicon-dir DIR --v2-llama-dylib LIB\n\
-  kaeru-ime tsf-server --v2-model MODEL.gguf --v2-lexicon-dir DIR --v2-llama-dylib LIB\n\
-  kaeru-ime ibus-stdio [--v2-model ... | --demo-rules] [--user-config]\n\
+  kaeru-ime ibus       --model MODEL.gguf --lexicon-dir DIR --llama-dylib LIB\n\
+  kaeru-ime tsf-server --model MODEL.gguf --lexicon-dir DIR --llama-dylib LIB\n\
+  kaeru-ime ibus-stdio [--model ... | --demo-rules] [--user-config]\n\
   kaeru-ime ibus-xml   [--exec COMMAND]\n\
   kaeru-ime convert    [--demo-rules] < request.json\n\
   kaeru-ime jsonl      [--dictionary file.tsv] < requests.jsonl\n\
@@ -31,6 +31,19 @@ All inference runs 100% locally. No network telemetry."
 
 const ENGINE_VALUES: &[&str] = &[
     "--dictionary",
+    "--llama-dylib",
+    "--model",
+    "--lexicon-dir",
+    "--rescore-model",
+    "--beam-width",
+    "--rescore-alpha",
+    "--rescore-skip-margin",
+    "--self-rescore-alpha",
+    "--prompt-format",
+    "--threads",
+    "--gpu-layers",
+    "--budget-ms",
+    // Backward-compatible legacy flag aliases
     "--v2-llama-dylib",
     "--v2-model",
     "--v2-lexicon-dir",
@@ -42,7 +55,6 @@ const ENGINE_VALUES: &[&str] = &[
     "--v2-prompt-format",
     "--v2-threads",
     "--v2-gpu-layers",
-    "--budget-ms",
 ];
 
 const ENGINE_FLAGS: &[&str] = &["--demo-rules", "--no-legacy-rules"];
@@ -119,10 +131,14 @@ fn val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-fn make_v2_engine(
+fn val_opt<'a>(args: &'a [String], primary: &str, legacy: &str) -> Option<&'a str> {
+    val(args, primary).or_else(|| val(args, legacy))
+}
+
+fn make_neural_engine(
     args: &[String],
 ) -> Result<Option<kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>>, String> {
-    let Some(model_path) = val(args, "--v2-model") else {
+    let Some(model_path) = val_opt(args, "--model", "--v2-model") else {
         return Ok(None);
     };
     let default_dylib = if cfg!(windows) {
@@ -136,45 +152,46 @@ fn make_v2_engine(
     } else {
         ".experiments/llama-build-v2/bin/libllama.so"
     };
-    let dylib = Path::new(val(args, "--v2-llama-dylib").unwrap_or(default_dylib));
-    let lex_dir =
-        Path::new(val(args, "--v2-lexicon-dir").unwrap_or(".experiments/v2-assets/lexicon"));
-    let beam_width = val(args, "--v2-beam-width")
+    let dylib = Path::new(val_opt(args, "--llama-dylib", "--v2-llama-dylib").unwrap_or(default_dylib));
+    let lex_dir = Path::new(
+        val_opt(args, "--lexicon-dir", "--v2-lexicon-dir").unwrap_or(".experiments/v2-assets/lexicon"),
+    );
+    let beam_width = val_opt(args, "--beam-width", "--v2-beam-width")
         .unwrap_or("1")
         .parse::<usize>()
-        .map_err(|_| "invalid --v2-beam-width")?;
-    let threads = val(args, "--v2-threads")
+        .map_err(|_| "invalid --beam-width")?;
+    let threads = val_opt(args, "--threads", "--v2-threads")
         .unwrap_or("4")
         .parse::<i32>()
-        .map_err(|_| "invalid --v2-threads")?;
-    let gpu_layers = val(args, "--v2-gpu-layers")
+        .map_err(|_| "invalid --threads")?;
+    let gpu_layers = val_opt(args, "--gpu-layers", "--v2-gpu-layers")
         .unwrap_or("0")
         .parse::<i32>()
-        .map_err(|_| "invalid --v2-gpu-layers")?;
-    let rescore_alpha = val(args, "--v2-rescore-alpha")
+        .map_err(|_| "invalid --gpu-layers")?;
+    let rescore_alpha = val_opt(args, "--rescore-alpha", "--v2-rescore-alpha")
         .unwrap_or("0.25")
         .parse::<f32>()
-        .map_err(|_| "invalid --v2-rescore-alpha")?;
-    let prompt_format = match val(args, "--v2-prompt-format").unwrap_or("zenz") {
+        .map_err(|_| "invalid --rescore-alpha")?;
+    let prompt_format = match val_opt(args, "--prompt-format", "--v2-prompt-format").unwrap_or("zenz") {
         "zenz" => kaeru_engine::PromptFormat::ZenzV3,
         "kaeru-core" | "kaeru_core_v1" => kaeru_engine::PromptFormat::KaeruCoreV1,
         "kaeru-core-v2" | "kaeru_core_v2" => kaeru_engine::PromptFormat::KaeruCoreV2,
         "kaeru-core-v3" | "kaeru_core_v3" => kaeru_engine::PromptFormat::KaeruCoreV3,
-        other => return Err(format!("invalid --v2-prompt-format: {other}")),
+        other => return Err(format!("invalid --prompt-format: {other}")),
     };
     let default_skip_margin = if prompt_format == kaeru_engine::PromptFormat::KaeruCoreV3 {
         "5.0"
     } else {
         "3.5"
     };
-    let rescore_skip_margin = val(args, "--v2-rescore-skip-margin")
+    let rescore_skip_margin = val_opt(args, "--rescore-skip-margin", "--v2-rescore-skip-margin")
         .unwrap_or(default_skip_margin)
         .parse::<f32>()
-        .map_err(|_| "invalid --v2-rescore-skip-margin")?;
-    let explicit_self_alpha = val(args, "--v2-self-rescore-alpha")
+        .map_err(|_| "invalid --rescore-skip-margin")?;
+    let explicit_self_alpha = val_opt(args, "--self-rescore-alpha", "--v2-self-rescore-alpha")
         .map(|s| {
             s.parse::<f32>()
-                .map_err(|_| "invalid --v2-self-rescore-alpha")
+                .map_err(|_| "invalid --self-rescore-alpha")
         })
         .transpose()?;
     let gpt2_compat = prompt_format == kaeru_engine::PromptFormat::ZenzV3;
@@ -231,7 +248,7 @@ fn make_v2_engine(
     if let Ok(eng) = kaeru_engine::EnglishAssist::load_from_dir(lex_dir) {
         engine = engine.with_english(eng);
     }
-    if let Some(rm) = val(args, "--v2-rescore-model") {
+    if let Some(rm) = val_opt(args, "--rescore-model", "--v2-rescore-model") {
         let rm_cfg = kaeru_engine::LlamaConfig {
             n_ctx: 256,
             n_batch: 128,
@@ -335,8 +352,8 @@ fn run() -> Result<(), String> {
         Some(cmd @ ("ibus" | "ibus-stdio" | "tsf-server")) => {
             validate_engine_options(&args, 1, &[], &["--user-config"])?;
             let mut session = kaeru_ime::interaction::Session::new(make_engine(&args)?);
-            if let Some(v2) = make_v2_engine(&args)? {
-                session = session.with_v2_engine(v2);
+            if let Some(engine) = make_neural_engine(&args)? {
+                session = session.with_v2_engine(engine);
             }
             session.set_legacy_rules(!args.iter().any(|a| a == "--no-legacy-rules"));
             if cmd == "ibus-stdio" {
@@ -407,8 +424,8 @@ fn run() -> Result<(), String> {
         Some("session-eval") => {
             validate_engine_options(&args, 1, &[], &["--user-config"])?;
             let mut session = kaeru_ime::interaction::Session::new(make_engine(&args)?);
-            if let Some(v2) = make_v2_engine(&args)? {
-                session = session.with_v2_engine(v2);
+            if let Some(engine) = make_neural_engine(&args)? {
+                session = session.with_v2_engine(engine);
             }
             session.set_legacy_rules(!args.iter().any(|a| a == "--no-legacy-rules"));
             let stdin = std::io::stdin();

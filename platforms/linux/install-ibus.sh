@@ -80,17 +80,21 @@ chmod +x "$INSTALL_DIR/kaeru-ibus.sh"
 echo "[2/5] Setting up lexicon & Micro-GraphRAG assets in $LEX_DST..."
 if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
   FOUND_LEX=""
-  for cand in "$LEXICON_ARCHIVE" "$HERE/kaeru-lexicon-v2.tar.gz" "$(dirname "$HERE")/kaeru-lexicon-v2.tar.gz"; do
+  for cand in "$LEXICON_ARCHIVE" "$HERE/kaeru-lexicon.tar.gz" "$(dirname "$HERE")/kaeru-lexicon.tar.gz" "$HERE/kaeru-lexicon-v2.tar.gz" "$(dirname "$HERE")/kaeru-lexicon-v2.tar.gz"; do
     if [[ -n "$cand" && -f "$cand" ]]; then
       FOUND_LEX="$cand"
       break
     fi
   done
-  if [[ -n "$FOUND_LEX" ]]; then
+  if [[ -f "$HERE/lexicon/vocab_trie.klex" ]]; then
+    cp -f "$HERE/lexicon"/* "$LEX_DST/"
+  elif [[ -n "$FOUND_LEX" ]]; then
     echo "  Extracting $FOUND_LEX..."
     TMP_LEX="$(mktemp -d)"
     tar -xzf "$FOUND_LEX" -C "$TMP_LEX"
-    if [[ -d "$TMP_LEX/kaeru-lexicon-v2" ]]; then
+    if [[ -d "$TMP_LEX/kaeru-lexicon" ]]; then
+      cp -rf "$TMP_LEX/kaeru-lexicon"/* "$LEX_DST/"
+    elif [[ -d "$TMP_LEX/kaeru-lexicon-v2" ]]; then
       cp -rf "$TMP_LEX/kaeru-lexicon-v2"/* "$LEX_DST/"
     else
       cp -rf "$TMP_LEX"/* "$LEX_DST/"
@@ -99,7 +103,7 @@ if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
   elif [[ -n "$REPO_LEX_SRC" && -f "$REPO_LEX_SRC/vocab_trie.klex" ]]; then
     cp -f "$REPO_LEX_SRC"/* "$LEX_DST/"
   else
-    echo "WARNING: kaeru-lexicon-v2.tar.gz not found; extract it into $LEX_DST." >&2
+    echo "WARNING: kaeru-lexicon.tar.gz not found; extract it into $LEX_DST." >&2
   fi
 fi
 

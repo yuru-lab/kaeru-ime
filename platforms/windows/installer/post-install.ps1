@@ -22,6 +22,10 @@ try {
     $TipId = "0411:{7E4A1B82-9D3C-4F61-B2A5-3C8E7F1029A1}{8F5B2C93-AE4D-4072-C3B6-4D9F80213AB2}"
     $langs = Get-WinUserLanguageList
     $ja = $langs | Where-Object { $_.LanguageTag -like "ja*" } | Select-Object -First 1
+    if (-not $ja) {
+        $langs.Add("ja-JP")
+        $ja = $langs | Where-Object { $_.LanguageTag -like "ja*" } | Select-Object -First 1
+    }
     if ($ja -and -not ($ja.InputMethodTips -contains $TipId)) {
         $ja.InputMethodTips.Add($TipId)
         Set-WinUserLanguageList $langs -Force

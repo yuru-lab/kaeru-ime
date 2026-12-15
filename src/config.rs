@@ -113,10 +113,10 @@ pub struct UserConfig {
     pub style_profiles: Vec<StyleProfile>,
     /// Optional global custom proofreading/style rules (prefer `to` over `from` during conversion).
     pub style_rules: Vec<StyleRule>,
-    /// Demote extreme high-cost Mozc homophones whose cost exceeds baseline by more than this
+    /// Demote extreme high-cost homophones whose cost exceeds baseline by more than this
     /// outside the AI rerank window (they remain available in the tail). Set to 0 to disable.
     pub candidate_cost_cutoff: i32,
-    /// Number of top natural candidates reranked by AI (4..=64); remaining candidates follow in Mozc order.
+    /// Number of top natural candidates reranked by AI (4..=64).
     pub max_candidates: usize,
     /// Custom user dictionary entries (applied to both live prediction and conversion).
     pub user_dictionary: Vec<UserDictEntry>,
