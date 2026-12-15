@@ -70,12 +70,41 @@ struct PendingRetroFix {
     right_context: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DirectEnglishSuggestion {
+    /// Apple Sonoma / Cursor style suffix completion (`imple` -> ghost `mentation`, Tab commits suffix).
+    Completion { suffix: String, full_word: String },
+    /// Apple macOS/iOS Auto-Correction style typo suggestion (`definately` -> ghost `→ definitely`,
+    /// Tab replaces word, Space auto-corrects + arms 1-key Backspace undo).
+    Typo { raw_word: String, corrected: String },
+}
+
+#[derive(Clone, Debug, Default)]
+struct DirectEnglishState {
+    word_buf: String,
+    poisoned_token: bool,
+    suggestion: Option<DirectEnglishSuggestion>,
+    suppressed_word: Option<String>,
+    pending_undo: Option<(String, String)>,
+}
+
+impl DirectEnglishState {
+    fn clear_all(&mut self) {
+        self.word_buf.clear();
+        self.poisoned_token = false;
+        self.suggestion = None;
+        self.suppressed_word = None;
+        self.pending_undo = None;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct ContextState {
     composition_id: u64,
     purpose_sensitive: bool,
     hint_private: bool,
     direct_mode: bool,
+    direct_english: DirectEnglishState,
     pub(super) left_context: String,
     pub(super) right_context: String,
     last_commit: Option<(String, String, std::time::Instant)>,
@@ -1444,6 +1473,7 @@ impl IbusBridge {
             ctx.mode = ContextMode::Idle;
             ctx.last_commit = None;
             ctx.last_chain_surface = None;
+            ctx.direct_english.clear_all();
             ctx.left_context.clear();
             ctx.right_context.clear();
             ctx.clear_zero_query();
@@ -1464,6 +1494,7 @@ impl IbusBridge {
             ctx.mode = ContextMode::Idle;
             ctx.clear_zero_query();
             ctx.last_chain_surface = None;
+            ctx.direct_english.clear_all();
         }
         self.empty_action(context_id, true, None)
     }
@@ -1999,6 +2030,441 @@ impl IbusBridge {
             .is_some_and(|ctx| ctx.direct_mode)
     }
 
+    fn last_ascii_word(text: &str) -> Option<String> {
+        text.split(|c: char| !c.is_ascii_alphabetic())
+            .rev()
+            .find(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+    }
+
+    fn compute_direct_english_suggestion(
+        eng: &kaeru_engine::EnglishAssist,
+        left_context: &str,
+        word: &str,
+        user_dict: &[crate::config::UserDictEntry],
+    ) -> Option<DirectEnglishSuggestion> {
+        if word.len() < 3 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        // Never touch ALL-CAPS acronyms (`CPU`, `GPU`, `API`, `README`).
+        if word.len() <= 10 && word.bytes().all(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+
+        let prev_word = Self::last_ascii_word(left_context);
+
+        // 1. Find the strongest contextual inline prefix completion (`imple` -> `mentation`,
+        //    `pull req` -> `uest`) along with its frequency score.
+        let mut best_completion: Option<(DirectEnglishSuggestion, f32, bool)> = None;
+        let is_short_common_complete =
+            word.len() <= 4 && eng.word_log_freq(word).is_some_and(|lf| lf >= 16.5);
+        if !is_short_common_complete {
+            let low = word.to_ascii_lowercase();
+            for entry in user_dict {
+                if !entry.surface.is_ascii()
+                    || entry.surface.len() < word.len() + 2
+                    || !entry.surface.bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    continue;
+                }
+                if entry.surface.to_ascii_lowercase().starts_with(&low) {
+                    let cased = kaeru_engine::apply_word_case(word, &entry.surface);
+                    let suffix = cased[word.len()..].to_string();
+                    if suffix.len() >= 2 {
+                        best_completion = Some((
+                            DirectEnglishSuggestion::Completion {
+                                suffix,
+                                full_word: cased,
+                            },
+                            30.0,
+                            true,
+                        ));
+                        break;
+                    }
+                }
+            }
+
+            if best_completion.is_none() {
+                for (cand, score, matched_bigram) in eng.predict_words_scored(left_context, word, 4)
+                {
+                    if cand.len() < word.len() + 2 {
+                        continue;
+                    }
+                    if !cand.to_ascii_lowercase().starts_with(&low) {
+                        continue;
+                    }
+                    if !matched_bigram && score < 14.5 {
+                        continue;
+                    }
+                    let suffix = cand[word.len()..].to_string();
+                    if suffix.len() >= 2 {
+                        let cand_lf = eng.word_log_freq(&cand).unwrap_or(score);
+                        best_completion = Some((
+                            DirectEnglishSuggestion::Completion {
+                                suffix,
+                                full_word: cand,
+                            },
+                            cand_lf,
+                            matched_bigram,
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Check high-confidence typo (`definately`, `recieve`, `teh`, `wrold`).
+        //    If a valid prefix completion also exists, prefer completion UNLESS `word` is a known
+        //    human typo whose target is >=33x more frequent than the prefix word (e.g. `teh` -> `the`
+        //    beats rare proper noun `tehran`, while `imple` -> `implementation` beats `implies`).
+        let is_human = eng.is_known_human_typo(word);
+        if is_human || (best_completion.is_none() && eng.has_dist1_common_typo(prev_word.as_deref(), word)) {
+            let corrected = eng.correct_word(prev_word.as_deref(), word);
+            if !corrected.eq_ignore_ascii_case(word) {
+                let typo_wins = match &best_completion {
+                    None => true,
+                    Some((_, prefix_lf, matched_bigram)) => {
+                        !matched_bigram
+                            && is_human
+                            && eng
+                                .word_log_freq(&corrected)
+                                .is_some_and(|typo_lf| typo_lf >= *prefix_lf + 3.5)
+                    }
+                };
+                if typo_wins {
+                    return Some(DirectEnglishSuggestion::Typo {
+                        raw_word: word.to_string(),
+                        corrected,
+                    });
+                }
+            }
+        }
+
+        best_completion.map(|(sugg, _, _)| sugg)
+    }
+
+    fn build_direct_english_ghost_action(
+        &self,
+        context_id: &str,
+        handled: bool,
+        had_ghost_before: bool,
+        suggestion: Option<&DirectEnglishSuggestion>,
+    ) -> IbusAction {
+        let mut act = self.empty_action(context_id, handled, None);
+        if let Some(sugg) = suggestion {
+            let ghost_text = match sugg {
+                DirectEnglishSuggestion::Completion { suffix, .. } => suffix.clone(),
+                DirectEnglishSuggestion::Typo { corrected, .. } => format!("→ {corrected}"),
+            };
+            act.preedit = PreeditView {
+                visible: true,
+                text: ghost_text.clone(),
+                cursor_chars: 0,
+                spans: vec![PreeditSpan {
+                    text: ghost_text,
+                    focused: false,
+                    ghost: true,
+                }],
+            };
+        } else if had_ghost_before {
+            act.dismiss_ui = true;
+        }
+        act
+    }
+
+    fn handle_direct_english_key(
+        &mut self,
+        context_id: &str,
+        key: ImeKey,
+        mods: ImeModifiers,
+        cfg: &crate::config::UserConfig,
+    ) -> Option<IbusAction> {
+        if !cfg.inline_prediction_enabled {
+            if let Some(ctx) = self.contexts.get_mut(context_id) {
+                let had = ctx.direct_english.suggestion.is_some();
+                ctx.direct_english.clear_all();
+                if had {
+                    let mut act = self.empty_action(context_id, false, None);
+                    act.dismiss_ui = true;
+                    return Some(act);
+                }
+            }
+            return None;
+        }
+
+        if mods.ctrl || mods.alt || mods.super_or_meta || mods.is_release {
+            if let Some(ctx) = self.contexts.get_mut(context_id) {
+                let had = ctx.direct_english.suggestion.is_some();
+                ctx.direct_english.clear_all();
+                if had {
+                    let mut act = self.empty_action(context_id, false, None);
+                    act.dismiss_ui = true;
+                    return Some(act);
+                }
+            }
+            return None;
+        }
+
+        self.session.english_assist()?;
+
+        match key {
+            ImeKey::Tab if !mods.shift => {
+                let sugg = self
+                    .contexts
+                    .get(context_id)
+                    .and_then(|c| c.direct_english.suggestion.clone())?;
+                match sugg {
+                    DirectEnglishSuggestion::Completion { suffix, full_word } => {
+                        if let Some(ctx) = self.contexts.get_mut(context_id) {
+                            ctx.direct_english.word_buf = full_word;
+                            ctx.direct_english.suggestion = None;
+                            ctx.direct_english.suppressed_word = None;
+                            ctx.direct_english.pending_undo = None;
+                        }
+                        let mut act = self.empty_action(context_id, true, Some(suffix));
+                        act.dismiss_ui = true;
+                        Some(act)
+                    }
+                    DirectEnglishSuggestion::Typo {
+                        raw_word,
+                        corrected,
+                    } => {
+                        let del = raw_word.chars().count();
+                        if let Some(ctx) = self.contexts.get_mut(context_id) {
+                            ctx.direct_english.word_buf = corrected.clone();
+                            ctx.direct_english.suggestion = None;
+                            ctx.direct_english.suppressed_word = None;
+                            ctx.direct_english.pending_undo = Some((raw_word, corrected.clone()));
+                        }
+                        let mut act = self.empty_action(context_id, true, Some(corrected));
+                        act.delete_surrounding_chars = del;
+                        act.dismiss_ui = true;
+                        Some(act)
+                    }
+                }
+            }
+            ImeKey::Escape => {
+                let ctx = self.contexts.get_mut(context_id)?;
+                if ctx.direct_english.suggestion.is_some() {
+                    let suppressed = ctx.direct_english.word_buf.clone();
+                    ctx.direct_english.suggestion = None;
+                    ctx.direct_english.suppressed_word = Some(suppressed);
+                    ctx.direct_english.pending_undo = None;
+                    let mut act = self.empty_action(context_id, true, None);
+                    act.dismiss_ui = true;
+                    Some(act)
+                } else {
+                    ctx.direct_english.pending_undo = None;
+                    None
+                }
+            }
+            ImeKey::Space => {
+                let typo_to_apply = self.contexts.get(context_id).and_then(|ctx| {
+                    match ctx.direct_english.suggestion.as_ref() {
+                        Some(DirectEnglishSuggestion::Typo {
+                            raw_word,
+                            corrected,
+                        }) if ctx.direct_english.suppressed_word.as_deref()
+                            != Some(raw_word.as_str()) =>
+                        {
+                            Some((raw_word.clone(), corrected.clone()))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((raw_word, corrected)) = typo_to_apply {
+                    let del = raw_word.chars().count();
+                    let committed = format!("{corrected} ");
+                    if let Some(ctx) = self.contexts.get_mut(context_id) {
+                        ctx.append_context(&committed);
+                        ctx.direct_english.word_buf.clear();
+                        ctx.direct_english.poisoned_token = false;
+                        ctx.direct_english.suggestion = None;
+                        ctx.direct_english.suppressed_word = None;
+                        ctx.direct_english.pending_undo = Some((raw_word, committed.clone()));
+                    }
+                    let mut act = self.empty_action(context_id, true, Some(committed));
+                    act.delete_surrounding_chars = del;
+                    act.dismiss_ui = true;
+                    return Some(act);
+                }
+                let had_ghost = if let Some(ctx) = self.contexts.get_mut(context_id) {
+                    let had = ctx.direct_english.suggestion.is_some();
+                    if !ctx.direct_english.word_buf.is_empty() {
+                        let w = std::mem::take(&mut ctx.direct_english.word_buf);
+                        ctx.append_context(&format!("{w} "));
+                    } else {
+                        ctx.append_context(" ");
+                    }
+                    ctx.direct_english.poisoned_token = false;
+                    ctx.direct_english.suggestion = None;
+                    ctx.direct_english.suppressed_word = None;
+                    ctx.direct_english.pending_undo = None;
+                    had
+                } else {
+                    false
+                };
+                if had_ghost {
+                    let mut act = self.empty_action(context_id, false, None);
+                    act.dismiss_ui = true;
+                    Some(act)
+                } else {
+                    None
+                }
+            }
+            ImeKey::Backspace => {
+                let pending = self
+                    .contexts
+                    .get_mut(context_id)
+                    .and_then(|c| c.direct_english.pending_undo.take());
+                if let Some((raw_word, committed)) = pending {
+                    let del = committed.chars().count();
+                    if let Some(ctx) = self.contexts.get_mut(context_id) {
+                        ctx.direct_english.word_buf = raw_word.clone();
+                        ctx.direct_english.poisoned_token = false;
+                        ctx.direct_english.suggestion = None;
+                        ctx.direct_english.suppressed_word = Some(raw_word.clone());
+                    }
+                    let mut act = self.empty_action(context_id, true, Some(raw_word));
+                    act.delete_surrounding_chars = del;
+                    act.dismiss_ui = true;
+                    return Some(act);
+                }
+                let (had_ghost, word_after, left_ctx, suppressed) = {
+                    let ctx = self.contexts.get_mut(context_id)?;
+                    let had = ctx.direct_english.suggestion.is_some();
+                    if !ctx.direct_english.word_buf.is_empty() {
+                        ctx.direct_english.word_buf.pop();
+                    } else {
+                        ctx.direct_english.poisoned_token = false;
+                    }
+                    (
+                        had,
+                        ctx.direct_english.word_buf.clone(),
+                        ctx.left_context.clone(),
+                        ctx.direct_english.suppressed_word.clone(),
+                    )
+                };
+                let next_sugg = if suppressed.as_deref() == Some(word_after.as_str()) {
+                    None
+                } else {
+                    self.session.english_assist().and_then(|eng| {
+                        Self::compute_direct_english_suggestion(
+                            eng,
+                            &left_ctx,
+                            &word_after,
+                            &cfg.user_dictionary,
+                        )
+                    })
+                };
+                if let Some(ctx) = self.contexts.get_mut(context_id) {
+                    ctx.direct_english.suggestion = next_sugg.clone();
+                }
+                if next_sugg.is_some() || had_ghost {
+                    Some(self.build_direct_english_ghost_action(
+                        context_id,
+                        false,
+                        had_ghost,
+                        next_sugg.as_ref(),
+                    ))
+                } else {
+                    None
+                }
+            }
+            ImeKey::Char(ch) => {
+                let (had_ghost, word_after, left_ctx, suppressed, poisoned) = {
+                    let ctx = self.contexts.get_mut(context_id)?;
+                    ctx.direct_english.pending_undo = None;
+                    let had = ctx.direct_english.suggestion.is_some();
+                    if ch.is_ascii_alphabetic() {
+                        if !ctx.direct_english.poisoned_token
+                            && ctx.direct_english.word_buf.len() < 32
+                        {
+                            ctx.direct_english.word_buf.push(ch);
+                            if ctx.direct_english.suppressed_word.as_deref()
+                                != Some(ctx.direct_english.word_buf.as_str())
+                            {
+                                ctx.direct_english.suppressed_word = None;
+                            }
+                        }
+                    } else if ch.is_ascii_alphanumeric()
+                        || matches!(ch, '_' | '/' | '.' | ':' | '@' | '-' | '\'' | '~')
+                    {
+                        ctx.direct_english.word_buf.clear();
+                        ctx.direct_english.poisoned_token = true;
+                        ctx.direct_english.suggestion = None;
+                        ctx.direct_english.suppressed_word = None;
+                    } else {
+                        if !ctx.direct_english.word_buf.is_empty() {
+                            let w = std::mem::take(&mut ctx.direct_english.word_buf);
+                            ctx.append_context(&format!("{w}{ch}"));
+                        } else {
+                            let mut s = String::new();
+                            s.push(ch);
+                            ctx.append_context(&s);
+                        }
+                        ctx.direct_english.poisoned_token = false;
+                        ctx.direct_english.suggestion = None;
+                        ctx.direct_english.suppressed_word = None;
+                    }
+                    (
+                        had,
+                        ctx.direct_english.word_buf.clone(),
+                        ctx.left_context.clone(),
+                        ctx.direct_english.suppressed_word.clone(),
+                        ctx.direct_english.poisoned_token,
+                    )
+                };
+                let next_sugg = if poisoned
+                    || word_after.is_empty()
+                    || suppressed.as_deref() == Some(word_after.as_str())
+                {
+                    None
+                } else {
+                    self.session.english_assist().and_then(|eng| {
+                        Self::compute_direct_english_suggestion(
+                            eng,
+                            &left_ctx,
+                            &word_after,
+                            &cfg.user_dictionary,
+                        )
+                    })
+                };
+                if let Some(ctx) = self.contexts.get_mut(context_id) {
+                    ctx.direct_english.suggestion = next_sugg.clone();
+                }
+                if next_sugg.is_some() || had_ghost {
+                    Some(self.build_direct_english_ghost_action(
+                        context_id,
+                        false,
+                        had_ghost,
+                        next_sugg.as_ref(),
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => {
+                let had_ghost = self
+                    .contexts
+                    .get_mut(context_id)
+                    .map(|ctx| {
+                        let had = ctx.direct_english.suggestion.is_some();
+                        ctx.direct_english.clear_all();
+                        had
+                    })
+                    .unwrap_or(false);
+                if had_ghost {
+                    let mut act = self.empty_action(context_id, false, None);
+                    act.dismiss_ui = true;
+                    Some(act)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     pub fn set_direct_mode(&mut self, context_id: &str, direct: bool) -> IbusAction {
         self.ensure_active_context(context_id);
         self.session.cancel();
@@ -2019,6 +2485,7 @@ impl IbusBridge {
         ctx.mode = ContextMode::Idle;
         ctx.clear_zero_query();
         ctx.last_chain_surface = None;
+        ctx.direct_english.clear_all();
         ctx.direct_mode = direct;
         let mut act = self.empty_action(context_id, true, committed);
         act.dismiss_ui = true;
@@ -2118,6 +2585,13 @@ impl IbusBridge {
 
         match cmd {
             InputCommand::PassThrough { clear_idle_context } => {
+                if direct_mode && !purpose_sensitive {
+                    if let Some(eng_action) =
+                        self.handle_direct_english_key(context_id, key, mods, &cfg)
+                    {
+                        return Ok(eng_action);
+                    }
+                }
                 if clear_idle_context {
                     if let Some(ctx) = self.contexts.get_mut(context_id) {
                         ctx.left_context.clear();

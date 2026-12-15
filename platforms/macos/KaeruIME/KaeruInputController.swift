@@ -28,6 +28,7 @@ final class KaeruInputController: IMKInputController {
                 isRomanMode = wantRoman
                 inputGeneration &+= 1
                 cancelPoll()
+                KaeruGhostOverlay.shared.hide()
                 if wantRoman {
                     if hasMarkedText {
                         commitComposition(sender)
@@ -83,12 +84,25 @@ final class KaeruInputController: IMKInputController {
             "type": "focus_in",
             "context_id": contextId,
         ])
+        KaeruBridge.shared.sendFireAndForget([
+            "type": "ime_key_event",
+            "context_id": contextId,
+            "key": ["kind": isRomanMode ? "switch_direct_mode" : "switch_kana_mode"],
+            "mods": [
+                "shift": false,
+                "ctrl": false,
+                "alt": false,
+                "super_or_meta": false,
+                "is_release": false,
+            ],
+        ])
     }
 
     override func deactivateServer(_ sender: Any!) {
         inputGeneration &+= 1
         cancelPoll()
         hideCandidates()
+        KaeruGhostOverlay.shared.hide()
         if hasMarkedText {
             if let action = KaeruBridge.shared.sendAction([
                 "type": "focus_out",
@@ -109,6 +123,7 @@ final class KaeruInputController: IMKInputController {
     override func commitComposition(_ sender: Any!) {
         inputGeneration &+= 1
         cancelPoll()
+        KaeruGhostOverlay.shared.hide()
         if hasMarkedText {
             if let action = KaeruBridge.shared.sendAction([
                 "type": "ime_key_event",
@@ -279,20 +294,32 @@ final class KaeruInputController: IMKInputController {
             return true
         }
 
-        // In Kaeru IME (English / Roman) input mode, pass all keys straight through at 0ms latency!
-        if isRomanMode {
+        // Never inspect keystrokes in macOS Secure Event Input (password fields).
+        if IsSecureEventInputEnabled() {
+            KaeruGhostOverlay.shared.hide()
+            return false
+        }
+
+        // In Kaeru IME (English / Roman) input mode, pass Ctrl/Option shortcuts straight through at 0ms;
+        // normal typing routes through the shared Rust core for <0.2ms inline English prediction & typo assist.
+        if isRomanMode && (flags.contains(.control) || flags.contains(.option)) {
+            KaeruGhostOverlay.shared.hide()
             return false
         }
 
         guard let (keyObj, modsObj) = mapEventToImeKey(event, flags: flags) else {
+            if isRomanMode {
+                KaeruGhostOverlay.shared.hide()
+            }
             return false
         }
 
         let keyKind = keyObj["kind"] as? String ?? ""
-        // Sync bidirectional surrounding text ONLY when starting a new composition or triggering conversion.
-        if (!hasMarkedText && (keyKind == "char" || keyKind == "digit_select"))
-            || keyKind == "space"
-            || keyKind == "convert"
+        // Sync bidirectional surrounding text ONLY when starting a new Japanese composition or triggering conversion.
+        if !isRomanMode
+            && ((!hasMarkedText && (keyKind == "char" || keyKind == "digit_select"))
+                || keyKind == "space"
+                || keyKind == "convert")
         {
             syncSurroundingText(client: sender)
         }
@@ -388,20 +415,58 @@ final class KaeruInputController: IMKInputController {
     private func applyAction(_ action: KaeruAction, client sender: Any!) {
         guard let textInput = sender as? IMKTextInput else { return }
 
+        var committedViaReplace = false
         if let del = action.delete_surrounding_chars, del > 0 {
             let sel = textInput.selectedRange()
             if sel.location != NSNotFound && sel.location >= del {
                 let replaceRange = NSRange(location: sel.location - del, length: del)
-                textInput.insertText("", replacementRange: replaceRange)
+                let replacement = action.commit_text ?? ""
+                textInput.insertText(replacement, replacementRange: replaceRange)
+                hasMarkedText = false
+                committedViaReplace = true
             }
         }
 
-        if let commit = action.commit_text, !commit.isEmpty {
+        if !committedViaReplace, let commit = action.commit_text, !commit.isEmpty {
             textInput.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
             hasMarkedText = false
         }
 
-        if action.preedit.visible {
+        let isPureGhost = action.preedit.visible
+            && !action.preedit.spans.isEmpty
+            && action.preedit.spans.allSatisfy { $0.ghost == true }
+
+        if isPureGhost {
+            // Render pure-ghost predictions in our native borderless muted-gray NSPanel overlay
+            // instead of `setMarkedText`, so Dark Mode apps (Chrome/Electron/Terminal) NEVER turn
+            // ghost text bright white or inject ghost characters into the editor buffer!
+            if hasMarkedText {
+                textInput.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                )
+                hasMarkedText = false
+            }
+            let ghostText = action.preedit.text
+            let gen = inputGeneration
+            if action.handled {
+                // Commit already happened synchronously; show now and re-align on next tick after layout settles.
+                KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.inputGeneration == gen, KaeruGhostOverlay.shared.isVisible else { return }
+                    KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
+                }
+            } else {
+                // Keystroke will be inserted by host app right after `handle` returns `false`;
+                // wait 1 runloop tick so `firstRect` reflects the post-insertion caret position!
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.inputGeneration == gen else { return }
+                    KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
+                }
+            }
+        } else if action.preedit.visible {
+            KaeruGhostOverlay.shared.hide()
             let attr = buildPreeditAttributedString(action.preedit)
             let utf16Cursor = utf16Offset(in: action.preedit.text, charOffset: Int(action.preedit.cursor_chars))
             textInput.setMarkedText(
@@ -410,17 +475,23 @@ final class KaeruInputController: IMKInputController {
                 replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
             )
             hasMarkedText = true
-        } else if hasMarkedText {
-            textInput.setMarkedText(
-                "",
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
-            )
-            hasMarkedText = false
+        } else {
+            KaeruGhostOverlay.shared.hide()
+            if hasMarkedText {
+                textInput.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                )
+                hasMarkedText = false
+            }
         }
 
         if action.dismiss_ui == true || !action.lookup.visible {
             hideCandidates()
+            if action.dismiss_ui == true && !isPureGhost {
+                KaeruGhostOverlay.shared.hide()
+            }
         } else {
             showCandidates(lookup: action.lookup)
         }
@@ -497,14 +568,16 @@ final class KaeruInputController: IMKInputController {
     private func schedulePoll(afterMs: UInt32, generation: UInt64) {
         cancelPoll()
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self, self.inputGeneration == generation, self.hasMarkedText else { return }
+            guard let self = self,
+                  self.inputGeneration == generation,
+                  (self.hasMarkedText || KaeruGhostOverlay.shared.isVisible) else { return }
             KaeruBridge.shared.sendActionAsync([
                 "type": "poll",
                 "context_id": self.contextId,
             ]) { [weak self] action in
                 guard let self = self,
                       self.inputGeneration == generation,
-                      self.hasMarkedText,
+                      (self.hasMarkedText || KaeruGhostOverlay.shared.isVisible),
                       let client = self.lastClient,
                       let action = action else {
                     return

@@ -36,6 +36,8 @@ pub struct Session {
     pub style_rules: Vec<crate::config::StyleRule>,
     explicit_user_surfaces: HashSet<String>,
     last_v2_commit_surface: Option<String>,
+    #[cfg(test)]
+    test_english: Option<kaeru_engine::EnglishAssist>,
 }
 
 impl Session {
@@ -50,6 +52,8 @@ impl Session {
             style_rules: Vec::new(),
             explicit_user_surfaces: HashSet::new(),
             last_v2_commit_surface: None,
+            #[cfg(test)]
+            test_english: None,
         }
     }
     pub fn is_v2(&self) -> bool {
@@ -316,6 +320,22 @@ impl Session {
             }
         }
         out
+    }
+
+    /// Exposes the loaded `EnglishAssist` spell-correction and bigram completion engine (if available).
+    pub fn english_assist(&self) -> Option<&kaeru_engine::EnglishAssist> {
+        let loaded = self.v2.as_ref().and_then(|v2| v2.english.as_ref());
+        #[cfg(test)]
+        {
+            return loaded.or(self.test_english.as_ref());
+        }
+        #[cfg(not(test))]
+        loaded
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_english(&mut self, eng: kaeru_engine::EnglishAssist) {
+        self.test_english = Some(eng);
     }
 
     /// Context-aware English word completion for temporary ASCII mode, combining ASCII

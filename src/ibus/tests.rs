@@ -1380,3 +1380,115 @@ fn partial_segment_commit_commits_prefix_and_continues_tail_conversion() {
     assert_eq!(partial2.state.mode, InputModeKind::Converting);
     assert!(partial2.preedit.visible);
 }
+
+#[test]
+fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
+    let mut bridge = make_bridge(false);
+    bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+        inline_prediction_enabled: true,
+        ..crate::config::UserConfig::default()
+    });
+    let eng = kaeru_engine::EnglishAssist::from_tsv(
+        "the\t90000000\n\
+         definitely\t5000000\n\
+         receive\t4500000\n\
+         implementation\t4000000\n\
+         request\t4200000\n\
+         pull\t3000000\n\
+         there\t3000000\n",
+        Some("pull request\t500000\n"),
+    )
+    .unwrap();
+    bridge.session.set_test_english(eng);
+
+    // Switch into Direct (English) mode
+    let sw = bridge.set_direct_mode("win-eng", true);
+    assert!(sw.state.direct_mode);
+
+    // 1. Prefix completion: "imple" passes keystrokes through (`handled == false`) and emits
+    //    pure-ghost suffix "mentation"; Tab commits "mentation".
+    let typed = type_ascii(&mut bridge, "win-eng", "imple");
+    assert!(!typed.handled);
+    assert!(typed.preedit.visible);
+    assert_eq!(typed.preedit.text, "mentation");
+    assert!(typed.preedit.spans.iter().all(|s| s.ghost));
+    let tab = bridge
+        .process_key_event("win-eng", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert!(tab.handled);
+    assert_eq!(tab.commit_text.as_deref(), Some("mentation"));
+    assert!(tab.dismiss_ui);
+
+    // Delimiter resets word buffer
+    let _ = bridge
+        .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+
+    // 2. Typo suggestion + Apple-style Space auto-correct + 1-key Backspace undo:
+    //    "recieve" -> ghost "→ receive", Space replaces with "receive ", Backspace reverts to "recieve".
+    let typo = type_ascii(&mut bridge, "win-eng", "recieve");
+    assert!(!typo.handled);
+    assert!(typo.preedit.visible);
+    assert_eq!(typo.preedit.text, "→ receive");
+    assert!(typo.preedit.spans.iter().all(|s| s.ghost));
+
+    let auto = bridge
+        .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(auto.handled);
+    assert_eq!(auto.delete_surrounding_chars, 7);
+    assert_eq!(auto.commit_text.as_deref(), Some("receive "));
+
+    let undo = bridge
+        .process_key_event("win-eng", IBUS_KEY_BACKSPACE, 0, 0)
+        .unwrap();
+    assert!(undo.handled);
+    assert_eq!(undo.delete_surrounding_chars, 8);
+    assert_eq!(undo.commit_text.as_deref(), Some("recieve"));
+
+    // Pressing Space again after undo must NOT re-auto-correct the reverted word!
+    let sp_after_undo = bridge
+        .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(!sp_after_undo.handled);
+
+    // 3. Escape suppresses typo suggestion & auto-correct for that word
+    let typo2 = type_ascii(&mut bridge, "win-eng", "recieve");
+    assert_eq!(typo2.preedit.text, "→ receive");
+    let esc = bridge
+        .process_key_event("win-eng", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+    assert!(esc.handled);
+    assert!(esc.dismiss_ui);
+    let sp_after_esc = bridge
+        .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(!sp_after_esc.handled);
+
+    // 4. Tab directly applies typo correction without space
+    let typo3 = type_ascii(&mut bridge, "win-eng", "recieve");
+    assert_eq!(typo3.preedit.text, "→ receive");
+    let tab_fix = bridge
+        .process_key_event("win-eng", IBUS_KEY_TAB, 0, 0)
+        .unwrap();
+    assert!(tab_fix.handled);
+    assert_eq!(tab_fix.delete_surrounding_chars, 7);
+    assert_eq!(tab_fix.commit_text.as_deref(), Some("receive"));
+    let _ = bridge
+        .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+
+    // 5. Safety guard: identifiers with underscores/digits NEVER trigger suggestions or auto-correct
+    let code_tok = type_ascii(&mut bridge, "win-eng", "foo_recieve");
+    assert!(!code_tok.preedit.visible);
+    let sp_code = bridge
+        .process_key_event("win-eng", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(!sp_code.handled);
+
+    // 6. Safety guard: password fields NEVER trigger suggestions
+    bridge.set_content_type("win-eng", IBUS_INPUT_PURPOSE_PASSWORD, 0);
+    let pw = type_ascii(&mut bridge, "win-eng", "recieve");
+    assert!(!pw.handled);
+    assert!(!pw.preedit.visible);
+}
