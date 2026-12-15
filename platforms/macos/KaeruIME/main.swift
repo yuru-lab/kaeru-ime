@@ -1,10 +1,17 @@
 import Cocoa
 import InputMethodKit
 
-let kConnectionName = "KaeruIME_Connection"
-
 let app = NSApplication.shared
 let bundleId = Bundle.main.bundleIdentifier ?? "dev.kaeru.inputmethod.KaeruIME"
+let kConnectionName =
+    (Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String)
+    ?? "\(bundleId)_Connection"
+
+// Keep the InputMethodKit server permanently resident in the background so macOS
+// Automatic/Sudden Termination never evicts KaeruIME when no windows are open.
+ProcessInfo.processInfo.disableAutomaticTermination("KaeruIME input method server")
+ProcessInfo.processInfo.disableSuddenTermination()
+
 let server = IMKServer(name: kConnectionName, bundleIdentifier: bundleId)
 
 if server == nil {

@@ -219,12 +219,12 @@ if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
 </dict>
 </plist>
 EOF
-  cp -R "$SETTINGS_APP" "$APP_DIR/Contents/Resources/Kaeru Settings.app"
-  cp -f "$ROOT/target/release/kaeru-settings" "$APP_DIR/Contents/MacOS/kaeru-settings"
-  chmod +x "$APP_DIR/Contents/MacOS/kaeru-settings"
   if command -v codesign >/dev/null 2>&1; then
     codesign --force --deep --sign - "$SETTINGS_APP" >/dev/null 2>&1 || true
   fi
+  cp -R "$SETTINGS_APP" "$APP_DIR/Contents/Resources/Kaeru Settings.app"
+  cp -f "$ROOT/target/release/kaeru-settings" "$APP_DIR/Contents/MacOS/kaeru-settings"
+  chmod +x "$APP_DIR/Contents/MacOS/kaeru-settings"
 fi
 
 # Ad-hoc sign so macOS InputMethodKit accepts the bundle locally without Gatekeeper errors

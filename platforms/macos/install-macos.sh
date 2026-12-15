@@ -59,6 +59,9 @@ elif [[ -d "$(dirname "$APP_SRC")/Kaeru Settings.app" ]]; then
   rm -rf "$HOME/Applications/Kaeru Settings.app"
   cp -R "$(dirname "$APP_SRC")/Kaeru Settings.app" "$HOME/Applications/Kaeru Settings.app"
 fi
+if [[ -d "$HOME/Applications/Kaeru Settings.app" ]] && command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$HOME/Applications/Kaeru Settings.app" >/dev/null 2>&1 || true
+fi
 [[ -f "$DL_SCRIPT" ]] && cp -f "$DL_SCRIPT" "$APP_SUPPORT/download-model.sh" && chmod +x "$APP_SUPPORT/download-model.sh"
 
 echo "[3/4] Setting up lexicon & Micro-GraphRAG assets in $LEX_DST..."
@@ -173,6 +176,9 @@ SWIFT
 fi
 killall KeyboardSettings >/dev/null 2>&1 || true
 killall -HUP TextInputMenuAgent >/dev/null 2>&1 || true
+# Pre-launch KaeruIME silently in the background so it registers its XPC endpoint with
+# imklaunchagent and pre-warms the local neural engine immediately after installation.
+open -g "$APP_DST" >/dev/null 2>&1 || true
 
 echo ""
 echo "[OK] Kaeru IME installed to $APP_DST"
