@@ -188,7 +188,7 @@ final class KaeruInputController: IMKInputController {
         if dataChanged || !wasVisible {
             currentCandidates = displayItems
             panel.setCandidateData(displayItems)
-            panel.updateCandidates()
+            panel.update()
             if !wasVisible {
                 panel.show(kIMKLocateCandidatesBelowHint)
             }
