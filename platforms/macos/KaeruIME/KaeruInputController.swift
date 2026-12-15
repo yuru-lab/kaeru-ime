@@ -13,6 +13,7 @@ final class KaeruInputController: IMKInputController {
 
     private lazy var contextId: String = "mac-\(ObjectIdentifier(self).hashValue)"
     private var hasMarkedText = false
+    private var isGhostAnchor = false
     private var isRomanMode = false
     private var currentCandidates: [String] = []
     private var pollWorkItem: DispatchWorkItem?
@@ -29,6 +30,7 @@ final class KaeruInputController: IMKInputController {
                 inputGeneration &+= 1
                 cancelPoll()
                 KaeruGhostOverlay.shared.hide()
+                clearGhostAnchor(on: sender)
                 if wantRoman {
                     if hasMarkedText {
                         commitComposition(sender)
@@ -103,6 +105,7 @@ final class KaeruInputController: IMKInputController {
         cancelPoll()
         hideCandidates()
         KaeruGhostOverlay.shared.hide()
+        clearGhostAnchor(on: sender)
         if hasMarkedText {
             if let action = KaeruBridge.shared.sendAction([
                 "type": "focus_out",
@@ -124,6 +127,11 @@ final class KaeruInputController: IMKInputController {
         inputGeneration &+= 1
         cancelPoll()
         KaeruGhostOverlay.shared.hide()
+        if isGhostAnchor {
+            clearGhostAnchor(on: sender)
+            hideCandidates()
+            return
+        }
         if hasMarkedText {
             if let action = KaeruBridge.shared.sendAction([
                 "type": "ime_key_event",
@@ -142,6 +150,40 @@ final class KaeruInputController: IMKInputController {
         }
         hideCandidates()
         hasMarkedText = false
+    }
+
+    private func setGhostAnchor(on textInput: IMKTextInput) {
+        // Keep a 0px invisible Zero-Width Space marked text while the muted-gray ghost overlay is
+        // visible so macOS `NSTextInputContext` treats the inline session as active and ALWAYS
+        // delivers `Tab` / `Esc` / `Down` / `Space` / `Backspace` to `handle(_:client:)`, and so
+        // Chrome/Electron/WebKit report exact marked-text caret bounds.
+        let anchor = NSAttributedString(
+            string: "\u{200B}",
+            attributes: [
+                .underlineStyle: 0,
+                .markedClauseSegment: 0,
+            ]
+        )
+        textInput.setMarkedText(
+            anchor,
+            selectionRange: NSRange(location: 0, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+        )
+        hasMarkedText = true
+        isGhostAnchor = true
+    }
+
+    private func clearGhostAnchor(on sender: Any?) {
+        guard isGhostAnchor else { return }
+        if let textInput = sender as? IMKTextInput {
+            textInput.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+            )
+        }
+        hasMarkedText = false
+        isGhostAnchor = false
     }
 
     override func recognizedEvents(_ sender: Any!) -> Int {
@@ -262,6 +304,8 @@ final class KaeruInputController: IMKInputController {
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command) {
+            KaeruGhostOverlay.shared.hide()
+            clearGhostAnchor(on: sender)
             return false
         }
 
@@ -297,6 +341,7 @@ final class KaeruInputController: IMKInputController {
         // Never inspect keystrokes in macOS Secure Event Input (password fields).
         if IsSecureEventInputEnabled() {
             KaeruGhostOverlay.shared.hide()
+            clearGhostAnchor(on: sender)
             return false
         }
 
@@ -304,23 +349,24 @@ final class KaeruInputController: IMKInputController {
         // normal typing routes through the shared Rust core for <0.2ms inline English prediction & typo assist.
         if isRomanMode && (flags.contains(.control) || flags.contains(.option)) {
             KaeruGhostOverlay.shared.hide()
+            clearGhostAnchor(on: sender)
             return false
         }
 
         guard let (keyObj, modsObj) = mapEventToImeKey(event, flags: flags) else {
-            if isRomanMode {
-                KaeruGhostOverlay.shared.hide()
-            }
+            KaeruGhostOverlay.shared.hide()
+            clearGhostAnchor(on: sender)
             return false
         }
 
         let keyKind = keyObj["kind"] as? String ?? ""
         // Sync bidirectional surrounding text ONLY when starting a new Japanese composition or triggering conversion.
         if !isRomanMode
-            && ((!hasMarkedText && (keyKind == "char" || keyKind == "digit_select"))
+            && (((!hasMarkedText || isGhostAnchor) && (keyKind == "char" || keyKind == "digit_select"))
                 || keyKind == "space"
                 || keyKind == "convert")
         {
+            clearGhostAnchor(on: sender)
             syncSurroundingText(client: sender)
         }
 
@@ -417,12 +463,14 @@ final class KaeruInputController: IMKInputController {
 
         var committedViaReplace = false
         if let del = action.delete_surrounding_chars, del > 0 {
+            clearGhostAnchor(on: textInput)
             let sel = textInput.selectedRange()
             if sel.location != NSNotFound && sel.location >= del {
                 let replaceRange = NSRange(location: sel.location - del, length: del)
                 let replacement = action.commit_text ?? ""
                 textInput.insertText(replacement, replacementRange: replaceRange)
                 hasMarkedText = false
+                isGhostAnchor = false
                 committedViaReplace = true
             }
         }
@@ -430,6 +478,7 @@ final class KaeruInputController: IMKInputController {
         if !committedViaReplace, let commit = action.commit_text, !commit.isEmpty {
             textInput.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
             hasMarkedText = false
+            isGhostAnchor = false
         }
 
         let isPureGhost = action.preedit.visible
@@ -437,9 +486,8 @@ final class KaeruInputController: IMKInputController {
             && action.preedit.spans.allSatisfy { $0.ghost == true }
 
         if isPureGhost {
-            // Render pure-ghost predictions in our native borderless muted-gray NSPanel overlay
-            // instead of `setMarkedText`, so Dark Mode apps (Chrome/Electron/Terminal) NEVER turn
-            // ghost text bright white or inject ghost characters into the editor buffer!
+            // Synchronously clear any existing marked text (including old `\u{200B}` ghost anchor)
+            // BEFORE returning `false` on pass-through keys so `\u{200B}` NEVER leaks into the doc!
             if hasMarkedText {
                 textInput.setMarkedText(
                     "",
@@ -447,18 +495,22 @@ final class KaeruInputController: IMKInputController {
                     replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
                 )
                 hasMarkedText = false
+                isGhostAnchor = false
             }
             let ghostText = action.preedit.text
             let gen = inputGeneration
             // Wait 1 frame (~16ms) so Chrome/Electron/AppKit finishes inserting committed or
-            // passed-through characters and updates its caret `lineHeightRectangle` before showing!
+            // passed-through characters, then plant the invisible `\u{200B}` anchor (so macOS
+            // ALWAYS delivers `Tab` / `Esc` / `Space` / `Backspace`) and show the muted-gray overlay!
             KaeruGhostOverlay.shared.hide()
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
                 guard let self = self, self.inputGeneration == gen else { return }
+                self.setGhostAnchor(on: textInput)
                 KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
             }
         } else if action.preedit.visible {
             KaeruGhostOverlay.shared.hide()
+            isGhostAnchor = false
             let attr = buildPreeditAttributedString(action.preedit)
             let utf16Cursor = utf16Offset(in: action.preedit.text, charOffset: Int(action.preedit.cursor_chars))
             textInput.setMarkedText(
@@ -476,6 +528,7 @@ final class KaeruInputController: IMKInputController {
                     replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
                 )
                 hasMarkedText = false
+                isGhostAnchor = false
             }
         }
 
