@@ -572,6 +572,26 @@ impl IbusBridge {
         }
     }
 
+    pub(super) fn insert_neural_predictions(
+        predictions: &mut Vec<String>,
+        neural: Vec<String>,
+        reading_len: usize,
+        limit: usize,
+    ) -> bool {
+        let keep_top = if reading_len >= 5 { 1 } else { 2 };
+        let mut pos = predictions.len().min(keep_top);
+        let mut changed = false;
+        for candidate in neural {
+            if !predictions.contains(&candidate) {
+                predictions.insert(pos, candidate);
+                pos += 1;
+                changed = true;
+            }
+        }
+        predictions.truncate(limit);
+        changed
+    }
+
     fn refresh_predictions(&mut self, context_id: &str, comp: &mut ComposingState) {
         self.session.cancel();
         comp.selected_pred = None;
@@ -1812,20 +1832,12 @@ impl IbusBridge {
                                 }
                             }
                             if !neural_preds.is_empty() {
-                                let keep_top = if reading_len >= 5 {
-                                    1
-                                } else {
-                                    2
-                                };
-                                let mut insert_pos = comp.predictions.len().min(keep_top);
-                                for cand in neural_preds {
-                                    if !comp.predictions.contains(&cand) {
-                                        comp.predictions.insert(insert_pos, cand);
-                                        insert_pos += 1;
-                                        changed = true;
-                                    }
-                                }
-                                comp.predictions.truncate(cfg.prediction_limit.max(6));
+                                changed |= Self::insert_neural_predictions(
+                                    &mut comp.predictions,
+                                    neural_preds,
+                                    reading_len,
+                                    cfg.prediction_limit.max(6),
+                                );
                             }
                         }
                     }

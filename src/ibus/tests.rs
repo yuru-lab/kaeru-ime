@@ -1755,7 +1755,12 @@ fn short_reading_keeps_a_distinct_completion_before_neural_continuations() {
     });
     bridge.focus_in("prefix");
     type_ascii(&mut bridge, "prefix", "konnni");
-    let candidates = bridge.poll("prefix").unwrap().lookup.candidates;
-    assert_eq!(&candidates[..2], ["今に", "こんにちは"]);
+    let mut candidates = bridge.poll("prefix").unwrap().lookup.candidates;
     assert_eq!(candidates.iter().filter(|c| *c == "こんにちは").count(), 1);
+    let neural = ["今日は", "こ", "今になって", "今における"].map(String::from);
+    IbusBridge::insert_neural_predictions(&mut candidates, neural.into(), 3, 6);
+    assert_eq!(
+        candidates,
+        ["今に", "こんにちは", "今日は", "こ", "今になって", "今における"]
+    );
 }

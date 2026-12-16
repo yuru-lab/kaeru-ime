@@ -393,17 +393,6 @@ impl Default for LlamaConfig {
     }
 }
 
-// llama.cpp synchronizes CPU workers on every decode step. An oversubscribed
-// pool can consume the whole conversion budget waiting at those barriers.
-fn inference_threads(requested: i32, available: Option<usize>) -> i32 {
-    let limit = match available {
-        Some(3) => 2, // leave one CPU for input on small three-core machines
-        Some(n) => i32::try_from(n).unwrap_or(i32::MAX),
-        None => requested,
-    };
-    requested.min(limit).max(1)
-}
-
 /// Safe in-process `llama.cpp` runtime with persistent prefix KV caching and multi-sequence support.
 pub struct LlamaRuntime {
     api: LlamaApi,
@@ -496,9 +485,8 @@ impl LlamaRuntime {
         cp.n_batch = cfg.n_batch;
         cp.n_ubatch = cfg.n_batch.min(192);
         cp.n_seq_max = cfg.n_seq_max.max(2);
-        let available = std::thread::available_parallelism().ok().map(|n| n.get());
-        cp.n_threads = inference_threads(cfg.n_threads, available);
-        cp.n_threads_batch = cp.n_threads;
+        cp.n_threads = cfg.n_threads.max(1);
+        cp.n_threads_batch = cfg.n_threads.max(1);
         cp.flash_attn_type = 1; // LLAMA_FLASH_ATTN_TYPE_ENABLED (required for Q8_0 V cache)
         cp.type_k = 8; // GGML_TYPE_Q8_0 (50% smaller KV cache vs FP16, zero accuracy drop)
         cp.type_v = 8; // GGML_TYPE_Q8_0
@@ -1101,13 +1089,3 @@ pub fn trim_process_heap() {
 
 #[cfg(not(target_os = "linux"))]
 pub fn trim_process_heap() {}
-
-#[test]
-fn inference_thread_limit_respects_small_hosts_and_user_settings() {
-    for (cpus, workers) in [(1, 1), (2, 2), (3, 2), (4, 4), (8, 4)] {
-        assert_eq!(inference_threads(4, Some(cpus)), workers);
-    }
-    assert_eq!(inference_threads(1, Some(3)), 1);
-    assert_eq!(inference_threads(4, None), 4);
-    assert_eq!(inference_threads(0, Some(8)), 1);
-}
