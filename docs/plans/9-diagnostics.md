@@ -11,6 +11,7 @@ which step failed and how long things took, including a launch the OS refused, a
 - "入力文字・候補・キーは記録しない（型で渡せないようにする）"
 - "設定アプリに「診断情報をコピー」を付ける … バージョン、OS、ログの末尾 … エンジンの起動テスト（#4 のような起動失敗も拾う）"
 - "対象外: ログの自動送信 / クラッシュダンプ"
+- "ログは読んだ人が原因がすぐに特定できるように" ([PR #16 comment](https://github.com/yuru-lab/kaeru-ime/pull/16#issuecomment-7768939941))
 
 **Out of scope**: sending logs; crash dumps; logging inside the Windows TSF DLL and the
 macOS IMK host (they run inside other processes; the self-test covers a refused launch of
@@ -36,6 +37,12 @@ the IMK host); changing `KAERU_TRACE`.
   `config.path()`, never from the bare resolver. So tests and `--demo-rules` runs write
   nothing to the developer's real config dir. The engine crate does not log; the daemon
   logs what the engine returns (timings, route, fallback).
+- *Causes*: one `Cause` enum, specific enough to act on from the line alone
+  (`file_missing`, `not_a_model_file`, `library_refused`, `lexicon_corrupt`,
+  `invalid_command`, `io:<kind>`, `pipe_broken`, `deadline`, …; no catch-all). Each
+  variant has a code, one line on what it means and one on what to do; the diagnostic
+  text prints them under each failed step and after the log tail, for the codes that
+  appear there.
 - *Events*: `process_start` (mode, version, OS, arch), `startup_step` (lexicon, llama
   library, model, graph, English, rescorer: ok / skipped / failed with cause, ms), `ready`,
   `config_reload`, `request_failed` (op, cause), `store_write_failed` (store, io kind),
@@ -167,9 +174,13 @@ settings sources):
    dir (so a developer's own model cannot make it pass); the stub got `self-test` and the
    marker does not exist. Fails on
    main: the launcher runs the download and starts the resident mode.
+9. `every_cause_explains_itself` (`src/diag_log.rs`, derived from the enum's own list
+   via an exhaustive `ALL` array checked by a `match`): every `Cause` has a distinct code,
+   a non-empty meaning and a non-empty action, and none is a catch-all (`error`,
+   `unknown`, `other`). Fails on main: no `Cause` enum.
 
 **Slices**:
-1. **The daemon writes a private log** (tests 1–3): `diag_log`, events in the resident
+1. **The daemon writes a private log** (tests 1–3, 9): `diag_log`, events in the resident
    modes, panic hook, retention, `eprintln!` calls replaced, `overview.md` *Data*.
    Independently useful: a developer can ask for the log file today.
 2. **"診断情報をコピー" with a launch self-test** (tests 4–8), depends on 1: `self-test`

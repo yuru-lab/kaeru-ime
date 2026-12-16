@@ -23,21 +23,28 @@ and the tail of the log. Neither ever holds what the person typed
    step with its outcome and duration, config reloads, failed requests and store writes,
    slow conversions, IPC connection changes, panics. Each with codes, counts, lengths and
    durations only.
-3. The log never holds typed text, candidates, surrounding text, keys, dictionary or
+3. A reader names the cause from one line, without the source: every failure line says
+   which step or operation failed, a cause code specific enough to act on (`file_missing`,
+   `not_a_model_file`, `library_refused`, `io:permission_denied`, … never a catch-all
+   `error`), and the OS error kind where there is one.
+4. The log never holds typed text, candidates, surrounding text, keys, dictionary or
    history entries, or panic and error message text.
-4. Old log files are deleted automatically, also in a process that runs for weeks, and
+5. Old log files are deleted automatically, also in a process that runs for weeks, and
    the log's total size stays bounded.
-5. Kaeru Settings has a "診断情報をコピー" button that puts on the clipboard: the
+6. Kaeru Settings has a "診断情報をコピー" button that puts on the clipboard: the
    versions of `kaeru-settings` and `kaeru-ime`, the OS name, version and architecture,
    an allowlist of non-text settings, the result of a launch self-test, and the log tail.
-6. The self-test runs the launcher the OS itself runs, with the resident mode swapped for
+   Each failed step and each cause code in it comes with one line on what it means and
+   what to do (for example `model: file_missing` → the model was not downloaded; run
+   `download-model`).
+7. The self-test runs the launcher the OS itself runs, with the resident mode swapped for
    a one-shot check, so a binary or library the OS refuses to load (#4) shows up as a
    failed step with the loader's message. On macOS it also starts the IMK host binary.
-7. The self-test never stops, restarts or talks to the running IME, and never downloads
+8. The self-test never stops, restarts or talks to the running IME, and never downloads
    anything: a missing model is a failed step.
-8. The copied text pastes into a GitHub issue as is: Markdown, inside one fenced block,
+9. The copied text pastes into a GitHub issue as is: Markdown, inside one fenced block,
    with the home directory shown as `~`.
-9. Nothing leaves the machine except by the person's own paste.
+10. Nothing leaves the machine except by the person's own paste.
 
 ## Constraints
 
@@ -52,12 +59,13 @@ and the tail of the log. Neither ever holds what the person typed
 | # | Outcome | Checked by |
 |---|---|---|
 | 1, 2 | Startup and failures land in the log | integration test over `handle_stdio_command_json` with `diag_log::init` on a temp dir |
-| 3 | No typed text in the log | canary test: a scripted session types, converts, commits, sends surrounding text and malformed commands that carry a canary; no form of it is in any log file |
-| 3 | No text can be handed to the logger | a `compile_fail` doctest passing a `String` to a log event |
-| 4 | Retention | unit test: files past the age limit are deleted at start and when a write opens a new day's file; a file at the size cap gets one `log_capped` line, then nothing |
-| 5, 8 | Diagnostic text | test: canary in the user dictionary, style rules, history, suggestions, excluded apps and a hand-written log line; the text has every section, no canary and no home path |
-| 6 | Self-test catches a refused launch | test: a self-test probe killed by a signal or exiting non-zero is reported with its exit status and stderr tail; on a Mac, the v0.1.0 bundle (#4) reports a failed step (owner, by hand) |
-| 7 | Self-test leaves the IME alone and offline | cargo tests: the Windows launcher's self-test branch returns before its `Stop-Process`; each Unix launcher's self-test with no model never runs `download-model.sh` |
+| 3, 6 | Every cause names itself and its remedy | test over the cause enum's own list: every variant has a distinct code and a non-empty meaning and action; no variant is a catch-all |
+| 4 | No typed text in the log | canary test: a scripted session types, converts, commits, sends surrounding text and malformed commands that carry a canary; no form of it is in any log file |
+| 4 | No text can be handed to the logger | a `compile_fail` doctest passing a `String` to a log event |
+| 5 | Retention | unit test: files past the age limit are deleted at start and when a write opens a new day's file; a file at the size cap gets one `log_capped` line, then nothing |
+| 6, 9 | Diagnostic text | test: canary in the user dictionary, style rules, history, suggestions, excluded apps and a hand-written log line; the text has every section, no canary and no home path |
+| 7 | Self-test catches a refused launch | test: a self-test probe killed by a signal or exiting non-zero is reported with its exit status and stderr tail; on a Mac, the v0.1.0 bundle (#4) reports a failed step (owner, by hand) |
+| 8 | Self-test leaves the IME alone and offline | cargo tests: the Windows launcher's self-test branch returns before its `Stop-Process`; each Unix launcher's self-test with no model never runs `download-model.sh` |
 
 ## Out of scope
 
@@ -75,6 +83,7 @@ and the tail of the log. Neither ever holds what the person typed
 | G3 | The owner asked for a local file with automatic deletion, events limited to kind, length, duration and error, no typed text, and a "copy diagnostics" button with a launch test. | owner's preference | [issue #9](https://github.com/yuru-lab/kaeru-ime/issues/9) | the owner changes the request |
 | G4 | The Windows launcher stops every `kaeru-ime` process before starting one, so a self-test that ran it unchanged would stop the IME. | platform limit | [start-kaeru-server.ps1#L94-L95](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/windows/scripts/start-kaeru-server.ps1#L94-L95) | the launcher no longer stops running servers |
 | G5 | The launcher the OS runs is findable from the settings app: the IBus component's `<exec>` in `/usr/share/ibus/component/kaeru-ime.xml`, the IMK bundle, and the fixed Windows install path the settings app already uses. | platform limit | [install-ibus.sh#L149-L153](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/linux/install-ibus.sh#L149-L153), [build-linux-deb.sh#L63](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/scripts/release/build-linux-deb.sh#L63), [KaeruBridge.swift#L171-L186](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/macos/KaeruIME/KaeruBridge.swift#L171-L186), [lib.rs#L501](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/apps/kaeru-settings/src-tauri/src/lib.rs#L501) | a platform hides the registered launcher from the user's own processes |
+| G6 | The owner asked that a reader of the log can find the cause at once ("ログは読んだ人が原因がすぐに特定できるように"); with messages excluded (rules/diagnostic-privacy.md), the cause codes carry that. | owner's preference | [PR #16 comment](https://github.com/yuru-lab/kaeru-ime/pull/16#issuecomment-7768939941) | the owner changes the request |
 
 **Ruled out**
 - The OS log facilities (journald, unified log, Event Log) as the store: G2 (each needs its
