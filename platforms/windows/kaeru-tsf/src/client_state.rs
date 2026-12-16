@@ -122,7 +122,7 @@ pub fn needs_async_edit_session(request_result: Result<i32, i32>) -> bool {
 }
 
 /// Returns `true` when `KaeruEditSession` must commit ONLY into an existing `ITfComposition` and
-/// skip `ITfInsertAtSelection::InsertTextAtSelection` if `st.composition` was already taken or
+/// skip insertion at the selection if `st.composition` was already taken or
 /// terminated before `DoEditSession` runs.
 ///
 /// Protects both explicit local recovery commits (`explicit_only_if_composing`) and server commits
@@ -202,6 +202,14 @@ pub fn key_request_timeout_ms(
     }
 }
 
+/// Direct typing belongs to the host. Tab and Escape still need a server decision.
+pub fn observe_direct_key(key: ImeKey, mods: ImeModifiers) -> bool {
+    !mods.is_release && !mods.ctrl && !mods.alt && !mods.super_or_meta
+        && matches!(key, ImeKey::Char(_) | ImeKey::DigitSelect(_, _) | ImeKey::Space
+            | ImeKey::Backspace | ImeKey::Enter | ImeKey::Left | ImeKey::Right
+            | ImeKey::Up | ImeKey::Down | ImeKey::Home | ImeKey::End | ImeKey::Delete)
+}
+
 /// Pure, zero-IPC key acceptance decision for `ITfKeyEventSink::OnTestKeyDown`.
 ///
 /// Whenever a non-ghost TSF composition is open on screen (`has_active_composition`), bare and
@@ -239,23 +247,7 @@ pub fn decide_test_key_down(
                     || (!mods.ctrl
                         && !mods.alt
                         && !mods.super_or_meta
-                        && matches!(
-                            key,
-                            ImeKey::Char(_)
-                                | ImeKey::DigitSelect(_, _)
-                                | ImeKey::Space
-                                | ImeKey::Backspace
-                                | ImeKey::Tab
-                                | ImeKey::Escape
-                                | ImeKey::Enter
-                                | ImeKey::Left
-                                | ImeKey::Right
-                                | ImeKey::Up
-                                | ImeKey::Down
-                                | ImeKey::Home
-                                | ImeKey::End
-                                | ImeKey::Delete
-                        )));
+                        && matches!(key, ImeKey::Tab | ImeKey::Escape)));
             if want_direct_english {
                 return TestKeyDownDecision {
                     eat_key: can_attempt_io,

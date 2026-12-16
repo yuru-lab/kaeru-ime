@@ -557,25 +557,25 @@ fn commit_requires_existing_composition_prevents_async_server_duplicate_without_
 {
     // 1. Server commit scheduled while a non-ghost composition is active MUST require existing
     //    composition so OnCompositionTerminated/OnSetFocus/Deactivate before async DoEditSession
-    //    never falls through to InsertTextAtSelection and duplicates committed text.
+    //    never falls through to insertion at the selection and duplicates committed text.
     assert!(
         commit_requires_existing_composition(false, true, true, false),
         "Server commit against an active non-ghost composition MUST set only_if_composing=true \
-         to prevent duplicate InsertTextAtSelection if deferred asynchronously (invariant #5)"
+         to prevent duplicate insertion at the selection if deferred asynchronously (invariant #5)"
     );
 
     // 2. Rapid subsequent Idle literal commit (e.g. Shift+Space -> "　") queued behind an already
-    //    queued async composition commit MUST still insert via InsertTextAtSelection.
+    //    queued async composition commit MUST still insert via insertion at the selection.
     assert!(
         !commit_requires_existing_composition(false, true, true, true),
         "Subsequent Idle literal commit while async_commit_queued=true must NOT be suppressed"
     );
 
     // 3. Normal Idle literal commit / ZeroQueryAccept / Direct English Tab suffix with no active
-    //    composition MUST insert via InsertTextAtSelection.
+    //    composition MUST insert via insertion at the selection.
     assert!(
         !commit_requires_existing_composition(false, true, false, false),
-        "Idle literal commit without active composition must allow InsertTextAtSelection"
+        "Idle literal commit without active composition must allow insertion at the selection"
     );
 
     // 4. Explicit local recovery ALWAYS requires existing composition even if async_commit_queued.
@@ -612,4 +612,23 @@ fn commit_requires_existing_composition_prevents_async_server_duplicate_without_
         next_async_commit_queued(true, true, true, false, true),
         "Subsequent deferred literal preserves async_commit_queued while original commit is pending"
     );
+}
+
+#[test]
+fn direct_typing_stays_native_while_tab_can_accept_consecutive_predictions() {
+    for can_io in [false, true] {
+        for key in [ImeKey::Char('a'), ImeKey::Char('Z'), ImeKey::DigitSelect(0, '1'),
+                    ImeKey::Space, ImeKey::Backspace, ImeKey::Enter] {
+            let mods = ImeModifiers { shift: key == ImeKey::Char('Z'), ..Default::default() };
+            assert!(observe_direct_key(key, mods));
+            assert!(!decide_test_key_down(InputModeKind::Idle, true, false, false, can_io, key, mods).eat_key);
+            assert!(!observe_direct_key(key, ImeModifiers { ctrl: true, ..mods }));
+        }
+    }
+    for (mode, direct) in [(InputModeKind::Idle, true), (InputModeKind::ZeroQuery { expanded: false }, false)] {
+        let mods = ImeModifiers::default();
+        assert!(decide_test_key_down(mode, direct, false, false, true, ImeKey::Tab, mods).eat_key);
+        assert!(!observe_direct_key(ImeKey::Tab, mods));
+        assert!(!commit_requires_existing_composition(false, true, false, false));
+    }
 }
