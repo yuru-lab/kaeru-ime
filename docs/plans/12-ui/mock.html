@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<!-- Mock of the macOS input menu for issue #12 (not a screenshot).
+     Render: google-chrome --headless=new --screenshot=a.png --window-size=460,440 "file://$PWD/mock.html#a" -->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; font: 13px "Noto Sans CJK JP", "Hiragino Sans", sans-serif;
+         background: linear-gradient(160deg, #6d8fb5, #b9a2c9); height: 100vh; }
+  .bar { height: 24px; background: rgba(240,240,245,.85); display: flex; justify-content: flex-end;
+         align-items: center; padding: 0 12px; gap: 14px; font-size: 13px; }
+  .bar .ime { background: rgba(0,0,0,.15); border-radius: 4px; padding: 0 6px; font-weight: 600; }
+  .menu { position: absolute; right: 40px; top: 28px; width: 380px; background: rgba(246,246,248,.97);
+          border-radius: 8px; box-shadow: 0 8px 30px rgba(0,0,0,.35); padding: 5px 0; }
+  .item { display: flex; padding: 3px 12px 3px 6px; line-height: 18px; }
+  .item .chk { width: 18px; text-align: center; }
+  .item .ico { width: 22px; font-weight: 600; }
+  .item.off { color: #a8a8ad; }
+  .item.new { background: #fff4c2; }
+  .item small { color: #8a8a8f; margin-left: 6px; }
+  .sep { height: 1px; background: #d8d8dc; margin: 5px 10px; }
+  .tag { position: absolute; left: 12px; bottom: 10px; right: 12px; color: #fff; font-size: 12px;
+         text-shadow: 0 1px 2px rgba(0,0,0,.5); }
+</style>
+</head>
+<body>
+<div class="bar"><span>🔋</span><span class="ime">か</span><span>12月17日(木) 10:20</span></div>
+<div class="menu" id="menu"></div>
+<div class="tag" id="tag"></div>
+<script>
+  const opt = (location.hash || "#a").slice(1);
+  const src = [
+    ["✓", "か", "ひらがな (Kaeru)"],
+    ["", "A", "英字 (Kaeru)"],
+    ["", "A", "ABC"],
+  ];
+  const live = ["✓", "", "ライブ変換"];
+  const ai = ["✓", "", "AIで変換候補を並べ替える"];
+  const extra = [
+    ["", "", "入力を止めたら候補を表示", "off", "ライブ変換中は無効"],
+    ["✓", "", "確定後に次の単語を予測"],
+    ["✓", "", "大文字やURLの入力時に英数に切り替え"],
+  ];
+  const tail = [["", "", "Kaeru IME 設定を開く…"], ["", "", "モデル・設定を再読み込み"]];
+  const os = [["", "", "絵文字と記号を表示"], ["", "", "“キーボード”設定を開く…"]];
+  const toggles = { a: [live, ai], b: [live, ai, ...extra], c: [live] }[opt];
+  const label = {
+    a: "案 A（推奨）：よく使う 2 項目",
+    b: "案 B：設定画面の主なスイッチ 5 項目",
+    c: "案 C：Apple 標準と同じ ライブ変換のみ",
+  }[opt];
+  const row = ([chk, ico, text, cls, note], isNew) =>
+    `<div class="item ${cls || ""} ${isNew ? "new" : ""}"><span class="chk">${chk}</span>` +
+    `<span class="ico">${ico}</span><span>${text}${note ? `<small>${note}</small>` : ""}</span></div>`;
+  const sep = '<div class="sep"></div>';
+  document.getElementById("menu").innerHTML =
+    src.map(r => row(r)).join("") + sep +
+    toggles.map(r => row(r, true)).join("") + sep +
+    tail.map(r => row(r)).join("") + sep +
+    os.map(r => row(r)).join("");
+  document.getElementById("tag").textContent =
+    label + "　｜　黄色＝新しく足す項目　｜　モック（Mac の実画面ではない）";
+</script>
+</body>
+</html>
