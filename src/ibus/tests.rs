@@ -1731,7 +1731,7 @@ fn live_conversion_poll_then_enter_via_tsf_wire_json_commits_converted_text() {
     assert_eq!(enter_resp["state"]["mode"]["kind"], json!("idle"));
 }
 
-// --- Input-menu live conversion toggle (`get_config` / `set_live_conversion`, issue #12) ---
+// --- Input-menu live conversion toggle (`get_live_conversion` / `set_live_conversion`, issue #12) ---
 
 /// A bridge whose config is backed by `config.json` in a fresh temp dir, as with `--user-config`.
 fn bridge_with_config_file(
@@ -1779,9 +1779,9 @@ fn set_live_conversion_writes_only_that_key_to_config_json() {
         serde_json::json!({"type": "set_live_conversion", "enabled": true}),
     );
 
-    assert_eq!(reply["type"], "config", "reply: {reply}");
+    assert_eq!(reply["type"], "live_conversion", "reply: {reply}");
     assert_eq!(
-        reply["config"]["live_conversion_enabled"], true,
+        reply["enabled"], true,
         "reply: {reply}"
     );
     assert_eq!(
@@ -1812,16 +1812,21 @@ fn set_live_conversion_keeps_a_newer_settings_app_write() {
         "set_live_conversion lost the settings app's newer theme write (it must re-read config.json before writing)"
     );
     assert_eq!(on_disk["live_conversion_enabled"], true);
-    assert_eq!(reply["config"]["theme"], "dark", "reply: {reply}");
+    assert_eq!(reply["enabled"], true, "reply: {reply}");
 }
 
 #[test]
-fn get_config_reports_the_value_set_by_set_live_conversion() {
+fn get_live_conversion_reports_the_value_set_by_set_live_conversion() {
     let (mut bridge, _path) = bridge_with_config_file("getcfg_after_set", &menu_test_config());
-    let before = send_json(&mut bridge, serde_json::json!({"type": "get_config"}));
-    assert_eq!(before["type"], "config", "reply: {before}");
+    let before = send_json(&mut bridge, serde_json::json!({"type": "get_live_conversion"}));
+    assert_eq!(before["type"], "live_conversion", "reply: {before}");
     assert_eq!(
-        before["config"]["live_conversion_enabled"], false,
+        before.as_object().map(|o| o.len()),
+        Some(2),
+        "the reply must carry only `type` and `enabled`, never the rest of the user's config (the Windows pipe shares this handler): {before}"
+    );
+    assert_eq!(
+        before["enabled"], false,
         "reply: {before}"
     );
 
@@ -1829,16 +1834,16 @@ fn get_config_reports_the_value_set_by_set_live_conversion() {
         &mut bridge,
         serde_json::json!({"type": "set_live_conversion", "enabled": true}),
     );
-    let after = send_json(&mut bridge, serde_json::json!({"type": "get_config"}));
+    let after = send_json(&mut bridge, serde_json::json!({"type": "get_live_conversion"}));
 
     assert_eq!(
-        after["config"]["live_conversion_enabled"], true,
+        after["enabled"], true,
         "reply: {after}"
     );
 }
 
 #[test]
-fn get_config_rereads_config_json_changed_on_disk() {
+fn get_live_conversion_rereads_config_json_changed_on_disk() {
     let (mut bridge, path) = bridge_with_config_file("getcfg_reread", &menu_test_config());
     let changed = crate::config::UserConfig {
         live_conversion_enabled: true,
@@ -1847,10 +1852,10 @@ fn get_config_rereads_config_json_changed_on_disk() {
     };
     crate::config::write_config(&path, &changed).unwrap();
 
-    let reply = send_json(&mut bridge, serde_json::json!({"type": "get_config"}));
+    let reply = send_json(&mut bridge, serde_json::json!({"type": "get_live_conversion"}));
 
     assert_eq!(
-        reply["config"]["live_conversion_enabled"], true,
+        reply["enabled"], true,
         "reply: {reply}"
     );
 }
@@ -1900,14 +1905,14 @@ fn set_live_conversion_without_config_path_replies_error_and_changes_nothing() {
     );
 
     assert_eq!(reply["type"], "error", "reply: {reply}");
-    let message = reply["message"].as_str().unwrap_or_default();
+    let message = reply["error"].as_str().unwrap_or_default();
     assert!(
         message.contains("--user-config"),
         "error should name the fix: {message}"
     );
-    let after = send_json(&mut bridge, serde_json::json!({"type": "get_config"}));
+    let after = send_json(&mut bridge, serde_json::json!({"type": "get_live_conversion"}));
     assert_eq!(
-        after["config"]["live_conversion_enabled"], false,
+        after["enabled"], false,
         "reply: {after}"
     );
 }
@@ -1923,7 +1928,7 @@ fn set_live_conversion_with_unparsable_config_json_replies_error_and_changes_not
     );
 
     assert_eq!(reply["type"], "error", "reply: {reply}");
-    let message = reply["message"].as_str().unwrap_or_default();
+    let message = reply["error"].as_str().unwrap_or_default();
     assert!(
         message.contains(&path.display().to_string()),
         "error should name the file: {message}"

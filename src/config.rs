@@ -768,8 +768,9 @@ impl UserConfigHandle {
 
     /// Sets `live_conversion_enabled` in `config.json` by read-modify-write: the file is
     /// re-read first so a newer write by the settings app is kept, and only this key changes.
-    /// On success the in-memory config and its mtime/size signature follow the file; on any
-    /// error nothing in memory changes.
+    /// On success the in-memory config follows the file; its mtime/size signature is left as it
+    /// was, so the next `reload_if_changed` reads the file once more and picks up a settings-app
+    /// write that landed right after ours. On any error nothing in memory changes.
     pub fn set_live_conversion(&mut self, enabled: bool) -> Result<(), String> {
         const WHAT: &str = "set live_conversion_enabled";
         let Some(path) = &self.path else {
@@ -801,9 +802,6 @@ impl UserConfigHandle {
                 path.display()
             )
         })?;
-        self.last_sig = fs::metadata(path)
-            .ok()
-            .and_then(|meta| meta.modified().ok().map(|m| (m, meta.len())));
         self.config = on_disk.sanitized();
         Ok(())
     }

@@ -407,7 +407,9 @@ final class KaeruInputController: IMKInputController {
     // MARK: - Input Menu (Strongly retained so InputMethodKit's cached menu reference never deallocates!)
 
     /// `ライブ変換` checkmark, as in Apple's Japanese IME; its state mirrors `live_conversion_enabled`
-    /// in config.json, so Kaeru Settings shows the same value.
+    /// in config.json, so Kaeru Settings shows the same value. The engine is the one source of
+    /// truth: a click asks it for the current value before flipping it, so a menu built by another
+    /// controller instance cannot send a stale value.
     private lazy var liveConversionItem: NSMenuItem = {
         let item = NSMenuItem(
             title: "ライブ変換",
@@ -449,41 +451,41 @@ final class KaeruInputController: IMKInputController {
     }()
 
     override func menu() -> NSMenu! {
-        if KaeruBridge.shared.isReady {
-            applyLiveConversionReply(
-                KaeruBridge.shared.sendRequest(["type": "get_config"]),
-                request: "get_config"
-            )
-        } else {
-            NSLog("[KaeruIME] get_config skipped: kaeru-ime engine is not running yet; ライブ変換 checkmark left as it was (it refreshes the next time the menu opens)")
+        if let enabled = requestLiveConversion(["type": "get_live_conversion"]) {
+            liveConversionItem.state = enabled ? .on : .off
         }
         return inputMenu
     }
 
     @objc func toggleLiveConversion(_ sender: Any?) {
-        let enabled = liveConversionItem.state != .on
-        applyLiveConversionReply(
-            KaeruBridge.shared.sendRequest(["type": "set_live_conversion", "enabled": enabled]),
-            request: "set_live_conversion"
-        )
+        guard let current = requestLiveConversion(["type": "get_live_conversion"]),
+              let enabled = requestLiveConversion(["type": "set_live_conversion", "enabled": !current])
+        else { return }
+        liveConversionItem.state = enabled ? .on : .off
     }
 
-    /// Sets the ライブ変換 checkmark from a `{"type":"config"}` reply; on an error reply or no reply,
-    /// logs the cause and leaves the checkmark as it was.
-    private func applyLiveConversionReply(_ reply: [String: Any]?, request: String) {
-        guard let reply = reply else {
+    /// Sends a live-conversion command and returns `enabled` from its
+    /// `{"type":"live_conversion","enabled":…}` reply. Returns nil, after logging why, when the
+    /// engine is not running (never blocks the main thread on an engine start), gave no reply, or
+    /// replied with an error; the checkmark is then left as it was.
+    private func requestLiveConversion(_ payload: [String: Any]) -> Bool? {
+        let request = payload["type"] as? String ?? "?"
+        guard KaeruBridge.shared.isReady else {
+            NSLog("[KaeruIME] %@ skipped: kaeru-ime engine is not running yet; ライブ変換 checkmark left as it was (open the menu again once typing works)", request)
+            return nil
+        }
+        guard let reply = KaeruBridge.shared.sendRequest(payload) else {
             NSLog("[KaeruIME] %@ failed: no reply from kaeru-ime (see the [kaeru-engine] log lines); ライブ変換 checkmark left as it was. Try 「モデル・設定を再読み込み」", request)
-            return
+            return nil
         }
-        guard reply["type"] as? String == "config",
-              let config = reply["config"] as? [String: Any],
-              let enabled = config["live_conversion_enabled"] as? Bool
-        else {
-            let cause = reply["message"] as? String ?? "expected a {\"type\":\"config\"} reply, got \(reply)"
+        guard reply["type"] as? String == "live_conversion", let enabled = reply["enabled"] as? Bool else {
+            // Only the error text or the reply type: never log the reply itself (it could carry typed text).
+            let cause = reply["error"] as? String
+                ?? "expected a live_conversion reply, got type \(reply["type"] as? String ?? "none")"
             NSLog("[KaeruIME] %@ failed: %@; ライブ変換 checkmark left as it was", request, cause)
-            return
+            return nil
         }
-        liveConversionItem.state = enabled ? .on : .off
+        return enabled
     }
 
     @objc func openSettings(_ sender: Any?) {
