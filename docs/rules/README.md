@@ -1,0 +1,4 @@
+# Rules
+
+Durable contracts and doctrines. Each rule states what must hold, why (its grounds), and
+what checks it (a test, a script, a review mission). A rule nobody checks is a wish.
