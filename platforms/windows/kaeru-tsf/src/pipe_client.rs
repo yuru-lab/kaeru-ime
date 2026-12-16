@@ -18,7 +18,11 @@
 //!    `try_send` only when already connected (`0µs` on the UI thread).
 //! 4. **Safe DLL lifetime**: the worker thread holds a `DllObjectGuard` until it exits, preventing
 //!    `CoFreeUnusedLibraries` from unloading `kaeru_tsf.dll` while the thread is still running.
-use serde::{Deserialize, Serialize};
+pub use crate::client_state::{IbusAction, LookupView, PreeditSpan};
+use crate::client_state::{
+    is_ack_response, is_shutdown_envelope, parse_action_response, DEFAULT_IO_TIMEOUT_MS,
+    FAST_IO_TIMEOUT_MS,
+};
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -37,10 +41,6 @@ use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleO
 
 const PIPE_NAME: &str = r"\\.\pipe\kaeru-ime-v2";
 const CONNECT_WAIT_MS: u32 = 15;
-/// Generous timeout for key/conversion requests (long-sentence CPU beam conversion can take ~1-2s).
-const DEFAULT_IO_TIMEOUT_MS: u32 = 2200;
-/// Short timeout for lightweight requests (`set_surrounding_text`, `poll`).
-const FAST_IO_TIMEOUT_MS: u32 = 150;
 /// Cooldown after a failed connection attempt so a stopped server never causes repeated connect stalls.
 const CONNECT_RETRY_COOLDOWN_MS: u64 = 1500;
 
@@ -50,80 +50,17 @@ fn monotonic_ms() -> u64 {
     Instant::now().saturating_duration_since(origin).as_millis() as u64
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PreeditSpan {
-    pub text: String,
-    pub focused: bool,
-    #[serde(default)]
-    pub ghost: bool,
-    #[serde(default)]
-    pub no_underline: bool,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PreeditView {
-    pub visible: bool,
-    pub text: String,
-    pub cursor_chars: u32,
-    #[serde(default)]
-    pub spans: Vec<PreeditSpan>,
-    #[serde(default)]
-    pub ghost_display: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct LookupView {
-    pub visible: bool,
-    pub page_size: u32,
-    pub cursor_pos: u32,
-    #[serde(default = "default_true")]
-    pub cursor_visible: bool,
-    #[serde(default)]
-    pub compact_chip: bool,
-    #[serde(default)]
-    pub candidates: Vec<String>,
-    #[serde(default)]
-    pub annotations: Vec<String>,
-    #[serde(default)]
-    pub phase: String,
-    #[serde(default)]
-    pub detail: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct IbusAction {
-    #[serde(default)]
-    pub context_id: String,
-    #[serde(default)]
-    pub composition_id: u64,
-    #[serde(default)]
-    pub handled: bool,
-    #[serde(default)]
-    pub dismiss_ui: bool,
-    #[serde(default)]
-    pub delete_surrounding_chars: usize,
-    #[serde(default)]
-    pub delete_expected_text: Option<String>,
-    pub commit_text: Option<String>,
-    #[serde(default)]
-    pub preedit: PreeditView,
-    #[serde(default)]
-    pub lookup: LookupView,
-    pub poll_after_ms: Option<u32>,
-    #[serde(default)]
-    pub state: kaeru_engine::InputStateSync,
-}
-
 enum WorkerCmd {
     Request {
         json_line: String,
         timeout_ms: u32,
         connect_if_needed: bool,
         reply: Option<mpsc::SyncSender<Option<IbusAction>>>,
+    },
+    AckRequest {
+        json_line: String,
+        timeout_ms: u32,
+        reply: mpsc::SyncSender<bool>,
     },
     Disconnect,
 }
@@ -343,7 +280,12 @@ impl WorkerState {
         }
     }
 
-    fn execute(&mut self, json_line: &str, timeout_ms: u32, connect_if_needed: bool) -> Option<IbusAction> {
+    fn execute_line(
+        &mut self,
+        json_line: &str,
+        timeout_ms: u32,
+        connect_if_needed: bool,
+    ) -> Option<String> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(20) as u64);
         for attempt in 0..2 {
             let was_connected = self.is_handle_valid();
@@ -365,10 +307,11 @@ impl WorkerState {
                 continue;
             }
             if let Some(line) = self.read_line(deadline) {
-                if let Ok(act) = serde_json::from_str::<IbusAction>(&line) {
-                    return Some(act);
+                if is_shutdown_envelope(&line) {
+                    self.disconnect();
+                    return None;
                 }
-                return None;
+                return Some(line);
             }
             self.disconnect();
             if !was_connected || Instant::now() >= deadline {
@@ -376,6 +319,21 @@ impl WorkerState {
             }
         }
         None
+    }
+
+    fn execute(
+        &mut self,
+        json_line: &str,
+        timeout_ms: u32,
+        connect_if_needed: bool,
+    ) -> Option<IbusAction> {
+        let line = self.execute_line(json_line, timeout_ms, connect_if_needed)?;
+        parse_action_response(&line).ok()
+    }
+
+    fn execute_ack(&mut self, json_line: &str, timeout_ms: u32) -> bool {
+        self.execute_line(json_line, timeout_ms, true)
+            .is_some_and(|line| is_ack_response(&line))
     }
 }
 
@@ -440,6 +398,14 @@ impl PipeClient {
                                     let _ = rep.try_send(res);
                                 }
                             }
+                            WorkerCmd::AckRequest {
+                                json_line,
+                                timeout_ms,
+                                reply,
+                            } => {
+                                let ok = st.execute_ack(&json_line, timeout_ms);
+                                let _ = reply.try_send(ok);
+                            }
                             WorkerCmd::Disconnect => {
                                 st.disconnect();
                             }
@@ -471,19 +437,48 @@ impl PipeClient {
         self.send_request_with_timeout(json_line, FAST_IO_TIMEOUT_MS)
     }
 
+    /// Sends a lightweight request expecting a non-action ack envelope (e.g. `set_surrounding_text`
+    /// -> `{"type":"surrounding_ok"}`) without parsing the reply as an `IbusAction`.
+    pub fn send_ack_fast(&mut self, json_line: &str) -> bool {
+        if !self.can_attempt_io() {
+            return false;
+        }
+        let Some(tx) = self.ensure_worker() else {
+            return false;
+        };
+        let (rep_tx, rep_rx) = mpsc::sync_channel::<bool>(1);
+        if tx
+            .try_send(WorkerCmd::AckRequest {
+                json_line: json_line.to_string(),
+                timeout_ms: FAST_IO_TIMEOUT_MS,
+                reply: rep_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rep_rx
+            .recv_timeout(Duration::from_millis(FAST_IO_TIMEOUT_MS as u64 + 25))
+            .unwrap_or(false)
+    }
+
     /// Non-blocking fire-and-forget notification (`0µs` on the UI thread), sent ONLY if the
-    /// background pipe is already connected. Used for `focus_in`, `focus_out`, and `reset`.
-    pub fn send_fire_and_forget_if_connected(&mut self, json_line: &str) {
+    /// background pipe is already connected. Returns `true` iff the request was actually queued
+    /// onto a connected worker; returns `false` when disconnected or the worker queue is full.
+    pub fn send_fire_and_forget_if_connected(&mut self, json_line: &str) -> bool {
         if !self.is_connected() {
-            return;
+            return false;
         }
         if let Some(ref tx) = self.tx {
-            let _ = tx.try_send(WorkerCmd::Request {
+            tx.try_send(WorkerCmd::Request {
                 json_line: json_line.to_string(),
                 timeout_ms: FAST_IO_TIMEOUT_MS,
                 connect_if_needed: false,
                 reply: None,
-            });
+            })
+            .is_ok()
+        } else {
+            false
         }
     }
 

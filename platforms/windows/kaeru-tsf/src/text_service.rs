@@ -4,6 +4,12 @@
 //!   key acceptance decisions.
 //! - Talks to `kaeru-ime.exe tsf-server` over `\\.\pipe\kaeru-ime-v2` on `OnKeyDown` / `OnSetFocus` / `WM_TIMER`.
 //! - Applies inline `preedit` & `commit_text` via `ITfContextComposition` + `ITfInsertAtSelection`.
+use crate::client_state::{
+    commit_requires_existing_composition, decide_test_key_down, key_request_timeout_ms,
+    needs_async_edit_session, next_async_commit_queued, next_pending_reset_after_flush,
+    next_pending_reset_after_notify, reconcile_poll_action, resolve_key_down_outcome,
+    KeyDownOutcome,
+};
 use crate::display_attr::{
     enum_display_attributes, get_display_attribute_info, DisplayAttrAtoms,
 };
@@ -12,9 +18,9 @@ use crate::langbar::{launch_kaeru_settings, KaeruLangBarButton, LangBarStateHand
 use crate::pipe_client::{IbusAction, PipeClient};
 use crate::popup::CandidatePopup;
 use crate::registration::CLSID_KAERU_TSF;
-use kaeru_engine::{ImeKey, ImeModifiers, InputCommand, InputKeyFsm, InputModeKind};
+use kaeru_engine::{ImeKey, ImeModifiers, InputModeKind};
 use serde_json::json;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::core::{implement, BSTR, GUID, IUnknown, Interface, Result as WinResult, VARIANT};
 use windows::Win32::Foundation::{
@@ -99,7 +105,9 @@ struct InnerState {
     input_scope_sensitive: bool,
     ui_element_only: bool,
     pending_focus_in: bool,
+    pending_reset: bool,
     pending_clear_idle_context: bool,
+    async_commit_queued: bool,
     last_preedit: String,
     last_cursor_chars: u32,
     last_anchor: Option<RECT>,
@@ -132,7 +140,9 @@ impl Default for InnerState {
             input_scope_sensitive: false,
             ui_element_only: false,
             pending_focus_in: false,
+            pending_reset: false,
             pending_clear_idle_context: false,
+            async_commit_queued: false,
             last_preedit: String::new(),
             last_cursor_chars: 0,
             last_anchor: None,
@@ -365,6 +375,26 @@ impl KaeruTextService {
         }
     }
 
+    fn request_readwrite_edit_session(
+        context: &ITfContext,
+        client_id: u32,
+        session: &ITfEditSession,
+    ) {
+        unsafe {
+            let sync_res = context
+                .RequestEditSession(client_id, session, TF_ES_SYNC | TF_ES_READWRITE)
+                .map(|hr| hr.0)
+                .map_err(|e| e.code().0);
+            if needs_async_edit_session(sync_res) {
+                let _ = context.RequestEditSession(
+                    client_id,
+                    session,
+                    TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+                );
+            }
+        }
+    }
+
     fn clear_pure_ghost_composition(
         inner: &Rc<RefCell<InnerState>>,
         context: &ITfContext,
@@ -377,18 +407,7 @@ impl KaeruTextService {
             _dll_guard: crate::DllObjectGuard::new(),
         }
         .into();
-        unsafe {
-            if context
-                .RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READWRITE)
-                .is_err()
-            {
-                let _ = context.RequestEditSession(
-                    client_id,
-                    &session,
-                    TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
-                );
-            }
-        }
+        Self::request_readwrite_edit_session(context, client_id, &session);
     }
 
     fn apply_action_with_context(
@@ -397,7 +416,24 @@ impl KaeruTextService {
         context: &ITfContext,
         action: &IbusAction,
     ) {
-        let (client_id, langbar_handle, direct_mode, tm_opt) = {
+        Self::apply_action_with_context_inner(inner, comp_sink, context, action, false);
+    }
+
+    fn apply_action_with_context_inner(
+        inner: &Rc<RefCell<InnerState>>,
+        comp_sink: &ITfCompositionSink,
+        context: &ITfContext,
+        action: &IbusAction,
+        only_if_composing: bool,
+    ) {
+        let (
+            client_id,
+            langbar_handle,
+            direct_mode,
+            tm_opt,
+            has_active_comp_at_schedule,
+            was_async_commit_queued,
+        ) = {
             let Ok(mut st) = inner.try_borrow_mut() else {
                 return;
             };
@@ -410,6 +446,8 @@ impl KaeruTextService {
                 st.langbar_handle.clone(),
                 st.direct_mode,
                 st.thread_mgr.clone(),
+                st.composition.is_some() && !st.pure_ghost_composition,
+                st.async_commit_queued,
             )
         };
         Self::sync_openclose_compartment(tm_opt.as_ref(), client_id, !direct_mode);
@@ -470,29 +508,38 @@ impl KaeruTextService {
             edit_action.lookup = effective_lookup.clone();
         }
 
-        // Run synchronous ITfEditSession to commit text / update inline composition / query caret RECT
+        // Run synchronous ITfEditSession (retrying with TF_ES_ASYNCDONTCARE on TF_E_SYNCHRONOUS
+        // or COM error) to commit text / update inline composition / query caret RECT.
         {
+            let has_commit_text = edit_action.commit_text.is_some();
+            let effective_only_if_composing = commit_requires_existing_composition(
+                only_if_composing,
+                has_commit_text,
+                has_active_comp_at_schedule,
+                was_async_commit_queued,
+            );
+            let session_ran = Rc::new(Cell::new(false));
             let _edit_guard = InternalEditGuard::new(inner);
             let session: ITfEditSession = KaeruEditSession {
                 inner: Rc::clone(inner),
                 comp_sink: comp_sink.clone(),
                 context: context.clone(),
                 action: edit_action,
+                only_if_composing: effective_only_if_composing,
+                ran: Rc::clone(&session_ran),
                 _dll_guard: crate::DllObjectGuard::new(),
             }
             .into();
-
-            unsafe {
-                if context
-                    .RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READWRITE)
-                    .is_err()
-                {
-                    let _ = context.RequestEditSession(
-                        client_id,
-                        &session,
-                        TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
-                    );
-                }
+            Self::request_readwrite_edit_session(context, client_id, &session);
+            if let Ok(mut st) = inner.try_borrow_mut() {
+                let still_has_comp = st.composition.is_some() && !st.pure_ghost_composition;
+                st.async_commit_queued = next_async_commit_queued(
+                    st.async_commit_queued,
+                    has_commit_text,
+                    has_active_comp_at_schedule,
+                    session_ran.get(),
+                    still_has_comp,
+                );
             }
         }
 
@@ -525,20 +572,27 @@ impl KaeruTextService {
             .try_borrow_mut()
             .ok()
             .and_then(|mut p| p.send_request(&payload.to_string()));
-        let (ctx_opt, lb_opt) = {
+        let (ctx_opt, lb_opt, synced_direct_mode) = {
             let Ok(mut st) = inner.try_borrow_mut() else {
                 return;
             };
             if let Some(ref a) = act_opt {
-                st.mode_kind = a.state.mode;
-                st.direct_mode = a.state.direct_mode;
+                let has_active_comp = st.composition.is_some() && !st.pure_ghost_composition;
+                st.mode_kind = reconcile_poll_action(st.mode_kind, has_active_comp, a);
+                if a.handled || !has_active_comp {
+                    st.direct_mode = a.state.direct_mode;
+                }
             }
-            (st.active_context.clone(), st.langbar_handle.clone())
+            (
+                st.active_context.clone(),
+                st.langbar_handle.clone(),
+                st.direct_mode,
+            )
         };
-        if let Some(ref act) = act_opt {
+        if act_opt.is_some() {
             if let Some(ref lb) = lb_opt {
                 if let Ok(h) = lb.try_borrow() {
-                    h.sync_direct_mode(act.state.direct_mode);
+                    h.sync_direct_mode(synced_direct_mode);
                 }
             }
         }
@@ -720,7 +774,7 @@ impl ITfTextInputProcessor_Impl for KaeruTextService_Impl {
         let pipe_to_disconnect = if let Ok(mut st) = self.inner.try_borrow_mut() {
             let cid = st.context_id.clone();
             if let Ok(mut pipe) = st.pipe.try_borrow_mut() {
-                pipe.send_fire_and_forget_if_connected(
+                let _ = pipe.send_fire_and_forget_if_connected(
                     &json!({"type": "focus_out", "context_id": cid}).to_string(),
                 );
             }
@@ -730,11 +784,13 @@ impl ITfTextInputProcessor_Impl for KaeruTextService_Impl {
             }
             st.popup = None;
             st.composition = None;
+            st.async_commit_queued = false;
             st.last_preedit.clear();
             st.pure_ghost_composition = false;
             st.active_context = None;
             st.mode_kind = InputModeKind::Idle;
             st.pending_focus_in = false;
+            st.pending_reset = false;
             st.pending_clear_idle_context = false;
 
             if let Some(tm) = st.thread_mgr.take() {
@@ -848,7 +904,9 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
             self.inner.try_borrow_mut()
         {
             st.active_context = new_ctx.clone();
+            let had_comp = st.composition.is_some();
             st.composition = None;
+            st.async_commit_queued = false;
             st.last_preedit.clear();
             st.last_cursor_chars = 0;
             st.mode_kind = InputModeKind::Idle;
@@ -862,13 +920,23 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
                 let is_connected = st.pipe.try_borrow().map(|p| p.is_connected()).unwrap_or(false);
                 if is_connected {
                     let ev = if new_ctx.is_some() { "focus_in" } else { "focus_out" };
-                    if let Ok(mut pipe) = st.pipe.try_borrow_mut() {
-                        pipe.send_fire_and_forget_if_connected(
-                            &json!({"type": ev, "context_id": cid}).to_string(),
-                        );
+                    let sent = st
+                        .pipe
+                        .try_borrow_mut()
+                        .map(|mut pipe| {
+                            pipe.send_fire_and_forget_if_connected(
+                                &json!({"type": ev, "context_id": cid}).to_string(),
+                            )
+                        })
+                        .unwrap_or(false);
+                    if had_comp && (new_ctx.is_some() || !sent) {
+                        st.pending_reset = next_pending_reset_after_notify(st.pending_reset, false);
                     }
                     st.pending_focus_in = false;
                 } else {
+                    if had_comp {
+                        st.pending_reset = next_pending_reset_after_notify(st.pending_reset, false);
+                    }
                     st.pending_focus_in = new_ctx.is_some();
                 }
             }
@@ -966,11 +1034,16 @@ impl ITfTextEditSink_Impl for KaeruTextService_Impl {
                 popup.hide();
             }
             let cid = st.context_id.clone();
-            if let Ok(mut pipe) = st.pipe.try_borrow_mut() {
-                pipe.send_fire_and_forget_if_connected(
-                    &json!({"type": "reset", "context_id": cid}).to_string(),
-                );
-            }
+            let sent = st
+                .pipe
+                .try_borrow_mut()
+                .map(|mut pipe| {
+                    pipe.send_fire_and_forget_if_connected(
+                        &json!({"type": "reset", "context_id": cid}).to_string(),
+                    )
+                })
+                .unwrap_or(false);
+            st.pending_reset = next_pending_reset_after_notify(st.pending_reset, sent);
             (
                 st.pure_ghost_composition,
                 st.client_id,
@@ -1020,101 +1093,58 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
         {
             return Ok(false.into());
         }
-        // Fast `<1µs` zero-IPC key acceptance query using the shared core `InputKeyFsm`
-        // against the server's last authoritative `InputStateSync`.
+        // Fast `<1µs` zero-IPC key acceptance query using `client_state::decide_test_key_down`.
         // CRITICAL: Never perform blocking IPC inside `OnTestKeyDown`!
-        let cmd = InputKeyFsm::decide(
+        let has_active_comp = st.composition.is_some() && !st.pure_ghost_composition;
+        let has_any_comp = st.composition.is_some();
+        let can_try = st
+            .pipe
+            .try_borrow()
+            .map(|p| p.can_attempt_io())
+            .unwrap_or(false);
+        let decision = decide_test_key_down(
             st.mode_kind,
+            st.direct_mode,
+            has_active_comp,
+            has_any_comp,
+            can_try,
             key,
             mods,
-            st.direct_mode,
-            false,
-            true,
         );
-        match cmd {
-            InputCommand::PassThrough { clear_idle_context } => {
-                // In Direct (English) mode, let ASCII typing / digits / Tab / Space / Backspace / Esc / nav
-                // reach `OnKeyDown` so the shared Rust core can compose underline-free English words with
-                // <0.2ms inline completion, typo correction, and 1-key Backspace undo! Also forward
-                // modifier shortcuts while an English composition is active so it commits before passing through.
-                let want_direct_english = st.direct_mode
-                    && ((st.composition.is_some() && (mods.ctrl || mods.alt || mods.super_or_meta))
-                        || (!mods.ctrl
-                            && !mods.alt
-                            && !mods.super_or_meta
-                            && matches!(
-                                key,
-                                ImeKey::Char(_)
-                                    | ImeKey::DigitSelect(_, _)
-                                    | ImeKey::Space
-                                    | ImeKey::Backspace
-                                    | ImeKey::Tab
-                                    | ImeKey::Escape
-                                    | ImeKey::Enter
-                                    | ImeKey::Left
-                                    | ImeKey::Right
-                                    | ImeKey::Up
-                                    | ImeKey::Down
-                                    | ImeKey::Home
-                                    | ImeKey::End
-                                    | ImeKey::Delete
-                            )));
-                if want_direct_english {
-                    let can_try = st
-                        .pipe
-                        .try_borrow()
-                        .map(|p| p.can_attempt_io())
-                        .unwrap_or(false);
-                    return Ok(can_try.into());
-                }
-                if clear_idle_context {
-                    st.pending_clear_idle_context = true;
-                }
-                Ok(false.into())
+        if decision.dismiss_zero_query {
+            st.mode_kind = InputModeKind::Idle;
+            if decision.clear_idle_context {
+                st.pending_clear_idle_context = true;
             }
-            InputCommand::ZeroQueryDismiss {
-                pass_through: true,
-                clear_idle_context,
-            } => {
-                st.mode_kind = InputModeKind::Idle;
-                if clear_idle_context {
-                    st.pending_clear_idle_context = true;
-                }
-                if let Some(ref popup) = st.popup {
-                    popup.set_poll_timer(None);
-                    popup.hide();
-                }
-                let cid = st.context_id.clone();
-                if let Ok(mut pipe) = st.pipe.try_borrow_mut() {
+            if let Some(ref popup) = st.popup {
+                popup.set_poll_timer(None);
+                popup.hide();
+            }
+            let cid = st.context_id.clone();
+            let sent = st
+                .pipe
+                .try_borrow_mut()
+                .map(|mut pipe| {
                     pipe.send_fire_and_forget_if_connected(
                         &json!({"type": "reset", "context_id": cid}).to_string(),
-                    );
+                    )
+                })
+                .unwrap_or(false);
+            st.pending_reset = next_pending_reset_after_notify(st.pending_reset, sent);
+            let need_clear_ghost = st.pure_ghost_composition;
+            let client_id = st.client_id;
+            drop(st);
+            if need_clear_ghost {
+                if let Some(ctx) = pic {
+                    KaeruTextService::clear_pure_ghost_composition(&self.inner, ctx, client_id);
                 }
-                let need_clear_ghost = st.pure_ghost_composition;
-                let client_id = st.client_id;
-                drop(st);
-                if need_clear_ghost {
-                    if let Some(ctx) = pic {
-                        KaeruTextService::clear_pure_ghost_composition(
-                            &self.inner,
-                            ctx,
-                            client_id,
-                        );
-                    }
-                }
-                Ok(false.into())
             }
-            _ => {
-                // Zero-I/O `<100ns` check: if server recently failed to connect (cooldown active),
-                // pass keys straight through so user can always type ASCII with zero delay!
-                let can_try = st
-                    .pipe
-                    .try_borrow()
-                    .map(|p| p.can_attempt_io())
-                    .unwrap_or(false);
-                Ok(can_try.into())
-            }
+            return Ok(false.into());
         }
+        if decision.clear_idle_context {
+            st.pending_clear_idle_context = true;
+        }
+        Ok(decision.eat_key.into())
     }
 
     fn OnTestKeyUp(
@@ -1139,24 +1169,36 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             secure_mode,
             mut input_scope_sensitive,
             direct_mode_cached,
+            mode_kind_before_ipc,
+            has_active_comp_before_ipc,
             tm_opt,
             is_idle_start,
             client_id_for_read,
             pending_clear,
             pending_focus_in,
+            pending_reset,
             cid,
             pipe_rc,
         ) = match self.inner.try_borrow_mut() {
             Ok(mut st) => {
+                // Cancel any pending live-conversion `WM_TIMER` poll before handling a new key
+                // (parity with macOS `cancelPoll()` and Linux `g_source_remove()`).
+                if let Some(ref popup) = st.popup {
+                    popup.set_poll_timer(None);
+                }
                 st.active_context = Some(context.clone());
                 let p_focus = st.pending_focus_in;
                 st.pending_focus_in = false;
+                let p_reset = st.pending_reset;
                 let p_clear = st.pending_clear_idle_context;
                 st.pending_clear_idle_context = false;
+                let has_active_comp = st.composition.is_some() && !st.pure_ghost_composition;
                 (
                     st.secure_mode,
                     st.input_scope_sensitive,
                     st.direct_mode,
+                    st.mode_kind,
+                    has_active_comp,
                     st.thread_mgr.clone(),
                     matches!(
                         st.mode_kind,
@@ -1165,6 +1207,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                     st.client_id,
                     p_clear,
                     p_focus,
+                    p_reset,
                     st.context_id.clone(),
                     Rc::clone(&st.pipe),
                 )
@@ -1205,6 +1248,23 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             }
         }
 
+        // Deferred reset flush: if a prior local commit/cancel or termination could not notify
+        // `tsf-server` (e.g. pipe timed out / disconnected / in cooldown), flush `reset`
+        // synchronously before surrounding-text sync or key dispatch so stale server `Composing`
+        // state is never resurrected after reconnect.
+        if pending_reset {
+            let flushed_ok = pipe_rc
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut pipe| {
+                    pipe.send_request_fast(&json!({"type": "reset", "context_id": cid}).to_string())
+                })
+                .is_some();
+            if let Ok(mut st) = self.inner.try_borrow_mut() {
+                st.pending_reset = next_pending_reset_after_flush(flushed_ok);
+            }
+        }
+
         // OS responsibility #1: read surrounding text (both `left_context` and `right_context`)
         // from the focused Windows app when starting a new composition from `Idle`.
         if is_idle_start {
@@ -1233,7 +1293,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             };
             if let Some((text_all, cursor_pos)) = sync_pair {
                 if let Ok(mut pipe) = pipe_rc.try_borrow_mut() {
-                    let _ = pipe.send_request_fast(
+                    let _ = pipe.send_ack_fast(
                         &json!({
                             "type": "set_surrounding_text",
                             "context_id": cid,
@@ -1293,8 +1353,10 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
 
         // OS responsibility #2: forward OS-agnostic `(ImeKey, ImeModifiers)` to the shared FSM
         // core via the background IPC worker (with zero `InnerState` borrow held during wait!).
+        let timeout_ms =
+            key_request_timeout_ms(key, mods, mode_kind_before_ipc, has_active_comp_before_ipc);
         let act_opt = pipe_rc.try_borrow_mut().ok().and_then(|mut pipe| {
-            pipe.send_request(
+            pipe.send_request_with_timeout(
                 &json!({
                     "type": "ime_key_event",
                     "context_id": cid,
@@ -1302,100 +1364,150 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                     "mods": mods,
                 })
                 .to_string(),
+                timeout_ms,
             )
         });
 
-        let Some(action) = act_opt else {
-            return Ok(false.into());
-        };
-        // OS responsibility #3: sync authoritative FSM state & render preedit/commit/popup.
-        if action.handled {
-            KaeruTextService::apply_action_with_context(&self.inner, &comp_sink, context, &action);
-            Ok(true.into())
-        } else if action.commit_text.is_some() {
-            // Marked-word English commit + pass-through (e.g. Enter / Left / Right / Ctrl+A):
-            // commit the active English word synchronously first, then let the app handle the key!
-            KaeruTextService::apply_action_with_context(&self.inner, &comp_sink, context, &action);
-            Ok(false.into())
-        } else {
-            let show_ghost_chip = action.preedit.visible && !action.preedit.text.is_empty();
-            if show_ghost_chip || action.poll_after_ms.is_some() {
-                KaeruTextService::ensure_popup(&self.inner, &comp_sink);
+        let (has_active_comp_now, last_preedit_now, direct_mode_now) = self
+            .inner
+            .try_borrow()
+            .map(|st| {
+                (
+                    st.composition.is_some() && !st.pure_ghost_composition,
+                    st.last_preedit.clone(),
+                    st.direct_mode,
+                )
+            })
+            .unwrap_or((has_active_comp_before_ipc, String::new(), direct_mode_cached));
+
+        // OS responsibility #3: sync authoritative FSM state & render preedit/commit/popup,
+        // or run local Enter/Escape recovery if IPC failed/desynced with an open composition.
+        match resolve_key_down_outcome(
+            key,
+            mods,
+            has_active_comp_now,
+            &last_preedit_now,
+            &cid,
+            direct_mode_now,
+            act_opt,
+        ) {
+            KeyDownOutcome::ApplyServerAction { action, consumed } => {
+                KaeruTextService::apply_action_with_context(&self.inner, &comp_sink, context, &action);
+                Ok(consumed.into())
             }
-            let mut ghost_anchor: Option<RECT> = None;
-            if show_ghost_chip {
-                let cap = Rc::new(RefCell::new(None::<RECT>));
-                let reader: ITfEditSession = ReadCaretRectSession {
-                    context: context.clone(),
-                    out: Rc::clone(&cap),
-                    _dll_guard: crate::DllObjectGuard::new(),
-                }
-                .into();
-                unsafe {
-                    let _ = context.RequestEditSession(
-                        client_id_for_read,
-                        &reader,
-                        TF_ES_SYNC | TF_ES_READ,
-                    );
-                }
-                ghost_anchor = cap
-                    .borrow_mut()
-                    .take()
-                    .or_else(|| unsafe { query_caret_fallback_rect() });
-            }
-            let (lb_opt, need_clear_ghost, client_id) =
-                if let Ok(mut st) = self.inner.try_borrow_mut() {
-                    st.mode_kind = action.state.mode;
-                    st.direct_mode = action.state.direct_mode;
-                    if let Some(rc) = ghost_anchor {
-                        st.last_anchor = Some(rc);
+            KeyDownOutcome::ApplyLocalRecovery { action, send_reset } => {
+                KaeruTextService::apply_action_with_context_inner(
+                    &self.inner,
+                    &comp_sink,
+                    context,
+                    &action,
+                    true,
+                );
+                if send_reset {
+                    let sent = pipe_rc
+                        .try_borrow_mut()
+                        .map(|mut pipe| {
+                            pipe.send_fire_and_forget_if_connected(
+                                &json!({"type": "reset", "context_id": cid}).to_string(),
+                            )
+                        })
+                        .unwrap_or(false);
+                    if let Ok(mut st) = self.inner.try_borrow_mut() {
+                        st.pending_reset = next_pending_reset_after_notify(st.pending_reset, sent);
                     }
-                    if show_ghost_chip {
-                        let anchor = ghost_anchor.or(st.last_anchor);
-                        if let Some(ref popup) = st.popup {
-                            let pill_text = action
-                                .preedit
-                                .ghost_display
-                                .clone()
-                                .unwrap_or_else(|| action.preedit.text.clone());
-                            let chip = crate::pipe_client::LookupView {
-                                visible: true,
-                                page_size: 1,
-                                cursor_pos: 0,
-                                cursor_visible: true,
-                                compact_chip: true,
-                                candidates: vec![pill_text],
-                                annotations: vec!["Tab".to_string()],
-                                phase: "english_ghost".to_string(),
-                                detail: String::new(),
-                            };
-                            popup.update(&chip, anchor);
-                            popup.set_poll_timer(action.poll_after_ms);
-                        }
-                    } else if action.dismiss_ui {
-                        if let Some(ref popup) = st.popup {
-                            popup.hide();
-                            popup.set_poll_timer(action.poll_after_ms);
-                        }
-                    } else if action.poll_after_ms.is_some() {
-                        if let Some(ref popup) = st.popup {
-                            popup.set_poll_timer(action.poll_after_ms);
-                        }
-                    }
-                    let cg = action.dismiss_ui && st.pure_ghost_composition;
-                    (st.langbar_handle.clone(), cg, st.client_id)
-                } else {
-                    (None, false, 0)
-                };
-            if need_clear_ghost {
-                KaeruTextService::clear_pure_ghost_composition(&self.inner, context, client_id);
-            }
-            if let Some(ref lb) = lb_opt {
-                if let Ok(h) = lb.try_borrow() {
-                    h.sync_direct_mode(action.state.direct_mode);
                 }
+                Ok(true.into())
             }
-            Ok(false.into())
+            KeyDownOutcome::PassThrough => Ok(false.into()),
+            KeyDownOutcome::HandleUnhandledServerAction(action) => {
+                let show_ghost_chip = action.preedit.visible && !action.preedit.text.is_empty();
+                if show_ghost_chip || action.poll_after_ms.is_some() {
+                    KaeruTextService::ensure_popup(&self.inner, &comp_sink);
+                }
+                let mut ghost_anchor: Option<RECT> = None;
+                if show_ghost_chip {
+                    let cap = Rc::new(RefCell::new(None::<RECT>));
+                    let reader: ITfEditSession = ReadCaretRectSession {
+                        context: context.clone(),
+                        out: Rc::clone(&cap),
+                        _dll_guard: crate::DllObjectGuard::new(),
+                    }
+                    .into();
+                    unsafe {
+                        let _ = context.RequestEditSession(
+                            client_id_for_read,
+                            &reader,
+                            TF_ES_SYNC | TF_ES_READ,
+                        );
+                    }
+                    ghost_anchor = cap
+                        .borrow_mut()
+                        .take()
+                        .or_else(|| unsafe { query_caret_fallback_rect() });
+                }
+                let (lb_opt, need_clear_ghost, client_id, synced_direct_mode) =
+                    if let Ok(mut st) = self.inner.try_borrow_mut() {
+                        let has_active_comp =
+                            st.composition.is_some() && !st.pure_ghost_composition;
+                        st.mode_kind = reconcile_poll_action(st.mode_kind, has_active_comp, &action);
+                        if !has_active_comp {
+                            st.direct_mode = action.state.direct_mode;
+                        }
+                        if let Some(rc) = ghost_anchor {
+                            st.last_anchor = Some(rc);
+                        }
+                        if show_ghost_chip {
+                            let anchor = ghost_anchor.or(st.last_anchor);
+                            if let Some(ref popup) = st.popup {
+                                let pill_text = action
+                                    .preedit
+                                    .ghost_display
+                                    .clone()
+                                    .unwrap_or_else(|| action.preedit.text.clone());
+                                let chip = crate::pipe_client::LookupView {
+                                    visible: true,
+                                    page_size: 1,
+                                    cursor_pos: 0,
+                                    cursor_visible: true,
+                                    compact_chip: true,
+                                    candidates: vec![pill_text],
+                                    annotations: vec!["Tab".to_string()],
+                                    phase: "english_ghost".to_string(),
+                                    detail: String::new(),
+                                };
+                                popup.update(&chip, anchor);
+                                popup.set_poll_timer(action.poll_after_ms);
+                            }
+                        } else if action.dismiss_ui {
+                            if let Some(ref popup) = st.popup {
+                                popup.hide();
+                                popup.set_poll_timer(action.poll_after_ms);
+                            }
+                        } else if action.poll_after_ms.is_some() {
+                            if let Some(ref popup) = st.popup {
+                                popup.set_poll_timer(action.poll_after_ms);
+                            }
+                        }
+                        let cg = action.dismiss_ui && st.pure_ghost_composition;
+                        (
+                            st.langbar_handle.clone(),
+                            cg,
+                            st.client_id,
+                            st.direct_mode,
+                        )
+                    } else {
+                        (None, false, 0, direct_mode_now)
+                    };
+                if need_clear_ghost {
+                    KaeruTextService::clear_pure_ghost_composition(&self.inner, context, client_id);
+                }
+                if let Some(ref lb) = lb_opt {
+                    if let Ok(h) = lb.try_borrow() {
+                        h.sync_direct_mode(synced_direct_mode);
+                    }
+                }
+                Ok(false.into())
+            }
         }
     }
 
@@ -1423,6 +1535,7 @@ impl ITfCompositionSink_Impl for KaeruTextService_Impl {
             let pg = st.pure_ghost_composition;
             st.pure_ghost_composition = false;
             st.composition = None;
+            st.async_commit_queued = false;
             st.last_preedit.clear();
             st.last_cursor_chars = 0;
             st.mode_kind = InputModeKind::Idle;
@@ -1431,11 +1544,16 @@ impl ITfCompositionSink_Impl for KaeruTextService_Impl {
                 popup.hide();
             }
             let cid = st.context_id.clone();
-            if let Ok(mut pipe) = st.pipe.try_borrow_mut() {
-                pipe.send_fire_and_forget_if_connected(
-                    &json!({"type": "reset", "context_id": cid}).to_string(),
-                );
-            }
+            let sent = st
+                .pipe
+                .try_borrow_mut()
+                .map(|mut pipe| {
+                    pipe.send_fire_and_forget_if_connected(
+                        &json!({"type": "reset", "context_id": cid}).to_string(),
+                    )
+                })
+                .unwrap_or(false);
+            st.pending_reset = next_pending_reset_after_notify(st.pending_reset, sent);
             pg
         } else {
             false
@@ -1490,10 +1608,12 @@ struct ClearGhostEditSession {
 
 impl ITfEditSession_Impl for ClearGhostEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> WinResult<()> {
+        let _edit_guard = InternalEditGuard::new(&self.inner);
         let taken = if let Ok(mut st) = self.inner.try_borrow_mut() {
             st.last_preedit.clear();
             st.last_cursor_chars = 0;
             st.pure_ghost_composition = false;
+            st.async_commit_queued = false;
             st.composition.take()
         } else {
             None
@@ -1507,9 +1627,6 @@ impl ITfEditSession_Impl for ClearGhostEditSession_Impl {
                 let _ = comp.EndComposition(ec);
             }
         }
-        if let Ok(mut st) = self.inner.try_borrow_mut() {
-            st.last_internal_edit_at = Some(std::time::Instant::now());
-        }
         Ok(())
     }
 }
@@ -1520,11 +1637,15 @@ struct KaeruEditSession {
     comp_sink: ITfCompositionSink,
     context: ITfContext,
     action: IbusAction,
+    only_if_composing: bool,
+    ran: Rc<Cell<bool>>,
     _dll_guard: crate::DllObjectGuard,
 }
 
 impl ITfEditSession_Impl for KaeruEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> WinResult<()> {
+        self.ran.set(true);
+        let _edit_guard = InternalEditGuard::new(&self.inner);
         // 1. Handle commit_text first (ends active composition with committed text or inserts at caret).
         //    Drop `RefMut` before calling `EndComposition` so re-entrant `OnCompositionTerminated`
         //    callbacks never collide with an active `RefCell` borrow.
@@ -1540,7 +1661,11 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                 .collect();
             let taken_comp = if let Ok(mut st) = self.inner.try_borrow_mut() {
                 st.last_preedit.clear();
-                st.composition.take()
+                let comp = st.composition.take();
+                if comp.is_some() {
+                    st.async_commit_queued = false;
+                }
+                comp
             } else {
                 None
             };
@@ -1613,7 +1738,7 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                         }
                     }
                 }
-            } else if !utf16.is_empty() {
+            } else if !utf16.is_empty() && !self.only_if_composing {
                 if let Ok(insert) = self.context.cast::<ITfInsertAtSelection>() {
                     unsafe {
                         let _ = insert.InsertTextAtSelection(ec, TF_IAS_NOQUERY, &utf16);
@@ -1764,6 +1889,7 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
             let taken_comp = if let Ok(mut st) = self.inner.try_borrow_mut() {
                 st.last_preedit.clear();
                 st.pure_ghost_composition = false;
+                st.async_commit_queued = false;
                 st.composition.take()
             } else {
                 None
@@ -1772,6 +1898,7 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                 // Preedit hidden without commit -> cancel & clean up composition
                 unsafe {
                     if let Ok(range) = comp.GetRange() {
+                        DisplayAttrAtoms::clear_range(&self.context, ec, &range);
                         let _ = range.SetText(ec, 0, &[]);
                     }
                     let _ = comp.EndComposition(ec);
@@ -1818,9 +1945,6 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
             }
         }
 
-        if let Ok(mut st) = self.inner.try_borrow_mut() {
-            st.last_internal_edit_at = Some(std::time::Instant::now());
-        }
         Ok(())
     }
 }
