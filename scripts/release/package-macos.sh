@@ -10,9 +10,9 @@ PKG_NAME="kaeru-ime-macos-${ARCH}"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-if [[ ! -d "$OUT_DIR/KaeruIME.app" ]]; then
-  "$ROOT/platforms/macos/build-macos.sh" "$OUT_DIR"
-fi
+# Always rebuild: build-macos.sh is where the macOS minimum-version check runs, so a stale
+# dist/KaeruIME.app is never packaged unchecked (docs/rules/macos-minimum-version.md).
+"$ROOT/platforms/macos/build-macos.sh" "$OUT_DIR"
 
 PACK_DIR="$STAGE/$PKG_NAME"
 mkdir -p "$PACK_DIR/licenses" "$OUT_DIR"
