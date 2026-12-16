@@ -1,0 +1,394 @@
+//! OS-agnostic Windows TSF client state machine, key-acceptance policy, edit-session scheduling,
+//! poll reconciliation, and Named Pipe JSON wire validation.
+//!
+//! Kept free of Win32/COM types so every transition in `docs/models/windows-tsf-composition.md`
+//! is verified directly on Linux and Windows hosts.
+use kaeru_engine::{ImeKey, ImeModifiers, InputCommand, InputKeyFsm, InputModeKind, InputStateSync};
+use serde::{Deserialize, Serialize};
+
+/// Generous timeout for normal key/conversion requests.
+pub const DEFAULT_IO_TIMEOUT_MS: u32 = 2200;
+/// Extended timeout for `Enter` commits while composing/converting so live conversion
+/// (`budget_ms <= 1600`) plus `tsf-server` mutex wait finishes cleanly.
+pub const COMMIT_IO_TIMEOUT_MS: u32 = 3500;
+/// Short timeout for lightweight requests (`set_surrounding_text`, `focus_in`, `poll`).
+pub const FAST_IO_TIMEOUT_MS: u32 = 150;
+/// Windows TSF `TF_E_SYNCHRONOUS` (`0x80040208`) returned in `phrSession` when a host refuses a
+/// synchronous `ITfContext::RequestEditSession`.
+pub const TF_E_SYNCHRONOUS_HR: i32 = 0x8004_0208u32 as i32;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreeditSpan {
+    pub text: String,
+    pub focused: bool,
+    #[serde(default)]
+    pub ghost: bool,
+    #[serde(default)]
+    pub no_underline: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreeditView {
+    pub visible: bool,
+    pub text: String,
+    pub cursor_chars: u32,
+    #[serde(default)]
+    pub spans: Vec<PreeditSpan>,
+    #[serde(default)]
+    pub ghost_display: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupView {
+    pub visible: bool,
+    pub page_size: u32,
+    pub cursor_pos: u32,
+    #[serde(default = "default_true")]
+    pub cursor_visible: bool,
+    #[serde(default)]
+    pub compact_chip: bool,
+    #[serde(default)]
+    pub candidates: Vec<String>,
+    #[serde(default)]
+    pub annotations: Vec<String>,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IbusAction {
+    #[serde(default)]
+    pub context_id: String,
+    #[serde(default)]
+    pub composition_id: u64,
+    #[serde(default)]
+    pub handled: bool,
+    #[serde(default)]
+    pub dismiss_ui: bool,
+    #[serde(default)]
+    pub delete_surrounding_chars: usize,
+    #[serde(default)]
+    pub delete_expected_text: Option<String>,
+    pub commit_text: Option<String>,
+    #[serde(default)]
+    pub preedit: PreeditView,
+    #[serde(default)]
+    pub lookup: LookupView,
+    pub poll_after_ms: Option<u32>,
+    #[serde(default)]
+    pub state: InputStateSync,
+}
+
+/// Decision returned by `OnTestKeyDown` without performing any pipe I/O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TestKeyDownDecision {
+    pub eat_key: bool,
+    pub clear_idle_context: bool,
+    pub dismiss_zero_query: bool,
+}
+
+/// Resolution of a single `OnKeyDown` IPC round-trip against active client composition state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyDownOutcome {
+    /// Apply the returned server action and return `consumed` to TSF.
+    ApplyServerAction { action: IbusAction, consumed: bool },
+    /// Apply a locally synthesized commit/cancel action to close an active non-ghost TSF
+    /// composition, optionally notify `tsf-server` with a fire-and-forget `reset`, and consume
+    /// the key so `Enter` never leaks a newline.
+    ApplyLocalRecovery {
+        action: IbusAction,
+        send_reset: bool,
+    },
+    /// Server returned an unhandled non-commit action (e.g. Direct English ghost update/dismiss).
+    HandleUnhandledServerAction(IbusAction),
+    /// No server action and no active non-ghost composition recovery needed; pass key to host.
+    PassThrough,
+}
+
+/// Returns `true` when `ITfContext::RequestEditSession(..., TF_ES_SYNC | TF_ES_READWRITE)`
+/// did not succeed synchronously and must be retried with `TF_ES_ASYNCDONTCARE | TF_ES_READWRITE`.
+///
+/// In `windows` 0.58, `RequestEditSession` returns `WinResult<HRESULT>` (`phrSession`). When a
+/// host refuses a synchronous lock, COM returns `Ok(TF_E_SYNCHRONOUS)` (`0x80040208`, negative as
+/// `i32`), so checking only `.is_err()` silently drops the edit session.
+pub fn needs_async_edit_session(request_result: Result<i32, i32>) -> bool {
+    !matches!(request_result, Ok(hr) if hr >= 0)
+}
+
+/// Selects the IPC timeout for `OnKeyDown`'s `ime_key_event` request.
+///
+/// Bare / `Shift+Enter` while composing, converting, or holding an active non-ghost composition
+/// receives `COMMIT_IO_TIMEOUT_MS` so live conversion (`budget_ms <= 1600`) plus mutex queueing
+/// completes cleanly instead of timing out prematurely.
+pub fn key_request_timeout_ms(
+    key: ImeKey,
+    mods: ImeModifiers,
+    mode_kind: InputModeKind,
+    has_active_composition: bool,
+) -> u32 {
+    let is_commit_enter = key == ImeKey::Enter
+        && !mods.ctrl
+        && !mods.alt
+        && !mods.super_or_meta
+        && (has_active_composition
+            || matches!(
+                mode_kind,
+                InputModeKind::Composing { .. } | InputModeKind::Converting
+            ));
+    if is_commit_enter {
+        COMMIT_IO_TIMEOUT_MS
+    } else {
+        DEFAULT_IO_TIMEOUT_MS
+    }
+}
+
+/// Pure, zero-IPC key acceptance decision for `ITfKeyEventSink::OnTestKeyDown`.
+///
+/// Whenever a non-ghost TSF composition is open on screen (`has_active_composition`), bare and
+/// `Shift`-modified `Enter`/`Escape` MUST be eaten unconditionally — even if `mode_kind` drifted
+/// to `Idle`/`ZeroQuery` or the pipe retry cooldown is active — so `OnKeyDown` always gets to
+/// commit or cancel the composition instead of leaking a newline into the host application.
+pub fn decide_test_key_down(
+    mode_kind: InputModeKind,
+    direct_mode: bool,
+    has_active_composition: bool,
+    has_any_composition: bool,
+    can_attempt_io: bool,
+    key: ImeKey,
+    mods: ImeModifiers,
+) -> TestKeyDownDecision {
+    if has_active_composition
+        && !mods.is_release
+        && !mods.ctrl
+        && !mods.alt
+        && !mods.super_or_meta
+        && matches!(key, ImeKey::Enter | ImeKey::Escape)
+    {
+        return TestKeyDownDecision {
+            eat_key: true,
+            clear_idle_context: false,
+            dismiss_zero_query: false,
+        };
+    }
+
+    let cmd = InputKeyFsm::decide(mode_kind, key, mods, direct_mode, false, true);
+    match cmd {
+        InputCommand::PassThrough { clear_idle_context } => {
+            let want_direct_english = direct_mode
+                && ((has_any_composition && (mods.ctrl || mods.alt || mods.super_or_meta))
+                    || (!mods.ctrl
+                        && !mods.alt
+                        && !mods.super_or_meta
+                        && matches!(
+                            key,
+                            ImeKey::Char(_)
+                                | ImeKey::DigitSelect(_, _)
+                                | ImeKey::Space
+                                | ImeKey::Backspace
+                                | ImeKey::Tab
+                                | ImeKey::Escape
+                                | ImeKey::Enter
+                                | ImeKey::Left
+                                | ImeKey::Right
+                                | ImeKey::Up
+                                | ImeKey::Down
+                                | ImeKey::Home
+                                | ImeKey::End
+                                | ImeKey::Delete
+                        )));
+            if want_direct_english {
+                return TestKeyDownDecision {
+                    eat_key: can_attempt_io,
+                    clear_idle_context: false,
+                    dismiss_zero_query: false,
+                };
+            }
+            TestKeyDownDecision {
+                eat_key: false,
+                clear_idle_context,
+                dismiss_zero_query: false,
+            }
+        }
+        InputCommand::ZeroQueryDismiss {
+            pass_through: true,
+            clear_idle_context,
+        } => TestKeyDownDecision {
+            eat_key: false,
+            clear_idle_context,
+            dismiss_zero_query: true,
+        },
+        _ => TestKeyDownDecision {
+            eat_key: can_attempt_io,
+            clear_idle_context: false,
+            dismiss_zero_query: false,
+        },
+    }
+}
+
+/// Resolves the `OnKeyDown` IPC response against active composition state.
+///
+/// If a non-ghost composition is active and bare/`Shift+Enter` or `Escape` receives `None`
+/// (timeout/disconnect/cooldown/rejected envelope) or a desynced `!handled && commit_text.is_none()`
+/// response, synthesizes a local commit (`Enter`) or cancel (`Escape`) so the composition closes
+/// cleanly and `Enter` never leaks a newline.
+pub fn resolve_key_down_outcome(
+    key: ImeKey,
+    mods: ImeModifiers,
+    has_active_composition: bool,
+    last_preedit: &str,
+    context_id: &str,
+    direct_mode: bool,
+    response: Option<IbusAction>,
+) -> KeyDownOutcome {
+    if let Some(action) = response {
+        if action.handled {
+            return KeyDownOutcome::ApplyServerAction {
+                action,
+                consumed: true,
+            };
+        }
+        if action.commit_text.is_some() {
+            return KeyDownOutcome::ApplyServerAction {
+                action,
+                consumed: false,
+            };
+        }
+        if let Some(recovery) = synthesize_local_recovery(
+            key,
+            mods,
+            has_active_composition,
+            last_preedit,
+            context_id,
+            direct_mode,
+        ) {
+            return recovery;
+        }
+        return KeyDownOutcome::HandleUnhandledServerAction(action);
+    }
+
+    if let Some(recovery) = synthesize_local_recovery(
+        key,
+        mods,
+        has_active_composition,
+        last_preedit,
+        context_id,
+        direct_mode,
+    ) {
+        return recovery;
+    }
+
+    KeyDownOutcome::PassThrough
+}
+
+fn synthesize_local_recovery(
+    key: ImeKey,
+    mods: ImeModifiers,
+    has_active_composition: bool,
+    last_preedit: &str,
+    context_id: &str,
+    direct_mode: bool,
+) -> Option<KeyDownOutcome> {
+    if !has_active_composition || mods.is_release || mods.ctrl || mods.alt || mods.super_or_meta {
+        return None;
+    }
+    let commit_text = match key {
+        ImeKey::Enter => Some(last_preedit.to_string()),
+        ImeKey::Escape => None,
+        _ => return None,
+    };
+    Some(KeyDownOutcome::ApplyLocalRecovery {
+        action: IbusAction {
+            context_id: context_id.to_string(),
+            composition_id: 0,
+            handled: true,
+            dismiss_ui: true,
+            delete_surrounding_chars: 0,
+            delete_expected_text: None,
+            commit_text,
+            preedit: PreeditView::default(),
+            lookup: LookupView::default(),
+            poll_after_ms: None,
+            state: InputStateSync {
+                mode: InputModeKind::Idle,
+                direct_mode,
+            },
+        },
+        send_reset: true,
+    })
+}
+
+/// Reconciles cached `mode_kind` after a pipe command (`poll`, langbar, popup) or unhandled reply.
+///
+/// A `!action.handled` response never downgrades `mode_kind` to `Idle`/`ZeroQuery` while a
+/// non-ghost TSF composition is still open on screen.
+pub fn reconcile_poll_action(
+    current_mode: InputModeKind,
+    has_active_composition: bool,
+    action: &IbusAction,
+) -> InputModeKind {
+    if action.handled {
+        return action.state.mode;
+    }
+    if has_active_composition
+        && matches!(
+            action.state.mode,
+            InputModeKind::Idle | InputModeKind::ZeroQuery { .. }
+        )
+    {
+        return current_mode;
+    }
+    action.state.mode
+}
+
+/// Parses a JSON line from `tsf-server` into an `IbusAction`, explicitly rejecting non-action
+/// server envelopes (`{"type":"error",...}`, `{"type":"surrounding_ok"}`, `{"type":"shutdown"}`)
+/// and malformed objects lacking a boolean `"handled"` field.
+pub fn parse_action_response(line: &str) -> Result<IbusAction, String> {
+    let val: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+        format!("parse tsf-server JSON failed ({e}); expected an IbusAction object")
+    })?;
+    let Some(obj) = val.as_object() else {
+        return Err(format!(
+            "tsf-server returned non-object JSON ({val}); expected an IbusAction object"
+        ));
+    };
+    if let Some(msg_type) = obj.get("type").and_then(|v| v.as_str()) {
+        return Err(format!(
+            "tsf-server returned non-action envelope type={msg_type:?}; expected an IbusAction object"
+        ));
+    }
+    if !obj.get("handled").is_some_and(|v| v.is_boolean()) {
+        return Err(
+            "tsf-server response is missing required boolean field `handled`; expected an IbusAction object"
+                .to_string(),
+        );
+    }
+    serde_json::from_value::<IbusAction>(val)
+        .map_err(|e| format!("deserialize tsf-server IbusAction failed: {e}"))
+}
+
+/// Returns `true` if `line` is a server shutdown envelope (`{"type":"shutdown"}`).
+pub fn is_shutdown_envelope(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
+        .is_some_and(|t| t == "shutdown")
+}
+
+/// Returns `true` if `line` is a valid non-error acknowledgement for `set_surrounding_text`.
+pub fn is_ack_response(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
+        .is_some_and(|t| t == "surrounding_ok")
+}
+
+#[cfg(test)]
+#[path = "client_state_test.rs"]
+mod client_state_test;

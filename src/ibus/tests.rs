@@ -1552,3 +1552,181 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
     assert_eq!(chrome_typed.preedit.text, "mentation");
     assert_eq!(chrome_typed.preedit.ghost_display.as_deref(), Some("implementation"));
 }
+
+#[test]
+fn live_conversion_enter_via_tsf_wire_json_commits_with_combined_context() {
+    use crate::ibus::handle_stdio_command_json;
+    use kaeru_engine::{ImeKey, ImeModifiers};
+    use serde_json::json;
+
+    let mut bridge = make_bridge(false);
+    bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+        live_conversion_enabled: true,
+        ai_rerank_enabled: true,
+        zero_query_prediction_enabled: false,
+        ..crate::config::UserConfig::default()
+    });
+    // Context-sensitive live converter stub: picks "橋を渡る" only when right_context ("を渡る")
+    // is present in combined_context (`left ||| right`), matching refresh_predictions and poll.
+    bridge.session.set_test_live_convert(|reading, _raw, ctx| {
+        if reading == "はし" {
+            if ctx.contains("|||") && ctx.contains("を渡る") {
+                vec!["橋".to_string()]
+            } else {
+                vec!["箸".to_string()]
+            }
+        } else {
+            vec![reading.to_string()]
+        }
+    });
+
+    let ctx_id = "win-tsf-live";
+    let focus_resp = handle_stdio_command_json(
+        &mut bridge,
+        &json!({"type": "focus_in", "context_id": ctx_id, "app_id": "Notepad.exe"}).to_string(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(focus_resp["handled"], json!(true));
+
+    // Provide BOTH left ("川にかかる") and right ("を渡る") surrounding text just as Windows TSF does.
+    let surr_resp = handle_stdio_command_json(
+        &mut bridge,
+        &json!({
+            "type": "set_surrounding_text",
+            "context_id": ctx_id,
+            "text": "川にかかるを渡る",
+            "cursor_pos": 5
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(surr_resp["type"], json!("surrounding_ok"));
+
+    // Type "hashi" (2 hiragana chars, not a clause boundary) and press Enter immediately
+    // before poll runs so ComposingEnter invokes live_convert_v2_with_raw_ascii directly.
+    for ch in "hashi".chars() {
+        let resp = handle_stdio_command_json(
+            &mut bridge,
+            &json!({
+                "type": "ime_key_event",
+                "context_id": ctx_id,
+                "key": ImeKey::Char(ch),
+                "mods": ImeModifiers::default()
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            resp["handled"],
+            json!(true),
+            "typing {ch:?} during live conversion must be handled"
+        );
+    }
+
+    let enter_resp = handle_stdio_command_json(
+        &mut bridge,
+        &json!({
+            "type": "ime_key_event",
+            "context_id": ctx_id,
+            "key": ImeKey::Enter,
+            "mods": ImeModifiers::default()
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        enter_resp["handled"],
+        json!(true),
+        "Enter during live conversion must be handled=true (never pass through as newline)"
+    );
+    assert_eq!(
+        enter_resp["preedit"]["visible"],
+        json!(false),
+        "Enter commit must hide preedit"
+    );
+    assert_eq!(
+        enter_resp["state"]["mode"]["kind"],
+        json!("idle"),
+        "Enter commit must transition server state back to idle"
+    );
+    assert_eq!(
+        enter_resp["commit_text"],
+        json!("橋"),
+        "ComposingEnter must pass combined_context (including right_context) to live_convert_v2_with_raw_ascii, matching refresh_predictions and poll"
+    );
+}
+
+#[test]
+fn live_conversion_poll_then_enter_via_tsf_wire_json_commits_converted_text() {
+    use crate::ibus::handle_stdio_command_json;
+    use kaeru_engine::{ImeKey, ImeModifiers};
+    use serde_json::json;
+
+    let mut bridge = make_bridge(false);
+    bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+        live_conversion_enabled: true,
+        ai_rerank_enabled: true,
+        zero_query_prediction_enabled: false,
+        ..crate::config::UserConfig::default()
+    });
+    bridge.session.set_test_live_convert(|reading, _raw, _ctx| match reading {
+        "きょうは" => vec!["今日は".to_string()],
+        "きょうははれ" => vec!["今日は晴れ".to_string()],
+        _ => vec![reading.to_string()],
+    });
+
+    let ctx_id = "win-tsf-live-poll";
+    let _ = handle_stdio_command_json(
+        &mut bridge,
+        &json!({"type": "focus_in", "context_id": ctx_id, "app_id": "Notepad.exe"}).to_string(),
+    )
+    .unwrap();
+
+    for ch in "kyouhahare".chars() {
+        let resp = handle_stdio_command_json(
+            &mut bridge,
+            &json!({
+                "type": "ime_key_event",
+                "context_id": ctx_id,
+                "key": ImeKey::Char(ch),
+                "mods": ImeModifiers::default()
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(resp["handled"], json!(true));
+    }
+
+    // Simulated WM_TIMER poll converts the trailing clause ("はれ") -> "今日は晴れ".
+    let poll_resp = handle_stdio_command_json(
+        &mut bridge,
+        &json!({"type": "poll", "context_id": ctx_id}).to_string(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(poll_resp["handled"], json!(true));
+    assert_eq!(poll_resp["preedit"]["text"], json!("今日は晴れ"));
+
+    // Pressing Enter immediately after poll commits "今日は晴れ" cleanly and returns to idle.
+    let enter_resp = handle_stdio_command_json(
+        &mut bridge,
+        &json!({
+            "type": "ime_key_event",
+            "context_id": ctx_id,
+            "key": ImeKey::Enter,
+            "mods": ImeModifiers::default()
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(enter_resp["handled"], json!(true));
+    assert_eq!(enter_resp["commit_text"], json!("今日は晴れ"));
+    assert_eq!(enter_resp["preedit"]["visible"], json!(false));
+    assert_eq!(enter_resp["state"]["mode"]["kind"], json!("idle"));
+}

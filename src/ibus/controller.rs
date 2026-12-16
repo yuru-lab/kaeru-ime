@@ -2919,9 +2919,9 @@ impl IbusBridge {
                 self.session.engine.cancel_current();
                 let raw_ascii = comp.buf.raw_ascii().to_string();
                 let raw_reading = comp.buf.finish();
-                let (left_ctx, private) = {
+                let (combined_context, private) = {
                     let ctx = self.contexts.get(context_id).unwrap();
-                    (ctx.left_context.clone(), ctx.hint_private)
+                    (ctx.combined_context(), ctx.hint_private)
                 };
                 let (committed, should_learn) = if let Some(idx) = comp.selected_pred {
                     (
@@ -2942,7 +2942,7 @@ impl IbusBridge {
                         let live_cands = self.session.live_convert_v2_with_raw_ascii(
                             &raw_reading,
                             &raw_ascii,
-                            &left_ctx,
+                            &combined_context,
                             private,
                             &cfg.user_dictionary,
                         );

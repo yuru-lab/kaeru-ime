@@ -1,0 +1,519 @@
+use super::*;
+
+fn sample_action(handled: bool, mode: InputModeKind, commit: Option<&str>) -> IbusAction {
+    IbusAction {
+        context_id: "win-1-2".to_string(),
+        composition_id: 7,
+        handled,
+        dismiss_ui: false,
+        delete_surrounding_chars: 0,
+        delete_expected_text: None,
+        commit_text: commit.map(str::to_string),
+        preedit: PreeditView::default(),
+        lookup: LookupView::default(),
+        poll_after_ms: None,
+        state: InputStateSync {
+            mode,
+            direct_mode: false,
+        },
+    }
+}
+
+#[test]
+fn sync_edit_session_defers_to_async_on_tf_e_synchronous_and_com_errors() {
+    // S_OK (0) and TF_S_ASYNC (0x00040300) succeeded -> no retry needed.
+    assert!(
+        !needs_async_edit_session(Ok(0)),
+        "RequestEditSession Ok(S_OK) must NOT schedule a redundant async edit session (invariant #2)"
+    );
+    assert!(
+        !needs_async_edit_session(Ok(0x0004_0300)),
+        "RequestEditSession Ok(TF_S_ASYNC) already queued asynchronously -> must NOT retry"
+    );
+
+    // Ok(TF_E_SYNCHRONOUS) is the exact windows 0.58 return when a host refuses a sync lock.
+    assert!(
+        needs_async_edit_session(Ok(TF_E_SYNCHRONOUS_HR)),
+        "RequestEditSession Ok(TF_E_SYNCHRONOUS=0x80040208) MUST trigger TF_ES_ASYNCDONTCARE retry \
+         so live-conversion Enter commits are never silently dropped (docs/models/windows-tsf-composition.md invariant #2)"
+    );
+
+    // Other failing phrSession HRESULT (e.g. TF_E_NOLOCK = 0x80040201) and outer COM Err must also retry.
+    assert!(
+        needs_async_edit_session(Ok(0x8004_0201u32 as i32)),
+        "RequestEditSession Ok(TF_E_NOLOCK) MUST trigger async retry"
+    );
+    assert!(
+        needs_async_edit_session(Err(0x8000_4005u32 as i32)),
+        "RequestEditSession Err(E_FAIL) MUST trigger async retry"
+    );
+}
+
+#[test]
+fn commit_enter_uses_extended_timeout_while_composing_or_converting() {
+    let bare = ImeModifiers::default();
+    let shift = ImeModifiers {
+        shift: true,
+        ..Default::default()
+    };
+    let ctrl = ImeModifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let alt = ImeModifiers {
+        alt: true,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        key_request_timeout_ms(
+            ImeKey::Enter,
+            bare,
+            InputModeKind::Composing {
+                has_predictions: true,
+                temp_ascii: false
+            },
+            true
+        ),
+        COMMIT_IO_TIMEOUT_MS,
+        "Composing Enter must use COMMIT_IO_TIMEOUT_MS ({COMMIT_IO_TIMEOUT_MS}ms) above live_convert_v2 max 1600ms budget"
+    );
+    assert_eq!(
+        key_request_timeout_ms(ImeKey::Enter, bare, InputModeKind::Converting, true),
+        COMMIT_IO_TIMEOUT_MS,
+        "Converting Enter must use COMMIT_IO_TIMEOUT_MS"
+    );
+    assert_eq!(
+        key_request_timeout_ms(ImeKey::Enter, shift, InputModeKind::Idle, true),
+        COMMIT_IO_TIMEOUT_MS,
+        "Shift+Enter with an active non-ghost composition must use COMMIT_IO_TIMEOUT_MS even if mode_kind drifted"
+    );
+    assert_eq!(
+        key_request_timeout_ms(ImeKey::Enter, bare, InputModeKind::Idle, false),
+        DEFAULT_IO_TIMEOUT_MS,
+        "Idle Enter without composition keeps DEFAULT_IO_TIMEOUT_MS"
+    );
+    assert_eq!(
+        key_request_timeout_ms(ImeKey::Enter, ctrl, InputModeKind::Converting, true),
+        DEFAULT_IO_TIMEOUT_MS,
+        "Ctrl+Enter keeps DEFAULT_IO_TIMEOUT_MS"
+    );
+    assert_eq!(
+        key_request_timeout_ms(ImeKey::Enter, alt, InputModeKind::Converting, true),
+        DEFAULT_IO_TIMEOUT_MS,
+        "Alt+Enter keeps DEFAULT_IO_TIMEOUT_MS"
+    );
+    assert_eq!(
+        key_request_timeout_ms(
+            ImeKey::Char('a'),
+            bare,
+            InputModeKind::Composing {
+                has_predictions: false,
+                temp_ascii: false
+            },
+            true
+        ),
+        DEFAULT_IO_TIMEOUT_MS,
+        "Regular character typing keeps DEFAULT_IO_TIMEOUT_MS"
+    );
+}
+
+#[test]
+fn test_key_down_always_eats_enter_and_escape_when_non_ghost_composition_is_active() {
+    let modes = [
+        InputModeKind::Idle,
+        InputModeKind::ZeroQuery { expanded: false },
+        InputModeKind::ZeroQuery { expanded: true },
+        InputModeKind::Composing {
+            has_predictions: false,
+            temp_ascii: false,
+        },
+        InputModeKind::Composing {
+            has_predictions: true,
+            temp_ascii: true,
+        },
+        InputModeKind::Converting,
+    ];
+    let safe_mods = [
+        ImeModifiers::default(),
+        ImeModifiers {
+            shift: true,
+            ..Default::default()
+        },
+    ];
+
+    for mode in modes {
+        for mods in safe_mods {
+            for can_io in [true, false] {
+                for direct in [false, true] {
+                    for key in [ImeKey::Enter, ImeKey::Escape] {
+                        let d = decide_test_key_down(mode, direct, true, true, can_io, key, mods);
+                        assert!(
+                            d.eat_key,
+                            "OnTestKeyDown MUST eat {key:?} (mods={mods:?}) when a non-ghost \
+                             composition is active regardless of mode={mode:?}, direct={direct}, \
+                             can_io={can_io} (docs/models/windows-tsf-composition.md invariant #1)"
+                        );
+                        assert!(
+                            !d.dismiss_zero_query,
+                            "Active composition Enter/Escape must not take the ZeroQuery pass-through branch"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_key_down_preserves_idle_enter_passthrough_and_modifier_shortcuts() {
+    let bare = ImeModifiers::default();
+
+    // Idle without composition: Enter passes through as a normal newline and clears idle context.
+    let idle_enter = decide_test_key_down(
+        InputModeKind::Idle,
+        false,
+        false,
+        false,
+        true,
+        ImeKey::Enter,
+        bare,
+    );
+    assert_eq!(
+        idle_enter,
+        TestKeyDownDecision {
+            eat_key: false,
+            clear_idle_context: true,
+            dismiss_zero_query: false,
+        },
+        "Idle Enter without active composition must pass through to insert a newline"
+    );
+
+    // Pure-ghost composition (has_active_composition=false, has_any_composition=true) in ZeroQuery
+    // must still dismiss and pass Enter through cleanly.
+    let ghost_enter = decide_test_key_down(
+        InputModeKind::ZeroQuery { expanded: false },
+        false,
+        false,
+        true,
+        true,
+        ImeKey::Enter,
+        bare,
+    );
+    assert_eq!(
+        ghost_enter,
+        TestKeyDownDecision {
+            eat_key: false,
+            clear_idle_context: true,
+            dismiss_zero_query: true,
+        },
+        "Pure-ghost ZeroQuery Enter must dismiss ghost and pass newline through"
+    );
+
+    // Ctrl+Enter / Alt+Enter follow InputKeyFsm rules (not unconditionally eaten when Idle or !can_io).
+    let ctrl = ImeModifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    let alt = ImeModifiers {
+        alt: true,
+        ..Default::default()
+    };
+    let ctrl_enter_idle = decide_test_key_down(
+        InputModeKind::Idle,
+        false,
+        true,
+        true,
+        true,
+        ImeKey::Enter,
+        ctrl,
+    );
+    assert!(
+        !ctrl_enter_idle.eat_key,
+        "Ctrl+Enter in Idle must follow InputKeyFsm (PassThrough), not bare-Enter override"
+    );
+    let alt_enter_composing = decide_test_key_down(
+        InputModeKind::Composing {
+            has_predictions: false,
+            temp_ascii: false,
+        },
+        false,
+        true,
+        true,
+        true,
+        ImeKey::Enter,
+        alt,
+    );
+    assert!(
+        !alt_enter_composing.eat_key,
+        "Alt+Enter in Composing must follow InputKeyFsm (PassThrough)"
+    );
+    let ctrl_enter_converting = decide_test_key_down(
+        InputModeKind::Converting,
+        false,
+        true,
+        true,
+        true,
+        ImeKey::Enter,
+        ctrl,
+    );
+    assert!(
+        ctrl_enter_converting.eat_key,
+        "Ctrl+Enter in Converting must follow InputKeyFsm (ConvertingPartialCommit)"
+    );
+    let ctrl_enter_converting_cooldown = decide_test_key_down(
+        InputModeKind::Converting,
+        false,
+        true,
+        true,
+        false,
+        ImeKey::Enter,
+        ctrl,
+    );
+    assert!(
+        !ctrl_enter_converting_cooldown.eat_key,
+        "Ctrl+Enter in Converting respects can_attempt_io cooldown via InputKeyFsm"
+    );
+}
+
+#[test]
+fn key_down_enter_locally_commits_active_composition_on_ipc_failure_or_desync() {
+    let bare = ImeModifiers::default();
+    let shift = ImeModifiers {
+        shift: true,
+        ..Default::default()
+    };
+
+    for mods in [bare, shift] {
+        // 1. IPC timeout / disconnect / cooldown / rejected envelope (response = None)
+        let on_none = resolve_key_down_outcome(
+            ImeKey::Enter,
+            mods,
+            true,
+            "今日は晴れ",
+            "win-1-2",
+            false,
+            None,
+        );
+        match on_none {
+            KeyDownOutcome::ApplyLocalRecovery { action, send_reset } => {
+                assert!(send_reset, "Local Enter recovery must notify server with reset");
+                assert!(action.handled, "Local recovery action must be marked handled");
+                assert!(action.dismiss_ui, "Local recovery action must dismiss popup UI");
+                assert_eq!(
+                    action.commit_text.as_deref(),
+                    Some("今日は晴れ"),
+                    "Local recovery must commit last_preedit instead of dropping text"
+                );
+                assert!(!action.preedit.visible, "Local recovery must clear preedit");
+                assert_eq!(
+                    action.state.mode,
+                    InputModeKind::Idle,
+                    "Local recovery must reset client mode_kind to Idle"
+                );
+                assert_eq!(action.context_id, "win-1-2");
+            }
+            other => panic!(
+                "Expected ApplyLocalRecovery for Enter (mods={mods:?}) on IPC None with active \
+                 composition, got {other:?} (leaking Enter would insert a newline!)"
+            ),
+        }
+
+        // 2. Desynced server response: !handled && commit_text.is_none() (e.g. server already Idle)
+        let desync = sample_action(false, InputModeKind::Idle, None);
+        let on_desync = resolve_key_down_outcome(
+            ImeKey::Enter,
+            mods,
+            true,
+            "変換結果",
+            "win-1-2",
+            false,
+            Some(desync),
+        );
+        match on_desync {
+            KeyDownOutcome::ApplyLocalRecovery { action, send_reset } => {
+                assert!(send_reset);
+                assert_eq!(action.commit_text.as_deref(), Some("変換結果"));
+                assert_eq!(action.state.mode, InputModeKind::Idle);
+            }
+            other => panic!(
+                "Expected ApplyLocalRecovery for Enter (mods={mods:?}) on desynced !handled \
+                 server reply with active composition, got {other:?}"
+            ),
+        }
+    }
+
+    // 3. Normal handled server response applies directly without local override.
+    let server_commit = sample_action(true, InputModeKind::Idle, Some("東京"));
+    let on_ok = resolve_key_down_outcome(
+        ImeKey::Enter,
+        bare,
+        true,
+        "とうきょう",
+        "win-1-2",
+        false,
+        Some(server_commit.clone()),
+    );
+    assert_eq!(
+        on_ok,
+        KeyDownOutcome::ApplyServerAction {
+            action: server_commit,
+            consumed: true,
+        },
+        "Normal handled server commit must apply directly"
+    );
+
+    // 4. Without an active non-ghost composition, Enter on IPC None still passes through.
+    let idle_none = resolve_key_down_outcome(
+        ImeKey::Enter,
+        bare,
+        false,
+        "",
+        "win-1-2",
+        false,
+        None,
+    );
+    assert_eq!(
+        idle_none,
+        KeyDownOutcome::PassThrough,
+        "Enter without active composition must PassThrough on IPC None"
+    );
+}
+
+#[test]
+fn key_down_escape_locally_cancels_active_composition_on_ipc_failure_or_desync() {
+    let bare = ImeModifiers::default();
+
+    for response in [None, Some(sample_action(false, InputModeKind::Idle, None))] {
+        let outcome = resolve_key_down_outcome(
+            ImeKey::Escape,
+            bare,
+            true,
+            "みかくてい",
+            "win-1-2",
+            false,
+            response.clone(),
+        );
+        match outcome {
+            KeyDownOutcome::ApplyLocalRecovery { action, send_reset } => {
+                assert!(send_reset, "Local Escape cancel must send fire-and-forget reset");
+                assert!(action.handled);
+                assert!(action.dismiss_ui);
+                assert_eq!(
+                    action.commit_text, None,
+                    "Escape local cancel must NOT commit preedit text"
+                );
+                assert!(!action.preedit.visible, "Escape local cancel must clear preedit");
+                assert_eq!(action.state.mode, InputModeKind::Idle);
+            }
+            other => panic!(
+                "Expected ApplyLocalRecovery for Escape on response={response:?} with active \
+                 composition, got {other:?}"
+            ),
+        }
+    }
+
+    // Escape with Ctrl modifier must NOT trigger local cancel override.
+    let ctrl = ImeModifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_key_down_outcome(ImeKey::Escape, ctrl, true, "test", "win-1-2", false, None),
+        KeyDownOutcome::PassThrough
+    );
+}
+
+#[test]
+fn reconcile_poll_action_never_downgrades_mode_to_idle_while_composition_is_active() {
+    let composing = InputModeKind::Composing {
+        has_predictions: false,
+        temp_ascii: false,
+    };
+    let composing_with_preds = InputModeKind::Composing {
+        has_predictions: true,
+        temp_ascii: false,
+    };
+
+    // Unhandled poll returning Idle or ZeroQuery MUST preserve current_mode when composition is active.
+    let unhandled_idle = sample_action(false, InputModeKind::Idle, None);
+    assert_eq!(
+        reconcile_poll_action(composing, true, &unhandled_idle),
+        composing,
+        "Unhandled poll with mode=Idle must NOT downgrade Composing while non-ghost composition is active"
+    );
+    assert_eq!(
+        reconcile_poll_action(InputModeKind::Converting, true, &unhandled_idle),
+        InputModeKind::Converting,
+        "Unhandled poll with mode=Idle must NOT downgrade Converting while non-ghost composition is active"
+    );
+
+    let unhandled_zq = sample_action(false, InputModeKind::ZeroQuery { expanded: false }, None);
+    assert_eq!(
+        reconcile_poll_action(composing, true, &unhandled_zq),
+        composing,
+        "Unhandled poll with mode=ZeroQuery must NOT downgrade Composing while non-ghost composition is active"
+    );
+
+    // Unhandled poll that stays Composing/Converting updates metadata (e.g. has_predictions).
+    let unhandled_composing = sample_action(false, composing_with_preds, None);
+    assert_eq!(
+        reconcile_poll_action(composing, true, &unhandled_composing),
+        composing_with_preds,
+        "Unhandled poll staying in Composing/Converting may update mode metadata"
+    );
+
+    // Handled poll (goes through apply_action_with_context) is authoritative even to Idle.
+    let handled_idle = sample_action(true, InputModeKind::Idle, None);
+    assert_eq!(
+        reconcile_poll_action(composing, true, &handled_idle),
+        InputModeKind::Idle,
+        "Handled poll returning Idle reconciles composition and updates mode_kind to Idle"
+    );
+
+    // When NO non-ghost composition is active, unhandled Idle updates mode_kind normally.
+    assert_eq!(
+        reconcile_poll_action(
+            InputModeKind::ZeroQuery { expanded: false },
+            false,
+            &unhandled_idle
+        ),
+        InputModeKind::Idle,
+        "Without active composition, unhandled poll may update mode_kind to Idle"
+    );
+}
+
+#[test]
+fn parse_action_response_rejects_non_action_envelopes_and_accepts_valid_actions() {
+    let invalid_envelopes = [
+        (r#"{"type":"error","error":"invalid command"}"#, "error envelope"),
+        (r#"{"type":"surrounding_ok"}"#, "surrounding_ok ack"),
+        (r#"{"type":"shutdown"}"#, "shutdown envelope"),
+        (r#"{}"#, "empty JSON object"),
+        (r#"{"context_id":"win-1-2"}"#, "object missing handled bool"),
+        (r#"{"handled":"yes"}"#, "object with non-boolean handled"),
+        (r#"[]"#, "JSON array"),
+        (r#"not json"#, "malformed JSON"),
+    ];
+
+    for (raw, label) in invalid_envelopes {
+        let res = parse_action_response(raw);
+        assert!(
+            res.is_err(),
+            "parse_action_response MUST reject {label} ({raw}), got Ok({res:?}) \
+             (docs/models/windows-tsf-composition.md invariant #4)"
+        );
+    }
+
+    // Valid IbusAction JSON (exact shape emitted by handle_stdio_command_json) parses cleanly.
+    let valid = r#"{"context_id":"win-1-2","composition_id":3,"handled":true,"dismiss_ui":false,"delete_surrounding_chars":0,"delete_expected_text":null,"commit_text":"今日は","preedit":{"visible":false,"text":"","cursor_chars":0,"spans":[],"ghost_display":null},"lookup":{"visible":false,"page_size":0,"cursor_pos":0,"cursor_visible":true,"compact_chip":false,"candidates":[],"annotations":[],"phase":"","detail":""},"poll_after_ms":null,"state":{"mode":{"kind":"idle"},"direct_mode":false}}"#;
+    let act = parse_action_response(valid)
+        .expect("parse_action_response must accept valid serialized IbusAction");
+    assert!(act.handled);
+    assert_eq!(act.commit_text.as_deref(), Some("今日は"));
+    assert_eq!(act.state.mode, InputModeKind::Idle);
+
+    // Ack helper matches surrounding_ok and rejects errors.
+    assert!(is_ack_response(r#"{"type":"surrounding_ok"}"#));
+    assert!(!is_ack_response(r#"{"type":"error","error":"boom"}"#));
+}

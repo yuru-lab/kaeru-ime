@@ -26,6 +26,9 @@ struct ActiveSession {
     user_surfaces: HashSet<String>,
 }
 
+#[cfg(test)]
+pub(crate) type TestLiveConvertFn = fn(&str, &str, &str) -> Vec<String>;
+
 pub struct Session {
     pub engine: Engine,
     v2: Option<kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>>,
@@ -38,6 +41,8 @@ pub struct Session {
     last_v2_commit_surface: Option<String>,
     #[cfg(test)]
     test_english: Option<kaeru_engine::EnglishAssist>,
+    #[cfg(test)]
+    test_live_convert: Option<TestLiveConvertFn>,
 }
 
 impl Session {
@@ -54,9 +59,16 @@ impl Session {
             last_v2_commit_surface: None,
             #[cfg(test)]
             test_english: None,
+            #[cfg(test)]
+            test_live_convert: None,
         }
     }
     pub fn is_v2(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.v2.is_some() || self.test_live_convert.is_some()
+        }
+        #[cfg(not(test))]
         self.v2.is_some()
     }
     pub fn clear_v2_commit_chain(&mut self) {
@@ -139,13 +151,19 @@ impl Session {
         private: bool,
         user_dict: &[crate::config::UserDictEntry],
     ) -> Vec<String> {
-        let Some(v2) = self.v2.as_mut() else {
-            return Vec::new();
-        };
         let rchars = reading.chars().count();
         if rchars == 0 || rchars > 256 {
             return Vec::new();
         }
+        #[cfg(test)]
+        if let Some(f) = self.test_live_convert {
+            if !private {
+                return f(reading, raw_ascii, left_context);
+            }
+        }
+        let Some(v2) = self.v2.as_mut() else {
+            return Vec::new();
+        };
         let budget_ms = (350 + (rchars * 10) as u32).min(1600);
         let Ok(res) = v2.convert_live(&kaeru_engine::ConvertRequest {
             reading: reading.to_string(),
@@ -390,6 +408,11 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn set_test_english(&mut self, eng: kaeru_engine::EnglishAssist) {
         self.test_english = Some(eng);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_live_convert(&mut self, f: TestLiveConvertFn) {
+        self.test_live_convert = Some(f);
     }
 
     /// Context-aware English word completion for temporary ASCII mode, combining ASCII
