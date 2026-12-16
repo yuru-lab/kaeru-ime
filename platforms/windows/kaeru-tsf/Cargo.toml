@@ -2,7 +2,7 @@
 
 [package]
 name = "kaeru-tsf"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Lightweight Windows Text Services Framework (TSF) COM DLL frontend for Kaeru IME"

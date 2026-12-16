@@ -48,7 +48,7 @@
 
 ### Windows 11 (x64)
 
-1. Download **`KaeruIME-Setup-0.1.0-x64.exe`** from [GitHub Releases](https://github.com/yuru-lab/kaeru-ime/releases).
+1. Download **`KaeruIME-Setup-0.1.1-x64.exe`** from [GitHub Releases](https://github.com/yuru-lab/kaeru-ime/releases).
 2. Double-click to run the setup wizard (registers TSF, downloads `kaeru-large`, and starts the resident engine with zero reboot).
 3. Press `Win + Space` and select **Kaeru IME**.
    <details>
@@ -70,7 +70,7 @@
 
    ```bash
    # .deb package
-   sudo apt install ./kaeru-ime_0.1.0_amd64.deb
+   sudo apt install ./kaeru-ime_0.1.1_amd64.deb
    ```
    ```bash
    # tar.gz archive
@@ -136,8 +136,8 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [benchmarks/kaeru_bench/LEADERB
 | Platform | Command | Output (`dist/`) |
 | :--- | :--- | :--- |
 | macOS | `./kaeru.sh package` | `kaeru-ime-macos-<arch>.tar.gz` |
-| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.1.0-x64.exe` |
-| Linux | `./kaeru.sh package` | `kaeru-ime_0.1.0_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
+| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.1.1-x64.exe` |
+| Linux | `./kaeru.sh package` | `kaeru-ime_0.1.1_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
 
 ### Download Optional Models (`medium` / `small`)
 

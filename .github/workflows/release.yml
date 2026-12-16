@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.1.0)"
+        description: "Release version (without leading v, e.g. 0.1.1)"
         required: true
-        default: "0.1.0"
+        default: "0.1.1"
       lexicon_url:
         description: "Optional URL to kaeru-lexicon.tar.gz to bundle inside OS installers"
         required: false
@@ -116,6 +116,8 @@ jobs:
       - name: Build llama.cpp shared libraries with Metal (MIT)
         run: |
           git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          # Deployment target = MACOS_MIN in platforms/macos/build-macos.sh (docs/rules/macos-minimum-version.md);
+          # without it the dylibs require the runner's macOS and build-macos.sh stops the release.
           cmake -S /tmp/llama.cpp -B /tmp/llama-build \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_SHARED_LIBS=ON \
@@ -124,7 +126,8 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF \
             -DLLAMA_BUILD_SERVER=OFF \
             -DGGML_METAL=ON \
-            -DGGML_NATIVE=OFF
+            -DGGML_NATIVE=OFF \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
           cmake --build /tmp/llama-build --target llama -j"$(sysctl -n hw.ncpu)"
           echo "KAERU_LLAMA_DIR=/tmp/llama-build/bin" >> "$GITHUB_ENV"
 
