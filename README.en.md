@@ -21,7 +21,7 @@
 > [!NOTE]
 > The default AI model (`kaeru-large`, ~67 MiB, CC BY-SA 4.0) and lexicon are **automatically set up during installation**. No manual model download is required.
 
-### macOS (Apple Silicon)
+### macOS (Apple Silicon, macOS 14 Sonoma or later)
 
 1. Open Terminal and run:
    ```bash
