@@ -135,6 +135,17 @@ fn val_opt<'a>(args: &'a [String], primary: &str, legacy: &str) -> Option<&'a st
     val(args, primary).or_else(|| val(args, legacy))
 }
 
+// llama.cpp synchronizes CPU workers on every decode step. An oversubscribed
+// pool can consume the whole conversion budget waiting at those barriers.
+fn inference_threads(requested: i32, available: Option<usize>) -> i32 {
+    let limit = match available {
+        Some(3) => 2, // leave one CPU for input on small three-core machines
+        Some(n) => i32::try_from(n).unwrap_or(i32::MAX),
+        None => requested,
+    };
+    requested.min(limit).max(1)
+}
+
 fn make_neural_engine(
     args: &[String],
 ) -> Result<Option<kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>>, String> {
@@ -164,6 +175,8 @@ fn make_neural_engine(
         .unwrap_or("4")
         .parse::<i32>()
         .map_err(|_| "invalid --threads")?;
+    let available = std::thread::available_parallelism().ok().map(|n| n.get());
+    let threads = inference_threads(threads, available);
     let gpu_layers = val_opt(args, "--gpu-layers", "--v2-gpu-layers")
         .unwrap_or("0")
         .parse::<i32>()
@@ -479,4 +492,14 @@ fn main() {
         eprintln!("Error: {error}");
         std::process::exit(1);
     }
+}
+
+#[test]
+fn inference_thread_limit_respects_small_hosts_and_user_settings() {
+    for (cpus, workers) in [(1, 1), (2, 2), (3, 2), (4, 4), (8, 4)] {
+        assert_eq!(inference_threads(4, Some(cpus)), workers);
+    }
+    assert_eq!(inference_threads(1, Some(3)), 1);
+    assert_eq!(inference_threads(4, None), 4);
+    assert_eq!(inference_threads(0, Some(8)), 1);
 }

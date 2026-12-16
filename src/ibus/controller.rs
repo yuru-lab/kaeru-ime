@@ -572,6 +572,26 @@ impl IbusBridge {
         }
     }
 
+    pub(super) fn insert_neural_predictions(
+        predictions: &mut Vec<String>,
+        neural: Vec<String>,
+        reading_len: usize,
+        limit: usize,
+    ) -> bool {
+        let keep_top = if reading_len >= 5 { 1 } else { 2 };
+        let mut pos = predictions.len().min(keep_top);
+        let mut changed = false;
+        for candidate in neural {
+            if !predictions.contains(&candidate) {
+                predictions.insert(pos, candidate);
+                pos += 1;
+                changed = true;
+            }
+        }
+        predictions.truncate(limit);
+        changed
+    }
+
     fn refresh_predictions(&mut self, context_id: &str, comp: &mut ComposingState) {
         self.session.cancel();
         comp.selected_pred = None;
@@ -1746,7 +1766,8 @@ impl IbusBridge {
                     let mut changed = false;
                     if self.session.is_v2() && !private && cfg.ai_rerank_enabled {
                         let mut top_surface: Option<String> = None;
-                        if cfg.prediction_enabled && comp.pred_reading.chars().count() >= 2 {
+                        let reading_len = comp.pred_reading.chars().count();
+                        if cfg.prediction_enabled && reading_len >= 2 {
                             let tail_len = comp
                                 .buf
                                 .pending_ascii_tail(!comp.buf.kana_prefix().is_empty())
@@ -1765,8 +1786,16 @@ impl IbusBridge {
                                 &cfg.user_dictionary,
                             );
                             if let Some(top) = live_cands.first().cloned() {
-                                top_surface = Some(top);
                                 let mut merged = live_cands;
+                                // For short input the two slots before neural continuations
+                                // represent conversion and completion, respectively.
+                                if reading_len < 5 {
+                                    if let Some(prefix) = comp.predictions.iter().find(|p| **p != top) {
+                                        merged.retain(|candidate| candidate != prefix);
+                                        merged.insert(1, prefix.clone());
+                                    }
+                                }
+                                top_surface = Some(top);
                                 for p in comp.predictions.drain(..) {
                                     if !merged.contains(&p) {
                                         merged.push(p);
@@ -1781,7 +1810,7 @@ impl IbusBridge {
                         }
                         if cfg.prediction_enabled
                             && cfg.prediction_ai_rerank
-                            && comp.pred_reading.chars().count() >= 2
+                            && reading_len >= 2
                         {
                             let mut neural_preds = self.session.predict_v2_japanese_neural(
                                 &comp.pred_reading,
@@ -1789,7 +1818,7 @@ impl IbusBridge {
                                 private,
                                 2,
                             );
-                            if comp.pred_reading.chars().count() >= 3 {
+                            if reading_len >= 3 {
                                 for cont in self.session.predict_v2_continuations(
                                     &comp.pred_reading,
                                     &left_context,
@@ -1803,20 +1832,12 @@ impl IbusBridge {
                                 }
                             }
                             if !neural_preds.is_empty() {
-                                let keep_top = if comp.pred_reading.chars().count() >= 5 {
-                                    1
-                                } else {
-                                    2
-                                };
-                                let mut insert_pos = comp.predictions.len().min(keep_top);
-                                for cand in neural_preds {
-                                    if !comp.predictions.contains(&cand) {
-                                        comp.predictions.insert(insert_pos, cand);
-                                        insert_pos += 1;
-                                        changed = true;
-                                    }
-                                }
-                                comp.predictions.truncate(cfg.prediction_limit.max(6));
+                                changed |= Self::insert_neural_predictions(
+                                    &mut comp.predictions,
+                                    neural_preds,
+                                    reading_len,
+                                    cfg.prediction_limit.max(6),
+                                );
                             }
                         }
                     }
