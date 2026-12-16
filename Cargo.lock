@@ -1761,7 +1761,7 @@ dependencies = [
 
 [[package]]
 name = "kaeru-engine"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "serde",
@@ -1770,7 +1770,7 @@ dependencies = [
 
 [[package]]
 name = "kaeru-ime"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "kaeru-engine",
  "libc",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "kaeru-settings"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "kaeru-ime",
  "serde",

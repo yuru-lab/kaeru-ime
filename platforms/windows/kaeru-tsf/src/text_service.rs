@@ -3,10 +3,10 @@
 //! - Uses `kaeru_engine::InputKeyFsm::decide` locally inside `OnTestKeyDown` for `<1µs`, zero-IPC
 //!   key acceptance decisions.
 //! - Talks to `kaeru-ime.exe tsf-server` over `\\.\pipe\kaeru-ime-v2` on `OnKeyDown` / `OnSetFocus` / `WM_TIMER`.
-//! - Applies inline `preedit` & `commit_text` via `ITfContextComposition` + `ITfInsertAtSelection`.
+//! - Applies inline `preedit` & `commit_text` via `ITfContextComposition` + `ITfRange`.
 use crate::client_state::{
     commit_requires_existing_composition, decide_test_key_down, key_request_timeout_ms,
-    needs_async_edit_session, next_async_commit_queued, next_pending_reset_after_flush,
+    needs_async_edit_session, observe_direct_key, next_async_commit_queued, next_pending_reset_after_flush,
     next_pending_reset_after_notify, reconcile_poll_action, resolve_key_down_outcome,
     KeyDownOutcome,
 };
@@ -40,13 +40,13 @@ use windows::Win32::UI::TextServices::{
     ITfContextComposition, ITfDisplayAttributeInfo, ITfDisplayAttributeProvider,
     ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfEditRecord, ITfEditSession,
     ITfEditSession_Impl, ITfFnConfigure, ITfFnConfigure_Impl, ITfFunctionProvider,
-    ITfFunctionProvider_Impl, ITfFunction_Impl, ITfInputScope, ITfInsertAtSelection,
+    ITfFunctionProvider_Impl, ITfFunction_Impl, ITfInputScope, ITfRange,
     ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemMgr,
     ITfSource, ITfTextEditSink, ITfTextEditSink_Impl, ITfTextInputProcessor,
     ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl,
     ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, InputScope, IS_PASSWORD,
     IS_PRIVATE, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION,
-    TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_IAS_NOQUERY,
+    TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
     TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE, TF_ST_CORRECTION,
 };
 
@@ -95,6 +95,7 @@ struct InnerState {
     /// Held behind its own `Rc<RefCell<...>>` so background IPC waits NEVER hold an `InnerState` borrow!
     pipe: Rc<RefCell<PipeClient>>,
     popup: Option<CandidatePopup>,
+    english_reply: Option<std::sync::mpsc::Receiver<Option<IbusAction>>>,
     langbar_item: Option<ITfLangBarItem>,
     langbar_handle: Option<Rc<RefCell<LangBarStateHandle>>>,
     display_atoms: DisplayAttrAtoms,
@@ -131,6 +132,7 @@ impl Default for InnerState {
             context_id: format!("win-{pid}-{tid}"),
             pipe: Rc::new(RefCell::new(PipeClient::default())),
             popup: None,
+            english_reply: None,
             langbar_item: None,
             langbar_handle: None,
             display_atoms: DisplayAttrAtoms::default(),
@@ -232,6 +234,9 @@ impl KaeruTextService {
 
         let popup = CandidatePopup::create(
             Box::new(move || {
+                if Self::poll_english_reply(&inner_poll) {
+                    return;
+                }
                 let cid = inner_poll
                     .try_borrow()
                     .map(|s| s.context_id.clone())
@@ -441,6 +446,7 @@ impl KaeruTextService {
             // shared core bridge (zero client-side mode guessing or Linux/Windows drift!).
             st.mode_kind = action.state.mode;
             st.direct_mode = action.state.direct_mode;
+            st.english_reply = None;
             (
                 st.client_id,
                 st.langbar_handle.clone(),
@@ -544,7 +550,7 @@ impl KaeruTextService {
         }
 
         // Lazily create popup ONLY when candidates are visible or a poll timer is requested
-        let need_popup = (effective_lookup.visible && !effective_lookup.candidates.is_empty())
+        let need_popup = direct_mode || (effective_lookup.visible && !effective_lookup.candidates.is_empty())
             || action.poll_after_ms.is_some();
         if need_popup {
             Self::ensure_popup(inner, comp_sink);
@@ -555,6 +561,98 @@ impl KaeruTextService {
             if let Some(ref popup) = st.popup {
                 popup.update(&effective_lookup, st.last_anchor);
                 popup.set_poll_timer(action.poll_after_ms);
+            }
+        }
+    }
+
+    fn poll_english_reply(inner: &Rc<RefCell<InnerState>>) -> bool {
+        let Ok(mut st) = inner.try_borrow_mut() else { return true };
+        let Some(rx) = st.english_reply.take() else { return false };
+        match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                st.english_reply = Some(rx);
+                if let Some(popup) = &st.popup {
+                    popup.set_poll_timer(Some(15));
+                }
+            }
+            Ok(Some(action)) if st.direct_mode && action.state.direct_mode && !action.handled
+                && action.commit_text.is_none() && st.composition.is_none() => {
+                let Some(ctx) = st.active_context.clone() else { return true };
+                let client_id = st.client_id;
+                drop(st);
+                Self::show_english_prediction(inner, &ctx, client_id, &action);
+            }
+            _ => st.pending_reset = true,
+        }
+        true
+    }
+
+    fn show_english_prediction(
+        inner: &Rc<RefCell<InnerState>>,
+        context: &ITfContext,
+        client_id: u32,
+        action: &IbusAction,
+    ) {
+        let show_ghost_chip = action.preedit.visible && !action.preedit.text.is_empty();
+        let mut ghost_anchor: Option<RECT> = None;
+        if show_ghost_chip {
+            let cap = Rc::new(RefCell::new(None::<RECT>));
+            let reader: ITfEditSession = ReadCaretRectSession {
+                context: context.clone(),
+                out: Rc::clone(&cap),
+                _dll_guard: crate::DllObjectGuard::new(),
+            }
+            .into();
+            unsafe {
+                let _ = context.RequestEditSession(
+                    client_id,
+                    &reader,
+                    TF_ES_SYNC | TF_ES_READ,
+                );
+            }
+            ghost_anchor = cap
+                .borrow_mut()
+                .take()
+                .or_else(|| unsafe { query_caret_fallback_rect() });
+        }
+        if let Ok(mut st) = inner.try_borrow_mut() {
+            if st.active_context.as_ref() != Some(context) || st.english_reply.is_some() {
+                return;
+            }
+            if let Some(rc) = ghost_anchor {
+                st.last_anchor = Some(rc);
+            }
+            if show_ghost_chip {
+                let anchor = ghost_anchor.or(st.last_anchor);
+                if let Some(ref popup) = st.popup {
+                    let pill_text = action
+                        .preedit
+                        .ghost_display
+                        .clone()
+                        .unwrap_or_else(|| action.preedit.text.clone());
+                    let chip = crate::pipe_client::LookupView {
+                        visible: true,
+                        page_size: 1,
+                        cursor_pos: 0,
+                        cursor_visible: true,
+                        compact_chip: true,
+                        candidates: vec![pill_text],
+                        annotations: vec!["Tab".to_string()],
+                        phase: "english_ghost".to_string(),
+                        detail: String::new(),
+                    };
+                    popup.update(&chip, anchor);
+                    popup.set_poll_timer(action.poll_after_ms);
+                }
+            } else if action.dismiss_ui {
+                if let Some(ref popup) = st.popup {
+                    popup.hide();
+                    popup.set_poll_timer(action.poll_after_ms);
+                }
+            } else if action.poll_after_ms.is_some() {
+                if let Some(ref popup) = st.popup {
+                    popup.set_poll_timer(action.poll_after_ms);
+                }
             }
         }
     }
@@ -789,6 +887,7 @@ impl ITfTextInputProcessor_Impl for KaeruTextService_Impl {
             st.pure_ghost_composition = false;
             st.active_context = None;
             st.mode_kind = InputModeKind::Idle;
+            st.english_reply = None;
             st.pending_focus_in = false;
             st.pending_reset = false;
             st.pending_clear_idle_context = false;
@@ -903,6 +1002,10 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
         let (lb_opt, direct_mode, tm_opt, client_id, secure_mode) = if let Ok(mut st) =
             self.inner.try_borrow_mut()
         {
+            st.english_reply = None;
+            if st.direct_mode {
+                st.pending_reset = true;
+            }
             st.active_context = new_ctx.clone();
             let had_comp = st.composition.is_some();
             st.composition = None;
@@ -978,6 +1081,14 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
     }
     fn OnPushContext(&self, pic: Option<&ITfContext>) -> WinResult<()> {
         let (should_advise, client_id) = if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.english_reply = None;
+            if st.direct_mode {
+                st.pending_reset = true;
+                if let Some(popup) = &st.popup {
+                    popup.set_poll_timer(None);
+                    popup.hide();
+                }
+            }
             st.active_context = pic.cloned();
             (!st.secure_mode, st.client_id)
         } else {
@@ -993,8 +1104,15 @@ impl ITfThreadMgrEventSink_Impl for KaeruTextService_Impl {
         }
         Ok(())
     }
-    fn OnPopContext(&self, _pic: Option<&ITfContext>) -> WinResult<()> {
-        Ok(())
+    fn OnPopContext(&self, pic: Option<&ITfContext>) -> WinResult<()> {
+        let Ok(st) = self.inner.try_borrow() else { return Ok(()) };
+        if st.active_context.as_ref() != pic {
+            return Ok(());
+        }
+        let tm = st.thread_mgr.clone();
+        drop(st);
+        let top = tm.and_then(|tm| unsafe { tm.GetFocus().ok()?.GetTop().ok() });
+        self.OnPushContext(top.as_ref().filter(|ctx| Some(*ctx) != pic))
     }
 }
 
@@ -1111,6 +1229,52 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             key,
             mods,
         );
+        if st.direct_mode && !has_any_comp && matches!(key, ImeKey::Tab | ImeKey::Escape)
+            && !st.popup.as_ref().is_some_and(CandidatePopup::has_completion)
+        {
+            st.english_reply = None;
+            st.pending_reset = true;
+            if let Some(popup) = &st.popup {
+                popup.set_poll_timer(None);
+            }
+            return Ok(false.into());
+        }
+        if st.direct_mode && !has_any_comp && observe_direct_key(key, mods) {
+            // Returning TRUE here can swallow the character even when OnKeyDown
+            // later returns FALSE. Keep prediction strictly observational.
+            st.english_reply = None;
+            if let Some(popup) = &st.popup {
+                popup.hide();
+                popup.set_poll_timer(None);
+            }
+            if !can_try || st.popup.is_none() {
+                st.pending_reset = true;
+                return Ok(false.into());
+            }
+            let client_id = st.client_id;
+            drop(st);
+            let Some(ctx) = pic else { return Ok(false.into()) };
+            if KaeruTextService::query_input_scope_sensitive(ctx, client_id) {
+                return Ok(false.into());
+            }
+            if let Ok(mut st) = self.inner.try_borrow_mut() {
+                if st.direct_mode && st.active_context.as_ref() == Some(ctx) && !st.input_scope_sensitive {
+                    let reply = st.pipe.try_borrow().ok().and_then(|pipe| pipe.observe_key(
+                        &st.context_id, st.pending_focus_in || st.pending_reset,
+                        json!({"type":"ime_key_event","context_id":st.context_id,"key":key,"mods":mods}).to_string(),
+                    ));
+                    st.pending_reset = reply.is_none();
+                    if reply.is_some() {
+                        st.pending_focus_in = false;
+                    }
+                    st.english_reply = reply;
+                    if let (Some(_), Some(popup)) = (&st.english_reply, &st.popup) {
+                        popup.set_poll_timer(Some(15));
+                    }
+                }
+            }
+            return Ok(false.into());
+        }
         if decision.dismiss_zero_query {
             st.mode_kind = InputModeKind::Idle;
             if decision.clear_idle_context {
@@ -1186,6 +1350,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                 if let Some(ref popup) = st.popup {
                     popup.set_poll_timer(None);
                 }
+                st.english_reply = None;
                 st.active_context = Some(context.clone());
                 let p_focus = st.pending_focus_in;
                 st.pending_focus_in = false;
@@ -1232,15 +1397,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
 
         // Deferred first-key focus_in (keeps Activate/OnSetFocus 100% zero-I/O on the UI thread!)
         if pending_focus_in {
-            static HOST_EXE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            let app_id = HOST_EXE_NAME
-                .get_or_init(|| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                        .unwrap_or_default()
-                })
-                .as_str();
+            let app_id = crate::pipe_client::host_app_id();
             if let Ok(mut pipe) = pipe_rc.try_borrow_mut() {
                 let _ = pipe.send_request_fast(
                     &json!({"type": "focus_in", "context_id": cid, "app_id": app_id}).to_string(),
@@ -1420,31 +1577,10 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
             }
             KeyDownOutcome::PassThrough => Ok(false.into()),
             KeyDownOutcome::HandleUnhandledServerAction(action) => {
-                let show_ghost_chip = action.preedit.visible && !action.preedit.text.is_empty();
-                if show_ghost_chip || action.poll_after_ms.is_some() {
+                if action.preedit.visible || action.poll_after_ms.is_some() {
                     KaeruTextService::ensure_popup(&self.inner, &comp_sink);
                 }
-                let mut ghost_anchor: Option<RECT> = None;
-                if show_ghost_chip {
-                    let cap = Rc::new(RefCell::new(None::<RECT>));
-                    let reader: ITfEditSession = ReadCaretRectSession {
-                        context: context.clone(),
-                        out: Rc::clone(&cap),
-                        _dll_guard: crate::DllObjectGuard::new(),
-                    }
-                    .into();
-                    unsafe {
-                        let _ = context.RequestEditSession(
-                            client_id_for_read,
-                            &reader,
-                            TF_ES_SYNC | TF_ES_READ,
-                        );
-                    }
-                    ghost_anchor = cap
-                        .borrow_mut()
-                        .take()
-                        .or_else(|| unsafe { query_caret_fallback_rect() });
-                }
+                KaeruTextService::show_english_prediction(&self.inner, context, client_id_for_read, &action);
                 let (lb_opt, need_clear_ghost, client_id, synced_direct_mode) =
                     if let Ok(mut st) = self.inner.try_borrow_mut() {
                         let has_active_comp =
@@ -1452,41 +1588,6 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                         st.mode_kind = reconcile_poll_action(st.mode_kind, has_active_comp, &action);
                         if !has_active_comp {
                             st.direct_mode = action.state.direct_mode;
-                        }
-                        if let Some(rc) = ghost_anchor {
-                            st.last_anchor = Some(rc);
-                        }
-                        if show_ghost_chip {
-                            let anchor = ghost_anchor.or(st.last_anchor);
-                            if let Some(ref popup) = st.popup {
-                                let pill_text = action
-                                    .preedit
-                                    .ghost_display
-                                    .clone()
-                                    .unwrap_or_else(|| action.preedit.text.clone());
-                                let chip = crate::pipe_client::LookupView {
-                                    visible: true,
-                                    page_size: 1,
-                                    cursor_pos: 0,
-                                    cursor_visible: true,
-                                    compact_chip: true,
-                                    candidates: vec![pill_text],
-                                    annotations: vec!["Tab".to_string()],
-                                    phase: "english_ghost".to_string(),
-                                    detail: String::new(),
-                                };
-                                popup.update(&chip, anchor);
-                                popup.set_poll_timer(action.poll_after_ms);
-                            }
-                        } else if action.dismiss_ui {
-                            if let Some(ref popup) = st.popup {
-                                popup.hide();
-                                popup.set_poll_timer(action.poll_after_ms);
-                            }
-                        } else if action.poll_after_ms.is_some() {
-                            if let Some(ref popup) = st.popup {
-                                popup.set_poll_timer(action.poll_after_ms);
-                            }
                         }
                         let cg = action.dismiss_ui && st.pure_ghost_composition;
                         (
@@ -1631,6 +1732,21 @@ impl ITfEditSession_Impl for ClearGhostEditSession_Impl {
     }
 }
 
+// Use a fresh range for each commit, including chained Tab completions.
+fn commit_range(context: &ITfContext, ec: u32, range: ITfRange, text: &[u16]) {
+    unsafe {
+        if range.SetText(ec, 0, text).is_err() || range.Collapse(ec, TF_ANCHOR_END).is_err() {
+            return;
+        }
+        let mut sel = TF_SELECTION {
+            range: std::mem::ManuallyDrop::new(Some(range)),
+            style: TF_SELECTIONSTYLE { ase: TF_AE_NONE, fInterimChar: false.into() },
+        };
+        let _ = context.SetSelection(ec, std::slice::from_ref(&sel));
+        std::mem::ManuallyDrop::drop(&mut sel.range);
+    }
+}
+
 #[implement(ITfEditSession)]
 struct KaeruEditSession {
     inner: Rc<RefCell<InnerState>>,
@@ -1673,21 +1789,13 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                 unsafe {
                     if let Ok(range) = comp.GetRange() {
                         DisplayAttrAtoms::clear_range(&self.context, ec, &range);
-                        let _ = range.SetText(ec, 0, &utf16);
-                        let _ = range.Collapse(ec, TF_ANCHOR_END);
-                        let mut sel = TF_SELECTION {
-                            range: std::mem::ManuallyDrop::new(Some(range)),
-                            style: TF_SELECTIONSTYLE {
-                                ase: TF_AE_NONE,
-                                fInterimChar: false.into(),
-                            },
-                        };
-                        let _ = self.context.SetSelection(ec, std::slice::from_ref(&sel));
-                        std::mem::ManuallyDrop::drop(&mut sel.range);
+                        commit_range(&self.context, ec, range, &utf16);
                     }
                     let _ = comp.EndComposition(ec);
                 }
-            } else if self.action.delete_surrounding_chars > 0 {
+            } else if self.action.delete_surrounding_chars > 0
+                || (!utf16.is_empty() && !self.only_if_composing)
+            {
                 unsafe {
                     let mut sels = [TF_SELECTION::default()];
                     let mut fetched = 0u32;
@@ -1698,8 +1806,9 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                         && fetched > 0
                     {
                         if let Some(sel_range) = std::mem::ManuallyDrop::take(&mut sels[0].range) {
-                            let is_empty = sel_range.IsEmpty(ec).map(|b| b.as_bool()).unwrap_or(false);
-                            if is_empty {
+                            if self.action.delete_surrounding_chars == 0 {
+                                commit_range(&self.context, ec, sel_range, &utf16);
+                            } else if sel_range.IsEmpty(ec).map(|b| b.as_bool()).unwrap_or(false) {
                                 let del = self.action.delete_surrounding_chars.min(256) as i32;
                                 let _ = sel_range.Collapse(ec, TF_ANCHOR_START);
                                 let mut shifted = 0i32;
@@ -1720,28 +1829,10 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                                     }
                                 }
                                 if matches_expected {
-                                    let _ = sel_range.SetText(ec, 0, &utf16);
-                                    let _ = sel_range.Collapse(ec, TF_ANCHOR_END);
-                                    let mut new_sel = TF_SELECTION {
-                                        range: std::mem::ManuallyDrop::new(Some(sel_range)),
-                                        style: TF_SELECTIONSTYLE {
-                                            ase: TF_AE_NONE,
-                                            fInterimChar: false.into(),
-                                        },
-                                    };
-                                    let _ = self
-                                        .context
-                                        .SetSelection(ec, std::slice::from_ref(&new_sel));
-                                    std::mem::ManuallyDrop::drop(&mut new_sel.range);
+                                    commit_range(&self.context, ec, sel_range, &utf16);
                                 }
                             }
                         }
-                    }
-                }
-            } else if !utf16.is_empty() && !self.only_if_composing {
-                if let Ok(insert) = self.context.cast::<ITfInsertAtSelection>() {
-                    unsafe {
-                        let _ = insert.InsertTextAtSelection(ec, TF_IAS_NOQUERY, &utf16);
                     }
                 }
             }
@@ -2134,5 +2225,21 @@ impl ITfEditSession_Impl for ReadSelectionSession_Impl {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_mode_without_a_visible_completion_leaves_typing_and_tab_to_windows() {
+        let service = KaeruTextService::new();
+        service.inner.borrow_mut().direct_mode = true;
+        let sink: windows::Win32::UI::TextServices::ITfKeyEventSink = service.into();
+        for vk in [0x41, 0x42, 0x31, 0x20, 0x09, 0x09] {
+            let eaten = unsafe { sink.OnTestKeyDown(None, WPARAM(vk), LPARAM(0)) }.unwrap();
+            assert!(!eaten.as_bool(), "Direct mode consumed VK {vk:#x} without a suggestion");
+        }
     }
 }

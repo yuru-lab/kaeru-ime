@@ -196,6 +196,10 @@ impl CandidatePopup {
         }
     }
 
+    pub fn has_completion(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|st| st.lookup.visible && st.lookup.compact_chip)
+    }
+
     pub fn hide(&self) {
         if self.hwnd.0.is_null() {
             return;

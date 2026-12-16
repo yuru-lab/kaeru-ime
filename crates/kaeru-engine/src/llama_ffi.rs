@@ -1,4 +1,5 @@
-//! Direct dynamic (`dlopen`) Rust FFI to `libllama.so` (llama.cpp v0.9.0, MIT license).
+//! Direct dynamic (`dlopen`) Rust FFI to `libllama.so` (llama.cpp, MIT license), at the
+//! tag in `crates/kaeru-engine/llama-cpp-tag`: the structs below mirror that tag's `llama.h`.
 //!
 //! Zero subprocess IPC overhead, persistent KV-cache prefix reuse (`seq_id = 0`),
 //! batched multi-beam stepping, and direct top-K logit access for Reading-Cursor
@@ -10,6 +11,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 static ACTIVE_LLAMA_RUNTIMES: AtomicUsize = AtomicUsize::new(0);
+
+/// The llama.cpp tag this FFI mirrors; CI and release builds read the same file.
+pub fn llama_cpp_tag() -> &'static str {
+    include_str!("../llama-cpp-tag").trim()
+}
+
+/// Present only in llama.cpp v1.0.0 and later: it came with the `llama_context_params`
+/// layout mirrored below (`defrag_thold` removed, `moe_cache_cpu_share` added). An older
+/// libllama would read that struct at the wrong offsets, so it is refused at load.
+const LAYOUT_MARKER_SYMBOL: &[u8] = b"llama_set_ctx_state_src\0";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -84,12 +95,12 @@ pub struct LlamaContextParams {
     pub yarn_beta_fast: f32,
     pub yarn_beta_slow: f32,
     pub yarn_orig_ctx: u32,
-    pub defrag_thold: f32,
     pub cb_eval: *const c_void,
     pub cb_eval_user_data: *mut c_void,
     pub type_k: i32,
     pub type_v: i32,
     pub moe_cache_size: usize,
+    pub moe_cache_cpu_share: f32,
     pub abort_callback: Option<extern "C" fn(*mut c_void) -> bool>,
     pub abort_callback_data: *mut c_void,
     pub embeddings: bool,
@@ -102,6 +113,10 @@ pub struct LlamaContextParams {
     pub n_samplers: usize,
     pub ctx_other: *mut c_void,
 }
+
+// `sizeof(struct llama_context_params)` in llama.cpp v1.2.0 on 64-bit targets.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LlamaContextParams>() == 176);
 
 type FnBackendInit = unsafe extern "C" fn();
 type FnBackendFree = unsafe extern "C" fn();
@@ -299,7 +314,21 @@ unsafe fn load_sym_opt<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
 impl LlamaApi {
     fn load(dylib_path: &Path) -> Result<Self, String> {
         let handle = unsafe { llama_dlopen(dylib_path)? };
+        Self::load_symbols(handle).map_err(|missing| {
+            format!(
+                "incompatible libllama at {}: {missing}; Kaeru expects llama.cpp {tag}. \
+                 A libllama from another llama.cpp version lacks symbols or lays out \
+                 llama_context_params differently. Rebuild llama.cpp at {tag} \
+                 (crates/kaeru-engine/llama-cpp-tag) or reinstall Kaeru IME.",
+                dylib_path.display(),
+                tag = llama_cpp_tag(),
+            )
+        })
+    }
+
+    fn load_symbols(handle: *mut c_void) -> Result<Self, String> {
         unsafe {
+            load_sym::<FnBackendInit>(handle, LAYOUT_MARKER_SYMBOL)?;
             Ok(Self {
                 _handle: handle,
                 backend_init: load_sym(handle, b"llama_backend_init\0")?,

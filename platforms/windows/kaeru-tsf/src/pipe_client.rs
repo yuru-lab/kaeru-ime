@@ -50,7 +50,22 @@ fn monotonic_ms() -> u64 {
     Instant::now().saturating_duration_since(origin).as_millis() as u64
 }
 
+pub fn host_app_id() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::current_exe().ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default()
+    })
+}
+
 enum WorkerCmd {
+    Observe {
+        context_id: String,
+        refresh: bool,
+        json_line: String,
+        reply: mpsc::SyncSender<Option<IbusAction>>,
+    },
     Request {
         json_line: String,
         timeout_ms: u32,
@@ -331,6 +346,24 @@ impl WorkerState {
         parse_action_response(&line).ok()
     }
 
+    fn observe(&mut self, cid: &str, refresh: bool, line: &str) -> Option<IbusAction> {
+        use serde_json::json;
+        if refresh || !self.connected.load(Ordering::Acquire) {
+            let focus = json!({"type":"focus_in", "context_id":cid, "app_id":host_app_id()});
+            self.execute(&focus.to_string(), FAST_IO_TIMEOUT_MS, true)?;
+            let reset = json!({"type":"reset", "context_id":cid});
+            let state = self.execute(&reset.to_string(), FAST_IO_TIMEOUT_MS, false)?;
+            if !state.state.direct_mode {
+                let direct = json!({"type":"ime_key_event", "context_id":cid,
+                    "key":{"kind":"switch_direct_mode"}, "mods":{}});
+                if !self.execute(&direct.to_string(), FAST_IO_TIMEOUT_MS, false)?.state.direct_mode {
+                    return None;
+                }
+            }
+        }
+        self.execute(line, FAST_IO_TIMEOUT_MS, false)
+    }
+
     fn execute_ack(&mut self, json_line: &str, timeout_ms: u32) -> bool {
         self.execute_line(json_line, timeout_ms, true)
             .is_some_and(|line| is_ack_response(&line))
@@ -387,6 +420,10 @@ impl PipeClient {
                     let mut st = WorkerState::new(connected, cooldown);
                     while let Ok(cmd) = rx.recv() {
                         match cmd {
+                            WorkerCmd::Observe { context_id, refresh, json_line, reply } => {
+                                let result = st.observe(&context_id, refresh, &json_line);
+                                let _ = reply.try_send(result);
+                            }
                             WorkerCmd::Request {
                                 json_line,
                                 timeout_ms,
@@ -480,6 +517,20 @@ impl PipeClient {
         } else {
             false
         }
+    }
+
+    /// The worker owns reconnection and prediction. Native typing never waits for either.
+    pub fn observe_key(
+        &self, cid: &str, refresh: bool, json_line: String,
+    ) -> Option<mpsc::Receiver<Option<IbusAction>>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.tx.as_ref()?.try_send(WorkerCmd::Observe {
+            context_id: cid.to_owned(),
+            refresh,
+            json_line,
+            reply: tx,
+        }).ok()?;
+        Some(rx)
     }
 
     pub fn send_request_with_timeout(
