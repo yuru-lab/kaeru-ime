@@ -15,6 +15,7 @@ kaeru-engine = { path = "crates/kaeru-engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [profile.release]
 lto = true

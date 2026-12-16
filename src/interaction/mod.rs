@@ -5,6 +5,7 @@ mod tests;
 
 pub use segments::{to_katakana, CombinedChoice, SegmentCandidate, SegmentState, SpanOverride};
 
+use crate::diag_log::{log, Ai, Cause, LogEvent, Op, Route};
 use crate::dictionary::{expand_reading_variants, normalize};
 use crate::engine::Engine;
 use crate::{validate_request, CandidateMetadata, EditKind, InputKind, Request, Snapshot};
@@ -14,6 +15,27 @@ use segments::{
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+fn log_neural_conversion(result: &kaeru_engine::ConvertResult, reading_len: usize, private: bool) {
+    if private {
+        return;
+    }
+    let (route, ai) = match result.trace.route {
+        "StandaloneAscii" => (Route::Ascii, Ai::Skipped),
+        "MixedAsciiJapanese" => (Route::Mixed, Ai::Used),
+        "RomajiConsonantRescue" => (Route::Rescue, Ai::Used),
+        "PureJapanese" => (Route::Neural, Ai::Used),
+        _ => return,
+    };
+    log(LogEvent::SlowConversion {
+        route,
+        reading_len,
+        candidates: result.candidates.len(),
+        elapsed: Duration::from_micros(result.elapsed_us),
+        ai,
+    });
+}
 
 struct ActiveSession {
     revision: u64,
@@ -174,8 +196,13 @@ impl Session {
             budget_ms,
             allow_typos: true,
         }) else {
+            log(LogEvent::RequestFailed {
+                op: Op::LiveConvert,
+                cause: Cause::ConversionFailed,
+            });
             return Vec::new();
         };
+        log_neural_conversion(&res, rchars, private);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let norm_r = normalize(reading);
@@ -227,8 +254,13 @@ impl Session {
                 budget_ms: 140,
                 allow_typos: false,
             }) else {
+                log(LogEvent::RequestFailed {
+                    op: Op::LiveConvert,
+                    cause: Cause::ConversionFailed,
+                });
                 return Vec::new();
             };
+            log_neural_conversion(&res, reading.chars().count(), private);
             owned_prefix = res
                 .candidates
                 .into_iter()
@@ -727,7 +759,7 @@ impl Session {
                 } else {
                     self.max_candidates.clamp(12, 48)
                 };
-                v2.convert(&kaeru_engine::ConvertRequest {
+                let result = v2.convert(&kaeru_engine::ConvertRequest {
                     reading: request.reading.clone(),
                     left_context: request.context.clone(),
                     raw_ascii: raw_ascii.to_string(),
@@ -735,8 +767,9 @@ impl Session {
                     max_candidates: conv_max_cands,
                     budget_ms: v2_budget_ms,
                     allow_typos: true,
-                })?
-                .candidates
+                })?;
+                log_neural_conversion(&result, reading_chars, request.private);
+                result.candidates
             };
             let apply_style = |raw: &str, rules: &[crate::config::StyleRule]| -> String {
                 let mut text = raw.to_string();
@@ -936,6 +969,7 @@ impl Session {
             return Ok(self.project(snapshot));
         }
 
+        let started = Instant::now();
         let typo_variants = expand_reading_variants(&request.reading, self.enable_legacy_rules);
         let enable_legacy_rules = self.enable_legacy_rules;
         {
@@ -1162,6 +1196,19 @@ impl Session {
                 }
                 s
             };
+            if start_ai && !request.private {
+                log(LogEvent::SlowConversion {
+                    route: Route::Dictionary,
+                    reading_len: request.reading.chars().count(),
+                    candidates: snapshot.candidates.len(),
+                    elapsed: started.elapsed(),
+                    ai: if snapshot.detail == "reranking_pending" {
+                        Ai::Pending
+                    } else {
+                        Ai::Skipped
+                    },
+                });
+            }
             let candidates = snapshot
                 .candidates
                 .iter()
@@ -1366,6 +1413,7 @@ impl Session {
                 budget_ms: 350,
                 allow_typos: true,
             })?;
+            log_neural_conversion(&first_res, new_len, private);
             let mut sc_list = Vec::new();
             let mut sc_seen = HashSet::new();
             for cand in first_res.candidates {
@@ -1421,6 +1469,7 @@ impl Session {
                     budget_ms: rest_budget,
                     allow_typos: true,
                 })?;
+                log_neural_conversion(&rest_res, rest_reading.chars().count(), private);
                 let rest_top = rest_res
                     .candidates
                     .first()

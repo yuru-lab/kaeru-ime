@@ -1,5 +1,8 @@
+use kaeru_ime::config::UserConfigHandle;
+use kaeru_ime::diag_log::{self, log, Cause, LogEvent, Mode, Outcome, Step};
 use kaeru_ime::dictionary::Dictionary;
 use kaeru_ime::engine::Engine;
+use kaeru_ime::ibus::IbusBridge;
 use kaeru_ime::model::{DemoReranker, Reranker};
 use kaeru_ime::{InputKind, Request};
 use serde_json::json;
@@ -135,10 +138,119 @@ fn val_opt<'a>(args: &'a [String], primary: &str, legacy: &str) -> Option<&'a st
     val(args, primary).or_else(|| val(args, legacy))
 }
 
+// Keep detailed CLI errors separate from the resident cause code.
+struct LaunchError(Cause, String);
+
+impl From<String> for LaunchError {
+    fn from(detail: String) -> Self {
+        log(LogEvent::StartupFailed {
+            step: Step::Options,
+            elapsed: Duration::ZERO,
+            cause: Cause::InvalidOptions,
+        });
+        Self(Cause::InvalidOptions, detail)
+    }
+}
+
+impl From<&str> for LaunchError {
+    fn from(detail: &str) -> Self {
+        detail.to_owned().into()
+    }
+}
+
+fn skipped(step: Step) {
+    log(LogEvent::StartupStep {
+        step,
+        elapsed: Duration::ZERO,
+        outcome: Outcome::Skipped,
+    });
+}
+
+// The engine returns strings. Probe the failed asset without copying its path or message.
+fn asset_failure(step: Step, path: &Path, detail: &str) -> Cause {
+    match path.metadata() {
+        Err(e) => return Cause::from_io(&e),
+        Ok(m) if m.is_dir() => return Cause::IsADirectory,
+        Ok(m) if !m.is_file() => return Cause::InvalidInput,
+        _ => {}
+    }
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) => return Cause::from_io(&e),
+    };
+    match step {
+        Step::Dictionary => Cause::InvalidDictionary,
+        Step::Graph => Cause::InvalidGraph,
+        Step::English => Cause::InvalidEnglish,
+        Step::LlamaLibrary if detail.starts_with("incompatible libllama") => {
+            Cause::IncompatibleLibrary
+        }
+        Step::LlamaLibrary => Cause::LibraryRefused,
+        Step::Model | Step::Rescorer => match detail {
+            "llama_init_from_model failed" => Cause::ModelContextFailed,
+            "llama_batch_ext_init failed" => Cause::ModelBatchFailed,
+            _ => {
+                let mut magic = [0; 4];
+                match file.read_exact(&mut magic) {
+                    Ok(()) if &magic == b"GGUF" => Cause::ModelRejected,
+                    Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => Cause::from_io(&e),
+                    _ => Cause::NotAModelFile,
+                }
+            }
+        },
+        Step::KanjiLexicon | Step::VocabLexicon => Cause::LexiconCorrupt,
+        Step::Options | Step::Ibus => unreachable!("not a startup asset"),
+    }
+}
+
+fn load_asset<T>(
+    step: Step,
+    path: &Path,
+    load: impl FnOnce() -> Result<T, String>,
+) -> Result<T, LaunchError> {
+    let start = Instant::now();
+    let result = load();
+    let elapsed = start.elapsed();
+    match result {
+        Ok(value) => {
+            log(LogEvent::StartupStep {
+                step,
+                elapsed,
+                outcome: Outcome::Ok,
+            });
+            Ok(value)
+        }
+        Err(detail) => {
+            let cause = asset_failure(step, path, &detail);
+            if matches!(step, Step::Graph | Step::English) && matches!(cause, Cause::FileMissing) {
+                skipped(step);
+            } else {
+                log(LogEvent::StartupFailed {
+                    step,
+                    elapsed,
+                    cause,
+                });
+            }
+            Err(LaunchError(cause, detail))
+        }
+    }
+}
+
 fn make_neural_engine(
     args: &[String],
-) -> Result<Option<kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>>, String> {
+) -> Result<Option<kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>>, LaunchError> {
     let Some(model_path) = val_opt(args, "--model", "--v2-model") else {
+        for step in [
+            Step::KanjiLexicon,
+            Step::VocabLexicon,
+            Step::LlamaLibrary,
+            Step::Model,
+            Step::Graph,
+            Step::English,
+            Step::Rescorer,
+        ] {
+            skipped(step);
+        }
         return Ok(None);
     };
     let default_dylib = if cfg!(windows) {
@@ -152,9 +264,11 @@ fn make_neural_engine(
     } else {
         ".experiments/llama-build-v2/bin/libllama.so"
     };
-    let dylib = Path::new(val_opt(args, "--llama-dylib", "--v2-llama-dylib").unwrap_or(default_dylib));
+    let dylib =
+        Path::new(val_opt(args, "--llama-dylib", "--v2-llama-dylib").unwrap_or(default_dylib));
     let lex_dir = Path::new(
-        val_opt(args, "--lexicon-dir", "--v2-lexicon-dir").unwrap_or(".experiments/v2-assets/lexicon"),
+        val_opt(args, "--lexicon-dir", "--v2-lexicon-dir")
+            .unwrap_or(".experiments/v2-assets/lexicon"),
     );
     let beam_width = val_opt(args, "--beam-width", "--v2-beam-width")
         .unwrap_or("1")
@@ -172,13 +286,14 @@ fn make_neural_engine(
         .unwrap_or("0.25")
         .parse::<f32>()
         .map_err(|_| "invalid --rescore-alpha")?;
-    let prompt_format = match val_opt(args, "--prompt-format", "--v2-prompt-format").unwrap_or("zenz") {
-        "zenz" => kaeru_engine::PromptFormat::ZenzV3,
-        "kaeru-core" | "kaeru_core_v1" => kaeru_engine::PromptFormat::KaeruCoreV1,
-        "kaeru-core-v2" | "kaeru_core_v2" => kaeru_engine::PromptFormat::KaeruCoreV2,
-        "kaeru-core-v3" | "kaeru_core_v3" => kaeru_engine::PromptFormat::KaeruCoreV3,
-        other => return Err(format!("invalid --prompt-format: {other}")),
-    };
+    let prompt_format =
+        match val_opt(args, "--prompt-format", "--v2-prompt-format").unwrap_or("zenz") {
+            "zenz" => kaeru_engine::PromptFormat::ZenzV3,
+            "kaeru-core" | "kaeru_core_v1" => kaeru_engine::PromptFormat::KaeruCoreV1,
+            "kaeru-core-v2" | "kaeru_core_v2" => kaeru_engine::PromptFormat::KaeruCoreV2,
+            "kaeru-core-v3" | "kaeru_core_v3" => kaeru_engine::PromptFormat::KaeruCoreV3,
+            other => return Err(format!("invalid --prompt-format: {other}").into()),
+        };
     let default_skip_margin = if prompt_format == kaeru_engine::PromptFormat::KaeruCoreV3 {
         "5.0"
     } else {
@@ -189,27 +304,36 @@ fn make_neural_engine(
         .parse::<f32>()
         .map_err(|_| "invalid --rescore-skip-margin")?;
     let explicit_self_alpha = val_opt(args, "--self-rescore-alpha", "--v2-self-rescore-alpha")
-        .map(|s| {
-            s.parse::<f32>()
-                .map_err(|_| "invalid --self-rescore-alpha")
-        })
+        .map(|s| s.parse::<f32>().map_err(|_| "invalid --self-rescore-alpha"))
         .transpose()?;
     let gpt2_compat = prompt_format == kaeru_engine::PromptFormat::ZenzV3;
 
-    let kanji = kaeru_engine::KanjiReadingsTable::open(&lex_dir.join("kanji_readings.klex"))?;
-    let vocab = kaeru_engine::VocabTrie::open(&lex_dir.join("vocab_trie.klex"))?;
-    let llama = kaeru_engine::LlamaRuntime::load(
-        dylib,
-        Path::new(model_path),
-        kaeru_engine::LlamaConfig {
-            n_ctx: 512,
-            n_batch: 192,
-            n_seq_max: (beam_width * 2 + 2).max(10) as u32,
-            n_threads: threads,
-            n_gpu_layers: gpu_layers,
-            gpt2_pretokenizer_compat: gpt2_compat,
-        },
-    )?;
+    let kanji_path = lex_dir.join("kanji_readings.klex");
+    let kanji = load_asset(Step::KanjiLexicon, &kanji_path, || {
+        kaeru_engine::KanjiReadingsTable::open(&kanji_path)
+    })?;
+    let vocab_path = lex_dir.join("vocab_trie.klex");
+    let vocab = load_asset(Step::VocabLexicon, &vocab_path, || {
+        kaeru_engine::VocabTrie::open(&vocab_path)
+    })?;
+    let api = load_asset(Step::LlamaLibrary, dylib, || {
+        kaeru_engine::llama_ffi::LlamaApi::load(dylib)
+    })?;
+    let model_path = Path::new(model_path);
+    let llama = load_asset(Step::Model, model_path, || {
+        kaeru_engine::LlamaRuntime::from_api(
+            api,
+            model_path,
+            kaeru_engine::LlamaConfig {
+                n_ctx: 512,
+                n_batch: 192,
+                n_seq_max: (beam_width * 2 + 2).max(10) as u32,
+                n_threads: threads,
+                n_gpu_layers: gpu_layers,
+                gpt2_pretokenizer_compat: gpt2_compat,
+            },
+        )
+    })?;
     let self_rescore_alpha = explicit_self_alpha.unwrap_or_else(|| {
         if prompt_format == kaeru_engine::PromptFormat::KaeruCoreV3 {
             0.85
@@ -239,13 +363,20 @@ fn make_neural_engine(
         kaeru_engine::PromptFormat::ZenzV3 | kaeru_engine::PromptFormat::KaeruCoreV3
     ) {
         let gpath = lex_dir.join("knowledge.kgraph");
-        if gpath.is_file() {
-            if let Ok(g) = kaeru_engine::KnowledgeGraph::open(&gpath) {
-                engine = engine.with_graph(g);
+        if let Ok(g) = load_asset(Step::Graph, &gpath, || {
+            if !gpath.is_file() {
+                return Err("graph path is not a regular file".into());
             }
+            kaeru_engine::KnowledgeGraph::open(&gpath)
+        }) {
+            engine = engine.with_graph(g);
         }
+    } else {
+        skipped(Step::Graph);
     }
-    if let Ok(eng) = kaeru_engine::EnglishAssist::load_from_dir(lex_dir) {
+    if let Ok(eng) = load_asset(Step::English, &lex_dir.join("english_freq.tsv"), || {
+        kaeru_engine::EnglishAssist::load_from_dir(lex_dir)
+    }) {
         engine = engine.with_english(eng);
     }
     if let Some(rm) = val_opt(args, "--rescore-model", "--v2-rescore-model") {
@@ -257,19 +388,26 @@ fn make_neural_engine(
             n_gpu_layers: gpu_layers,
             gpt2_pretokenizer_compat: false,
         };
-        let rescorer = kaeru_engine::LlamaRuntime::load(dylib, Path::new(rm), rm_cfg.clone())?;
-        engine = engine.with_rescorer_spec(rescorer, dylib.to_path_buf(), PathBuf::from(rm), rm_cfg);
+        let rescorer = load_asset(Step::Rescorer, Path::new(rm), || {
+            kaeru_engine::LlamaRuntime::load(dylib, Path::new(rm), rm_cfg.clone())
+        })?;
+        engine =
+            engine.with_rescorer_spec(rescorer, dylib.to_path_buf(), PathBuf::from(rm), rm_cfg);
+    } else {
+        skipped(Step::Rescorer);
     }
     Ok(Some(engine))
 }
 
-fn make_engine(args: &[String]) -> Result<Engine, String> {
+fn make_engine(args: &[String], resident: bool) -> Result<Engine, LaunchError> {
     let mut dict = Dictionary::demo();
-    if let Some(path) = val(args, "--dictionary") {
-        eprintln!(
-            "Imported {} user dictionary rows",
-            dict.import_mozc(Path::new(path))?
-        );
+    if let Some(path) = val(args, "--dictionary").map(Path::new) {
+        let rows = load_asset(Step::Dictionary, path, || dict.import_mozc(path))?;
+        if !resident {
+            eprintln!("Imported {rows} user dictionary rows");
+        }
+    } else {
+        skipped(Step::Dictionary);
     }
     let budget = budget(args, "--budget-ms")?;
     let model: Option<Box<dyn Reranker>> = if args.iter().any(|a| a == "--demo-rules") {
@@ -321,7 +459,11 @@ fn bench() -> Result<(), String> {
     let max = *timings.last().unwrap();
     let rss = std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).map(str::to_owned));
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .map(str::to_owned)
+        });
     let result = json!({
         "version": "0.1.2",
         "engine": "demo_dictionary",
@@ -341,8 +483,34 @@ fn bench() -> Result<(), String> {
     Ok(())
 }
 
+fn run_ime(args: &[String], mode: Option<Mode>) -> Result<(), LaunchError> {
+    let config = mode.map(UserConfigHandle::for_resident);
+    validate_engine_options(args, 1, &[], &["--user-config"])?;
+    let mut session = kaeru_ime::interaction::Session::new(make_engine(args, mode.is_some())?);
+    if let Some(engine) = make_neural_engine(args)? {
+        session = session.with_v2_engine(engine);
+    }
+    session.set_legacy_rules(!args.iter().any(|a| a == "--no-legacy-rules"));
+    let bridge = match config {
+        Some(config) => IbusBridge::new_with_user_config(session, config),
+        None => IbusBridge::new(session),
+    };
+    match mode {
+        Some(Mode::Ibus) => kaeru_ime::ibus::run_ibus_daemon_component(bridge),
+        Some(Mode::TsfServer) => kaeru_ime::tsf_server::run_tsf_pipe_server(bridge),
+        Some(Mode::Stdio) | None => {
+            return kaeru_ime::ibus::run_stdio(bridge)
+                .map_err(|(cause, detail)| LaunchError(cause, detail))
+        }
+    }
+    .map_err(|cause| LaunchError(cause, String::new()))
+}
+
 fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().map_err(|_| "invalid_options"))
+        .collect::<Result<_, _>>()?;
     match args.first().map(String::as_str) {
         None | Some("help") | Some("--help") => {
             help();
@@ -350,23 +518,25 @@ fn run() -> Result<(), String> {
         }
         Some("bench") => bench(),
         Some(cmd @ ("ibus" | "ibus-stdio" | "tsf-server")) => {
-            validate_engine_options(&args, 1, &[], &["--user-config"])?;
-            let mut session = kaeru_ime::interaction::Session::new(make_engine(&args)?);
-            if let Some(engine) = make_neural_engine(&args)? {
-                session = session.with_v2_engine(engine);
+            let mode = match cmd {
+                "ibus" => Some(Mode::Ibus),
+                "tsf-server" => Some(Mode::TsfServer),
+                _ if args.iter().any(|a| a == "--user-config") => Some(Mode::Stdio),
+                _ => None,
+            };
+            if mode.is_none() {
+                return run_ime(&args, None).map_err(|e| e.1);
             }
-            session.set_legacy_rules(!args.iter().any(|a| a == "--no-legacy-rules"));
-            if cmd == "ibus-stdio" {
-                if args.iter().any(|a| a == "--user-config") {
-                    kaeru_ime::ibus::run_stdio_with_user_config(session)
-                } else {
-                    kaeru_ime::ibus::run_stdio(session)
-                }
-            } else if cmd == "tsf-server" {
-                kaeru_ime::tsf_server::run_tsf_pipe_server(session)
-            } else {
-                kaeru_ime::ibus::run_ibus_daemon_component(session)
+            diag_log::install_panic_hook();
+            let result = run_ime(&args, mode);
+            log(LogEvent::ProcessExit {
+                code: i32::from(result.is_err()),
+            });
+            if let Err(error) = result {
+                eprintln!("{}", error.0.code());
+                std::process::exit(1);
             }
+            Ok(())
         }
         Some("ibus-xml") => {
             validate_options(&args, 1, &["--exec"], &[])?;
@@ -379,7 +549,7 @@ fn run() -> Result<(), String> {
             let request: Request = serde_json::from_slice(&read_stdin(16 * 1024)?)
                 .map_err(|_| "stdin must contain one valid Request JSON object")?;
             kaeru_ime::validate_request(&request).map_err(str::to_owned)?;
-            let mut engine = make_engine(&args)?;
+            let mut engine = make_engine(&args, false).map_err(|e| e.1)?;
             let base = engine.submit(request)?;
             emit_json(&base)?;
             if base.detail == "reranking_pending" {
@@ -396,7 +566,7 @@ fn run() -> Result<(), String> {
         }
         Some("jsonl") => {
             validate_engine_options(&args, 1, &[], &[])?;
-            let mut engine = make_engine(&args)?;
+            let mut engine = make_engine(&args, false).map_err(|e| e.1)?;
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
             loop {
@@ -423,8 +593,9 @@ fn run() -> Result<(), String> {
         }
         Some("session-eval") => {
             validate_engine_options(&args, 1, &[], &["--user-config"])?;
-            let mut session = kaeru_ime::interaction::Session::new(make_engine(&args)?);
-            if let Some(engine) = make_neural_engine(&args)? {
+            let mut session =
+                kaeru_ime::interaction::Session::new(make_engine(&args, false).map_err(|e| e.1)?);
+            if let Some(engine) = make_neural_engine(&args).map_err(|e| e.1)? {
                 session = session.with_v2_engine(engine);
             }
             session.set_legacy_rules(!args.iter().any(|a| a == "--no-legacy-rules"));

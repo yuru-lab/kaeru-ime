@@ -178,7 +178,8 @@ extern "C" fn abort_cb(user_data: *mut c_void) -> bool {
     false
 }
 
-struct LlamaApi {
+/// Resolved library symbols, before model loading and context allocation.
+pub struct LlamaApi {
     _handle: *mut c_void,
     backend_init: FnBackendInit,
     backend_free: FnBackendFree,
@@ -312,7 +313,7 @@ unsafe fn load_sym_opt<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
 }
 
 impl LlamaApi {
-    fn load(dylib_path: &Path) -> Result<Self, String> {
+    pub fn load(dylib_path: &Path) -> Result<Self, String> {
         let handle = unsafe { llama_dlopen(dylib_path)? };
         Self::load_symbols(handle).map_err(|missing| {
             format!(
@@ -421,7 +422,10 @@ unsafe impl Send for LlamaRuntime {}
 
 impl LlamaRuntime {
     pub fn load(dylib_path: &Path, model_path: &Path, cfg: LlamaConfig) -> Result<Self, String> {
-        let api = LlamaApi::load(dylib_path)?;
+        Self::from_api(LlamaApi::load(dylib_path)?, model_path, cfg)
+    }
+
+    pub fn from_api(api: LlamaApi, model_path: &Path, cfg: LlamaConfig) -> Result<Self, String> {
         let prev_active = ACTIVE_LLAMA_RUNTIMES.fetch_add(1, Ordering::AcqRel);
         unsafe {
             (api.log_set)(Some(silent_log), std::ptr::null_mut());
