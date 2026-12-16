@@ -48,7 +48,7 @@
 
 ### Windows 11（x64）
 
-1. [GitHub Releases](https://github.com/yuru-lab/kaeru-ime/releases) から **`KaeruIME-Setup-0.1.1-x64.exe`** をダウンロードします。
+1. [GitHub Releases](https://github.com/yuru-lab/kaeru-ime/releases) から **`KaeruIME-Setup-0.1.2-x64.exe`** をダウンロードします。
 2. ダブルクリックしてウィザードを進めます（再起動不要で導入・モデル取得・常駐起動まで完了します）。
 3. `Win + Space` で **Kaeru IME** を選択して使い始めます。
    <details>
@@ -70,7 +70,7 @@
 
    ```bash
    # .deb パッケージ
-   sudo apt install ./kaeru-ime_0.1.1_amd64.deb
+   sudo apt install ./kaeru-ime_0.1.2_amd64.deb
    ```
    ```bash
    # tar.gz アーカイブ
@@ -136,8 +136,8 @@ Hugging Face（[`Yurup/kaeru-models`](https://huggingface.co/Yurup/kaeru-models)
 | 対象 OS | コマンド | 出力（`dist/`） |
 | :--- | :--- | :--- |
 | macOS | `./kaeru.sh package` | `kaeru-ime-macos-<arch>.tar.gz` |
-| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.1.1-x64.exe` |
-| Linux | `./kaeru.sh package` | `kaeru-ime_0.1.1_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
+| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.1.2-x64.exe` |
+| Linux | `./kaeru.sh package` | `kaeru-ime_0.1.2_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
 
 ### 追加モデルの取得（`medium` / `small`）
 

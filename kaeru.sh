@@ -46,7 +46,7 @@ Commands:
   help                    Show this help message
 
 Key Locations:
-  Output Installer (.deb) : dist/kaeru-ime_0.1.1_amd64.deb
+  Output Installer (.deb) : dist/kaeru-ime_0.1.2_amd64.deb
   Output Tarball          : dist/kaeru-ime-linux-x64.tar.gz
   Install Scripts         : platforms/linux/install-ibus.sh
   Installed Runtime       : ~/.local/share/kaeru-ime/  (or /usr/share/kaeru-ime/ for .deb)
@@ -127,7 +127,7 @@ case "$cmd" in
       "$ROOT/scripts/release/build-linux-deb.sh"
       echo ""
       echo "[kaeru.sh] Packages created in dist/:"
-      ls -lh "$ROOT/dist/kaeru-ime_0.1.1_amd64.deb" "$ROOT/dist/kaeru-ime-linux-x64.tar.gz"
+      ls -lh "$ROOT/dist/kaeru-ime_0.1.2_amd64.deb" "$ROOT/dist/kaeru-ime-linux-x64.tar.gz"
     fi
     ;;
   model)
