@@ -1746,7 +1746,8 @@ impl IbusBridge {
                     let mut changed = false;
                     if self.session.is_v2() && !private && cfg.ai_rerank_enabled {
                         let mut top_surface: Option<String> = None;
-                        if cfg.prediction_enabled && comp.pred_reading.chars().count() >= 2 {
+                        let reading_len = comp.pred_reading.chars().count();
+                        if cfg.prediction_enabled && reading_len >= 2 {
                             let tail_len = comp
                                 .buf
                                 .pending_ascii_tail(!comp.buf.kana_prefix().is_empty())
@@ -1765,8 +1766,16 @@ impl IbusBridge {
                                 &cfg.user_dictionary,
                             );
                             if let Some(top) = live_cands.first().cloned() {
-                                top_surface = Some(top);
                                 let mut merged = live_cands;
+                                // For short input the two slots before neural continuations
+                                // represent conversion and completion, respectively.
+                                if reading_len < 5 {
+                                    if let Some(prefix) = comp.predictions.iter().find(|p| **p != top) {
+                                        merged.retain(|candidate| candidate != prefix);
+                                        merged.insert(1, prefix.clone());
+                                    }
+                                }
+                                top_surface = Some(top);
                                 for p in comp.predictions.drain(..) {
                                     if !merged.contains(&p) {
                                         merged.push(p);
@@ -1781,7 +1790,7 @@ impl IbusBridge {
                         }
                         if cfg.prediction_enabled
                             && cfg.prediction_ai_rerank
-                            && comp.pred_reading.chars().count() >= 2
+                            && reading_len >= 2
                         {
                             let mut neural_preds = self.session.predict_v2_japanese_neural(
                                 &comp.pred_reading,
@@ -1789,7 +1798,7 @@ impl IbusBridge {
                                 private,
                                 2,
                             );
-                            if comp.pred_reading.chars().count() >= 3 {
+                            if reading_len >= 3 {
                                 for cont in self.session.predict_v2_continuations(
                                     &comp.pred_reading,
                                     &left_context,
@@ -1803,7 +1812,7 @@ impl IbusBridge {
                                 }
                             }
                             if !neural_preds.is_empty() {
-                                let keep_top = if comp.pred_reading.chars().count() >= 5 {
+                                let keep_top = if reading_len >= 5 {
                                     1
                                 } else {
                                     2

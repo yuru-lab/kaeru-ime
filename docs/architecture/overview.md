@@ -88,6 +88,17 @@ User state lives as plain JSON files beside `config.json`, whose platform-specif
 - **Stopped or stalled Windows `tsf-server`**: `kaeru_tsf.dll` isolates all pipe syscalls onto a background worker thread with `OVERLAPPED` I/O cancellation, explicit UI wait timeouts, and a reconnect cooldown so a dead or slow server never freezes host applications ([platforms/windows/kaeru-tsf/src/pipe_client.rs#L10-L46](https://github.com/yuru-lab/kaeru-ime/blob/52138d026a9e1195c0f25fa8db498ca1c91fd877/platforms/windows/kaeru-tsf/src/pipe_client.rs#L10-L46)). Composition lock deferral (`TF_E_SYNCHRONOUS`), poll reconciliation, strict wire-envelope validation, and local `Enter`/`Escape` commit recovery are modelled in [docs/models/windows-tsf-composition.md](../models/windows-tsf-composition.md).
 - **Malformed CLI/stdin requests or half-written config**: `validate_request()` rejects oversized readings/context and control characters; `validate_options()` rejects typed context on CLI argv (forcing stdin); `write_config()` writes to a PID-scoped temp file before atomic rename, and `reload_if_changed()` keeps the prior valid `UserConfig` on read/parse errors ([src/lib.rs#L120-L135](https://github.com/yuru-lab/kaeru-ime/blob/52138d026a9e1195c0f25fa8db498ca1c91fd877/src/lib.rs#L120-L135), [src/main.rs#L72-L87](https://github.com/yuru-lab/kaeru-ime/blob/52138d026a9e1195c0f25fa8db498ca1c91fd877/src/main.rs#L72-L87), [src/config.rs#L742-L779](https://github.com/yuru-lab/kaeru-ime/blob/52138d026a9e1195c0f25fa8db498ca1c91fd877/src/config.rs#L742-L779)).
 
+When typing pauses in normal conversion mode, the shared controller keeps the
+first conversion and, for readings of two to four kana, the first distinct prefix
+prediction ahead of neural continuations. This keeps the completion visible when
+both neural generators return their full lists. Longer readings keep the existing
+continuation priority.
+
+The configured inference thread count is an upper bound. Both batch and single
+token decoding respect the available CPU count. On a three-CPU system, two
+workers leave a CPU for input and system activity. The conversion deadline applies
+unchanged on all systems.
+
 The [release verification model](../models/release-quality.md) describes the additional
 checks on installed packages, neural inference and conversion quality. Each platform
 must pass before the workflow can publish the tested revision.
