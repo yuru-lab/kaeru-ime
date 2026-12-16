@@ -1,6 +1,6 @@
 # Kaeru IME Benchmarks (`kaeru-large` / `kaeru-medium` / `kaeru-small`)
 
-Kaeru uses the Qwen3 architecture with a 14,336-token Japanese and English ByteLevel BPE vocabulary (including all 6,355 JIS Level 1 and 2 kanji as individual tokens), no initial BOS token, and `U+EE00`–`U+EE0F` control tokens. [GGUF releases](https://huggingface.co/Yurup/kaeru-models) provide `Q8_0`, `Q5_K_M`, and `Q4_K_M` (unquantized `F16` GGUF rows below are local pre-quantization baselines not uploaded to Hugging Face).
+Kaeru uses the Qwen3 architecture with a 14,336-token Japanese and English ByteLevel BPE vocabulary (including all 6,355 JIS Level 1 and 2 kanji as individual tokens), no initial BOS token, and `U+EE00`–`U+EE0F` control tokens. [GGUF releases](https://huggingface.co/Yurup/kaeru-models) provide `F16` (unquantized), `Q8_0`, `Q5_K_M`, and `Q4_K_M`.
 
 Each model is evaluated independently without an external reranker. Section 1 evaluates unquantized BF16 models on GPU without lexicon assistance. Section 2 evaluates GGUF models on an Intel Core i5-12600 (6 cores / 12 threads), except where publisher results are cited.
 
