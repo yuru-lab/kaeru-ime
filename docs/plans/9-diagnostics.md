@@ -61,12 +61,15 @@ the IMK host); changing `KAERU_TRACE`.
   `<exec>` of `/usr/share/ibus/component/kaeru-ime.xml`; macOS: the installed
   `KaeruIME.app`; Windows: `C:\ProgramData\KaeruIME\start-kaeru-server.ps1`), refuses one
   without the self-test marker (`launcher_without_self_test`), and runs the probes in
-  turn with a deadline, draining stdout and stderr into 64 KiB ring buffers. "Restart"
-  is disabled while a run is in progress. A `diagnostic_text` builder assembles:
+  turn with a deadline, draining stdout and stderr into 64 KiB ring buffers. While a run
+  holds the claim, the restart command refuses with `self_test_running` (the button is
+  also disabled). A `diagnostic_text` builder assembles:
   versions, OS (name, version, arch), the settings allowlist, the self-test report (exit
   status, stderr tail), and the last 50 log lines that match the log's line grammar
   (others dropped and counted), as Markdown in one fenced block, with the home directory
-  as `~` and the user name as `<user>` (case-insensitive, `\`, `/` and JSON-escaped). The
+  as `~` and the user name as `<user>` (case-insensitive, `\`, `/` and JSON-escaped; the
+  user name only as a whole token, bounded by a separator, start, end or a
+  non-alphanumeric character, so a short login does not corrupt step names). The
   button sits in the "この端末の統計" section; after copying, the copied text is shown
   read-only below it, so the person sees what they paste.
 - *Rejected*: the OS log facilities (each needs its own reader; none is one paste);
@@ -78,7 +81,9 @@ the IMK host); changing `KAERU_TRACE`.
 
 **Invariants**:
 - No typed text, candidate, surrounding text, key, dictionary or history entry, error
-  message or panic message reaches a log file or the diagnostic text.
+  message or panic message reaches a log file or the diagnostic text. The one error text
+  the diagnostic text holds is the self-test's own stderr: fixed reading, no history,
+  paths redacted.
 - The self-test never stops, restarts or connects to the resident IME.
 - Nothing is sent over the network, and the self-test downloads nothing.
 - The log's total size stays bounded (7 days × 1 MiB per day, per writer process).
@@ -149,7 +154,8 @@ settings sources):
    `inline_prediction_excluded_apps`, and a hand-written log line, the text has the
    version, OS, settings, self-test and log sections, no canary, and no home path or
    user name; the redactor turns Linux, macOS and Windows paths (both separators, other
-   case, JSON-escaped) into `~` and `<user>`. Fails on main: no builder.
+   case, JSON-escaped) into `~` and `<user>`, and a one-letter user name leaves step
+   names and versions intact. Fails on main: no builder.
 7. `windows_self_test_branch_precedes_stop_process` (`kaeru-ime` lib test, run by CI on
    all three OSes): `include_str!` of `start-kaeru-server.ps1`; the `SelfTest` branch
    exits before the first `Stop-Process` and before any download. Fails on main: no
@@ -157,7 +163,9 @@ settings sources):
 8. `unix_launcher_self_test_never_downloads` (`kaeru-ime` lib test, `cfg(unix)`): each
    Unix launcher, copied into a temp layout with a stub `kaeru-ime` that prints its
    arguments, no model, and a stub `download-model.sh` that writes a marker file, is run
-   with `--self-test`; the stub got `self-test` and the marker does not exist. Fails on
+   with `--self-test` and `HOME`, `XDG_DATA_HOME` and `KAERU_MODEL` pointed into the temp
+   dir (so a developer's own model cannot make it pass); the stub got `self-test` and the
+   marker does not exist. Fails on
    main: the launcher runs the download and starts the resident mode.
 
 **Slices**:

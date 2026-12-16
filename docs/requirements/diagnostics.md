@@ -51,7 +51,7 @@ and the tail of the log. Neither ever holds what the person typed
 
 | # | Outcome | Checked by |
 |---|---|---|
-| 1, 2 | Startup and failures land in the log | integration test over `handle_stdio_command_json` with a temporary `KAERU_IME_CONFIG` |
+| 1, 2 | Startup and failures land in the log | integration test over `handle_stdio_command_json` with `diag_log::init` on a temp dir |
 | 3 | No typed text in the log | canary test: a scripted session types, converts, commits, sends surrounding text and malformed commands that carry a canary; no form of it is in any log file |
 | 3 | No text can be handed to the logger | a `compile_fail` doctest passing a `String` to a log event |
 | 4 | Retention | unit test: files past the age limit are deleted at start and when a write opens a new day's file; a file at the size cap gets one `log_capped` line, then nothing |

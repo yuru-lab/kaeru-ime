@@ -41,8 +41,9 @@ lengths and durations. What the log records and why is in
   `KAERU_TRACE` from its environment.
 - **No home path or user name in the diagnostic text.** The self-test's stderr can carry
   paths (`C:\Users\<name>\…`, `/home/<name>/…`). Before copying, the home directory is
-  replaced by `~` and the bare user name by `<user>`, case-insensitively, with `\`, `/`
-  and JSON-escaped (`\\`) separators. The Windows launcher's self-test branch writes each
+  replaced by `~` and the user name by `<user>`, case-insensitively, with `\`, `/` and
+  JSON-escaped (`\\`) separators; the user name only as a whole token, so a short login
+  does not corrupt the rest of the text. The Windows launcher's self-test branch writes each
   error as one line, so no path is split across a wrap.
 - **stderr is not the log.** Existing `eprintln!` calls in the resident modes are replaced
   by log events. `KAERU_TRACE` (`crates/kaeru-engine/src/conversion_fsm.rs`) stays a

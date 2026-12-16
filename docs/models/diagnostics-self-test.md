@@ -3,7 +3,7 @@
 Pressing "診断情報をコピー" in Kaeru Settings runs a launch self-test before the text is
 copied: the button shows it is working, and after at most the runner's limit the text is
 on the clipboard with a report for each probe, whether it passed, failed, or hung. A
-second press while one runs does nothing, and "restart" is disabled while one runs. The
+second press while one runs does nothing, and "restart" refuses while one runs. The
 running IME is never stopped or contacted, and nothing is downloaded.
 The runner is the `run_self_test` command in `apps/kaeru-settings/src-tauri`; the probes
 are the OS launcher with `--self-test` (`-SelfTest` on Windows), which ends in
@@ -45,6 +45,7 @@ stateDiagram-v2
   [*] --> Idle
   Idle --> Running: Start (claim won)
   Idle --> Idle: Start (claim lost) / already_running
+  Idle --> Idle: Start (claim won, no probe has the marker) / report
   Running --> Running: ProbeExited or SpawnFailed or Deadline, more probes
   Running --> Idle: ProbeExited or SpawnFailed or Deadline, last probe / report
   Running --> [*]: AppExit
@@ -56,7 +57,7 @@ stateDiagram-v2
 | From | Event (sent by) | Guard | To | Effects | Notes |
 |---|---|---|---|---|---|
 | Idle | Start (UI) | claim won, probe 0's file carries the self-test marker | Running(r, 0, c0, now+limit) | spawn probe 0 with `KAERU_TRACE` removed, stdout and stderr piped and drained by two reader threads | |
-| Idle | Start (UI) | claim won, probe's file has no self-test marker | next probe or Idle | record `launcher_without_self_test`; do not run it | an older launcher or `KaeruIME` would ignore the flag and start the resident mode |
+| Idle | Start (UI) | claim won, probe's file has no self-test marker | next probe, or Idle after the last | record `launcher_without_self_test`; do not run it; after the last probe, release the claim and return the report | an older launcher or `KaeruIME` would ignore the flag and start the resident mode |
 | Idle | Start (UI) | claim lost | Idle | return `already_running` | a reloaded window pressing again |
 | Idle | ProbeExited / SpawnFailed / Deadline | — | Idle | none | impossible: no child exists outside `Running`, and the deadline is a timeout on a wait inside it |
 | Running(r, i) | Start (UI) | claim lost | Running(r, i) | return `already_running` to the second caller | the first caller still gets its report |
@@ -102,7 +103,7 @@ stateDiagram-v2
 | Two runs at once | the `AtomicBool` claim with a drop guard; the busy button | 3 (test: a second call while one runs returns `already_running`) |
 | A hung probe blocks the button forever | the runner's deadline with kill and reap | 4 (test: a probe that sleeps past the limit is reported `timed_out`, and the test fails when the kill is removed) |
 | A self-test process outlives the app | the child's own limit in `kaeru-ime self-test` | 4 (test: `self-test` with a limit of zero exits with the `deadline` step) |
-| A probe stops the running IME | the self-test branch of each launcher comes before anything that stops or starts the resident process; the marker check refuses launchers without that branch; restart is disabled during a run | 3 (a cargo test in the `kaeru-ime` lib, run by CI on all three OSes, reads `start-kaeru-server.ps1` with `include_str!` and checks the `SelfTest` branch exits before the first `Stop-Process`); review on Linux and macOS, whose launchers stop nothing |
+| A probe stops the running IME | the self-test branch of each launcher comes before anything that stops or starts the resident process; the marker check refuses launchers without that branch; the restart command refuses with `self_test_running` while the claim is held, so a reloaded window cannot restart either | 3 (a cargo test in the `kaeru-ime` lib, run by CI on all three OSes, reads `start-kaeru-server.ps1` with `include_str!` and checks the `SelfTest` branch exits before the first `Stop-Process`); review on Linux and macOS, whose launchers stop nothing |
 | A probe downloads a model | each launcher's self-test branch skips `download-model.sh` | 4 (a cargo test runs each Unix launcher with `--self-test`, no model, and a stub `download-model.sh` that writes a marker file; the marker must not exist) |
 | A probe blocks on a full pipe | the reader threads drain while it runs | 4 (test: a probe writing 1 MiB to stderr exits normally and is not reported `timed_out`) |
 | A result attributed to the wrong probe | one task owns and reaps each child in turn | 1 (no shared channel exists to deliver it on) |
