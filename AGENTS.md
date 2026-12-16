@@ -51,6 +51,10 @@ All commands run from the repository root unless noted. (On machines using `mise
   cargo clippy --manifest-path platforms/windows/kaeru-tsf/Cargo.toml -- -D warnings
   cargo build --release --manifest-path platforms/windows/kaeru-tsf/Cargo.toml
   ```
+- **Engine startup check** (real libllama at `crates/kaeru-engine/llama-cpp-tag`, model and lexicon; local `.experiments/llama-build-v2` must be rebuilt at that tag):
+  ```bash
+  LD_LIBRARY_PATH=LIB_DIR python3 scripts/smoke-engine.py -- target/release/kaeru-ime ibus-stdio --llama-dylib LIB_DIR/libllama.so --model MODEL.gguf --lexicon-dir LEX_DIR
+  ```
 - **Kaeru-Bench summary**:
   ```bash
   ./scripts/kaeru-bench info
@@ -103,6 +107,7 @@ All commands run from the repository root unless noted. (On machines using `mise
   - `rust-linux` (`ubuntu-latest`): `apps/kaeru-settings` `npm ci && npm run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`.
   - `rust-windows` (`windows-latest`): frontend build, `cargo test --workspace --lib`, workspace and `platforms/windows/kaeru-tsf` clippy `-D warnings`, release builds.
   - `rust-macos` (`macos-latest`): frontend build, `cargo test --workspace --lib`, release build.
+  - `engine-smoke` (`ubuntu-latest`): builds llama.cpp at `crates/kaeru-engine/llama-cpp-tag`, downloads the model and lexicon, and runs `scripts/smoke-engine.py` (the engine must convert).
   - Branch protection rules on `main`: `<confirm which status checks are required in GitHub settings>`.
 - **Local verification before merge**: run `./scripts/run-all-tests.sh` (or the individual frontend/test/clippy commands) and verify locally with `./kaeru.sh install` where OS-level IME behavior changes.
 - **Release**: triggered manually by the owner via `.github/workflows/release.yml` (`workflow_dispatch` with `version` and optional `lexicon_url`), which builds `llama.cpp`, packages and smoke-tests Linux (`.deb`, `.tar.gz`), macOS (`KaeruIME.app` `.tar.gz`), and Windows (Setup `.exe`, `.zip`), and publishes `v<version>` to GitHub Releases.
