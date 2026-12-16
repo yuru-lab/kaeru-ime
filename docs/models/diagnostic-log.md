@@ -29,6 +29,11 @@ stateDiagram-v2
 | Marked or full | Discard until a new day is selected |
 | Unsafe path, lock unavailable or I/O failure | Drop the event. A partial write consumes space. Recheck the file at the next event. |
 
+A write or prune holds the directory open. On Unix, file creation and removal
+use basenames relative to its descriptor. On Windows, the handle denies delete
+sharing until the operation ends. This keeps a replacement link from redirecting
+an operation between enumeration and removal.
+
 All work ends synchronously on return, including errors. No queued retries or late
 results exist. A panic must never wait on a lock held by the panicking thread.
 

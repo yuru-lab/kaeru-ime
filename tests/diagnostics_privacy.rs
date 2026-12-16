@@ -251,3 +251,56 @@ fn panic_reports_location_only() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn dictionary_symlink_loop_has_a_specific_cause() {
+    let dir = scratch();
+    let link = dir.join("kanaria");
+    std::os::unix::fs::symlink(&link, &link).unwrap();
+    let output = stdio(&dir.join("config.json"))
+        .args(["--user-config", "--dictionary"])
+        .arg(link)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap().trim(),
+        "io:filesystem_loop"
+    );
+    let log = logs(&dir);
+    assert!(
+        log.contains("step=dictionary outcome=failed cause=io:filesystem_loop"),
+        "expected a dictionary link loop in {log}"
+    );
+    assert!(!log.contains("kanaria"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reconversion_failures_distinguish_length_and_control_characters() {
+    for (text, code) in [
+        ("あ".repeat(257), "reading_too_long"),
+        ("かな\tりあ".to_owned(), "control_character"),
+    ] {
+        let dir = scratch();
+        let mut child = stdio(&dir.join("config.json"))
+            .arg("--user-config")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let command = json!({"type":"reconvert","text":text});
+        writeln!(child.stdin.take().unwrap(), "{command}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(String::from_utf8(output.stderr).unwrap().trim(), code);
+        let log = logs(&dir);
+        assert!(
+            log.contains(&format!("op=reconvert cause={code}")) && !log.contains(['あ', 'か']),
+            "expected only a specific reconversion cause {code} in {log}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

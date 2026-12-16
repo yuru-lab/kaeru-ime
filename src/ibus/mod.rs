@@ -20,3 +20,29 @@ pub(crate) fn request_failed(op: Op, cause: Cause) -> Cause {
     log(LogEvent::RequestFailed { op, cause });
     cause
 }
+
+fn bridge_failure(op: Op) -> impl FnOnce(String) -> (Cause, String) {
+    move |error| {
+        let cause = match error.as_str() {
+            "reading exceeds 256 characters" => Cause::ReadingTooLong,
+            "context exceeds 512 characters" => Cause::ContextTooLong,
+            "control characters are not accepted" => Cause::ControlCharacter,
+            "stale revision" => Cause::StaleRevision,
+            "no active conversion" | "conversion already committed" => Cause::NoActiveConversion,
+            "invalid candidate"
+            | "invalid candidate index"
+            | "candidate is not in this conversion"
+            | "invalid or duplicate external candidate"
+            | "at most 64 external candidates are supported"
+            | "candidates exceed browser prototype limit" => Cause::InvalidCandidate,
+            "invalid segment index"
+            | "invalid segment state"
+            | "invalid segment resize parameters"
+            | "segment boundary cannot move further" => Cause::InvalidSegment,
+            "deadline exceeded during suffix scoring" => Cause::Deadline,
+            "worker queue unavailable" => Cause::WorkerUnavailable,
+            _ => Cause::ConversionFailed,
+        };
+        (request_failed(op, cause), error)
+    }
+}

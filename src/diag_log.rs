@@ -87,7 +87,14 @@ causes! {
     PipeBroken => ("pipe_broken", "通信相手が接続を閉じました。", "繰り返す場合はクライアントと IME を再起動してください。"),
     IbusUnavailable => ("ibus_unavailable", "IBus に接続できません。", "ibus-daemon と D-Bus の起動を確認してください。"),
     IbusRegistration => ("ibus_registration", "IBus のエンジンを登録できません。", "コンポーネントの登録設定を確認し IBus を再起動してください。"),
-    InvalidRequest => ("invalid_request", "入力要求を処理できません。", "失敗した操作とバージョンを報告してください。"),
+    ReadingTooLong => ("reading_too_long", "読みが文字数の上限を超えました。", "短く区切って変換してください。"),
+    ContextTooLong => ("context_too_long", "周辺テキストが長すぎます。", "クライアントが送る文脈の長さを確認してください。"),
+    ControlCharacter => ("control_character", "読みか文脈に制御文字があります。", "タブや改行を除いて変換してください。"),
+    InvalidCandidate => ("invalid_candidate", "指定した候補を選べません。", "候補一覧を開き直してください。"),
+    NoActiveConversion => ("no_active_conversion", "変換が終了しています。", "再変換してから選択してください。"),
+    InvalidSegment => ("invalid_segment", "指定した文節や境界が無効です。", "変換をやり直してください。"),
+    Deadline => ("deadline", "制限時間内に変換できませんでした。", "負荷を確認し、短い読みで試してください。"),
+    WorkerUnavailable => ("worker_unavailable", "推論処理を開始できません。", "IME を再起動し、直前の panic を確認してください。"),
     StaleRevision => ("stale_revision", "要求した変換は既に更新されました。", "最新の入力で変換し直してください。"),
     BridgePoisoned => ("bridge_poisoned", "入力処理が中断され状態を共有できません。", "IME を再起動し直前の panic を確認してください。"),
     LineTooLong => ("line_too_long", "要求が通信サイズの上限を超えました。", "クライアント側で要求を分割してください。"),
@@ -118,16 +125,52 @@ causes! {
     DirectoryNotEmpty => ("io:directory_not_empty", "空でないディレクトリがあります。", "保存先のディレクトリ名を確認してください。"),
     Deadlock => ("io:deadlock", "ファイルロックが競合しています。", "同じファイルの使用状況を確認してください。"),
     NotSeekable => ("io:not_seekable", "ファイルの読み取り位置を変更できません。", "通常のファイルを指定してください。"),
+    FilesystemLoop => ("io:filesystem_loop", "リンクの参照回数が上限に達しました。", "保存先や辞書のシンボリックリンクの循環を解消してください。"),
+    TooManyOpenFiles => ("io:too_many_open_files", "開いているファイル数が上限に達しました。", "不要なファイルを閉じて再試行してください。"),
+    DeviceIo => ("io:input_output_error", "デバイスとの入出力に失敗しました。", "ストレージの接続と状態を確認してください。"),
+    ConnectionAborted => ("io:connection_aborted", "接続が中断されました。", "通信相手の動作を確認してください。"),
+    ConnectionReset => ("io:connection_reset", "通信相手が接続をリセットしました。", "通信相手の再起動の有無を確認してください。"),
+    StaleHandle => ("io:stale_network_file_handle", "ファイルの参照が失効しました。", "保存先を再接続してください。"),
+    HostUnreachable => ("io:host_unreachable", "保存先ホストに到達できません。", "ローカルの保存先を指定してください。"),
+    NetworkUnreachable => ("io:network_unreachable", "保存先ネットワークに到達できません。", "ローカルの保存先を指定してください。"),
+    NetworkDown => ("io:network_down", "保存先のネットワークが停止しています。", "ローカルの保存先を指定してください。"),
+    AddressInUse => ("io:addr_in_use", "接続先のアドレスが使用中です。", "重複して起動しているプロセスを確認してください。"),
+    AddressUnavailable => ("io:addr_not_available", "指定されたアドレスを利用できません。", "接続先が利用可能か確認してください。"),
+    ArgumentListTooLong => ("io:argument_list_too_long", "OS が扱える引数の長さを超えました。", "起動引数の長さを確認してください。"),
     UnclassifiedIo => ("io:uncategorized", "OS の入出力エラーに対応する分類がありません。", "対象の操作と OS のシステムログを照合してください。"),
 }
 
 impl Cause {
     pub fn from_io(error: &io::Error) -> Self {
         use io::ErrorKind::*;
+        // These ErrorKind variants are still unstable. Keep raw OS values out of log fields.
+        #[cfg(unix)]
+        match error.raw_os_error() {
+            Some(libc::ELOOP) => return Self::FilesystemLoop,
+            Some(libc::EMFILE | libc::ENFILE) => return Self::TooManyOpenFiles,
+            Some(libc::EIO) => return Self::DeviceIo,
+            _ => {}
+        }
+        #[cfg(windows)]
+        match error.raw_os_error() {
+            Some(1921) => return Self::FilesystemLoop, // ERROR_CANT_RESOLVE_FILENAME
+            Some(4) => return Self::TooManyOpenFiles,
+            Some(1117) => return Self::DeviceIo, // ERROR_IO_DEVICE
+            _ => {}
+        }
         match error.kind() {
             NotFound => Self::FileMissing,
             PermissionDenied => Self::PermissionDenied,
-            BrokenPipe | ConnectionReset | ConnectionAborted => Self::PipeBroken,
+            BrokenPipe => Self::PipeBroken,
+            ConnectionReset => Self::ConnectionReset,
+            ConnectionAborted => Self::ConnectionAborted,
+            StaleNetworkFileHandle => Self::StaleHandle,
+            HostUnreachable => Self::HostUnreachable,
+            NetworkUnreachable => Self::NetworkUnreachable,
+            NetworkDown => Self::NetworkDown,
+            AddrInUse => Self::AddressInUse,
+            AddrNotAvailable => Self::AddressUnavailable,
+            ArgumentListTooLong => Self::ArgumentListTooLong,
             AlreadyExists => Self::AlreadyExists,
             NotADirectory => Self::NotADirectory,
             IsADirectory => Self::IsADirectory,
@@ -225,7 +268,9 @@ pub fn init(config: LogInit) {
 
 fn init_at(slot: &OnceLock<LogInit>, config: LogInit, today: NaiveDate) {
     slot.get_or_init(|| {
-        config.prune(today);
+        if let Ok(dir) = LogDir::open(&config.dir) {
+            dir.prune(today);
+        }
         config
     });
 }
@@ -374,23 +419,107 @@ fn regular(meta: &fs::Metadata) -> bool {
     !meta.is_symlink()
 }
 
-fn regular_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && regular(&m))
+// Pin the directory across name checks and mutations, even if "logs" is renamed.
+struct LogDir<'a> {
+    path: &'a Path,
+    _handle: fs::File,
 }
 
-impl LogInit {
-    fn prune(&self, today: NaiveDate) {
-        if !regular_dir(&self.dir) {
-            return;
+impl<'a> LogDir<'a> {
+    fn open(path: &'a Path) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
         }
-        let Ok(files) = fs::read_dir(&self.dir) else {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // BACKUP_SEMANTICS opens directories. Deny FILE_SHARE_DELETE until completion.
+            options.custom_flags(0x02000000 | 0x00200000).share_mode(3);
+        }
+        let handle = options.open(path)?;
+        let meta = handle.metadata()?;
+        if !meta.is_dir() || !regular(&meta) {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Self {
+            path,
+            _handle: handle,
+        })
+    }
+
+    fn remove(&self, name: &str) {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let Ok(name) = std::ffi::CString::new(name) else {
+                return;
+            };
+            let fd = self._handle.as_raw_fd();
+            let mut info = std::mem::MaybeUninit::uninit();
+            // SAFETY: both handles live through unlinkat. Only successful fstatat initializes info.
+            unsafe {
+                if libc::fstatat(
+                    fd,
+                    name.as_ptr(),
+                    info.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) == 0
+                    && info.assume_init().st_mode & libc::S_IFMT == libc::S_IFREG
+                {
+                    libc::unlinkat(fd, name.as_ptr(), 0);
+                }
+            }
+        }
+        #[cfg(windows)]
+        let _ = fs::remove_file(self.path.join(name));
+    }
+
+    fn daily_file(&self, name: &str) -> io::Result<fs::File> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let name = std::ffi::CString::new(name)?;
+            let flags = libc::O_RDWR
+                | libc::O_APPEND
+                | libc::O_CREAT
+                | libc::O_CLOEXEC
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK;
+            // SAFETY: both arguments live through openat. Transfer the new descriptor exactly once.
+            unsafe {
+                let fd = libc::openat(self._handle.as_raw_fd(), name.as_ptr(), flags, 0o600);
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(fs::File::from_raw_fd(fd))
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create(true)
+                .custom_flags(0x00200000) // FILE_FLAG_OPEN_REPARSE_POINT
+                .open(self.path.join(name))
+        }
+    }
+
+    fn prune(&self, today: NaiveDate) {
+        let Ok(files) = fs::read_dir(self.path) else {
             return;
         };
         for entry in files.flatten() {
             let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
             let Some(date) = name
-                .to_str()
-                .and_then(|s| s.strip_prefix("kaeru-")?.strip_suffix(".log"))
+                .strip_prefix("kaeru-")
+                .and_then(|s| s.strip_suffix(".log"))
             else {
                 continue;
             };
@@ -402,40 +531,34 @@ impl LogInit {
                 && (today - day).num_days() >= 7
                 && entry.metadata().is_ok_and(|m| m.is_file() && regular(&m))
             {
-                let _ = fs::remove_file(entry.path());
+                self.remove(name);
             }
         }
     }
+}
 
+impl LogInit {
     fn append(&self, now: DateTime<Utc>, value: Value<'_>) -> io::Result<()> {
         const LIMIT: u64 = 1024 * 1024;
         const MARKER: &[u8; 12] = b" log_capped\n";
         fs::create_dir_all(&self.dir)?;
-        if !regular_dir(&self.dir) {
-            return Ok(());
-        }
+        let dir = LogDir::open(&self.dir)?;
         let day = now.date_naive();
-        let path = self.dir.join(format!("kaeru-{day}.log"));
-        match fs::symlink_metadata(&path) {
+        let name = format!("kaeru-{day}.log");
+        match fs::symlink_metadata(self.dir.join(&name)) {
             Ok(m) if !m.is_file() || !regular(&m) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => self.prune(day),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => dir.prune(day),
             Err(e) => return Err(e),
             _ => {}
         }
-        let mut options = OpenOptions::new();
-        options.read(true).append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let mut file = options.open(&path)?;
+        let mut file = dir.daily_file(&name)?;
         if file.try_lock().is_err() {
             return Ok(());
         }
         let meta = file.metadata()?;
+        if !meta.is_file() || !regular(&meta) {
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -586,7 +709,7 @@ mod tests {
                 slow_conversion_ms: 0,
             };
             fs::write(&old, []).unwrap();
-            redirected.prune(today.date_naive());
+            init_at(&OnceLock::new(), redirected, today.date_naive());
             assert!(
                 old.exists(),
                 "pruning followed a symlink outside logs; reject directory links"
@@ -599,6 +722,26 @@ mod tests {
                 0,
                 "append followed a symlink; reject file links"
             );
+        }
+        #[cfg(unix)]
+        {
+            let logs = dir.join("active");
+            let original = dir.join("original");
+            fs::create_dir(&logs).unwrap();
+            let pinned = LogDir::open(&logs).unwrap();
+            let name = "kaeru-2020-01-01.log";
+            fs::write(logs.join(name), []).unwrap();
+            fs::write(dir.join(name), b"keep").unwrap();
+            fs::rename(&logs, &original).unwrap();
+            std::os::unix::fs::symlink(&dir, &logs).unwrap();
+            pinned.remove(name);
+            pinned.daily_file(name).unwrap().write_all(b"log").unwrap();
+            assert_eq!(
+                fs::read(dir.join(name)).unwrap(),
+                b"keep",
+                "a directory swap redirected a log mutation"
+            );
+            assert_eq!(fs::read(original.join(name)).unwrap(), b"log");
         }
         fs::remove_dir_all(dir).unwrap();
     }

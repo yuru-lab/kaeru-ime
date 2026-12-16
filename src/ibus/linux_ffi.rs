@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 mod native_ibus {
     use super::*;
     use crate::diag_log::Op;
-    use crate::ibus::request_failed;
+    use crate::ibus::bridge_failure;
 
     extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -355,7 +355,7 @@ mod native_ibus {
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
                 st.pending_timers.remove(&(engine as usize));
-                if let Ok(action) = st.bridge.poll(&ctx_id) {
+                if let Ok(action) = st.bridge.poll(&ctx_id).map_err(bridge_failure(Op::Poll)) {
                     if action.handled || action.dismiss_ui {
                         let NativeDaemonState {
                             ffi,
@@ -364,8 +364,6 @@ mod native_ibus {
                         } = &mut *st;
                         apply_action_to_engine(ffi, pending_timers, engine, &action);
                     }
-                } else {
-                    request_failed(Op::Poll, Cause::StaleRevision);
                 }
             }
         }
@@ -485,7 +483,11 @@ mod native_ibus {
                 (st.ffi.g_source_remove)(old_gid);
             }
         }
-        match st.bridge.process_key_event(&ctx_id, keyval, keycode, state) {
+        match st
+            .bridge
+            .process_key_event(&ctx_id, keyval, keycode, state)
+            .map_err(bridge_failure(Op::KeyEvent))
+        {
             Ok(action) => {
                 let now_direct = st.bridge.is_direct_mode(&ctx_id);
                 let NativeDaemonState {
@@ -542,10 +544,7 @@ mod native_ibus {
                     0
                 }
             }
-            Err(_) => {
-                request_failed(Op::KeyEvent, Cause::InvalidRequest);
-                0
-            }
+            Err(_) => 0,
         }
     }
 
@@ -705,7 +704,11 @@ mod native_ibus {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
-                if let Ok(action) = st.bridge.candidate_clicked(&ctx_id, index as usize) {
+                if let Ok(action) = st
+                    .bridge
+                    .candidate_clicked(&ctx_id, index as usize)
+                    .map_err(bridge_failure(Op::CandidateClicked))
+                {
                     if action.handled {
                         let NativeDaemonState {
                             ffi,
@@ -714,8 +717,6 @@ mod native_ibus {
                         } = &mut *st;
                         apply_action_to_engine(ffi, pending_timers, engine, &action);
                     }
-                } else {
-                    request_failed(Op::CandidateClicked, Cause::InvalidRequest);
                 }
             }
         }

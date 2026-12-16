@@ -1,7 +1,7 @@
 //! JSONL stdio protocol server (used by macOS InputMethodKit, CLI, and protocol tests)
 //! and IBus component XML generator.
 use super::controller::IbusBridge;
-use super::request_failed;
+use super::{bridge_failure, request_failed};
 use crate::diag_log::{log, Cause, LogEvent, Op};
 use kaeru_engine::{ImeKey, ImeModifiers};
 use serde::Deserialize;
@@ -111,7 +111,6 @@ pub fn handle_stdio_command_json(
             format!("invalid ibus-stdio command: {e}"),
         )
     })?;
-    let invalid = |op| move |e| (request_failed(op, Cause::InvalidRequest), e);
     let response = match cmd {
         StdioCommand::ImeKeyEvent {
             context_id,
@@ -120,7 +119,7 @@ pub fn handle_stdio_command_json(
         } => serde_json::to_value(
             bridge
                 .process_ime_key(&context_id, key, mods)
-                .map_err(invalid(Op::KeyEvent))?,
+                .map_err(bridge_failure(Op::KeyEvent))?,
         )
         .unwrap(),
         StdioCommand::KeyEvent {
@@ -131,15 +130,13 @@ pub fn handle_stdio_command_json(
         } => serde_json::to_value(
             bridge
                 .process_key_event(&context_id, keyval, keycode, state)
-                .map_err(invalid(Op::KeyEvent))?,
+                .map_err(bridge_failure(Op::KeyEvent))?,
         )
         .unwrap(),
-        StdioCommand::Poll { context_id } => serde_json::to_value(
-            bridge
-                .poll(&context_id)
-                .map_err(|e| (request_failed(Op::Poll, Cause::StaleRevision), e))?,
-        )
-        .unwrap(),
+        StdioCommand::Poll { context_id } => {
+            serde_json::to_value(bridge.poll(&context_id).map_err(bridge_failure(Op::Poll))?)
+                .unwrap()
+        }
         StdioCommand::FocusIn { context_id, app_id } => {
             if let Some(app) = app_id.as_deref() {
                 bridge.set_client_app(&context_id, app);
@@ -168,7 +165,7 @@ pub fn handle_stdio_command_json(
         StdioCommand::CandidateClicked { context_id, index } => serde_json::to_value(
             bridge
                 .candidate_clicked(&context_id, index)
-                .map_err(invalid(Op::CandidateClicked))?,
+                .map_err(bridge_failure(Op::CandidateClicked))?,
         )
         .unwrap(),
         StdioCommand::PageUp { context_id } => {
@@ -186,7 +183,7 @@ pub fn handle_stdio_command_json(
         StdioCommand::Reconvert { context_id, text } => serde_json::to_value(
             bridge
                 .reconvert(&context_id, &text)
-                .map_err(invalid(Op::Reconvert))?,
+                .map_err(bridge_failure(Op::Reconvert))?,
         )
         .unwrap(),
         StdioCommand::History { enabled } => {
