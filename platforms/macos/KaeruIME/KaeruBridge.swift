@@ -67,6 +67,9 @@ final class KaeruBridge {
     private var stdoutHandle: FileHandle?
     private var readBuffer = Data()
     private var _ready = false
+    /// Counts engine starts (guarded by `readyLock`), so a late exit of an old engine does not
+    /// mark a newer one as not ready.
+    private var startGeneration = 0
     private let readyLock = NSLock()
     private let launcherPathOverride: String?
     private let launcherArgsOverride: [String]?
@@ -80,6 +83,23 @@ final class KaeruBridge {
     private func setReady(_ val: Bool) {
         readyLock.lock()
         _ready = val
+        readyLock.unlock()
+    }
+
+    private func nextStartGeneration() -> Int {
+        readyLock.lock()
+        defer { readyLock.unlock() }
+        startGeneration += 1
+        return startGeneration
+    }
+
+    /// The engine of start `generation` exited (crash or stop): `isReady` turns false only if no
+    /// newer engine has started since.
+    private func engineExited(generation: Int) {
+        readyLock.lock()
+        if generation == startGeneration {
+            _ready = false
+        }
         readyLock.unlock()
     }
 
@@ -157,6 +177,15 @@ final class KaeruBridge {
         return try? JSONDecoder().decode(KaeruAction.self, from: line)
     }
 
+    /// Sends a JSON command whose reply is not a `KaeruAction` (e.g. `get_live_conversion`) and returns the
+    /// reply line as a JSON object, or nil when the engine gave no reply or not a JSON object.
+    func sendRequest(_ payload: [String: Any]) -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let line = sendRawLocked(payload) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: line, options: [])) as? [String: Any]
+    }
+
     /// Sends a JSON command whose response is a simple ack (e.g. `set_surrounding_text`).
     func sendSimple(_ payload: [String: Any]) -> Bool {
         lock.lock()
@@ -207,6 +236,10 @@ final class KaeruBridge {
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+        let generation = nextStartGeneration()
+        proc.terminationHandler = { [weak self] _ in
+            self?.engineExited(generation: generation)
+        }
 
         errPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData

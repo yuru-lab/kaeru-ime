@@ -89,6 +89,15 @@ enum StdioCommand {
     History {
         enabled: bool,
     },
+    /// Replies `{"type":"live_conversion","enabled":<bool>}` after re-reading a changed
+    /// `config.json`. Only this one value: the Windows pipe shares this handler, so the reply must
+    /// never carry the rest of the user's config (user dictionary, paths).
+    GetLiveConversion,
+    /// Saves `live_conversion_enabled` to `config.json` (the macOS input menu's ライブ変換 item);
+    /// replies like `get_live_conversion`, or `{"type":"error","error":...}` changing nothing.
+    SetLiveConversion {
+        enabled: bool,
+    },
     Status,
     Shutdown,
 }
@@ -178,10 +187,20 @@ pub fn handle_stdio_command_json(
                 "entries": bridge.session.engine.history_len(),
             })
         }
+        StdioCommand::GetLiveConversion => live_conversion_reply(bridge.live_conversion_enabled()),
+        StdioCommand::SetLiveConversion { enabled } => match bridge.set_live_conversion(enabled) {
+            Ok(enabled) => live_conversion_reply(enabled),
+            // A reply, not `Err`: `Err` ends the `ibus-stdio` session. Same shape as tsf_server's.
+            Err(error) => json!({"type": "error", "error": error}),
+        },
         StdioCommand::Status => bridge.session.status(),
         StdioCommand::Shutdown => return Ok(None),
     };
     Ok(Some(response))
+}
+
+fn live_conversion_reply(enabled: bool) -> Value {
+    json!({"type": "live_conversion", "enabled": enabled})
 }
 
 pub fn run_stdio(session: Session) -> Result<(), String> {

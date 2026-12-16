@@ -406,9 +406,28 @@ final class KaeruInputController: IMKInputController {
 
     // MARK: - Input Menu (Strongly retained so InputMethodKit's cached menu reference never deallocates!)
 
+    /// `ライブ変換` checkmark, as in Apple's Japanese IME; its state mirrors `live_conversion_enabled`
+    /// in config.json, so Kaeru Settings shows the same value. The engine is the one source of
+    /// truth: a click asks it for the current value before flipping it, so a menu built by another
+    /// controller instance cannot send a stale value.
+    private lazy var liveConversionItem: NSMenuItem = {
+        let item = NSMenuItem(
+            title: "ライブ変換",
+            action: #selector(toggleLiveConversion(_:)),
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.isEnabled = true
+        item.state = .off
+        return item
+    }()
+
     private lazy var inputMenu: NSMenu = {
         let menu = NSMenu(title: "Kaeru")
         menu.autoenablesItems = false
+
+        menu.addItem(self.liveConversionItem)
+        menu.addItem(NSMenuItem.separator())
 
         let settingsItem = NSMenuItem(
             title: "Kaeru IME 設定を開く...",
@@ -432,7 +451,41 @@ final class KaeruInputController: IMKInputController {
     }()
 
     override func menu() -> NSMenu! {
+        if let enabled = requestLiveConversion(["type": "get_live_conversion"]) {
+            liveConversionItem.state = enabled ? .on : .off
+        }
         return inputMenu
+    }
+
+    @objc func toggleLiveConversion(_ sender: Any?) {
+        guard let current = requestLiveConversion(["type": "get_live_conversion"]),
+              let enabled = requestLiveConversion(["type": "set_live_conversion", "enabled": !current])
+        else { return }
+        liveConversionItem.state = enabled ? .on : .off
+    }
+
+    /// Sends a live-conversion command and returns `enabled` from its
+    /// `{"type":"live_conversion","enabled":…}` reply. Returns nil, after logging why, when the
+    /// engine is not running (never blocks the main thread on an engine start), gave no reply, or
+    /// replied with an error; the checkmark is then left as it was.
+    private func requestLiveConversion(_ payload: [String: Any]) -> Bool? {
+        let request = payload["type"] as? String ?? "?"
+        guard KaeruBridge.shared.isReady else {
+            NSLog("[KaeruIME] %@ skipped: kaeru-ime engine is not running yet; ライブ変換 checkmark left as it was (open the menu again once typing works)", request)
+            return nil
+        }
+        guard let reply = KaeruBridge.shared.sendRequest(payload) else {
+            NSLog("[KaeruIME] %@ failed: no reply from kaeru-ime (see the [kaeru-engine] log lines); ライブ変換 checkmark left as it was. Try 「モデル・設定を再読み込み」", request)
+            return nil
+        }
+        guard reply["type"] as? String == "live_conversion", let enabled = reply["enabled"] as? Bool else {
+            // Only the error text or the reply type: never log the reply itself (it could carry typed text).
+            let cause = reply["error"] as? String
+                ?? "expected a live_conversion reply, got type \(reply["type"] as? String ?? "none")"
+            NSLog("[KaeruIME] %@ failed: %@; ライブ変換 checkmark left as it was", request, cause)
+            return nil
+        }
+        return enabled
     }
 
     @objc func openSettings(_ sender: Any?) {
