@@ -8,3 +8,4 @@ at each edge, guards with their level, and *Why this shape*.
 | Model | Seam | Status |
 |---|---|---|
 | [windows-tsf-composition.md](windows-tsf-composition.md) | Windows TSF composition, edit-session fallback, poll reconciliation, and Enter/Escape commit recovery (`platforms/windows/kaeru-tsf/`) | Current |
+| [diagnostics-self-test.md](diagnostics-self-test.md) | The launch self-test run by "診断情報をコピー" in Kaeru Settings (`apps/kaeru-settings/src-tauri`) | Design, not built |
