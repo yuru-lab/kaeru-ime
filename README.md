@@ -19,7 +19,7 @@
 ## インストール手順
 
 > [!NOTE]
-> 既定の AI モデル（`kaeru-large`, 約 67 MiB, CC-BY-SA 4.0）と辞書は **インストール時に自動でセットアップされます**。手動でモデルをダウンロードする必要はありません。
+> 既定の AI モデル（`kaeru-large`, 約 67 MiB, CC BY-SA 4.0）と辞書は **インストール時に自動でセットアップされます**。手動でモデルをダウンロードする必要はありません。
 
 ### macOS（Apple Silicon）
 
@@ -96,23 +96,23 @@
 
 - **ライブ変換の切替**: **Kaeru IME 設定 → 入力と変換 → 変換方式**
 - **AI モデルの切替**: **Kaeru IME 設定 → 入力と変換 → AI変換の設定 → 優先するモデル**
-  - 追加モデル（`medium` / `small`）を使いたい場合のみ、以下で事前取得できます：
-    - macOS / Linux: `./scripts/release/download-model.sh medium`（または `small`）
-    - Windows: `.\scripts\release\download-model.ps1 -Tier medium`（または `small`）
+  - 追加モデル（`medium` / `small`）は [Hugging Face](https://huggingface.co/Yurup/kaeru-models) から取得できます（ソース取得済みの場合は下の開発者向け手順のスクリプトも利用可）。
 
 ---
 
 ## AI モデル一覧（Kaeru Models）
 
-Hugging Face（[`Yurup/kaeru-models`](https://huggingface.co/Yurup/kaeru-models), CC-BY-SA 4.0）にて公開しています。
+Hugging Face（[`Yurup/kaeru-models`](https://huggingface.co/Yurup/kaeru-models), CC BY-SA 4.0）にて公開しています。
 
-| モデル | サイズ（推奨 GGUF） | **Kaeru-Bench**<br>JP-Core / Bi-All | **AJIMEE**<br>Top-1 / MinCER↓ | CPU p50 (4T)<br>`beam` / `greedy` | 用途 |
+| モデル | 推奨 GGUF | **Kaeru-Bench**<br>JP-Core / Bilingual-All | **AJIMEE**<br>Top-1 / MinCER↓ | CPU 速度 (4T)<br>`beam` / `greedy` | 用途 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **`kaeru-large`** *（既定）* | `Q5_K_M` **67.3 MiB** | **87.0 / 84.2** | **89.0%** / **1.03%** | 96ms / 51ms | 最高精度（長文・JIS2・右文脈・日英） |
-| **`kaeru-medium`** | `Q5_K_M` **39.3 MiB** | **82.1 / 80.5** | **81.5%** / **2.08%** | 87ms / 42ms | 速度と精度のバランス |
-| **`kaeru-small`** | `Q4_K_M` **21.2 MiB** | **78.2 / 76.8** | **74.5%** / **3.32%** | **36ms / 15ms** | 省メモリ・軽量ノートPC向け |
+| **`kaeru-large`** *（既定）* | `Q5_K_M` **67.3 MiB** | **87.0 / 84.2** | **89.0% / 1.03%** | 96ms / 51ms | 最高精度（長文・JIS 第2水準漢字・右文脈・日英） |
+| **`kaeru-medium`** | `Q5_K_M` **39.3 MiB** | 82.1 / 80.5 | 81.5% / 2.08% | 87ms / 42ms | 速度と精度のバランス |
+| **`kaeru-small`** | `Q4_K_M` **21.2 MiB** | 78.2 / 76.8 | 74.5% / 3.32% | **36ms / 15ms** | 省メモリ・軽量ノートPC向け |
 
-詳細なベンチマーク（5 軸 1,668 問の **Kaeru-Bench v1.0** および `zenz-v3.2` / `sweet-zenz-v1.2` 比較）は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) と [benchmarks/kaeru_bench/LEADERBOARD.md](benchmarks/kaeru_bench/LEADERBOARD.md) を参照してください。
+※ Kaeru-Bench（`JP-Core`＝日本語総合点 / `Bilingual-All`＝日英総合点）は量子化前モデル（BF16・貪欲法）のスコア、AJIMEE（第 1 候補一致率 / 最小文字誤り率 `MinCER↓`）と CPU 速度（中央値・4 スレッド・Core i5-12600）は推奨 GGUF の実測値です（Kaeru IME 本体の既定は `beam`）。
+
+詳細は [docs/BENCHMARKS.md](docs/BENCHMARKS.md) と [benchmarks/kaeru_bench/LEADERBOARD.md](benchmarks/kaeru_bench/LEADERBOARD.md)（全 1,668 問・公開評価 1,073 問の **Kaeru-Bench v1.0** および `zenz-v3.2` / `sweet-zenz-v1.2` 比較）を参照してください。
 
 ---
 
@@ -139,6 +139,18 @@ Hugging Face（[`Yurup/kaeru-models`](https://huggingface.co/Yurup/kaeru-models)
 | Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.1.0-x64.exe` |
 | Linux | `./kaeru.sh package` | `kaeru-ime_0.1.0_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
 
+### 追加モデルの取得（`medium` / `small`）
+
+```bash
+# macOS / Linux
+./scripts/release/download-model.sh medium   # または small
+```
+
+```powershell
+# Windows（PowerShell）
+.\scripts\release\download-model.ps1 -Tier medium   # または small
+```
+
 ### Kaeru-Bench v1.0 リーダーボード確認
 
 ```bash
@@ -153,8 +165,8 @@ Hugging Face（[`Yurup/kaeru-models`](https://huggingface.co/Yurup/kaeru-models)
 ## ライセンス
 
 - **Kaeru IME ソースコード・`data/*.tsv`**: [BSD-3-Clause](LICENSE)
-- **辞書パック（`kaeru-lexicon`）**: Apache-2.0（SudachiDict + `LEGAL`）、ODC-By 1.0（FineWeb-2）、MIT（SymSpell）
+- **辞書パック（`kaeru-lexicon`）**: Apache-2.0（SudachiDict）、ODC-By 1.0（FineWeb-2）、MIT（SymSpell）
 - **推論ランタイム（`llama.cpp`）**: MIT
-- **AI モデル重み（`kaeru-large` / `medium` / `small`）**: **CC-BY-SA 4.0**（本リポジトリおよび配布アーカイブには同梱せず、インストール時に Hugging Face から個別取得）
+- **AI モデル重み（`kaeru-large` / `medium` / `small`）**: **CC BY-SA 4.0**（本リポジトリおよび配布アーカイブには同梱せず、インストール時に Hugging Face から個別取得）
 
 詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) および [`licenses/`](licenses/) を参照してください。
