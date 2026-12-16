@@ -86,3 +86,56 @@ jobs:
             target/release/kaeru-ime
             target/release/kaeru-engine-bench
             target/release/kaeru-settings
+
+  # Loads a real libllama, model and lexicon, so an FFI that no longer matches the pinned
+  # llama.cpp (crates/kaeru-engine/llama-cpp-tag) fails here instead of in users' IMEs.
+  engine-smoke:
+    runs-on: ubuntu-latest
+    env:
+      KAERU_SMOKE_MODEL_URL: https://huggingface.co/Yurup/kaeru-models/resolve/main/kaeru-large-Q5_K_M.gguf
+      KAERU_SMOKE_LEXICON_URL: https://github.com/yuru-lab/kaeru-ime/releases/download/v0.1.0/kaeru-lexicon.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Read the pinned llama.cpp tag
+        run: echo "LLAMA_CPP_TAG=$(tr -d '[:space:]' < crates/kaeru-engine/llama-cpp-tag)" >> "$GITHUB_ENV"
+      - name: Cache llama.cpp build
+        id: llama-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/llama-build/bin
+          key: llama-cpp-${{ runner.os }}-${{ env.LLAMA_CPP_TAG }}
+      - name: Build llama.cpp shared libraries (MIT)
+        if: steps.llama-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
+          cmake -S /tmp/llama.cpp -B /tmp/llama-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DLLAMA_CURL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DGGML_NATIVE=OFF
+          cmake --build /tmp/llama-build --target llama -j"$(nproc)"
+      - name: Cache model and lexicon
+        id: assets-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/kaeru-smoke-assets
+          key: kaeru-smoke-assets-${{ hashFiles('.github/workflows/ci.yml') }}
+      - name: Download model and lexicon
+        if: steps.assets-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/kaeru-smoke-assets/lexicon-dl
+          curl -fL --retry 3 "$KAERU_SMOKE_MODEL_URL" -o /tmp/kaeru-smoke-assets/model.gguf
+          curl -fL --retry 3 "$KAERU_SMOKE_LEXICON_URL" | tar -xz -C /tmp/kaeru-smoke-assets/lexicon-dl
+      - name: Build the engine
+        run: cargo build --release -p kaeru-ime --bin kaeru-ime
+      - name: Start the engine and convert
+        run: |
+          LEX="$(dirname "$(find /tmp/kaeru-smoke-assets/lexicon-dl -name vocab_trie.klex | head -1)")"
+          LD_LIBRARY_PATH=/tmp/llama-build/bin python3 scripts/smoke-engine.py -- \
+            target/release/kaeru-ime ibus-stdio --llama-dylib /tmp/llama-build/bin/libllama.so \
+            --model /tmp/kaeru-smoke-assets/model.gguf --lexicon-dir "$LEX"

@@ -16,7 +16,9 @@ permissions:
   contents: write
 
 env:
-  LLAMA_CPP_TAG: b5092
+  # llama.cpp tag: crates/kaeru-engine/llama-cpp-tag (the FFI mirrors that tag's llama.h).
+  # Model the release smoke test converts with (scripts/smoke-engine.py).
+  KAERU_SMOKE_MODEL_URL: https://huggingface.co/Yurup/kaeru-models/resolve/main/kaeru-large-Q5_K_M.gguf
 
 jobs:
   build-linux:
@@ -46,6 +48,7 @@ jobs:
 
       - name: Build llama.cpp shared libraries (MIT)
         run: |
+          LLAMA_CPP_TAG="$(tr -d '[:space:]' < crates/kaeru-engine/llama-cpp-tag)"
           git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
           cmake -S /tmp/llama.cpp -B /tmp/llama-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -92,6 +95,12 @@ jobs:
           "$SANDBOX/xdg_data/kaeru-ime/bin/kaeru-ime" --help
           test -f "$SANDBOX/xdg_data/kaeru-ime/lib/libllama.so"
           test -f "$SANDBOX/xdg_data/kaeru-ime/kaeru-ime.xml"
+          # The installed engine must load the bundled libllama and convert (as kaeru-ibus.sh runs it).
+          INSTALLED="$SANDBOX/xdg_data/kaeru-ime"
+          curl -fL --retry 3 "$KAERU_SMOKE_MODEL_URL" -o "$SANDBOX/model.gguf"
+          LD_LIBRARY_PATH="$INSTALLED/lib" python3 scripts/smoke-engine.py -- \
+            "$INSTALLED/bin/kaeru-ime" ibus-stdio --llama-dylib "$INSTALLED/lib/libllama.so" \
+            --model "$SANDBOX/model.gguf" --lexicon-dir "$INSTALLED/lexicon"
           rm -rf "$SANDBOX"
 
       - uses: actions/upload-artifact@v4
@@ -115,6 +124,7 @@ jobs:
 
       - name: Build llama.cpp shared libraries with Metal (MIT)
         run: |
+          LLAMA_CPP_TAG="$(tr -d '[:space:]' < crates/kaeru-engine/llama-cpp-tag)"
           git clone --depth 1 --branch "${LLAMA_CPP_TAG}" https://github.com/ggml-org/llama.cpp.git /tmp/llama.cpp
           # Deployment target = MACOS_MIN in platforms/macos/build-macos.sh (docs/rules/macos-minimum-version.md);
           # without it the dylibs require the runner's macOS and build-macos.sh stops the release.
@@ -158,6 +168,11 @@ jobs:
           dist/KaeruIME.app/Contents/MacOS/kaeru-ime --help
           test -f dist/KaeruIME.app/Contents/Frameworks/libllama.dylib
           swiftc -O platforms/macos/KaeruIME/KaeruBridge.swift platforms/macos/test_macos_bridge.swift -o /tmp/test_macos_bridge
+          # The bundle's own launcher must start the engine on the bundled dylibs and convert.
+          SMOKE_HOME="$(mktemp -d)"
+          curl -fL --retry 3 "$KAERU_SMOKE_MODEL_URL" -o "$SMOKE_HOME/model.gguf"
+          HOME="$SMOKE_HOME" KAERU_MODEL="$SMOKE_HOME/model.gguf" python3 scripts/smoke-engine.py -- \
+            dist/KaeruIME.app/Contents/MacOS/kaeru-macos-engine.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -191,7 +206,8 @@ jobs:
       - name: Build llama.cpp shared libraries (MIT)
         shell: pwsh
         run: |
-          git clone --depth 1 --branch "$env:LLAMA_CPP_TAG" https://github.com/ggml-org/llama.cpp.git C:\llama.cpp
+          $llamaTag = (Get-Content crates\kaeru-engine\llama-cpp-tag -Raw).Trim()
+          git clone --depth 1 --branch "$llamaTag" https://github.com/ggml-org/llama.cpp.git C:\llama.cpp
           cmake -S C:\llama.cpp -B C:\llama-build `
             -DBUILD_SHARED_LIBS=ON `
             -DLLAMA_CURL=OFF `
@@ -240,7 +256,13 @@ jobs:
         shell: pwsh
         run: |
           .\target\release\kaeru-ime.exe --help
-          Test-Path dist\kaeru-ime-windows-x64.zip
+          if (-not (Test-Path dist\kaeru-ime-windows-x64.zip)) { throw "dist\kaeru-ime-windows-x64.zip is missing: package-windows.ps1 did not produce the ZIP" }
+          # The packaged engine must load the packaged llama.dll and convert.
+          $pkg = Resolve-Path dist\kaeru-ime-windows-x64
+          $model = Join-Path $env:RUNNER_TEMP "model.gguf"
+          Invoke-WebRequest -Uri $env:KAERU_SMOKE_MODEL_URL -OutFile $model -UseBasicParsing
+          python scripts\smoke-engine.py -- "$pkg\kaeru-ime.exe" ibus-stdio --llama-dylib "$pkg\llama.dll" --model $model --lexicon-dir "$pkg\lexicon"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v4
         with:
