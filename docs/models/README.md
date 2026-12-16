@@ -7,3 +7,4 @@ at each edge, guards with their level, and *Why this shape*.
 
 | Model | Seam | Status |
 |---|---|---|
+| [windows-tsf-composition.md](windows-tsf-composition.md) | Windows TSF composition, edit-session fallback, poll reconciliation, and Enter/Escape commit recovery (`platforms/windows/kaeru-tsf/`) | Current |
