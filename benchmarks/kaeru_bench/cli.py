@@ -228,12 +228,13 @@ def _build_compare_markdown(
     lines = [
         f"# Kaeru-Bench v{KAERU_BENCH_VERSION} Leaderboard (`{split_label}` split)",
         "",
-        "> Pure BF16 model capability (no external reranker / lexicon assist), evaluated identically across all 5 axes (`1,073` dev cases).",
+        "> Pure BF16 model capability (no external reranker or lexicon assist), evaluated on 1,073 `dev` cases across 5 axes.",
         ">",
-        "> - **JP-Core** = `0.25·A(R@10) + 0.15·B1 + 0.15·B2 + 0.25·C + 0.20·E(With-R)` (fair Japanese-only comparison)",
-        "> - **Bilingual-All** = `0.85·JP-Core + 0.15·D(Overall)` (full JP + EN unified capability)",
+        "> - **JP-Core** = `0.25·A(R@10) + 0.15·B1 + 0.15·B2 + 0.25·C + 0.20·E(With-R)` (Japanese-only composite)",
+        "> - **Bilingual-All** = `0.85·JP-Core + 0.15·D(Overall)` (D includes 38 JP+EN cases, not just `EnSp`/`Guard`)",
+        "> - **Metrics**: `R@10`/`FullSet` = top-10 homophone recall / all-homophone hit rate; `Pair` = all cases in a homophone group correct; `CER↓` = character error rate; `EnSp`/`Guard` = EN spell repair (8) / clean EN guard (15); `With-R`/`Gain` = right-context Top-1 / gain over no right context; `G/B1/T3` = Greedy / Beam-1 / Top-3.",
         "",
-        "## 1. Greedy（貪欲・純粋モデル単発力）",
+        "## 1. Greedy",
         "",
         "| Rank | Model | **JP-Core** | **Bilingual-All** | **A: 同音網羅**<br>R@10 / FullSet | **B1: 熟語**<br>Greedy (Pair) | **B2: 述語**<br>Greedy (Pair) | **C: 10分野**<br>Greedy (CER↓) | **C10: 長文**<br>Greedy (CER↓) | **D: 日英**<br>EnSp / Guard | **E: 左右文脈**<br>With-R (Pair / Gain) |",
         "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -268,7 +269,7 @@ def _build_compare_markdown(
     beam_rows = sorted(rows, key=lambda x: x[1][beam_sort_key], reverse=True)
     lines.extend([
         "",
-        "## 2. Beam（ビーム探索・候補生成力: `Beam-1 / Top-3`）",
+        "## 2. Beam (`Beam-1 / Top-3`)",
         "",
         "| Rank | Model | **JP-Core (Beam)** | **Bilingual (Beam)** | **A: 同音網羅**<br>R@5 / R@10 / FullSet | **B1: 熟語**<br>Beam1 (Pair / Top3) | **B2: 述語**<br>Beam1 (Pair / Top3) | **C: 10分野**<br>Beam1 (CER↓ / Top3) | **C10: 長文**<br>Beam1 (CER↓ / Top3) | **E: 左右文脈**<br>Beam1 / Top3 |",
         "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -296,7 +297,7 @@ def _build_compare_markdown(
             f"| {e_cell} |"
         )
     lines.append("")
-    lines.append("> `*` Older result JSONs without `with_right_beam1_top1_pct` display Greedy With-R Top-1 alongside Beam Top-3.")
+    lines.append("> `*` Models without Beam-1 right-context scores show Greedy With-R Top-1 alongside Beam Top-3 (and substitute Greedy D/E scores in the Beam composites).")
 
     if include_domains and rows:
         domain_keys = sorted(k for k in rows[0][3]["axis_c_domains"].keys() if k != "overall")

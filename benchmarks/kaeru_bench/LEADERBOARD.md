@@ -1,11 +1,12 @@
 # Kaeru-Bench v1.0 Leaderboard (`dev` split)
 
-> Pure BF16 model capability (no external reranker / lexicon assist), evaluated identically across all 5 axes (`1,073` dev cases).
+> Pure BF16 model capability (no external reranker or lexicon assist), evaluated on 1,073 `dev` cases across 5 axes.
 >
-> - **JP-Core** = `0.25·A(R@10) + 0.15·B1 + 0.15·B2 + 0.25·C + 0.20·E(With-R)` (fair Japanese-only comparison)
-> - **Bilingual-All** = `0.85·JP-Core + 0.15·D(Overall)` (full JP + EN unified capability)
+> - **JP-Core** = `0.25·A(R@10) + 0.15·B1 + 0.15·B2 + 0.25·C + 0.20·E(With-R)` (Japanese-only composite)
+> - **Bilingual-All** = `0.85·JP-Core + 0.15·D(Overall)` (D includes 38 JP+EN cases, not just `EnSp`/`Guard`)
+> - **Metrics**: `R@10`/`FullSet` = top-10 homophone recall / all-homophone hit rate; `Pair` = all cases in a homophone group correct; `CER↓` = character error rate; `EnSp`/`Guard` = EN spell repair (8) / clean EN guard (15); `With-R`/`Gain` = right-context Top-1 / gain over no right context; `G/B1/T3` = Greedy / Beam-1 / Top-3.
 
-## 1. Greedy（貪欲・純粋モデル単発力）
+## 1. Greedy
 
 | Rank | Model | **JP-Core** | **Bilingual-All** | **A: 同音網羅**<br>R@10 / FullSet | **B1: 熟語**<br>Greedy (Pair) | **B2: 述語**<br>Greedy (Pair) | **C: 10分野**<br>Greedy (CER↓) | **C10: 長文**<br>Greedy (CER↓) | **D: 日英**<br>EnSp / Guard | **E: 左右文脈**<br>With-R (Pair / Gain) |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -17,7 +18,7 @@
 | 6 | **`sweet_zenz_v1.2_xsmall`** | **`74.2`** | **`65.1`** | `86.4` / `62.6%` | `78.7%` (45.1) | `83.7%` (65.2) | `66.2%` (4.68%) | `66.7%` (1.60%) | `0.0` / `0.0%` | `58.4%` (31.2 / +21.4pt) |
 | 7 | **`zenz_v3.2_xsmall`** | **`65.8`** | **`58.3`** | `42.0` / `14.2%` | `80.3%` (47.6) | `82.1%` (60.9) | `67.9%` (4.58%) | `76.2%` (1.13%) | `0.0` / `0.0%` | `69.7%` (40.6 / +39.3pt) |
 
-## 2. Beam（ビーム探索・候補生成力: `Beam-1 / Top-3`）
+## 2. Beam (`Beam-1 / Top-3`)
 
 | Rank | Model | **JP-Core (Beam)** | **Bilingual (Beam)** | **A: 同音網羅**<br>R@5 / R@10 / FullSet | **B1: 熟語**<br>Beam1 (Pair / Top3) | **B2: 述語**<br>Beam1 (Pair / Top3) | **C: 10分野**<br>Beam1 (CER↓ / Top3) | **C10: 長文**<br>Beam1 (CER↓ / Top3) | **E: 左右文脈**<br>Beam1 / Top3 |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -29,7 +30,7 @@
 | 6 | **`sweet_zenz_v1.2_xsmall`** | **`74.6`** | **`65.3`** | `77.8` / `86.4` / `62.6%` | `79.5%` (45.1 / `94.5%`) | `83.7%` (65.2 / `95.1%`) | `67.1%` (4.43% / `83.5%`) | `66.7%` (1.60% / `85.7%`) | `58.4%`* / **`87.6%`** |
 | 7 | **`zenz_v3.2_xsmall`** | **`65.9`** | **`58.4`** | `29.9` / `42.0` / `14.2%` | `79.5%` (46.3 / `95.7%`) | `82.1%` (60.9 / `95.1%`) | `68.8%` (3.93% / `83.5%`) | `71.4%` (1.22% / `90.5%`) | `69.7%`* / **`94.4%`** |
 
-> `*` Older result JSONs without `with_right_beam1_top1_pct` display Greedy With-R Top-1 alongside Beam Top-3.
+> `*` Models without Beam-1 right-context scores show Greedy With-R Top-1 alongside Beam Top-3 (and substitute Greedy D/E scores in the Beam composites).
 
 ## 3. Axis C: 10-Domain Breakdown (`Greedy / Beam-1`)
 
