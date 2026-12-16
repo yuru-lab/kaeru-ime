@@ -21,7 +21,7 @@
 > [!NOTE]
 > 既定の AI モデル（`kaeru-large`, 約 67 MiB, CC BY-SA 4.0）と辞書は **インストール時に自動でセットアップされます**。手動でモデルをダウンロードする必要はありません。
 
-### macOS（Apple Silicon）
+### macOS（Apple Silicon, macOS 14 Sonoma 以降）
 
 1. ターミナルを開き、以下を実行します（Homebrew でも可）。
    ```bash

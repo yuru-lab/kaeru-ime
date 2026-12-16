@@ -12,11 +12,18 @@ LLAMA_DIR="${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}"
 [[ -f "$LLAMA_DIR/libllama.dylib" ]] || LLAMA_DIR="$HOME/Library/Input Methods/KaeruIME.app/Contents/Frameworks"
 LEX_DIR="${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}"
 [[ -f "$LEX_DIR/vocab_trie.klex" ]] || LEX_DIR="$HOME/Library/Application Support/kaeru-ime/lexicon"
+# Oldest macOS every shipped binary must launch on. Must match the cask's
+# `depends_on macos: :sonoma` in scripts/release/generate-homebrew-cask.sh
+# (rule: docs/rules/macos-minimum-version.md).
+MACOS_MIN="14.0"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "build-macos.sh must run on macOS (Darwin)." >&2
   exit 1
 fi
+
+# cargo, rustc and the cc crate read this; without it native code targets the build Mac's own macOS.
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN"
 
 if command -v cargo >/dev/null 2>&1; then
   echo "[macos] Building target/release/kaeru-ime..."
@@ -38,6 +45,7 @@ mkdir -p \
 
 # 1. Compile native Swift InputMethodKit host executable (native frosted-glass candidate panel & ghost overlay)
 swiftc -O \
+  -target "$(uname -m)-apple-macos${MACOS_MIN}" \
   -framework Carbon \
   -framework Cocoa \
   -framework InputMethodKit \
@@ -187,9 +195,12 @@ EOF
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/"
 cp -f "$ROOT/licenses/"* "$APP_DIR/Contents/Resources/licenses/" 2>/dev/null || true
 
+CHECK_PATHS=("$APP_DIR")
+
 # 5. Build standalone `Kaeru Settings.app` bundle (and embed inside KaeruIME.app/Contents/Resources/) if kaeru-settings exists
 if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
   echo "[macos] Packaging Kaeru Settings.app..."
+  CHECK_PATHS+=("$SETTINGS_APP")
   rm -rf "$SETTINGS_APP"
   mkdir -p "$SETTINGS_APP/Contents/MacOS" "$SETTINGS_APP/Contents/Resources"
   cp -f "$ROOT/target/release/kaeru-settings" "$SETTINGS_APP/Contents/MacOS/kaeru-settings"
@@ -235,6 +246,24 @@ EOF
   cp -R "$SETTINGS_APP" "$APP_DIR/Contents/Resources/Kaeru Settings.app"
   cp -f "$ROOT/target/release/kaeru-settings" "$APP_DIR/Contents/MacOS/kaeru-settings"
   chmod +x "$APP_DIR/Contents/MacOS/kaeru-settings"
+fi
+
+# 6. Refuse to ship a binary that dyld would not launch on the declared minimum macOS (issue #4)
+echo "[macos] Checking that every Mach-O targets macOS $MACOS_MIN or older..."
+if ! python3 "$ROOT/platforms/macos/check-macos-min.py" "$MACOS_MIN" "${CHECK_PATHS[@]}"; then
+  cat >&2 <<EOF
+[macos] Stopped before signing: this bundle would install but never start on macOS $MACOS_MIN.
+  - libllama*/libggml* listed (copied from $LLAMA_DIR): rebuild llama.cpp with
+      cmake ... -DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_MIN
+    and rerun with KAERU_LLAMA_DIR=<that build>/bin.
+  - kaeru-ime / kaeru-settings listed: the build in target/release is stale; run
+      cargo clean --release -p kaeru-ime -p kaeru-settings
+      MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN cargo build --release --workspace
+    and rerun this script.
+  - KaeruIME listed: it was compiled above with -target $(uname -m)-apple-macos$MACOS_MIN, so the
+    swiftc in use did not honour -target (check: xcrun swiftc --version).
+EOF
+  exit 1
 fi
 
 # Ad-hoc sign so macOS InputMethodKit accepts the bundle locally without Gatekeeper errors
