@@ -120,6 +120,16 @@ impl ConversionPipelineFsm {
         req: &ConvertRequest,
         intent: ConvertIntent,
     ) -> Result<ConvertResult, String> {
+        crate::release_metrics::measure(intent, req.budget_ms, || {
+            Self::run_pipeline(engine, req, intent)
+        })
+    }
+
+    fn run_pipeline<L: LexiconProvider>(
+        engine: &mut ConversionEngine<L>,
+        req: &ConvertRequest,
+        intent: ConvertIntent,
+    ) -> Result<ConvertResult, String> {
         let t0 = Instant::now();
         let mut ctx = PipelineContext {
             intent,

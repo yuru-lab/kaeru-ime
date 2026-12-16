@@ -3,6 +3,7 @@
 
 Runs on a completely isolated `ibus-daemon` socket so it NEVER touches the live desktop session.
 """
+import argparse
 import json
 import os
 import pathlib
@@ -50,7 +51,7 @@ def read_rss_mib(pid: int) -> float:
     return 0.0
 
 
-def run_ibus_e2e():
+def run_ibus_e2e(installed=False):
     import gi
 
     gi.require_version("IBus", "1.0")
@@ -64,6 +65,7 @@ def run_ibus_e2e():
         comp_dir.mkdir()
         cfg_path = td_path / "config.json"
 
+        data = pathlib.Path("/usr/share/kaeru-ime/data") if installed else ROOT / "data"
         cfg = {
             "prediction_enabled": True,
             "prediction_ai_rerank": False,
@@ -77,7 +79,7 @@ def run_ibus_e2e():
             "theme": "system",
             "suggest_compounds": False,
             "notify_compound_suggestions": False,
-            "extra_dictionaries": [str(ROOT / "data/extra_dict.tsv")],
+            "extra_dictionaries": [str(data / "extra_dict.tsv")],
             "active_style_preset": "none",
             "style_rules": [],
             "max_candidates": 16,
@@ -85,10 +87,13 @@ def run_ibus_e2e():
         }
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        xml = subprocess.check_output(
-            [str(BIN), "ibus-xml", "--exec", f"{LAUNCHER} --ibus"],
-            text=True,
-        )
+        if installed:
+            xml = pathlib.Path("/usr/share/ibus/component/kaeru-ime.xml").read_text(encoding="utf-8")
+        else:
+            xml = subprocess.check_output(
+                [str(BIN), "ibus-xml", "--exec", f"{LAUNCHER} --ibus"],
+                text=True,
+            )
         (comp_dir / "kaeru-ime.xml").write_text(xml, encoding="utf-8")
 
         env = os.environ.copy()
@@ -626,4 +631,6 @@ def run_ibus_e2e():
 
 
 if __name__ == "__main__":
-    run_ibus_e2e()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--installed", action="store_true", help="Use the installed Debian package and its IBus component")
+    run_ibus_e2e(installed=parser.parse_args().installed)

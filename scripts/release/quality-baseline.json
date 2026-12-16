@@ -1,0 +1,47 @@
+{
+  "cases_sha256": "981d4ca39ec54e1f69584b53f423bb7a1ee05d56b13566aa9e583e3513e40620",
+  "revision": "c8d3ccbf3ca310e04664800d80451a191ff736d7",
+  "model_sha256": "b0edc4b2ff5dc46fc57ba17bb93ad15450f6c80d0c6b958c3fc337429389d83f",
+  "lexicon_sha256": "42e777be40b01366e19cb0407951c33e13b2a90bcd0100c9d9e76da93c7dd1e5",
+  "platforms": {
+    "linux": {
+      "score": 77.2,
+      "categories": {
+        "daily": 95.0,
+        "business": 95.33333333333333,
+        "homophone": 100.0,
+        "long": 90.0,
+        "typo": 21.0,
+        "tech": 100.0,
+        "mixed": 54.0,
+        "prediction": 24.0
+      }
+    },
+    "darwin": {
+      "score": 77.2,
+      "categories": {
+        "daily": 95.0,
+        "business": 95.33333333333333,
+        "homophone": 100.0,
+        "long": 90.0,
+        "typo": 21.0,
+        "tech": 100.0,
+        "mixed": 54.0,
+        "prediction": 24.0
+      }
+    },
+    "win32": {
+      "score": 77.2,
+      "categories": {
+        "daily": 95.0,
+        "business": 95.33333333333333,
+        "homophone": 100.0,
+        "long": 90.0,
+        "typo": 21.0,
+        "tech": 100.0,
+        "mixed": 54.0,
+        "prediction": 24.0
+      }
+    }
+  }
+}

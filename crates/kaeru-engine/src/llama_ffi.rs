@@ -4,6 +4,7 @@
 //! Zero subprocess IPC overhead, persistent KV-cache prefix reuse (`seq_id = 0`),
 //! batched multi-beam stepping, and direct top-K logit access for Reading-Cursor
 //! Synchronized Beam Search & Neural-Guided Lattice Scoring.
+use crate::release_metrics;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -713,6 +714,7 @@ impl LlamaRuntime {
     }
 
     pub fn clear_deadline(&mut self) {
+        release_metrics::record_deadline(self.abort_state.deadline);
         self.abort_state.deadline = None;
         self.abort_state.cancelled = None;
     }
@@ -750,6 +752,7 @@ impl LlamaRuntime {
             )
         };
         if got < 0 {
+            release_metrics::record_failure();
             return Err("llama_tokenize failed".into());
         }
         tokens.truncate(got as usize);
@@ -786,9 +789,11 @@ impl LlamaRuntime {
     /// right after `prefix` (if at least 1 token was decoded; if 100% cached, re-evaluates last token).
     pub fn eval_prefix_cached(&mut self, prefix: &[i32]) -> Result<i32, String> {
         if prefix.is_empty() {
+            release_metrics::record_failure();
             return Err("empty prefix".into());
         }
         if prefix.len() + 64 >= self.n_ctx as usize {
+            release_metrics::record_failure();
             return Err("prefix exceeds context window".into());
         }
         let mem = unsafe { (self.api.get_memory)(self.ctx) };
@@ -827,7 +832,7 @@ impl LlamaRuntime {
                     last_idx = idx;
                 }
             }
-            let rc = unsafe { (self.api.process)(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch) };
+            let rc = self.process_decode_batch();
             if rc != 0 {
                 self.cached_prefix.clear();
                 return Err(format!("llama_process prefix decode failed (rc={rc})"));
@@ -855,11 +860,19 @@ impl LlamaRuntime {
             }
             indices.push(idx);
         }
-        let rc = unsafe { (self.api.process)(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch) };
+        let rc = self.process_decode_batch();
         if rc != 0 {
             return Err(format!("llama_process multi-step failed (rc={rc})"));
         }
         Ok(indices)
+    }
+
+    // Some decoders deliberately recover from a failed step with partial candidates.
+    // Observe the return code before the decoder makes that decision.
+    fn process_decode_batch(&mut self) -> i32 {
+        let rc = unsafe { (self.api.process)(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch) };
+        release_metrics::record_decode(rc);
+        rc
     }
 
     /// Returns the raw logits slice for batch output index `idx`.
@@ -867,6 +880,7 @@ impl LlamaRuntime {
     pub fn logits_slice(&self, idx: i32) -> Result<&[f32], String> {
         let ptr = unsafe { (self.api.get_logits_ith)(self.ctx, idx) };
         if ptr.is_null() {
+            release_metrics::record_failure();
             return Err(format!("null logits for idx={idx}"));
         }
         Ok(unsafe { std::slice::from_raw_parts(ptr, self.n_vocab) })
@@ -904,6 +918,7 @@ impl LlamaRuntime {
         let mut chunk_start = 0usize;
         while chunk_start < suffixes.len() {
             if self.is_aborted() {
+                release_metrics::record_failure();
                 return Err("deadline exceeded during suffix scoring".into());
             }
             let chunk_end = (chunk_start + max_parallel).min(suffixes.len());
@@ -964,6 +979,7 @@ impl LlamaRuntime {
             // Iterate `t` outer so every `seq_id` receives tokens in strictly ascending `pos` order.
             for t in 0..max_len {
                 if self.is_aborted() {
+                    release_metrics::record_failure();
                     return Err("deadline exceeded during suffix scoring".into());
                 }
                 for &(cand_i, seq_id) in &active {

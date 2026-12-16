@@ -15,6 +15,7 @@ pub mod lexicon;
 pub mod llama_ffi;
 pub mod personal;
 pub mod reading_cursor;
+mod release_metrics;
 pub mod rewriters;
 pub mod romaji;
 pub mod route_fsm;
