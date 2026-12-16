@@ -89,6 +89,13 @@ enum StdioCommand {
     History {
         enabled: bool,
     },
+    /// Replies `{"type":"config","config":<UserConfig>}` after re-reading a changed `config.json`.
+    GetConfig,
+    /// Saves `live_conversion_enabled` to `config.json` (the macOS input menu's ライブ変換 item);
+    /// replies with the `config` envelope, or `{"type":"error","message":...}` changing nothing.
+    SetLiveConversion {
+        enabled: bool,
+    },
     Status,
     Shutdown,
 }
@@ -178,10 +185,20 @@ pub fn handle_stdio_command_json(
                 "entries": bridge.session.engine.history_len(),
             })
         }
+        StdioCommand::GetConfig => config_reply(bridge.current_config()),
+        StdioCommand::SetLiveConversion { enabled } => match bridge.set_live_conversion(enabled) {
+            Ok(config) => config_reply(config),
+            // A reply, not `Err`: `Err` ends the `ibus-stdio` session.
+            Err(message) => json!({"type": "error", "message": message}),
+        },
         StdioCommand::Status => bridge.session.status(),
         StdioCommand::Shutdown => return Ok(None),
     };
     Ok(Some(response))
+}
+
+fn config_reply(config: &crate::config::UserConfig) -> Value {
+    json!({"type": "config", "config": config})
 }
 
 pub fn run_stdio(session: Session) -> Result<(), String> {

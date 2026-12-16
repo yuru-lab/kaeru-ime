@@ -157,6 +157,15 @@ final class KaeruBridge {
         return try? JSONDecoder().decode(KaeruAction.self, from: line)
     }
 
+    /// Sends a JSON command whose reply is not a `KaeruAction` (e.g. `get_config`) and returns the
+    /// reply line as a JSON object, or nil when the engine gave no reply or not a JSON object.
+    func sendRequest(_ payload: [String: Any]) -> [String: Any]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let line = sendRawLocked(payload) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: line, options: [])) as? [String: Any]
+    }
+
     /// Sends a JSON command whose response is a simple ack (e.g. `set_surrounding_text`).
     func sendSimple(_ payload: [String: Any]) -> Bool {
         lock.lock()

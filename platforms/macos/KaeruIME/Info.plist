@@ -84,7 +84,7 @@
                 <key>TISInputSourceID</key>
                 <string>dev.kaeru.inputmethod.KaeruIME.Roman</string>
                 <key>TISIntendedLanguage</key>
-                <string>en</string>
+                <string>ja</string>
                 <key>TISIconLabels</key>
                 <dict>
                     <key>Primary</key>

@@ -174,22 +174,23 @@ else
 fi
 rm -rf "$TMP_ICON_DIR"
 
-# 4. Localized display names so macOS Menu Bar shows clean `[か] Kaeru` / `[A] Kaeru`
+# 4. Localized names: the bundle stays `Kaeru`; each mode is named like Apple's Japanese IME
+#    (ひらがな / 英字), and both modes are listed under Japanese in Add Input Source.
 cat > "$APP_DIR/Contents/Resources/ja.lproj/InfoPlist.strings" <<'EOF'
 CFBundleName = "Kaeru";
 CFBundleDisplayName = "Kaeru";
-"com.apple.inputmethod.Japanese" = "Kaeru";
-"com.apple.inputmethod.Roman" = "Kaeru";
-"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru";
-"dev.kaeru.inputmethod.KaeruIME.Roman" = "Kaeru";
+"com.apple.inputmethod.Japanese" = "ひらがな (Kaeru)";
+"com.apple.inputmethod.Roman" = "英字 (Kaeru)";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "ひらがな (Kaeru)";
+"dev.kaeru.inputmethod.KaeruIME.Roman" = "英字 (Kaeru)";
 EOF
 cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
 CFBundleName = "Kaeru";
 CFBundleDisplayName = "Kaeru";
-"com.apple.inputmethod.Japanese" = "Kaeru";
-"com.apple.inputmethod.Roman" = "Kaeru";
-"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Kaeru";
-"dev.kaeru.inputmethod.KaeruIME.Roman" = "Kaeru";
+"com.apple.inputmethod.Japanese" = "Hiragana (Kaeru)";
+"com.apple.inputmethod.Roman" = "Romaji (Kaeru)";
+"dev.kaeru.inputmethod.KaeruIME.Hiragana" = "Hiragana (Kaeru)";
+"dev.kaeru.inputmethod.KaeruIME.Roman" = "Romaji (Kaeru)";
 EOF
 
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$APP_DIR/Contents/Resources/"

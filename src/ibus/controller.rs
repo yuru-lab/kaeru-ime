@@ -317,6 +317,23 @@ impl IbusBridge {
         }
     }
 
+    /// The current user config, after picking up any change to `config.json` on disk.
+    pub fn current_config(&mut self) -> &crate::config::UserConfig {
+        self.reload_config_if_changed();
+        self.config.get()
+    }
+
+    /// Saves `live_conversion_enabled` to `config.json` (keeping newer on-disk changes) and
+    /// applies the resulting config as a config reload does. On error nothing changes.
+    pub fn set_live_conversion(
+        &mut self,
+        enabled: bool,
+    ) -> Result<&crate::config::UserConfig, String> {
+        self.config.set_live_conversion(enabled)?;
+        self.session.apply_user_config(self.config.get());
+        Ok(self.config.get())
+    }
+
     fn record_commit_side_effects(
         &mut self,
         context_id: &str,

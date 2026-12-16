@@ -1730,3 +1730,211 @@ fn live_conversion_poll_then_enter_via_tsf_wire_json_commits_converted_text() {
     assert_eq!(enter_resp["preedit"]["visible"], json!(false));
     assert_eq!(enter_resp["state"]["mode"]["kind"], json!("idle"));
 }
+
+// --- Input-menu live conversion toggle (`get_config` / `set_live_conversion`, issue #12) ---
+
+/// A bridge whose config is backed by `config.json` in a fresh temp dir, as with `--user-config`.
+fn bridge_with_config_file(
+    test_name: &str,
+    cfg: &crate::config::UserConfig,
+) -> (IbusBridge, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("kaeru_{test_name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    crate::config::write_config(&path, cfg).unwrap();
+    let mut bridge = make_bridge(false);
+    bridge.config = crate::config::UserConfigHandle::load_or_create(path.clone());
+    bridge.session.apply_user_config(bridge.config.get());
+    (bridge, path)
+}
+
+fn send_json(bridge: &mut IbusBridge, cmd: serde_json::Value) -> serde_json::Value {
+    crate::ibus::handle_stdio_command_json(bridge, &cmd.to_string())
+        .unwrap_or_else(|e| panic!("command {cmd} returned Err (expected a reply line): {e}"))
+        .unwrap_or_else(|| panic!("command {cmd} returned no reply (expected a reply line)"))
+}
+
+fn read_config_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn menu_test_config() -> crate::config::UserConfig {
+    crate::config::UserConfig {
+        live_conversion_enabled: false,
+        show_candidates_on_second_space: true,
+        prediction_enabled: false,
+        ..crate::config::UserConfig::default()
+    }
+}
+
+#[test]
+fn set_live_conversion_writes_only_that_key_to_config_json() {
+    let (mut bridge, path) = bridge_with_config_file("setlive_only_key", &menu_test_config());
+    let mut expected = read_config_json(&path);
+    expected["live_conversion_enabled"] = serde_json::json!(true);
+
+    let reply = send_json(
+        &mut bridge,
+        serde_json::json!({"type": "set_live_conversion", "enabled": true}),
+    );
+
+    assert_eq!(reply["type"], "config", "reply: {reply}");
+    assert_eq!(
+        reply["config"]["live_conversion_enabled"], true,
+        "reply: {reply}"
+    );
+    assert_eq!(
+        read_config_json(&path),
+        expected,
+        "config.json after set_live_conversion should differ from before only in live_conversion_enabled"
+    );
+}
+
+#[test]
+fn set_live_conversion_keeps_a_newer_settings_app_write() {
+    let (mut bridge, path) = bridge_with_config_file("setlive_reread", &menu_test_config());
+    // The settings app saves another key after the daemon loaded config.json.
+    let newer = crate::config::UserConfig {
+        theme: "dark".to_string(),
+        ..menu_test_config()
+    };
+    crate::config::write_config(&path, &newer).unwrap();
+
+    let reply = send_json(
+        &mut bridge,
+        serde_json::json!({"type": "set_live_conversion", "enabled": true}),
+    );
+
+    let on_disk = read_config_json(&path);
+    assert_eq!(
+        on_disk["theme"], "dark",
+        "set_live_conversion lost the settings app's newer theme write (it must re-read config.json before writing)"
+    );
+    assert_eq!(on_disk["live_conversion_enabled"], true);
+    assert_eq!(reply["config"]["theme"], "dark", "reply: {reply}");
+}
+
+#[test]
+fn get_config_reports_the_value_set_by_set_live_conversion() {
+    let (mut bridge, _path) = bridge_with_config_file("getcfg_after_set", &menu_test_config());
+    let before = send_json(&mut bridge, serde_json::json!({"type": "get_config"}));
+    assert_eq!(before["type"], "config", "reply: {before}");
+    assert_eq!(
+        before["config"]["live_conversion_enabled"], false,
+        "reply: {before}"
+    );
+
+    let _ = send_json(
+        &mut bridge,
+        serde_json::json!({"type": "set_live_conversion", "enabled": true}),
+    );
+    let after = send_json(&mut bridge, serde_json::json!({"type": "get_config"}));
+
+    assert_eq!(
+        after["config"]["live_conversion_enabled"], true,
+        "reply: {after}"
+    );
+}
+
+#[test]
+fn get_config_rereads_config_json_changed_on_disk() {
+    let (mut bridge, path) = bridge_with_config_file("getcfg_reread", &menu_test_config());
+    let changed = crate::config::UserConfig {
+        live_conversion_enabled: true,
+        theme: "dark".to_string(),
+        ..menu_test_config()
+    };
+    crate::config::write_config(&path, &changed).unwrap();
+
+    let reply = send_json(&mut bridge, serde_json::json!({"type": "get_config"}));
+
+    assert_eq!(
+        reply["config"]["live_conversion_enabled"], true,
+        "reply: {reply}"
+    );
+}
+
+#[test]
+fn set_live_conversion_switches_the_session_between_live_and_manual_conversion() {
+    // With show_candidates_on_second_space, the 1st Space opens the popup only in live conversion.
+    let (mut bridge, _path) = bridge_with_config_file("setlive_session", &menu_test_config());
+    let _ = type_ascii(&mut bridge, "win-menu", "hashi");
+    let manual = bridge
+        .process_key_event("win-menu", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(
+        !manual.lookup.visible,
+        "live conversion off: 1st Space should not open the popup"
+    );
+    let _ = bridge
+        .process_key_event("win-menu", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+    let _ = bridge
+        .process_key_event("win-menu", IBUS_KEY_ESCAPE, 0, 0)
+        .unwrap();
+
+    let _ = send_json(
+        &mut bridge,
+        serde_json::json!({"type": "set_live_conversion", "enabled": true}),
+    );
+    let _ = type_ascii(&mut bridge, "win-menu", "hashi");
+    let live = bridge
+        .process_key_event("win-menu", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+
+    assert!(
+        live.lookup.visible,
+        "live conversion on: 1st Space should open the popup"
+    );
+}
+
+#[test]
+fn set_live_conversion_without_config_path_replies_error_and_changes_nothing() {
+    let mut bridge = make_bridge(false);
+    assert!(bridge.config.path().is_none());
+
+    let reply = send_json(
+        &mut bridge,
+        serde_json::json!({"type": "set_live_conversion", "enabled": true}),
+    );
+
+    assert_eq!(reply["type"], "error", "reply: {reply}");
+    let message = reply["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("--user-config"),
+        "error should name the fix: {message}"
+    );
+    let after = send_json(&mut bridge, serde_json::json!({"type": "get_config"}));
+    assert_eq!(
+        after["config"]["live_conversion_enabled"], false,
+        "reply: {after}"
+    );
+}
+
+#[test]
+fn set_live_conversion_with_unparsable_config_json_replies_error_and_changes_nothing() {
+    let (mut bridge, path) = bridge_with_config_file("setlive_badjson", &menu_test_config());
+    std::fs::write(&path, "{ not json").unwrap();
+
+    let reply = send_json(
+        &mut bridge,
+        serde_json::json!({"type": "set_live_conversion", "enabled": true}),
+    );
+
+    assert_eq!(reply["type"], "error", "reply: {reply}");
+    let message = reply["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&path.display().to_string()),
+        "error should name the file: {message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "{ not json",
+        "config.json must be left as it was"
+    );
+    assert!(
+        !bridge.config.get().live_conversion_enabled,
+        "in-memory config must not change"
+    );
+}

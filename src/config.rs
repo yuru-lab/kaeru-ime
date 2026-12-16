@@ -716,9 +716,14 @@ impl UserConfigHandle {
     }
 
     pub fn load_default_or_create() -> Self {
-        let Some(path) = default_config_path() else {
-            return Self::in_memory(UserConfig::default());
-        };
+        match default_config_path() {
+            Some(path) => Self::load_or_create(path),
+            None => Self::in_memory(UserConfig::default()),
+        }
+    }
+
+    /// Loads `path`, first writing the default config there when the file does not exist.
+    pub fn load_or_create(path: PathBuf) -> Self {
         if !path.exists() {
             let _ = write_config(&path, &UserConfig::default());
         }
@@ -759,6 +764,48 @@ impl UserConfigHandle {
             return true;
         }
         false
+    }
+
+    /// Sets `live_conversion_enabled` in `config.json` by read-modify-write: the file is
+    /// re-read first so a newer write by the settings app is kept, and only this key changes.
+    /// On success the in-memory config and its mtime/size signature follow the file; on any
+    /// error nothing in memory changes.
+    pub fn set_live_conversion(&mut self, enabled: bool) -> Result<(), String> {
+        const WHAT: &str = "set live_conversion_enabled";
+        let Some(path) = &self.path else {
+            return Err(format!(
+                "{WHAT}: this kaeru-ime has no config.json to save to (it was started without \
+                 --user-config); start it as `kaeru-ime ibus-stdio --user-config`, as \
+                 kaeru-macos-engine.sh does"
+            ));
+        };
+        let raw = fs::read_to_string(path).map_err(|e| {
+            format!(
+                "{WHAT}: cannot read {}: {e}; nothing was changed. Check that the file exists \
+                 and is readable, or save any setting in Kaeru Settings to recreate it",
+                path.display()
+            )
+        })?;
+        let mut on_disk: UserConfig = serde_json::from_str(&raw).map_err(|e| {
+            format!(
+                "{WHAT}: {} is not a valid Kaeru config ({e}); nothing was changed. Fix the \
+                 JSON, or save any setting in Kaeru Settings to rewrite the file",
+                path.display()
+            )
+        })?;
+        on_disk.live_conversion_enabled = enabled;
+        write_config(path, &on_disk).map_err(|e| {
+            format!(
+                "{WHAT}: cannot write {}: {e}; nothing was changed in memory. Check that the \
+                 folder is writable",
+                path.display()
+            )
+        })?;
+        self.last_sig = fs::metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|m| (m, meta.len())));
+        self.config = on_disk.sanitized();
+        Ok(())
     }
 }
 
