@@ -538,7 +538,7 @@ impl KaeruTextService {
             .try_borrow_mut()
             .ok()
             .and_then(|mut p| p.send_request(&payload.to_string()));
-        let (ctx_opt, lb_opt) = {
+        let (ctx_opt, lb_opt, synced_direct_mode) = {
             let Ok(mut st) = inner.try_borrow_mut() else {
                 return;
             };
@@ -549,12 +549,16 @@ impl KaeruTextService {
                     st.direct_mode = a.state.direct_mode;
                 }
             }
-            (st.active_context.clone(), st.langbar_handle.clone())
+            (
+                st.active_context.clone(),
+                st.langbar_handle.clone(),
+                st.direct_mode,
+            )
         };
-        if let Some(ref act) = act_opt {
+        if act_opt.is_some() {
             if let Some(ref lb) = lb_opt {
                 if let Ok(h) = lb.try_borrow() {
-                    h.sync_direct_mode(act.state.direct_mode);
+                    h.sync_direct_mode(synced_direct_mode);
                 }
             }
         }
@@ -1357,7 +1361,7 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                         .take()
                         .or_else(|| unsafe { query_caret_fallback_rect() });
                 }
-                let (lb_opt, need_clear_ghost, client_id) =
+                let (lb_opt, need_clear_ghost, client_id, synced_direct_mode) =
                     if let Ok(mut st) = self.inner.try_borrow_mut() {
                         let has_active_comp =
                             st.composition.is_some() && !st.pure_ghost_composition;
@@ -1401,16 +1405,21 @@ impl ITfKeyEventSink_Impl for KaeruTextService_Impl {
                             }
                         }
                         let cg = action.dismiss_ui && st.pure_ghost_composition;
-                        (st.langbar_handle.clone(), cg, st.client_id)
+                        (
+                            st.langbar_handle.clone(),
+                            cg,
+                            st.client_id,
+                            st.direct_mode,
+                        )
                     } else {
-                        (None, false, 0)
+                        (None, false, 0, direct_mode_now)
                     };
                 if need_clear_ghost {
                     KaeruTextService::clear_pure_ghost_composition(&self.inner, context, client_id);
                 }
                 if let Some(ref lb) = lb_opt {
                     if let Ok(h) = lb.try_borrow() {
-                        h.sync_direct_mode(action.state.direct_mode);
+                        h.sync_direct_mode(synced_direct_mode);
                     }
                 }
                 Ok(false.into())
