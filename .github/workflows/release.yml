@@ -4,21 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.1.1)"
+        description: "Release version from Cargo.toml (without leading v)"
         required: true
-        default: "0.1.1"
       lexicon_url:
-        description: "Optional URL to kaeru-lexicon.tar.gz to bundle inside OS installers"
-        required: false
-        default: ""
+        description: "URL of the dictionary pack pinned in quality-baseline.json"
+        required: true
+        default: "https://github.com/yuru-lab/kaeru-ime/releases/download/v0.1.0/kaeru-lexicon.tar.gz"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  # llama.cpp tag: crates/kaeru-engine/llama-cpp-tag (the FFI mirrors that tag's llama.h).
-  # Model the release smoke test converts with (scripts/smoke-engine.py).
-  KAERU_SMOKE_MODEL_URL: https://huggingface.co/Yurup/kaeru-models/resolve/main/kaeru-large-Q5_K_M.gguf
+  VERSION: ${{ inputs.version }}
+  LEXICON_URL: ${{ inputs.lexicon_url }}
 
 jobs:
   build-linux:
@@ -27,19 +25,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve version
-        id: ver
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Test release checks
+        run: python3 -m unittest discover -s tests -p 'test_release*.py'
 
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build build-essential libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y cmake ninja-build build-essential ibus python3-gi gir1.2-ibus-1.0 dbus-x11 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
@@ -61,19 +53,8 @@ jobs:
           cmake --build /tmp/llama-build --target llama -j"$(nproc)"
           echo "KAERU_LLAMA_DIR=/tmp/llama-build/bin" >> "$GITHUB_ENV"
 
-      - name: Fetch permissive lexicon pack (if provided)
-        run: |
-          LEX_URL="${{ inputs.lexicon_url }}"
-          if [[ -n "$LEX_URL" ]]; then
-            mkdir -p /tmp/kaeru-lexicon-dl
-            curl -fL --retry 3 "$LEX_URL" -o /tmp/kaeru-lexicon.tar.gz
-            tar -xzf /tmp/kaeru-lexicon.tar.gz -C /tmp/kaeru-lexicon-dl
-            if [[ -d /tmp/kaeru-lexicon-dl/kaeru-lexicon ]]; then
-              echo "KAERU_LEXICON_DIR=/tmp/kaeru-lexicon-dl/kaeru-lexicon" >> "$GITHUB_ENV"
-            else
-              echo "KAERU_LEXICON_DIR=/tmp/kaeru-lexicon-dl" >> "$GITHUB_ENV"
-            fi
-          fi
+      - name: Verify version and download the reference lexicon
+        run: python3 scripts/release_assets.py prepare
 
       - name: Build Kaeru Settings frontend & Rust release workspace
         run: |
@@ -82,37 +63,54 @@ jobs:
 
       - name: Package Linux release archives
         run: |
-          ./scripts/release/package-linux.sh "$KAERU_LLAMA_DIR" "${KAERU_LEXICON_DIR:-}"
-          if [[ -n "${KAERU_LEXICON_DIR:-}" && -f "${KAERU_LEXICON_DIR}/vocab_trie.klex" ]]; then
-            ./scripts/release/build-linux-deb.sh "${{ steps.ver.outputs.version }}" "$KAERU_LLAMA_DIR" "$KAERU_LEXICON_DIR"
-          fi
+          ./scripts/release/package-linux.sh "$KAERU_LLAMA_DIR" "$KAERU_LEXICON_DIR"
+          ./scripts/release/build-linux-deb.sh "$VERSION" "$KAERU_LLAMA_DIR" "$KAERU_LEXICON_DIR"
 
-      - name: Verify Linux clean install (isolated sandbox)
+      - name: Install the Debian package and test its engine
+        timeout-minutes: 10
+        run: |
+          # No build-tree RUNPATH may compensate for a missing packaged library.
+          mv /tmp/llama-build /tmp/llama-build.hidden
+          sudo apt-get install -y "./dist/kaeru-ime_${VERSION}_amd64.deb"
+          test -x /usr/bin/kaeru-settings
+          test -s /usr/share/ibus/component/kaeru-ime.xml
+          LIB=/usr/lib/kaeru-ime/lib
+          DATA=/usr/share/kaeru-ime
+          LD_LIBRARY_PATH="$LIB" python3 scripts/release_quality.py --report quality-linux.json -- \
+            /usr/bin/kaeru-ime ibus-stdio --user-config --llama-dylib "$LIB/libllama.so" \
+            --model "$DATA/models/kaeru-large-Q5_K_M.gguf" --lexicon-dir "$DATA/lexicon"
+
+      - name: Exercise installed IBus component
+        timeout-minutes: 5
+        run: dbus-run-session -- /usr/bin/python3 tests/test_ibus_e2e.py --installed
+
+      - name: Verify Linux tarball installation
+        timeout-minutes: 5
         run: |
           SANDBOX="$(mktemp -d)"
           tar -xzf dist/kaeru-ime-linux-x64.tar.gz -C "$SANDBOX"
           XDG_DATA_HOME="$SANDBOX/xdg_data" "$SANDBOX/kaeru-ime-linux-x64/install.sh" --no-system-ibus --skip-model-download
-          "$SANDBOX/xdg_data/kaeru-ime/bin/kaeru-ime" --help
-          test -f "$SANDBOX/xdg_data/kaeru-ime/lib/libllama.so"
-          test -f "$SANDBOX/xdg_data/kaeru-ime/kaeru-ime.xml"
-          # The installed engine must load the bundled libllama and convert (as kaeru-ibus.sh runs it).
           INSTALLED="$SANDBOX/xdg_data/kaeru-ime"
-          if [[ -f "$INSTALLED/lexicon/vocab_trie.klex" ]]; then
-            # Hide the build tree so libllama's RUNPATH cannot mask a libggml missing from the package.
-            mv /tmp/llama-build /tmp/llama-build.hidden
-            curl -fL --retry 3 "$KAERU_SMOKE_MODEL_URL" -o "$SANDBOX/model.gguf"
-            LD_LIBRARY_PATH="$INSTALLED/lib" python3 scripts/smoke-engine.py -- \
-              "$INSTALLED/bin/kaeru-ime" ibus-stdio --llama-dylib "$INSTALLED/lib/libllama.so" \
-              --model "$SANDBOX/model.gguf" --lexicon-dir "$INSTALLED/lexicon"
-            mv /tmp/llama-build.hidden /tmp/llama-build
-          else
-            echo "::warning::No lexicon packaged (lexicon_url empty): engine conversion check skipped; this run cannot publish."
-          fi
-          rm -rf "$SANDBOX"
+          "$INSTALLED/bin/kaeru-ime" --help
+          test -x "$INSTALLED/bin/kaeru-settings"
+          test -s "$INSTALLED/kaeru-ime.xml"
+          test -s "$INSTALLED/lexicon/vocab_trie.klex"
+          LD_LIBRARY_PATH="$INSTALLED/lib" python3 scripts/smoke-engine.py -- \
+            "$INSTALLED/bin/kaeru-ime" ibus-stdio --llama-dylib "$INSTALLED/lib/libllama.so" \
+            --model /usr/share/kaeru-ime/models/kaeru-large-Q5_K_M.gguf --lexicon-dir "$INSTALLED/lexicon"
+
+      - name: Save linux quality report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-linux
+          path: quality-linux.json
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux
+          if-no-files-found: error
           path: |
             dist/kaeru-ime-linux-x64.tar.gz
             dist/kaeru-ime-linux-x64.sha256
@@ -148,49 +146,51 @@ jobs:
           cmake --build /tmp/llama-build --target llama -j"$(sysctl -n hw.ncpu)"
           echo "KAERU_LLAMA_DIR=/tmp/llama-build/bin" >> "$GITHUB_ENV"
 
-      - name: Fetch permissive lexicon pack (if provided)
-        run: |
-          LEX_URL="${{ inputs.lexicon_url }}"
-          if [[ -n "$LEX_URL" ]]; then
-            mkdir -p /tmp/kaeru-lexicon-dl
-            curl -fL --retry 3 "$LEX_URL" -o /tmp/kaeru-lexicon.tar.gz
-            tar -xzf /tmp/kaeru-lexicon.tar.gz -C /tmp/kaeru-lexicon-dl
-            if [[ -d /tmp/kaeru-lexicon-dl/kaeru-lexicon ]]; then
-              echo "KAERU_LEXICON_DIR=/tmp/kaeru-lexicon-dl/kaeru-lexicon" >> "$GITHUB_ENV"
-            else
-              echo "KAERU_LEXICON_DIR=/tmp/kaeru-lexicon-dl" >> "$GITHUB_ENV"
-            fi
-          fi
+      - name: Verify version and download the reference lexicon
+        run: python3 scripts/release_assets.py prepare
 
       - name: Build Kaeru Settings frontend, Rust workspace & macOS bundle
         run: |
           (cd apps/kaeru-settings && npm ci && npm run build)
           cargo build --release --workspace
-          ./platforms/macos/build-macos.sh dist
           ./scripts/release/package-macos.sh
 
-      - name: Verify macOS bundle integrity & Swift bridge compilation
+      - name: Install the shipped macOS archive and exercise the Swift bridge
+        timeout-minutes: 10
         run: |
-          codesign --verify --deep --strict dist/KaeruIME.app
-          dist/KaeruIME.app/Contents/MacOS/kaeru-ime --help
-          test -f dist/KaeruIME.app/Contents/Frameworks/libllama.dylib
-          swiftc -O platforms/macos/KaeruIME/KaeruBridge.swift platforms/macos/test_macos_bridge.swift -o /tmp/test_macos_bridge
-          # The bundle's own launcher must start the engine on the bundled dylibs and convert.
-          if [[ -f dist/KaeruIME.app/Contents/Resources/lexicon/vocab_trie.klex ]]; then
-            # Hide the build tree so a leftover rpath cannot mask a dylib missing from the bundle.
-            mv /tmp/llama-build /tmp/llama-build.hidden
-            SMOKE_HOME="$(mktemp -d)"
-            curl -fL --retry 3 "$KAERU_SMOKE_MODEL_URL" -o "$SMOKE_HOME/model.gguf"
-            HOME="$SMOKE_HOME" KAERU_MODEL="$SMOKE_HOME/model.gguf" python3 scripts/smoke-engine.py -- \
-              dist/KaeruIME.app/Contents/MacOS/kaeru-macos-engine.sh
-            mv /tmp/llama-build.hidden /tmp/llama-build
-          else
-            echo "::warning::No lexicon packaged (lexicon_url empty): engine conversion check skipped; this run cannot publish."
-          fi
+          mv /tmp/llama-build /tmp/llama-build.hidden
+          SANDBOX="$(mktemp -d)"
+          tar -xzf dist/kaeru-ime-macos-arm64.tar.gz -C "$SANDBOX"
+          PKG="$SANDBOX/kaeru-ime-macos-arm64"
+          codesign --verify --deep --strict "$PKG/KaeruIME.app"
+          export HOME="$SANDBOX/home"
+          mkdir -p "$HOME"
+          "$PKG/install.sh"
+          APP="$HOME/Library/Input Methods/KaeruIME.app"
+          codesign --verify --deep --strict "$APP"
+          python3 platforms/macos/check-macos-min.py 14.0 "$APP"
+          "$APP/Contents/MacOS/kaeru-ime" --help
+          test -d "$HOME/Applications/Kaeru Settings.app"
+          test -s "$APP/Contents/Frameworks/libllama.dylib"
+          test -s "$APP/Contents/Resources/lexicon/vocab_trie.klex"
+          export KAERU_MODEL="$HOME/Library/Application Support/kaeru-ime/models/kaeru-large-Q5_K_M.gguf"
+          LAUNCHER="$APP/Contents/MacOS/kaeru-macos-engine.sh"
+          python3 scripts/release_quality.py --report quality-macos.json -- "$LAUNCHER"
+          swiftc -O platforms/macos/KaeruIME/KaeruBridge.swift platforms/macos/test_macos_bridge.swift -o "$SANDBOX/test_macos_bridge"
+          "$SANDBOX/test_macos_bridge" "$LAUNCHER"
+
+      - name: Save macos quality report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-macos
+          path: quality-macos.json
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos
+          if-no-files-found: error
           path: |
             dist/kaeru-ime-macos-*.tar.gz
             dist/kaeru-ime-macos-*.sha256
@@ -201,17 +201,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve version
-        id: ver
-        shell: pwsh
-        run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            "version=${{ inputs.version }}" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          } else {
-            $v = "${{ github.ref_name }}".TrimStart("v")
-            "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          }
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -220,6 +209,7 @@ jobs:
       - name: Build llama.cpp shared libraries (MIT)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $llamaTag = (Get-Content crates\kaeru-engine\llama-cpp-tag -Raw).Trim()
           git clone --depth 1 --branch "$llamaTag" https://github.com/ggml-org/llama.cpp.git C:\llama.cpp
           cmake -S C:\llama.cpp -B C:\llama-build `
@@ -232,61 +222,73 @@ jobs:
           cmake --build C:\llama-build --config Release --target llama --parallel
           "KAERU_LLAMA_DIR=C:\llama-build\bin\Release" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Fetch permissive lexicon pack (if provided)
-        shell: pwsh
-        run: |
-          $lexUrl = "${{ inputs.lexicon_url }}"
-          if ($lexUrl) {
-            New-Item -ItemType Directory -Force -Path C:\kaeru-lexicon-dl | Out-Null
-            Invoke-WebRequest -Uri $lexUrl -OutFile C:\kaeru-lexicon.tar.gz -UseBasicParsing
-            tar -xzf C:\kaeru-lexicon.tar.gz -C C:\kaeru-lexicon-dl
-            if (Test-Path C:\kaeru-lexicon-dl\kaeru-lexicon) {
-              "KAERU_LEXICON_DIR=C:\kaeru-lexicon-dl\kaeru-lexicon" | Out-File -FilePath $env:GITHUB_ENV -Append
-            } else {
-              "KAERU_LEXICON_DIR=C:\kaeru-lexicon-dl" | Out-File -FilePath $env:GITHUB_ENV -Append
-            }
-          }
+      - name: Verify version and download the reference lexicon
+        run: python scripts/release_assets.py prepare
 
       - name: Build Kaeru Settings frontend, Rust workspace & TSF DLL
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           Push-Location apps\kaeru-settings
           npm ci
           npm run build
           Pop-Location
           cargo build --release --workspace
+          cargo test --manifest-path platforms\windows\kaeru-tsf\Cargo.toml
           cargo build --release --manifest-path platforms\windows\kaeru-tsf\Cargo.toml
 
-      - name: Package Windows ZIP & Inno Setup GUI Installer
+      - name: Package Windows ZIP and Inno Setup installer
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           .\scripts\release\package-windows.ps1 -LlamaDir "$env:KAERU_LLAMA_DIR" -LexDir "$env:KAERU_LEXICON_DIR"
-          if ($env:KAERU_LEXICON_DIR -and (Test-Path (Join-Path $env:KAERU_LEXICON_DIR "vocab_trie.klex"))) {
-            choco install innosetup -y --no-progress
-            .\scripts\release\build-windows-installer.ps1 -Version "${{ steps.ver.outputs.version }}" -LlamaDir "$env:KAERU_LLAMA_DIR" -LexDir "$env:KAERU_LEXICON_DIR"
-          }
+          choco install innosetup -y --no-progress
+          .\scripts\release\build-windows-installer.ps1 -Version "$env:VERSION" -LlamaDir "$env:KAERU_LLAMA_DIR" -LexDir "$env:KAERU_LEXICON_DIR"
 
-      - name: Verify Windows release binaries
+      - name: Install Windows Setup and verify TSF registration and conversion
         shell: pwsh
+        timeout-minutes: 10
         run: |
-          .\target\release\kaeru-ime.exe --help
-          if (-not (Test-Path dist\kaeru-ime-windows-x64.zip)) { throw "dist\kaeru-ime-windows-x64.zip is missing: package-windows.ps1 did not produce the ZIP" }
-          # The engine in the shipped ZIP must load its own llama.dll and convert.
-          $unzipped = Join-Path $env:RUNNER_TEMP "kaeru-pkg"
-          Expand-Archive dist\kaeru-ime-windows-x64.zip -DestinationPath $unzipped -Force
-          $pkg = Join-Path $unzipped "kaeru-ime-windows-x64"
-          if (Test-Path (Join-Path $pkg "lexicon\vocab_trie.klex")) {
-            $model = Join-Path $env:RUNNER_TEMP "model.gguf"
-            Invoke-WebRequest -Uri $env:KAERU_SMOKE_MODEL_URL -OutFile $model -UseBasicParsing
-            python scripts\smoke-engine.py -- "$pkg\kaeru-ime.exe" ibus-stdio --llama-dylib "$pkg\llama.dll" --model $model --lexicon-dir "$pkg\lexicon"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            "::warning::No lexicon packaged (lexicon_url empty): engine conversion check skipped; this run cannot publish."
+          $PSNativeCommandUseErrorActionPreference = $true
+          $setup = Start-Process -FilePath ".\dist\KaeruIME-Setup-$env:VERSION-x64.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru
+          if (-not $setup.WaitForExit(240000) -or $setup.ExitCode -ne 0) {
+            throw "Setup timed out or exited with $($setup.ExitCode). Check the model download and installer."
           }
+          $pkg = Join-Path $env:ProgramData 'KaeruIME'
+          $key = [Microsoft.Win32.Registry]::ClassesRoot.OpenSubKey('CLSID\{7E4A1B82-9D3C-4F61-B2A5-3C8E7F1029A1}\InprocServer32')
+          if (!$key -or $key.GetValue('') -ne "$pkg\kaeru_tsf.dll") {
+            throw "Setup did not register $pkg\kaeru_tsf.dll. Check post-install.ps1."
+          }
+          Get-Item "$pkg\kaeru-settings.exe", "$pkg\kaeru_tsf.dll", "$pkg\lexicon\vocab_trie.klex"
+          python scripts\smoke-engine.py --tsf-pipe
+          $model = "$pkg\models\kaeru-large-Q5_K_M.gguf"
+          python scripts\release_quality.py --report quality-windows.json -- "$pkg\kaeru-ime.exe" ibus-stdio --user-config --llama-dylib "$pkg\llama.dll" --model $model --lexicon-dir "$pkg\lexicon"
+
+      - name: Verify Windows ZIP
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $unzipped = Join-Path $env:RUNNER_TEMP "kaeru-pkg"
+          Expand-Archive dist\kaeru-ime-windows-x64.zip -DestinationPath $unzipped
+          $pkg = Join-Path $unzipped "kaeru-ime-windows-x64"
+          Get-Item "$pkg\kaeru-settings.exe", "$pkg\kaeru_tsf.dll", "$pkg\lexicon\vocab_trie.klex"
+          & "$pkg\kaeru-ime.exe" --help
+          $model = "$env:ProgramData\KaeruIME\models\kaeru-large-Q5_K_M.gguf"
+          python scripts\smoke-engine.py -- "$pkg\kaeru-ime.exe" ibus-stdio --llama-dylib "$pkg\llama.dll" --model $model --lexicon-dir "$pkg\lexicon"
+
+      - name: Save windows quality report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-windows
+          path: quality-windows.json
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
+          if-no-files-found: error
           path: |
             dist/kaeru-ime-windows-x64.zip
             dist/kaeru-ime-windows-x64.sha256
@@ -296,17 +298,29 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-linux, build-macos, build-windows]
-    if: github.event_name == 'workflow_dispatch' && inputs.lexicon_url != ''
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: quality-*
+          path: quality-reports
+          merge-multiple: true
+      - name: Require three passing reports and five packages with matching checksums
+        run: python3 scripts/release_assets.py verify
 
       - name: Publish installers to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "v${{ inputs.version }}"
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
           generate_release_notes: true
           files: release-assets/*

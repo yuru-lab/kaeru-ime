@@ -285,7 +285,10 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 self.last_rescore_used = Instant::now();
                 true
             }
-            Err(_) => false,
+            Err(_) => {
+                crate::release_metrics::record_failure();
+                false
+            }
         }
     }
 
@@ -1007,8 +1010,9 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             allow_typos: false,
         };
         self.llama.set_deadline(budget, None);
-        let (mut direct_beams, blk, _) = self.decode_exact_beams(&norm, &direct_req)?;
+        let direct = self.decode_exact_beams(&norm, &direct_req);
         self.llama.clear_deadline();
+        let (mut direct_beams, blk, _) = direct?;
         total_blocked += blk;
 
         if direct_beams.is_empty() {
@@ -1816,6 +1820,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         self.config.beam_width = saved_bw;
 
+        crate::release_metrics::record_chunks(&chunk_cands);
         // Assemble primary full-sentence candidate + top single-chunk alternate sentences
         let mut out: Vec<CandidateItem> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -1976,6 +1981,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         }
                     }
                     let Some(bos_pref) = pref else {
+                        crate::release_metrics::record_failure();
                         return Err("empty BOS prefix".into());
                     };
                     rescorer.score_suffixes_against_prefix(&bos_pref, &sufs, false)
@@ -2068,6 +2074,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         }
                     }
                     let Some(bos_pref) = pref else {
+                        crate::release_metrics::record_failure();
                         return Err("empty BOS prefix".into());
                     };
                     self.llama
