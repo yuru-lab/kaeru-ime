@@ -517,3 +517,99 @@ fn parse_action_response_rejects_non_action_envelopes_and_accepts_valid_actions(
     assert!(is_ack_response(r#"{"type":"surrounding_ok"}"#));
     assert!(!is_ack_response(r#"{"type":"error","error":"boom"}"#));
 }
+
+#[test]
+fn pending_reset_arms_on_disconnected_notify_and_clears_only_after_confirmed_flush() {
+    // Disconnected / cooldown / full-queue fire-and-forget reset MUST arm pending_reset.
+    assert!(
+        next_pending_reset_after_notify(false, false),
+        "Failed fire-and-forget reset (pipe disconnected/cooldown/queue-full) MUST arm pending_reset \
+         so tsf-server resets stale Composing on reconnect (docs/models/windows-tsf-composition.md invariant #7)"
+    );
+    // Queued fire-and-forget reset on a healthy connected pipe leaves pending_reset false.
+    assert!(
+        !next_pending_reset_after_notify(false, true),
+        "Queued fire-and-forget reset with no prior pending_reset leaves pending_reset=false"
+    );
+    // An already-armed pending_reset stays armed until a synchronous flush is confirmed.
+    assert!(
+        next_pending_reset_after_notify(true, true),
+        "Already-armed pending_reset must remain armed until confirmed by synchronous OnKeyDown flush"
+    );
+    assert!(
+        next_pending_reset_after_notify(true, false),
+        "Already-armed pending_reset remains armed when notify fails"
+    );
+
+    // Synchronous OnKeyDown flush clears pending_reset ONLY when server replies cleanly.
+    assert!(
+        !next_pending_reset_after_flush(true),
+        "Confirmed synchronous reset reply must clear pending_reset"
+    );
+    assert!(
+        next_pending_reset_after_flush(false),
+        "Failed synchronous reset flush must keep pending_reset armed for retry on next keystroke"
+    );
+}
+
+#[test]
+fn commit_requires_existing_composition_prevents_async_server_duplicate_without_blocking_idle_literals()
+{
+    // 1. Server commit scheduled while a non-ghost composition is active MUST require existing
+    //    composition so OnCompositionTerminated/OnSetFocus/Deactivate before async DoEditSession
+    //    never falls through to InsertTextAtSelection and duplicates committed text.
+    assert!(
+        commit_requires_existing_composition(false, true, true, false),
+        "Server commit against an active non-ghost composition MUST set only_if_composing=true \
+         to prevent duplicate InsertTextAtSelection if deferred asynchronously (invariant #5)"
+    );
+
+    // 2. Rapid subsequent Idle literal commit (e.g. Shift+Space -> "　") queued behind an already
+    //    queued async composition commit MUST still insert via InsertTextAtSelection.
+    assert!(
+        !commit_requires_existing_composition(false, true, true, true),
+        "Subsequent Idle literal commit while async_commit_queued=true must NOT be suppressed"
+    );
+
+    // 3. Normal Idle literal commit / ZeroQueryAccept / Direct English Tab suffix with no active
+    //    composition MUST insert via InsertTextAtSelection.
+    assert!(
+        !commit_requires_existing_composition(false, true, false, false),
+        "Idle literal commit without active composition must allow InsertTextAtSelection"
+    );
+
+    // 4. Explicit local recovery ALWAYS requires existing composition even if async_commit_queued.
+    assert!(
+        commit_requires_existing_composition(true, true, true, true),
+        "Explicit local recovery must always require existing composition to prevent double commit"
+    );
+    assert!(
+        commit_requires_existing_composition(true, false, false, false),
+        "Explicit local recovery always preserves explicit_only_if_composing=true"
+    );
+
+    // 5. Non-commit preedit updates do not set only_if_composing.
+    assert!(
+        !commit_requires_existing_composition(false, false, true, false),
+        "Preedit-only updates without commit_text do not require existing composition"
+    );
+
+    // 6. next_async_commit_queued arms ONLY when a composition commit was deferred (!session_ran)
+    //    and clears on sync execution (including sync ConvertingPartialCommit) or empty composition.
+    assert!(
+        next_async_commit_queued(false, true, true, false, true),
+        "Deferred commit against an active composition MUST set async_commit_queued=true"
+    );
+    assert!(
+        !next_async_commit_queued(false, true, true, true, true),
+        "Synchronous commit (including partial commit that opens a new composition) MUST NOT set async_commit_queued"
+    );
+    assert!(
+        !next_async_commit_queued(true, true, false, false, false),
+        "async_commit_queued clears when no composition remains"
+    );
+    assert!(
+        next_async_commit_queued(true, true, true, false, true),
+        "Subsequent deferred literal preserves async_commit_queued while original commit is pending"
+    );
+}

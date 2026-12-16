@@ -463,18 +463,22 @@ impl PipeClient {
     }
 
     /// Non-blocking fire-and-forget notification (`0µs` on the UI thread), sent ONLY if the
-    /// background pipe is already connected. Used for `focus_in`, `focus_out`, and `reset`.
-    pub fn send_fire_and_forget_if_connected(&mut self, json_line: &str) {
+    /// background pipe is already connected. Returns `true` iff the request was actually queued
+    /// onto a connected worker; returns `false` when disconnected or the worker queue is full.
+    pub fn send_fire_and_forget_if_connected(&mut self, json_line: &str) -> bool {
         if !self.is_connected() {
-            return;
+            return false;
         }
         if let Some(ref tx) = self.tx {
-            let _ = tx.try_send(WorkerCmd::Request {
+            tx.try_send(WorkerCmd::Request {
                 json_line: json_line.to_string(),
                 timeout_ms: FAST_IO_TIMEOUT_MS,
                 connect_if_needed: false,
                 reply: None,
-            });
+            })
+            .is_ok()
+        } else {
+            false
         }
     }
 

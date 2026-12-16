@@ -121,6 +121,60 @@ pub fn needs_async_edit_session(request_result: Result<i32, i32>) -> bool {
     !matches!(request_result, Ok(hr) if hr >= 0)
 }
 
+/// Returns `true` when `KaeruEditSession` must commit ONLY into an existing `ITfComposition` and
+/// skip `ITfInsertAtSelection::InsertTextAtSelection` if `st.composition` was already taken or
+/// terminated before `DoEditSession` runs.
+///
+/// Protects both explicit local recovery commits (`explicit_only_if_composing`) and server commits
+/// scheduled against an active non-ghost composition (`has_commit_text && has_active_composition &&
+/// !async_commit_queued`). When an async commit is already queued (`async_commit_queued`), a rapid
+/// subsequent `Idle` literal commit (e.g. `Shift+Space` -> `"　"`) still returns `false` so it
+/// inserts cleanly after the queued composition commit finishes.
+pub fn commit_requires_existing_composition(
+    explicit_only_if_composing: bool,
+    has_commit_text: bool,
+    has_active_composition: bool,
+    async_commit_queued: bool,
+) -> bool {
+    explicit_only_if_composing
+        || (has_commit_text && has_active_composition && !async_commit_queued)
+}
+
+/// Computes the updated `async_commit_queued` state right after requesting `KaeruEditSession`.
+///
+/// Arms `true` when a commit for an active non-ghost composition did not execute synchronously
+/// (`!session_ran`) while the composition is still open; clears to `false` once a session runs
+/// synchronously or no composition remains.
+pub fn next_async_commit_queued(
+    was_queued: bool,
+    has_commit_text: bool,
+    has_active_comp_at_schedule: bool,
+    session_ran: bool,
+    still_has_composition: bool,
+) -> bool {
+    if !still_has_composition || session_ran {
+        return false;
+    }
+    was_queued || (has_commit_text && has_active_comp_at_schedule)
+}
+
+/// Computes the updated `pending_reset` flag after attempting a fire-and-forget `reset`
+/// notification (`send_fire_and_forget_if_connected`).
+///
+/// Arms `true` whenever `reset` could not be queued on a connected pipe (disconnected, cooldown,
+/// worker queue full, or borrow contention) and preserves an already-armed `pending_reset` until a
+/// synchronous `reset` flush succeeds in `OnKeyDown`.
+pub fn next_pending_reset_after_notify(was_pending: bool, reset_queued: bool) -> bool {
+    was_pending || !reset_queued
+}
+
+/// Computes the updated `pending_reset` flag after attempting a synchronous `reset` flush at the
+/// start of `OnKeyDown`. Clears `pending_reset` ONLY when `tsf-server` returned a valid action
+/// reply (`flushed_ok`); otherwise keeps it armed for retry on the next keystroke.
+pub fn next_pending_reset_after_flush(flushed_ok: bool) -> bool {
+    !flushed_ok
+}
+
 /// Selects the IPC timeout for `OnKeyDown`'s `ime_key_event` request.
 ///
 /// Bare / `Shift+Enter` while composing, converting, or holding an active non-ghost composition
