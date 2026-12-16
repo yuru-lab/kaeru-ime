@@ -27,29 +27,46 @@ the IMK host); changing `KAERU_TRACE`.
   beside `config.json`, one line per event:
   `2026-12-16T01:02:03.456Z pid=4242 WARN request_failed op=key_event cause=invalid_command`.
   Each event opens, appends and closes the file under a mutex (events are rare: startup,
-  failures, slow conversions), so the writer holds no state. At process start, files older
-  than 7 days are deleted; a file that reaches 1 MiB gets one `log_capped` line and no
-  more that day. No config path (demo mode) → no log. The engine crate does not log; the
-  daemon logs what the engine returns (timings, route, fallback).
+  failures, slow conversions), so the writer holds no state. Files older than 7 days are
+  deleted at `init` and whenever a write creates a new day's file, so a process that runs
+  for weeks prunes too; a file that reaches 1 MiB gets one `log_capped` line and no more
+  that day. Logging is off until `diag_log::init(LogInit { dir, slow_conversion_ms })` is
+  called, and only the resident modes that load the user config call it (`ibus`,
+  `tsf-server`, `ibus-stdio --user-config`), with the directory taken from the bridge's
+  `config.path()`, never from the bare resolver. So tests and `--demo-rules` runs write
+  nothing to the developer's real config dir. The engine crate does not log; the daemon
+  logs what the engine returns (timings, route, fallback).
 - *Events*: `process_start` (mode, version, OS, arch), `startup_step` (lexicon, llama
   library, model, graph, English, rescorer: ok / skipped / failed with cause, ms), `ready`,
   `config_reload`, `request_failed` (op, cause), `store_write_failed` (store, io kind),
   `slow_conversion` (route, reading length, candidate count, ms, AI outcome; only above a
   threshold, since `stats.json` already counts the rest), `ipc` (Windows pipe client
   connect / disconnect / error), `panic` (file, line), `process_exit` (code). The existing
-  `eprintln!` calls in the resident modes are replaced by these.
-- *Self-test*: `kaeru-ime self-test <the launcher's engine args>` loads each asset in the
-  order `make_neural_engine` does, converts a fixed built-in reading once, prints one JSON
-  report line (version, OS, each step with outcome and ms) and exits 0 / 1; a watchdog
-  thread ends it at its own limit. Each launcher takes `--self-test` (`-SelfTest`) and runs
-  it in place of the resident mode, before anything that stops or starts a server.
-  `KaeruIME --self-test` prints its version and exits before `IMKServer` starts.
+  `eprintln!` calls in the resident modes are replaced by these. In the resident modes the
+  panic hook replaces the default hook (no message to stderr), and an error that ends the
+  process prints its cause code only.
+- *Self-test*: `kaeru-ime self-test <the launcher's engine args>` checks each step on its
+  own (kanji lexicon, vocab lexicon, llama library, model, graph, English), so one missing
+  asset does not hide another; when all load, it converts a fixed built-in reading once.
+  It prints one JSON report line (version, OS, each step with outcome and ms), prints each
+  failed step's error text to stderr (a refused `libllama` names itself only in the
+  `dlopen` message), and exits 0 / 1; a watchdog thread ends it at its own limit. Each
+  launcher parses `--self-test` (`-SelfTest`) first; in that mode it never runs
+  `download-model.sh` (a missing model is passed on and fails the `model` step), and it
+  runs the self-test in place of the resident mode, before anything that stops or starts
+  a server. The Windows branch catches errors and writes each as one line. Each launcher
+  and `KaeruIME` carry the marker string `kaeru-self-test-v1`. `KaeruIME --self-test`
+  prints its version and exits before `IMKServer` starts.
 - *Settings*: an async `run_self_test` command finds the launcher the OS runs (Linux: the
-  IBus component's `<exec>`; macOS: the installed `KaeruIME.app`; Windows:
-  `C:\ProgramData\KaeruIME\start-kaeru-server.ps1`), runs the probes in turn with a
-  deadline, and a `diagnostic_text` builder assembles: versions, OS (name, version,
-  arch), the settings allowlist, the self-test report (exit status, stderr tail), and the
-  last 50 log lines, as Markdown in one fenced block with the home directory as `~`. The
+  `<exec>` of `/usr/share/ibus/component/kaeru-ime.xml`; macOS: the installed
+  `KaeruIME.app`; Windows: `C:\ProgramData\KaeruIME\start-kaeru-server.ps1`), refuses one
+  without the self-test marker (`launcher_without_self_test`), and runs the probes in
+  turn with a deadline, draining stdout and stderr into 64 KiB ring buffers. "Restart"
+  is disabled while a run is in progress. A `diagnostic_text` builder assembles:
+  versions, OS (name, version, arch), the settings allowlist, the self-test report (exit
+  status, stderr tail), and the last 50 log lines that match the log's line grammar
+  (others dropped and counted), as Markdown in one fenced block, with the home directory
+  as `~` and the user name as `<user>` (case-insensitive, `\`, `/` and JSON-escaped). The
   button sits in the "この端末の統計" section; after copying, the copied text is shown
   read-only below it, so the person sees what they paste.
 - *Rejected*: the OS log facilities (each needs its own reader; none is one paste);
@@ -63,7 +80,7 @@ the IMK host); changing `KAERU_TRACE`.
 - No typed text, candidate, surrounding text, key, dictionary or history entry, error
   message or panic message reaches a log file or the diagnostic text.
 - The self-test never stops, restarts or connects to the resident IME.
-- Nothing is sent over the network.
+- Nothing is sent over the network, and the self-test downloads nothing.
 - The log's total size stays bounded (7 days × 1 MiB per day, per writer process).
 
 **Inventory** (by `grep -rn eprintln!`, `grep -rn standardError`, and the launcher and
@@ -76,8 +93,11 @@ settings sources):
   listen; pipe events), `src/history.rs`, `src/stats.rs`, `src/config.rs` (write
   failures; log dir resolver beside `default_config_path()`).
 - `platforms/linux/kaeru-ibus.sh`, `platforms/macos/kaeru-macos-engine.sh`,
-  `platforms/windows/scripts/start-kaeru-server.ps1` (`--self-test` / `-SelfTest`),
-  `platforms/macos/KaeruIME/main.swift` (`--self-test`).
+  `platforms/windows/scripts/start-kaeru-server.ps1` (`--self-test` / `-SelfTest`, no
+  download in that mode, marker), `platforms/macos/KaeruIME/main.swift` (`--self-test`,
+  marker).
+- Unaffected by design, since logging needs an explicit `init`: `tests/protocol.rs`,
+  `tests/chaos_and_live_conversion.rs`, the CLI batch modes.
 - `apps/kaeru-settings/src-tauri/src/lib.rs` (`run_self_test`, `diagnostic_text`),
   `apps/kaeru-settings/src/main.ts` (button and preview).
 - `tests/diagnostics_privacy.rs` (new), `docs/architecture/overview.md` (*Data*: the log
@@ -97,39 +117,54 @@ settings sources):
 
 **Acceptance tests** (each written first and seen failing on main for the reason given):
 1. `typed_text_never_reaches_the_log` (`tests/diagnostics_privacy.rs`): with
-   `KAERU_IME_CONFIG` in a temp dir and the slow-conversion threshold at zero, a session
+   `diag_log::init` on a temp dir and `slow_conversion_ms: 0`, a session
    over `handle_stdio_command_json` types the canary `kanaria`, converts, picks a
    candidate, commits, sends surrounding text with the canary, and sends a malformed
    command with the canary in a wrong-typed field. The log dir has at least one
    `slow_conversion` and one `request_failed` line, and no line holds `kanaria`,
    `かなりあ`, `カナリア` or any returned candidate. Fails on main: no log file exists.
-2. `log_event_rejects_text` (doctest, `compile_fail`): building a log event field from a
-   `String`. Fails on main: the module does not exist (the doctest is added with the
-   module, and shown to compile once the field type is widened to `String`).
+2. `log_event_rejects_text` (doctests, `compile_fail`): a `LogEvent` field built from a
+   `String`, and the private value type named from outside the module, both fail to
+   compile. Fails on main: the module does not exist; each doctest is shown to bite by
+   compiling once the field type is widened to `String` or the value type made public.
 3. `old_logs_are_deleted_and_size_is_capped` (`src/diag_log.rs`): a file dated 8 days
-   back is deleted at start, one dated 6 days back is kept; writes past the cap leave one
-   `log_capped` line. Fails on main: nothing deletes or caps.
-4. `self_test_reports_the_failed_step` (`tests/diagnostics_privacy.rs` or `tests/protocol.rs`):
-   `kaeru-ime self-test --llama-dylib <missing> --model <any> --lexicon-dir <demo>` exits 1
-   with a JSON report whose failed step is `llama_library`; with a limit of 0 the failed
-   step is `deadline`. Fails on main: `self-test` is an unknown command.
-5. `self_test_runner_reports_signal_timeout_and_busy` (settings crate, Unix): a probe that
-   kills itself with `SIGABRT` (as dyld does) is reported with the signal and its stderr
-   tail; a probe sleeping past the limit is `timed_out` and reaped; a second run during
-   one returns `already_running`. Fails on main: no runner.
-6. `diagnostic_text_has_every_section_and_no_user_text` (settings crate): with the canary
-   in the user dictionary, a style rule, `history.json`, `suggestions.json` and
-   `inline_prediction_excluded_apps`, the text has the version, OS, settings, self-test
-   and log sections, no canary, and no home directory path. Fails on main: no builder.
-7. `windows_self_test_branch_precedes_stop_process` (script text check in
-   `scripts/run-all-tests.sh`' Python tests): in `start-kaeru-server.ps1` the `SelfTest`
-   branch exits before the first `Stop-Process`. Fails on main: no branch.
+   back is deleted at `init`, one dated 6 days back is kept; a write on a new date deletes
+   a file that has since passed 7 days; writes past the cap leave one `log_capped` line.
+   Fails on main: nothing deletes or caps.
+4. `self_test_reports_each_failed_step` (`tests/diagnostics_privacy.rs`): `kaeru-ime
+   self-test` with an empty temp dir as `--lexicon-dir`, a missing `--llama-dylib` and a
+   missing `--model` exits 1; the report lists `kanji_lexicon`, `vocab_lexicon`,
+   `llama_library` and `model` as failed, and stderr names the missing library. With a
+   limit of 0 the report's last step is `deadline`. Fails on main: `self-test` is an
+   unknown command.
+5. `self_test_runner_reports_signal_timeout_output_and_busy` (settings crate lib): a probe
+   that kills itself with `SIGABRT` (as dyld does) is reported with the signal and its
+   stderr tail; a probe writing 1 MiB to stderr exits normally and keeps only the tail; a
+   probe sleeping past the limit is `timed_out` and reaped; a probe file without the
+   marker is not run; a second run during one returns `already_running`. Unix probes use
+   `sh`; a `cfg(windows)` variant of the timeout case runs in `rust-windows`. Fails on
+   main: no runner.
+6. `diagnostic_text_has_every_section_and_no_user_text` (settings crate lib): with the
+   canary in the user dictionary, a style rule, `history.json`, `suggestions.json`,
+   `inline_prediction_excluded_apps`, and a hand-written log line, the text has the
+   version, OS, settings, self-test and log sections, no canary, and no home path or
+   user name; the redactor turns Linux, macOS and Windows paths (both separators, other
+   case, JSON-escaped) into `~` and `<user>`. Fails on main: no builder.
+7. `windows_self_test_branch_precedes_stop_process` (`kaeru-ime` lib test, run by CI on
+   all three OSes): `include_str!` of `start-kaeru-server.ps1`; the `SelfTest` branch
+   exits before the first `Stop-Process` and before any download. Fails on main: no
+   branch.
+8. `unix_launcher_self_test_never_downloads` (`kaeru-ime` lib test, `cfg(unix)`): each
+   Unix launcher, copied into a temp layout with a stub `kaeru-ime` that prints its
+   arguments, no model, and a stub `download-model.sh` that writes a marker file, is run
+   with `--self-test`; the stub got `self-test` and the marker does not exist. Fails on
+   main: the launcher runs the download and starts the resident mode.
 
 **Slices**:
 1. **The daemon writes a private log** (tests 1–3): `diag_log`, events in the resident
    modes, panic hook, retention, `eprintln!` calls replaced, `overview.md` *Data*.
    Independently useful: a developer can ask for the log file today.
-2. **"診断情報をコピー" with a launch self-test** (tests 4–7), depends on 1: `self-test`
+2. **"診断情報をコピー" with a launch self-test** (tests 4–8), depends on 1: `self-test`
    subcommand, launcher flags, `KaeruIME --self-test`, settings runner, text builder,
    button, `overview.md` *Failure*, README bug-report section; deletes this plan.
 

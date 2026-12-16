@@ -25,14 +25,16 @@ and the tail of the log. Neither ever holds what the person typed
    durations only.
 3. The log never holds typed text, candidates, surrounding text, keys, dictionary or
    history entries, or panic and error message text.
-4. Old log files are deleted automatically, and the log's total size stays bounded.
+4. Old log files are deleted automatically, also in a process that runs for weeks, and
+   the log's total size stays bounded.
 5. Kaeru Settings has a "診断情報をコピー" button that puts on the clipboard: the
    versions of `kaeru-settings` and `kaeru-ime`, the OS name, version and architecture,
    an allowlist of non-text settings, the result of a launch self-test, and the log tail.
 6. The self-test runs the launcher the OS itself runs, with the resident mode swapped for
    a one-shot check, so a binary or library the OS refuses to load (#4) shows up as a
    failed step with the loader's message. On macOS it also starts the IMK host binary.
-7. The self-test never stops, restarts or talks to the running IME.
+7. The self-test never stops, restarts or talks to the running IME, and never downloads
+   anything: a missing model is a failed step.
 8. The copied text pastes into a GitHub issue as is: Markdown, inside one fenced block,
    with the home directory shown as `~`.
 9. Nothing leaves the machine except by the person's own paste.
@@ -52,10 +54,10 @@ and the tail of the log. Neither ever holds what the person typed
 | 1, 2 | Startup and failures land in the log | integration test over `handle_stdio_command_json` with a temporary `KAERU_IME_CONFIG` |
 | 3 | No typed text in the log | canary test: a scripted session types, converts, commits, sends surrounding text and malformed commands that carry a canary; no form of it is in any log file |
 | 3 | No text can be handed to the logger | a `compile_fail` doctest passing a `String` to a log event |
-| 4 | Retention | unit test: files past the age limit are deleted at start; a file at the size cap gets one `log_capped` line, then nothing |
-| 5, 8 | Diagnostic text | test: canary in the user dictionary, history and log; the text has every section, no canary and no home path |
+| 4 | Retention | unit test: files past the age limit are deleted at start and when a write opens a new day's file; a file at the size cap gets one `log_capped` line, then nothing |
+| 5, 8 | Diagnostic text | test: canary in the user dictionary, style rules, history, suggestions, excluded apps and a hand-written log line; the text has every section, no canary and no home path |
 | 6 | Self-test catches a refused launch | test: a self-test probe killed by a signal or exiting non-zero is reported with its exit status and stderr tail; on a Mac, the v0.1.0 bundle (#4) reports a failed step (owner, by hand) |
-| 7 | Self-test leaves the IME alone | test: the Windows launcher's self-test branch returns before its `Stop-Process`; review of each launcher |
+| 7 | Self-test leaves the IME alone and offline | cargo tests: the Windows launcher's self-test branch returns before its `Stop-Process`; each Unix launcher's self-test with no model never runs `download-model.sh` |
 
 ## Out of scope
 
@@ -72,7 +74,7 @@ and the tail of the log. Neither ever holds what the person typed
 | G2 | Today the only output is `eprintln!` to stderr, which goes nowhere a person can read: Windows starts `tsf-server` hidden, Linux runs it under `ibus-daemon`, macOS forwards it to `NSLog`. | platform limit | [src/main.rs#L477-L482](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/src/main.rs#L477-L482), [start-kaeru-server.ps1#L114-L118](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/windows/scripts/start-kaeru-server.ps1#L114-L118), [KaeruBridge.swift#L209-L219](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/macos/KaeruIME/KaeruBridge.swift#L209-L219) | every OS frontend shows the engine's stderr to the person |
 | G3 | The owner asked for a local file with automatic deletion, events limited to kind, length, duration and error, no typed text, and a "copy diagnostics" button with a launch test. | owner's preference | [issue #9](https://github.com/yuru-lab/kaeru-ime/issues/9) | the owner changes the request |
 | G4 | The Windows launcher stops every `kaeru-ime` process before starting one, so a self-test that ran it unchanged would stop the IME. | platform limit | [start-kaeru-server.ps1#L94-L95](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/windows/scripts/start-kaeru-server.ps1#L94-L95) | the launcher no longer stops running servers |
-| G5 | The launcher the OS runs is findable from the settings app: the IBus component's `<exec>`, the IMK bundle, and the fixed Windows install path the settings app already uses. | platform limit | [install-ibus.sh#L143](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/linux/install-ibus.sh#L143), [KaeruBridge.swift#L171-L186](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/macos/KaeruIME/KaeruBridge.swift#L171-L186), [lib.rs#L501](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/apps/kaeru-settings/src-tauri/src/lib.rs#L501) | a platform hides the registered launcher from the user's own processes |
+| G5 | The launcher the OS runs is findable from the settings app: the IBus component's `<exec>` in `/usr/share/ibus/component/kaeru-ime.xml`, the IMK bundle, and the fixed Windows install path the settings app already uses. | platform limit | [install-ibus.sh#L149-L153](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/linux/install-ibus.sh#L149-L153), [build-linux-deb.sh#L63](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/scripts/release/build-linux-deb.sh#L63), [KaeruBridge.swift#L171-L186](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/platforms/macos/KaeruIME/KaeruBridge.swift#L171-L186), [lib.rs#L501](https://github.com/yuru-lab/kaeru-ime/blob/d6e9d92976d1468638da627756a18e9300742b5b/apps/kaeru-settings/src-tauri/src/lib.rs#L501) | a platform hides the registered launcher from the user's own processes |
 
 **Ruled out**
 - The OS log facilities (journald, unified log, Event Log) as the store: G2 (each needs its
