@@ -93,6 +93,25 @@ class CheckMacosMinTest(unittest.TestCase):
         self.assertIn("KaeruIME.app/Contents/MacOS/KaeruIME: minos 27.3.0 (expected <= 14.0)",
                       result[2])
 
+    def test_fails_a_binary_newer_only_in_the_minor_or_patch_version(self):
+        self.put("Contents/MacOS/KaeruIME", thin(build_version((14, 1))))
+        self.put("Contents/MacOS/kaeru-ime", thin(build_version((14, 0, 1))))
+        result = self.run_checker("14.0", self.app)
+        self.assert_exit(1, result)
+        self.assertIn("KaeruIME: minos 14.1.0 (expected <= 14.0)", result[2])
+        self.assertIn("kaeru-ime: minos 14.0.1 (expected <= 14.0)", result[2])
+
+    def test_an_unreadable_file_exits_2_naming_it(self):
+        self.put("Contents/MacOS/KaeruIME", thin(build_version((14, 0))))
+        path = os.path.join(self.app, "Contents", "MacOS", "KaeruIME")
+        os.chmod(path, 0)
+        if os.access(path, os.R_OK):
+            self.skipTest("running as a user who can read mode-000 files (root)")
+        result = self.run_checker("14.0", self.app)
+        self.assert_exit(2, result)
+        self.assertIn("could not read", result[2])
+        self.assertIn("KaeruIME", result[2])
+
     def test_reports_every_offender_not_only_the_first(self):
         self.put("Contents/MacOS/KaeruIME", thin(build_version((27, 3))))
         self.put("Contents/Frameworks/libllama.0.9.0.dylib", thin(build_version((15, 1))))

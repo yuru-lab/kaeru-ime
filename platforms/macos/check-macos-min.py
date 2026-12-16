@@ -10,7 +10,7 @@ launch a binary whose minimum is newer than the running macOS, so every shipped 
 be <= the floor the Homebrew cask promises. Rule: docs/rules/macos-minimum-version.md.
 
 Exit codes: 0 every Mach-O file is within the minimum; 1 at least one is not (all are
-listed); 2 the check could not run (bad arguments, missing path, no Mach-O file found).
+listed); 2 the check could not run (bad arguments, missing path, unreadable file, no Mach-O file found).
 """
 
 import os
@@ -126,6 +126,11 @@ def main(argv):
         for path, name in walk(root):
             try:
                 found = slices(path)
+            except OSError as err:
+                print(f"{TOOL}: could not read {name}: {err.strerror or err}; the check needs read "
+                      f"access to every file in the bundle. Fix the file's permissions and rerun.",
+                      file=sys.stderr)
+                return 2
             except (struct.error, ValueError) as err:
                 offenders.append(f"{name}: malformed Mach-O ({err or 'truncated'})")
                 checked += 1

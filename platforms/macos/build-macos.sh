@@ -250,9 +250,15 @@ fi
 
 # 6. Refuse to ship a binary that dyld would not launch on the declared minimum macOS (issue #4)
 echo "[macos] Checking that every Mach-O targets macOS $MACOS_MIN or older..."
-if ! python3 "$ROOT/platforms/macos/check-macos-min.py" "$MACOS_MIN" "${CHECK_PATHS[@]}"; then
+CHECK_RC=0
+python3 "$ROOT/platforms/macos/check-macos-min.py" "$MACOS_MIN" "${CHECK_PATHS[@]}" || CHECK_RC=$?
+if [[ "$CHECK_RC" -ne 0 && "$CHECK_RC" -ne 1 ]]; then
+  echo "[macos] Stopped before signing KaeruIME.app: check-macos-min.py could not run (exit $CHECK_RC; expected 0 or 1). See its message above; exit 127 means python3 is missing (install the Xcode Command Line Tools)." >&2
+  exit 1
+fi
+if [[ "$CHECK_RC" -eq 1 ]]; then
   cat >&2 <<EOF
-[macos] Stopped before signing: this bundle would install but never start on macOS $MACOS_MIN.
+[macos] Stopped before signing KaeruIME.app: this bundle would install but never start on macOS $MACOS_MIN.
   - libllama*/libggml* listed (copied from $LLAMA_DIR): rebuild llama.cpp with
       cmake ... -DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_MIN
     and rerun with KAERU_LLAMA_DIR=<that build>/bin.
