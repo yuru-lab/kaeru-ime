@@ -97,10 +97,17 @@ jobs:
           test -f "$SANDBOX/xdg_data/kaeru-ime/kaeru-ime.xml"
           # The installed engine must load the bundled libllama and convert (as kaeru-ibus.sh runs it).
           INSTALLED="$SANDBOX/xdg_data/kaeru-ime"
-          curl -fL --retry 3 "$KAERU_SMOKE_MODEL_URL" -o "$SANDBOX/model.gguf"
-          LD_LIBRARY_PATH="$INSTALLED/lib" python3 scripts/smoke-engine.py -- \
-            "$INSTALLED/bin/kaeru-ime" ibus-stdio --llama-dylib "$INSTALLED/lib/libllama.so" \
-            --model "$SANDBOX/model.gguf" --lexicon-dir "$INSTALLED/lexicon"
+          if [[ -f "$INSTALLED/lexicon/vocab_trie.klex" ]]; then
+            # Hide the build tree so libllama's RUNPATH cannot mask a libggml missing from the package.
+            mv /tmp/llama-build /tmp/llama-build.hidden
+            curl -fL --retry 3 "$KAERU_SMOKE_MODEL_URL" -o "$SANDBOX/model.gguf"
+            LD_LIBRARY_PATH="$INSTALLED/lib" python3 scripts/smoke-engine.py -- \
+              "$INSTALLED/bin/kaeru-ime" ibus-stdio --llama-dylib "$INSTALLED/lib/libllama.so" \
+              --model "$SANDBOX/model.gguf" --lexicon-dir "$INSTALLED/lexicon"
+            mv /tmp/llama-build.hidden /tmp/llama-build
+          else
+            echo "::warning::No lexicon packaged (lexicon_url empty): engine conversion check skipped; this run cannot publish."
+          fi
           rm -rf "$SANDBOX"
 
       - uses: actions/upload-artifact@v4
@@ -169,10 +176,17 @@ jobs:
           test -f dist/KaeruIME.app/Contents/Frameworks/libllama.dylib
           swiftc -O platforms/macos/KaeruIME/KaeruBridge.swift platforms/macos/test_macos_bridge.swift -o /tmp/test_macos_bridge
           # The bundle's own launcher must start the engine on the bundled dylibs and convert.
-          SMOKE_HOME="$(mktemp -d)"
-          curl -fL --retry 3 "$KAERU_SMOKE_MODEL_URL" -o "$SMOKE_HOME/model.gguf"
-          HOME="$SMOKE_HOME" KAERU_MODEL="$SMOKE_HOME/model.gguf" python3 scripts/smoke-engine.py -- \
-            dist/KaeruIME.app/Contents/MacOS/kaeru-macos-engine.sh
+          if [[ -f dist/KaeruIME.app/Contents/Resources/lexicon/vocab_trie.klex ]]; then
+            # Hide the build tree so a leftover rpath cannot mask a dylib missing from the bundle.
+            mv /tmp/llama-build /tmp/llama-build.hidden
+            SMOKE_HOME="$(mktemp -d)"
+            curl -fL --retry 3 "$KAERU_SMOKE_MODEL_URL" -o "$SMOKE_HOME/model.gguf"
+            HOME="$SMOKE_HOME" KAERU_MODEL="$SMOKE_HOME/model.gguf" python3 scripts/smoke-engine.py -- \
+              dist/KaeruIME.app/Contents/MacOS/kaeru-macos-engine.sh
+            mv /tmp/llama-build.hidden /tmp/llama-build
+          else
+            echo "::warning::No lexicon packaged (lexicon_url empty): engine conversion check skipped; this run cannot publish."
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -257,12 +271,18 @@ jobs:
         run: |
           .\target\release\kaeru-ime.exe --help
           if (-not (Test-Path dist\kaeru-ime-windows-x64.zip)) { throw "dist\kaeru-ime-windows-x64.zip is missing: package-windows.ps1 did not produce the ZIP" }
-          # The packaged engine must load the packaged llama.dll and convert.
-          $pkg = Resolve-Path dist\kaeru-ime-windows-x64
-          $model = Join-Path $env:RUNNER_TEMP "model.gguf"
-          Invoke-WebRequest -Uri $env:KAERU_SMOKE_MODEL_URL -OutFile $model -UseBasicParsing
-          python scripts\smoke-engine.py -- "$pkg\kaeru-ime.exe" ibus-stdio --llama-dylib "$pkg\llama.dll" --model $model --lexicon-dir "$pkg\lexicon"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The engine in the shipped ZIP must load its own llama.dll and convert.
+          $unzipped = Join-Path $env:RUNNER_TEMP "kaeru-pkg"
+          Expand-Archive dist\kaeru-ime-windows-x64.zip -DestinationPath $unzipped -Force
+          $pkg = Join-Path $unzipped "kaeru-ime-windows-x64"
+          if (Test-Path (Join-Path $pkg "lexicon\vocab_trie.klex")) {
+            $model = Join-Path $env:RUNNER_TEMP "model.gguf"
+            Invoke-WebRequest -Uri $env:KAERU_SMOKE_MODEL_URL -OutFile $model -UseBasicParsing
+            python scripts\smoke-engine.py -- "$pkg\kaeru-ime.exe" ibus-stdio --llama-dylib "$pkg\llama.dll" --model $model --lexicon-dir "$pkg\lexicon"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            "::warning::No lexicon packaged (lexicon_url empty): engine conversion check skipped; this run cannot publish."
+          }
 
       - uses: actions/upload-artifact@v4
         with:

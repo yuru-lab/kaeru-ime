@@ -11,8 +11,9 @@ or a launcher that execs it (platforms/macos/kaeru-macos-engine.sh).
 Passes when, in order:
   1. the engine prints its `ready` line with `status.engine == "kaeru_v2"`
      (libllama loaded with every required symbol, model and lexicon opened);
-  2. typing `kyouhaiitenki`, Space (convert) and Enter commits text containing kanji
-     (the model actually ran through libllama).
+  2. typing `kyouhaiitenki`, Space (convert) and Enter commits exactly `今日はいい天気`.
+     Exact text, not just "some kanji": the lexicon lattice alone also yields kanji
+     (e.g. `今日配意天気` when libllama returns meaningless logits).
 Exit 0 on pass, 1 on any failure, with a message saying what failed and what to do.
 """
 import json
@@ -24,6 +25,7 @@ import threading
 import time
 
 ROMAJI = "kyouhaiitenki"
+EXPECTED = "今日はいい天気"
 
 
 def fail(what, actual, expected, why, todo, stderr_tail=""):
@@ -39,11 +41,10 @@ def fail(what, actual, expected, why, todo, stderr_tail=""):
     sys.exit(1)
 
 
-def has_kanji(text):
-    return any("一" <= ch <= "鿿" or "㐀" <= ch <= "䶿" for ch in text)
-
-
 def main():
+    # Windows pipes default to the ANSI code page, which cannot print the Japanese result.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     args = sys.argv[1:]
     timeout = 120.0
     if args[:1] == ["--timeout"]:
@@ -113,11 +114,12 @@ def main():
                     f"engine exited during {step}",
                     f"exit code {code}",
                     "the engine keeps running and replies",
-                    "the engine crashed or refused to start; a libllama built from a "
-                    "different llama.cpp than crates/kaeru-engine/llama-cpp-tag either "
-                    "lacks a symbol (clean error) or has another struct layout (crash)",
-                    "read the stderr below; rebuild llama.cpp at the tag in "
-                    "crates/kaeru-engine/llama-cpp-tag",
+                    "the engine crashed or refused to start: a missing model or lexicon, "
+                    "or a libllama from another llama.cpp than "
+                    "crates/kaeru-engine/llama-cpp-tag (missing symbol, or a crash from "
+                    "another struct layout); the stderr below names which",
+                    "fix what the stderr names; for libllama, rebuild llama.cpp at the tag "
+                    "in crates/kaeru-engine/llama-cpp-tag",
                     stderr_tail(),
                 )
             text = raw.decode("utf-8", "replace").strip()
@@ -167,12 +169,14 @@ def main():
     except (OSError, subprocess.TimeoutExpired):
         proc.kill()
 
-    if not has_kanji(committed):
+    if committed != EXPECTED:
         fail(
-            f"typing {ROMAJI!r} + Space + Enter did not commit converted text",
+            f"typing {ROMAJI!r} + Space + Enter committed the wrong text",
             f"commit_text={committed!r}",
-            "text containing kanji, e.g. '今日はいい天気'",
-            "the neural converter returned no conversion",
+            f"commit_text={EXPECTED!r}",
+            "the neural converter did not rank the conversion (e.g. libllama returned "
+            "meaningless logits and only the lexicon lattice answered), or the model "
+            "is not the kaeru-large the checks download",
             "run the engine by hand with the same arguments and type the keys",
             stderr_tail(),
         )
