@@ -1792,7 +1792,7 @@ fn normal_candidates_keep_short_homophones_and_long_completions() {
     assert_eq!(short, ["構成", "構成主義", "厚生", "更生"]);
     let long = merge_predictions(
         ["携帯電", "携帯伝", "携帯でん", "ケイタイデン"].map(String::from).into(),
-        ["携帯電話", "携帯電話番号"].map(String::from).into(),
+        ["携帯電話", "携帯電話番号", "携帯電話会社"].map(String::from).into(),
         vec![],
         6,
         4,

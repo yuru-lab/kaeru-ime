@@ -98,10 +98,9 @@ fn log_neural_conversion(result: &kaeru_engine::ConvertResult, reading_len: usiz
 }
 
 fn append_unique(out: &mut Vec<String>, items: impl IntoIterator<Item = String>, limit: usize) {
-    for word in items {
-        if out.len() >= limit {
-            break;
-        }
+    let mut items = items.into_iter();
+    while out.len() < limit {
+        let Some(word) = items.next() else { break };
         if !out.contains(&word) {
             out.push(word);
         }
@@ -131,21 +130,17 @@ pub(crate) fn merge_predictions(
     if converted.is_empty() {
         converted = prefix;
     } else {
-        // Short readings need room for homophones as well as the first completion.
-        let alternatives = converted.split_off(1);
+        // Reserve a homophone even when completions would fill the entire popup.
+        let mut alternatives = converted.split_off(1).into_iter();
         let mut prefix = prefix.into_iter();
-        if len < 5 {
-            if let Some(word) = prefix.find(|w| *w != converted[0]) {
-                converted.push(word);
-            }
-            append_unique(
-                &mut converted,
-                alternatives.into_iter().chain(prefix),
-                limit.max(4),
-            );
-        } else {
-            append_unique(&mut converted, prefix.chain(alternatives), limit.max(4));
-        }
+        let limit = limit.max(4);
+        append_unique(&mut converted, &mut prefix, if len < 5 { 2 } else { 3 });
+        append_unique(
+            &mut converted,
+            &mut alternatives,
+            if len < 5 { limit } else { 4 },
+        );
+        append_unique(&mut converted, prefix.chain(alternatives), limit);
     }
     if !extra.is_empty() {
         let mut pos = converted.len().min(if len >= 5 { 1 } else { 2 });
