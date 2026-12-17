@@ -53,8 +53,6 @@ pub const IBUS_INPUT_HINT_PRIVATE: u32 = 1 << 11;
 
 pub(crate) const PAGE_SIZE: usize = 8;
 pub(crate) const ZERO_QUERY_TTL_MS: u32 = 6000;
-pub(crate) const LIVE_CONV_DEBOUNCE_MS: u32 = 110;
-
 
 pub fn roman_to_kana(input: &str, finish: bool) -> String {
     kaeru_engine::romaji::roman_to_kana(input, finish)

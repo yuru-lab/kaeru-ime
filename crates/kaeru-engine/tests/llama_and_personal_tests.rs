@@ -258,7 +258,11 @@ fn kaeru_v2_neural_japanese_english_and_zero_query_predictions_probe() {
         res.candidates.into_iter().map(|c| c.text).collect::<Vec<_>>()
     };
     let expected = surfaces(eng_builder.convert(&req).unwrap());
-    eng_builder.convert_live(&req).unwrap();
+    let mut resident = kaeru_engine::decoder::ResidentEngine::Loaded(Box::new(eng_builder));
+    resident.unload();
+    resident.unload();
+    let eng_builder = resident.get().expect("reload both models after idle");
+    assert_eq!(surfaces(eng_builder.convert(&req).unwrap()), expected);
 
     // 2. Contextual Japanese neural prefix prediction (`明日の` + `よて` -> `予定`)
     let jp_preds = eng_builder.predict_japanese_neural("明日の", "よて", 2, 120);

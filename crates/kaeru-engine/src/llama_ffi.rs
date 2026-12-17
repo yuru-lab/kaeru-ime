@@ -6,7 +6,7 @@
 //! Synchronized Beam Search & Neural-Guided Lattice Scoring.
 use crate::release_metrics;
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -184,8 +184,9 @@ extern "C" fn abort_cb(user_data: *mut c_void) -> bool {
 }
 
 /// Resolved library symbols, before model loading and context allocation.
+// The library stays loaded for the process lifetime. Reuse its function table on wake.
+#[derive(Clone)]
 pub struct LlamaApi {
-    _handle: *mut c_void,
     backend_init: FnBackendInit,
     backend_free: FnBackendFree,
     log_set: FnLogSet,
@@ -336,7 +337,6 @@ impl LlamaApi {
         unsafe {
             load_sym::<FnBackendInit>(handle, LAYOUT_MARKER_SYMBOL)?;
             Ok(Self {
-                _handle: handle,
                 backend_init: load_sym(handle, b"llama_backend_init\0")?,
                 backend_free: load_sym(handle, b"llama_backend_free\0")?,
                 log_set: load_sym(handle, b"llama_log_set\0")?,
@@ -398,9 +398,23 @@ impl Default for LlamaConfig {
     }
 }
 
+pub(crate) struct ModelSource {
+    api: LlamaApi,
+    path: PathBuf,
+    config: LlamaConfig,
+}
+
+impl ModelSource {
+    pub fn load(&self) -> Result<LlamaRuntime, String> {
+        LlamaRuntime::from_api(self.api.clone(), &self.path, self.config.clone())
+    }
+}
+
 /// Safe in-process `llama.cpp` runtime with persistent prefix KV caching and multi-sequence support.
 pub struct LlamaRuntime {
     api: LlamaApi,
+    path: PathBuf,
+    config: LlamaConfig,
     model: *mut c_void,
     ctx: *mut c_void,
     vocab: *const c_void,
@@ -426,6 +440,10 @@ pub struct LlamaRuntime {
 unsafe impl Send for LlamaRuntime {}
 
 impl LlamaRuntime {
+    pub(crate) fn source(&self) -> ModelSource {
+        ModelSource { api: self.api.clone(), path: self.path.clone(), config: self.config.clone() }
+    }
+
     pub fn load(dylib_path: &Path, model_path: &Path, cfg: LlamaConfig) -> Result<Self, String> {
         Self::from_api(LlamaApi::load(dylib_path)?, model_path, cfg)
     }
@@ -611,6 +629,8 @@ impl LlamaRuntime {
 
         Ok(Self {
             api,
+            path: model_path.to_owned(),
+            config: cfg.clone(),
             model,
             ctx,
             vocab,

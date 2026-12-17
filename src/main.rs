@@ -7,7 +7,7 @@ use kaeru_ime::model::{DemoReranker, Reranker};
 use kaeru_ime::{InputKind, Request};
 use serde_json::json;
 use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn emit_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
@@ -402,10 +402,9 @@ fn make_neural_engine(
             gpt2_pretokenizer_compat: false,
         };
         let rescorer = load_asset(Step::Rescorer, Path::new(rm), || {
-            kaeru_engine::LlamaRuntime::load(dylib, Path::new(rm), rm_cfg.clone())
+            kaeru_engine::LlamaRuntime::load(dylib, Path::new(rm), rm_cfg)
         })?;
-        engine =
-            engine.with_rescorer_spec(rescorer, dylib.to_path_buf(), PathBuf::from(rm), rm_cfg);
+        engine = engine.with_rescorer(rescorer);
     } else {
         skipped(Step::Rescorer);
     }

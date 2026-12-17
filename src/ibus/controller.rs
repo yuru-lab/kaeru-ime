@@ -263,10 +263,10 @@ impl IbusBridge {
             ..crate::config::UserConfig::default()
         };
         Self {
+            predictions: Predictions::new(&session),
             session,
             config: crate::config::UserConfigHandle::in_memory(test_cfg),
             stats: crate::stats::StatsTracker::in_memory(),
-            predictions: Predictions::default(),
             demo_revision: None,
             last_ai_counted_rev: 0,
             contexts: HashMap::new(),
@@ -288,10 +288,10 @@ impl IbusBridge {
         };
         session.apply_user_config(config.get());
         Self {
+            predictions: Predictions::new(&session),
             session,
             config,
             stats,
-            predictions: Predictions::default(),
             demo_revision: None,
             last_ai_counted_rev: 0,
             contexts: HashMap::new(),
@@ -599,6 +599,19 @@ impl IbusBridge {
         }
     }
 
+    fn take_full(&self, comp: &ComposingState) -> Option<crate::interaction::Prepared> {
+        let job = comp.prediction.conversion_job(Instant::now())?;
+        if comp.buf.clone().finish() != comp.prediction.reading()
+            || !comp
+                .buf
+                .pending_ascii_tail(!comp.buf.kana_prefix().is_empty())
+                .is_empty()
+        {
+            return None;
+        }
+        self.predictions.take_full(job)
+    }
+
     fn invalidate(&mut self, id: &str, event: Event) {
         if let Some(ContextState {
             mode: ContextMode::Composing(comp),
@@ -753,7 +766,8 @@ impl IbusBridge {
                 None
             } else if v2
                 && ai
-                && ((2..=32).contains(&len) || (!words.is_empty() && !ctx.left_context.is_empty()))
+                && ((2..=256).contains(&len)
+                    || (len == 1 && !words.is_empty() && !ctx.left_context.is_empty()))
             {
                 Some(Kind::Normal)
             } else if !v2 && ai && cfg.prediction_ai_rerank && words.len() >= 2 {
@@ -796,7 +810,7 @@ impl IbusBridge {
         let raw = comp.buf.raw_ascii();
         self.predictions.start(
             job,
-            self.session.prediction_task(
+            self.session.conversion_task(
                 reading.to_owned(),
                 raw.strip_suffix(tail.as_str()).unwrap_or(raw).to_owned(),
                 context,
@@ -2454,19 +2468,6 @@ impl IbusBridge {
         self.set_direct_mode(context_id, next)
     }
 
-    /// Unloads heavy idle Stage-2 models when all input contexts have been Idle for `idle_secs`.
-    pub fn maybe_unload_idle_models(&mut self, idle_secs: u64) -> bool {
-        let all_idle = self
-            .contexts
-            .values()
-            .all(|ctx| matches!(ctx.mode, ContextMode::Idle));
-        if all_idle {
-            self.session.maybe_unload_idle_v2(idle_secs)
-        } else {
-            false
-        }
-    }
-
     /// IBus/X11 keysym adapter delegating immediately to the OS-agnostic `process_ime_key`.
     pub fn process_key_event(
         &mut self,
@@ -2492,6 +2493,7 @@ impl IbusBridge {
         if mods.is_release {
             return Ok(self.keep_action(context_id));
         }
+        self.predictions.activity();
         if mods.super_or_meta {
             if let Some(dismissed) = self.dismiss_direct_english_ghost(context_id) {
                 return Ok(dismissed);
@@ -2765,6 +2767,12 @@ impl IbusBridge {
                 else {
                     return Ok(self.empty_action(context_id, false, None));
                 };
+                let prepared =
+                    if cfg.live_conversion_enabled && comp.prediction.selected().is_none() {
+                        self.take_full(&comp)
+                    } else {
+                        None
+                    };
                 self.invalidate(context_id, Event::Commit);
                 let raw_ascii = comp.buf.raw_ascii().to_string();
                 let raw_reading = comp.buf.finish();
@@ -2789,16 +2797,15 @@ impl IbusBridge {
                         let learn = live != raw_reading;
                         (live.to_owned(), learn)
                     } else if raw_reading.chars().count() >= 2 {
-                        let live_cands = self.session.live_convert_v2_with_raw_ascii(
-                            &raw_reading,
-                            &raw_ascii,
-                            &combined_context,
-                            private,
-                            &cfg.user_dictionary,
-                        );
-                        let live = live_cands
-                            .into_iter()
-                            .next()
+                        let live = self
+                            .session
+                            .live_commit(
+                                &raw_reading,
+                                &raw_ascii,
+                                &combined_context,
+                                &cfg.user_dictionary,
+                                prepared,
+                            )
                             .unwrap_or_else(|| raw_reading.clone());
                         let learn = live != raw_reading;
                         (live, learn)
@@ -2935,6 +2942,7 @@ impl IbusBridge {
                 else {
                     return Ok(self.empty_action(context_id, false, None));
                 };
+                let prepared = self.take_full(&comp);
                 self.invalidate(context_id, Event::Convert);
                 let raw_ascii = comp.buf.raw_ascii().to_string();
                 let reading = comp.buf.clone().finish();
@@ -2994,7 +3002,7 @@ impl IbusBridge {
                         return Ok(action);
                     }
                 }
-                let snapshot = match self.session.submit_unified_with_raw_ascii(
+                let snapshot = match self.session.submit_inner_options(
                     Request {
                         reading: reading.clone(),
                         context: combined_context,
@@ -3005,6 +3013,7 @@ impl IbusBridge {
                     &cfg.user_dictionary,
                     cfg.prediction_enabled && !live_tab,
                     true,
+                    prepared,
                 ) {
                     Ok(snap) => snap,
                     Err(error) => {

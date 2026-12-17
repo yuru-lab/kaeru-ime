@@ -1,8 +1,8 @@
-//! End-to-end tests for `ConversionPipelineFsm`, `CandidatePool`, `ConvertIntent`, and `ConversionTrace`.
+//! End-to-end tests for `ConversionPipelineFsm`, `CandidatePool`, and `ConversionTrace`.
 use kaeru_engine::{
-    romaji::roman_to_kana, CandidateLayer, ConversionEngine, ConvertIntent, ConvertRequest,
-    DecoderMode, EngineConfig, EnglishAssist, KanjiReadingsTable, KnowledgeGraph, LlamaConfig,
-    LlamaRuntime, PersonalIndex, PipelineStage, PromptFormat, VocabTrie,
+    romaji::roman_to_kana, CandidateLayer, ConversionEngine, ConvertRequest, DecoderMode,
+    EngineConfig, EnglishAssist, KanjiReadingsTable, KnowledgeGraph, LlamaConfig, LlamaRuntime,
+    PersonalIndex, PipelineStage, PromptFormat, VocabTrie,
 };
 use std::path::Path;
 
@@ -22,7 +22,8 @@ fn try_load_real_engine() -> Option<ConversionEngine<VocabTrie>> {
         .iter()
         .map(|rel| root.join(rel))
         .find(|p| p.is_file())?;
-    let model = root.join(".experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf");
+    let model =
+        root.join(".experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf");
     let lex_dir = root.join(".experiments/v2-assets/lexicon");
     if !model.is_file()
         || !lex_dir.join("kanji_readings.klex").is_file()
@@ -71,7 +72,7 @@ fn try_load_real_engine() -> Option<ConversionEngine<VocabTrie>> {
 }
 
 #[test]
-fn conversion_fsm_traces_all_routes_intents_and_layer_invariants() {
+fn conversion_fsm_traces_all_routes_and_layer_invariants() {
     let Some(mut eng) = try_load_real_engine() else {
         eprintln!("skipping conversion_fsm_tests: local model/lexicon assets not present");
         return;
@@ -137,8 +138,7 @@ fn conversion_fsm_traces_all_routes_intents_and_layer_invariants() {
         ]
     );
 
-    // 4. LivePreview vs FullConvert intent differentiation:
-    //    LivePreview MUST skip EvaluateTypo and heavy RankedTankanji expansion!
+    // 4. Automatic conversion must preserve the full candidate order and all layers.
     let req_kou = ConvertRequest {
         reading: "こう".into(),
         max_candidates: 48,
@@ -146,29 +146,31 @@ fn conversion_fsm_traces_all_routes_intents_and_layer_invariants() {
         allow_typos: true,
         ..Default::default()
     };
-    let live_res = eng.convert_live(&req_kou).unwrap();
-    assert_eq!(live_res.trace.intent, ConvertIntent::LivePreview);
-    assert!(
-        !live_res.trace.stages.contains(&PipelineStage::EvaluateTypo),
-        "LivePreview must skip EvaluateTypo: {:?}",
-        live_res.trace.stages
-    );
-    assert_eq!(
-        live_res.trace.layer_counts[CandidateLayer::RankedTankanji.index()],
-        0,
-        "LivePreview must skip heavy 48-kanji Tankanji expansion"
-    );
-
+    let prepared = eng
+        .with_inference_limits(
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            Default::default(),
+            |engine| engine.convert(&req_kou),
+        )
+        .unwrap();
     let full_res = eng.convert(&req_kou).unwrap();
-    assert_eq!(full_res.trace.intent, ConvertIntent::FullConvert);
+    assert_eq!(prepared.trace, full_res.trace);
+    assert!(
+        prepared
+            .candidates
+            .iter()
+            .map(|c| (&c.text, &c.source))
+            .eq(full_res.candidates.iter().map(|c| (&c.text, &c.source))),
+        "automatic and explicit conversions must have identical candidate order and sources"
+    );
     assert!(
         full_res.trace.stages.contains(&PipelineStage::EvaluateTypo),
-        "FullConvert with allow_typos must traverse EvaluateTypo: {:?}",
+        "Conversion with allow_typos must traverse EvaluateTypo: {:?}",
         full_res.trace.stages
     );
     assert!(
         full_res.trace.layer_counts[CandidateLayer::RankedTankanji.index()] >= 30,
-        "FullConvert on `こう` must populate rich RankedTankanji layer, got {:?}",
+        "Conversion on `こう` must populate rich RankedTankanji layer, got {:?}",
         full_res.trace.layer_counts
     );
 
@@ -263,7 +265,7 @@ fn automatic_cancellation_survives_new_stage_and_next_manual_conversion_recovers
             eng.llama.set_deadline(budget);
             assert!(eng.llama.is_aborted(), "new stage ignored the job limit");
             eng.llama.clear_deadline();
-            eng.convert_live(&req)
+            eng.convert(&req)
         });
         assert!(
             result.is_err(),

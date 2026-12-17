@@ -941,15 +941,6 @@ mod native_ibus {
         eng
     }
 
-    unsafe extern "C" fn on_idle_gc_tick(_user_data: *mut c_void) -> c_int {
-        if let Some(lock) = NATIVE_STATE.get() {
-            if let Ok(mut st) = lock.lock() {
-                let _ = st.bridge.maybe_unload_idle_models(60);
-            }
-        }
-        1 // G_SOURCE_CONTINUE
-    }
-
     pub(super) fn start(bridge: IbusBridge) -> Result<unsafe extern "C" fn(), Cause> {
         unsafe {
             let ffi = load_ibus_ffi()?;
@@ -983,17 +974,6 @@ mod native_ibus {
                 displayed_lookups: HashMap::new(),
                 pending_ghosts: HashMap::new(),
             }));
-            // Lightweight 30s idle check: unloads Stage-2 rescorer after 60s idle (~150+ MiB saved)
-            if let Some(lock) = NATIVE_STATE.get() {
-                if let Ok(st) = lock.lock() {
-                    (st.ffi.g_timeout_add)(
-                        30_000,
-                        on_idle_gc_tick as *mut c_void,
-                        std::ptr::null_mut(),
-                    );
-                }
-            }
-
             connect(
                 factory,
                 c"create-engine".as_ptr(),

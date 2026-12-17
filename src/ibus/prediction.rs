@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::protocol::LIVE_CONV_DEBOUNCE_MS;
+use crate::interaction::Prepared;
+
+const CONVERSION_PAUSE: Duration = Duration::from_millis(110);
 
 // Never restart the counter on focus, reset or a return to the same spelling.
 fn fresh() -> u64 {
@@ -31,7 +33,7 @@ pub(super) struct Job {
     id: u64,
     pub kind: Request,
     show_at: Instant,
-    pub deadline: Instant,
+    deadline: Instant,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +73,7 @@ enum Phase {
     Editing(Choices),
     Waiting(Choices, Timer, Request, Instant),
     Running(Choices, Timer, Job),
+    Ready(Choices, Job),
     Selecting(Choices, usize),
     Closed,
 }
@@ -126,6 +129,7 @@ impl Prediction {
         match &self.phase {
             Phase::Selecting(list, _)
             | Phase::Waiting(list, ..)
+            | Phase::Ready(list, _)
             | Phase::Running(list, ..)
             | Phase::Editing(list) => list,
             Phase::Closed => &Choices::None,
@@ -164,7 +168,7 @@ impl Prediction {
     }
 
     pub fn job(&self) -> Option<Job> {
-        if let Phase::Running(_, _, job) = self.phase {
+        if let Phase::Running(_, _, job) | Phase::Ready(_, job) = self.phase {
             Some(job)
         } else {
             None
@@ -172,13 +176,26 @@ impl Prediction {
     }
 
     pub fn collectable_job(&self, now: Instant) -> Option<Job> {
-        self.job().filter(|j| j.show_at <= now && now < j.deadline)
+        match self.phase {
+            Phase::Running(_, _, job) if job.show_at <= now && now < job.deadline => Some(job),
+            _ => None,
+        }
+    }
+
+    pub fn conversion_job(&self, now: Instant) -> Option<Job> {
+        match self.phase {
+            Phase::Ready(_, job) => Some(job),
+            Phase::Running(_, _, job) if job.kind != Request::Rerank && now < job.deadline => {
+                Some(job)
+            }
+            _ => None,
+        }
     }
 
     fn timer(&self) -> Option<Timer> {
         match self.phase {
             Phase::Waiting(_, timer, ..) | Phase::Running(_, timer, _) => Some(timer),
-            Phase::Editing(_) | Phase::Selecting(..) | Phase::Closed => None,
+            Phase::Editing(_) | Phase::Ready(..) | Phase::Selecting(..) | Phase::Closed => None,
         }
     }
 
@@ -286,19 +303,17 @@ impl Prediction {
                         {
                             Self::run(choices, Request::Live, now, now)
                         } else {
-                            let due = now + Duration::from_millis(LIVE_CONV_DEBOUNCE_MS.into());
+                            let due = now + CONVERSION_PAUSE;
                             Phase::Waiting(choices, Timer::new(due), Request::Live, due)
                         }
                     }
                     Some(kind) => {
                         let show_at = now + Duration::from_millis(delay_ms.into());
-                        // Overlap scoring with the pause without dispatching on every keystroke.
-                        let lead_ms = if kind == Request::Normal {
-                            delay_ms.saturating_sub(LIVE_CONV_DEBOUNCE_MS).min(120)
+                        let start = if kind == Request::Normal {
+                            show_at.min(now + CONVERSION_PAUSE)
                         } else {
-                            0
+                            show_at
                         };
-                        let start = show_at - Duration::from_millis(lead_ms.into());
                         Phase::Waiting(choices, Timer::new(start), kind, show_at)
                     }
                 }
@@ -360,13 +375,23 @@ impl Prediction {
                         } else if now < job.show_at {
                             Phase::Running(choices.clone(), Timer::new(job.show_at), *job)
                         } else if let Some(words) = result {
-                            self.settle(job.kind, words, complete, now)
+                            let job = *job;
+                            let reusable = complete
+                                && !words.is_empty()
+                                && job.kind != Request::Rerank
+                                && words.iter().all(|w| !w.trim().is_empty());
+                            match self.settle(job.kind, words, complete, now) {
+                                Phase::Editing(list) if reusable => Phase::Ready(list, job),
+                                phase => phase,
+                            }
                         } else {
                             let next = (now + Duration::from_millis(15)).min(job.deadline);
                             Phase::Running(choices.clone(), Timer::new(next), *job)
                         }
                     }
-                    Phase::Editing(_) | Phase::Selecting(..) | Phase::Closed => return,
+                    Phase::Editing(_) | Phase::Ready(..) | Phase::Selecting(..) | Phase::Closed => {
+                        return
+                    }
                 }
             }
             Event::TimerFailed(id) => {
@@ -376,7 +401,9 @@ impl Prediction {
                 let (kind, show_at) = match self.phase {
                     Phase::Waiting(_, _, kind, show_at) => (kind, show_at),
                     Phase::Running(_, _, job) => (job.kind, job.show_at),
-                    Phase::Editing(_) | Phase::Selecting(..) | Phase::Closed => return,
+                    Phase::Editing(_) | Phase::Ready(..) | Phase::Selecting(..) | Phase::Closed => {
+                        return
+                    }
                 };
                 if kind == Request::Normal && now < show_at {
                     Phase::Editing(self.choices().clone())
@@ -400,18 +427,24 @@ struct Worker {
 }
 
 impl Worker {
-    fn start() -> std::io::Result<Self> {
+    fn start(idle: impl Fn() + Send + 'static) -> std::io::Result<Self> {
         let slot = Arc::new(Mutex::new(None::<Task>));
         let (wake, rx) = mpsc::sync_channel(1);
         let work = slot.clone();
         let handle = std::thread::Builder::new()
             .name("kaeru-prediction".into())
-            .spawn(move || {
-                while rx.recv().is_ok() {
-                    let next = work.lock().unwrap().take();
-                    if let Some(task) = next {
-                        task();
+            .spawn(move || loop {
+                match rx.recv_timeout(Duration::from_secs(60)) {
+                    Ok(()) => (),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        idle();
+                        continue;
                     }
+                }
+                let next = work.lock().unwrap().take();
+                if let Some(task) = next {
+                    task();
                 }
             })?;
         Ok(Self { slot, wake, handle })
@@ -428,29 +461,49 @@ struct Active {
     job: Job,
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<Vec<String>>,
+    prepared: mpsc::Receiver<Prepared>,
 }
 
 impl Predictions {
+    pub fn new(session: &crate::interaction::Session) -> Self {
+        Self {
+            worker: session
+                .idle_task()
+                .and_then(|idle| Worker::start(idle).ok()),
+            active: None,
+        }
+    }
+
+    pub fn activity(&self) {
+        if let Some(worker) = &self.worker {
+            let _ = worker.wake.try_send(());
+        }
+    }
+
     pub fn start(
         &mut self,
         job: Job,
-        task: impl FnOnce(Instant, Arc<AtomicBool>) -> Vec<String> + Send + 'static,
+        task: impl FnOnce(Instant, Arc<AtomicBool>, mpsc::Sender<Prepared>) -> Vec<String>
+            + Send
+            + 'static,
     ) {
         self.cancel();
         if self.worker.is_none() {
-            self.worker = Worker::start().ok();
+            self.worker = Worker::start(|| {}).ok();
         }
         let Some(worker) = &self.worker else { return };
         let (tx, result) = mpsc::channel();
+        let (full, prepared) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         self.active = Some(Active {
             job,
             cancel: cancel.clone(),
+            prepared,
             result,
         });
         *worker.slot.lock().unwrap() = Some(Box::new(move || {
             if Instant::now() < job.deadline && !cancel.load(Ordering::Relaxed) {
-                let words = task(job.deadline, cancel);
+                let words = task(job.deadline, cancel, full);
                 let _ = tx.send(words);
             }
         }));
@@ -466,6 +519,15 @@ impl Predictions {
                 worker.slot.lock().unwrap().take();
             }
         }
+    }
+
+    // Only explicit conversion may wait. The producer sends before starting completions.
+    pub fn take_full(&self, job: Job) -> Option<Prepared> {
+        let active = self.active.as_ref().filter(|a| a.job == job)?;
+        active
+            .prepared
+            .recv_timeout(job.deadline.saturating_duration_since(Instant::now()))
+            .ok()
     }
 
     pub fn result(&self, job: Job) -> Option<Vec<String>> {
@@ -514,6 +576,7 @@ mod tests {
             Phase::Editing(_) => 'E',
             Phase::Waiting(..) => 'W',
             Phase::Running(..) => 'R',
+            Phase::Ready(..) => 'D',
             Phase::Selecting(..) => 'S',
             Phase::Closed => 'C',
         }
@@ -536,34 +599,44 @@ mod tests {
             },
             due,
         );
+        let mut ready = running.clone();
+        ready.step(
+            Event::Poll {
+                id: running.poll_id().unwrap(),
+                result: Some(vec!["壱".into()]),
+                complete: true,
+            },
+            due,
+        );
+        assert_eq!(state(&ready), 'D');
         let mut selecting = editing.clone();
         selecting.step(Event::Select { reverse: false }, now);
         let mut closed = editing.clone();
         closed.step(Event::End, now);
-        for (column, from) in [editing, waiting, running, selecting, closed]
+        for (column, from) in [editing, waiting, running, ready, selecting, closed]
             .iter()
             .enumerate()
         {
             let id = from.poll_id().unwrap_or(0);
             for (row, (event, expected)) in [
-                (edit("いち", Some(Request::Normal), true), "WWWWC"),
-                (Event::Clear, "EEEEC"),
-                (Event::Select { reverse: true }, "SSSSC"),
-                (Event::Transform("イチ".into()), "SSSSC"),
-                (Event::Release, "EWREC"),
-                (Event::Commit, "CCCCC"),
-                (Event::Convert, "CCCCC"),
+                (edit("いち", Some(Request::Normal), true), "WWWWWC"),
+                (Event::Clear, "EEEEEC"),
+                (Event::Select { reverse: true }, "SSSSSC"),
+                (Event::Transform("イチ".into()), "SSSSSC"),
+                (Event::Release, "EWRDEC"),
+                (Event::Commit, "CCCCCC"),
+                (Event::Convert, "CCCCCC"),
                 (
                     Event::Poll {
                         id,
                         result: Some(vec!["壱".into()]),
                         complete: true,
                     },
-                    "ERESC",
+                    "ERDDSC",
                 ),
-                (Event::TimerFailed(id), "EEESC"),
-                (Event::Keep, "EWRSC"),
-                (Event::End, "CCCCC"),
+                (Event::TimerFailed(id), "EEEDSC"),
+                (Event::Keep, "EWRDSC"),
+                (Event::End, "CCCCCC"),
             ]
             .into_iter()
             .enumerate()
@@ -573,7 +646,7 @@ mod tests {
                 let want = expected.as_bytes()[column] as char;
                 assert_eq!(state(&p), want, "event {row} from {}", state(from));
                 assert_eq!(p.poll_id().is_some(), matches!(want, 'W' | 'R'));
-                assert_eq!(p.job().is_some(), want == 'R');
+                assert_eq!(p.job().is_some(), matches!(want, 'R' | 'D'));
                 assert_eq!(p.selected().is_some(), want == 'S');
                 if let Some(i) = p.selected() {
                     assert!(i < p.words().len());
@@ -581,7 +654,7 @@ mod tests {
                 if want == 'C' {
                     assert!(p.words().is_empty() && p.reading().is_empty() && p.prefix().is_none());
                 }
-                if row == 9 || column == 4 {
+                if row == 9 || column == 5 {
                     assert_eq!(p.view_id(), from.view_id());
                     assert_eq!(p.job(), from.job());
                     assert_eq!(p.poll_id(), from.poll_id());
@@ -591,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_scoring_overlaps_only_the_end_of_the_pause() {
+    fn normal_conversion_starts_during_pause_and_preserves_popup_delay() {
         let t = Instant::now();
         let mut p = Prediction::default();
         let poll = |id| Event::Poll {
@@ -599,7 +672,7 @@ mod tests {
             result: Some(vec!["壱".into()]),
             complete: true,
         };
-        for (delay, start) in [(60, 60), (150, 110), (500, 380), (1500, 1380)] {
+        for (delay, start) in [(60, 60), (150, 110), (500, 110), (1500, 110)] {
             let mut event = edit("いち", Some(Request::Normal), true);
             if let Event::Edit { delay_ms, .. } = &mut event {
                 *delay_ms = delay;
@@ -613,6 +686,8 @@ mod tests {
             );
             let job = p.job().unwrap();
             assert_eq!(job.show_at, due);
+            assert_eq!(p.conversion_job(due), Some(job));
+            assert_eq!(p.conversion_job(job.deadline), None);
             if start < delay {
                 let early = due - Duration::from_millis(1);
                 p.step(poll(p.poll_id().unwrap()), early);
@@ -627,6 +702,8 @@ mod tests {
             }
             assert_eq!(p.collectable_job(due), Some(job));
             p.step(poll(p.poll_id().unwrap()), due);
+            assert_eq!(p.collectable_job(due), None);
+            assert_eq!(p.conversion_job(job.deadline), Some(job));
             assert!(p.popup());
             assert_eq!(p.words(), ["壱"]);
         }

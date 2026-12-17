@@ -28,7 +28,7 @@ def successful_report():
         required=[dict(text=EXPECTED) for _ in range(10)], errors=[], key_p95_ms=50,
         results=[dict(c, points=100, rank=1, top=c["expected"],
                       ms=None if c["category"] == "prediction" else 500) for c in cases],
-        metrics=[dict(sample, intent="full" if i < 100 else "live") for i in range(110)],
+        metrics=[dict(sample, intent="full" if i < 100 else "prepared") for i in range(110)],
     )
 
 
@@ -97,6 +97,7 @@ class QualityTests(unittest.TestCase):
             lambda r: r["startup"][0].update(has_neural_candidate=False),
             lambda r: r["required"][0].update(text="今日配意天気"),
             lambda r: r["metrics"].pop(),
+            lambda r: r["metrics"][-1].update(intent="live"),
             lambda r: r["metrics"][9].update(has_neural_candidate=False),
             lambda r: r["edits"].append(dict(intent="auxiliary", ok=False, deadline_exceeded=True)),
             lambda r: r["results"].pop(),

@@ -26,7 +26,7 @@ pub mod typo;
 
 pub use candidate_fsm::{CandidateAction, CandidateEvent, CandidateMenuFsm, CandidateStage};
 pub use candidate_pool::{CandidateLayer, CandidatePool, NUM_CANDIDATE_LAYERS};
-pub use conversion_fsm::{ConversionPipelineFsm, ConversionTrace, ConvertIntent, PipelineStage};
+pub use conversion_fsm::{ConversionPipelineFsm, ConversionTrace, PipelineStage};
 pub use decoder::{
     CandidateItem, ConversionEngine, ConvertRequest, ConvertResult, DecoderMode, EngineConfig,
     LexicalPredictor, PredictRequest, PredictResult, PromptFormat, RetroactiveFix,

@@ -18,15 +18,61 @@ use std::collections::HashSet;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+type Model = kaeru_engine::decoder::ResidentEngine<kaeru_engine::VocabTrie>;
 type NeuralEngine = kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>;
 
+pub(crate) struct Prepared {
+    request: kaeru_engine::ConvertRequest,
+    personal: Arc<kaeru_engine::PersonalIndex>,
+    result: kaeru_engine::ConvertResult,
+}
+
+fn full_request(
+    reading: String,
+    raw_ascii: String,
+    left_context: String,
+    private: bool,
+    limit: usize,
+) -> kaeru_engine::ConvertRequest {
+    let len = reading.chars().count();
+    kaeru_engine::ConvertRequest {
+        reading,
+        raw_ascii,
+        left_context,
+        private,
+        max_candidates: if len <= 6 {
+            limit.clamp(48, 64)
+        } else {
+            limit.clamp(12, 48)
+        },
+        budget_ms: (800 + len * 14).min(2800) as u32,
+        allow_typos: true,
+    }
+}
+
 struct Neural {
-    model: Arc<Mutex<NeuralEngine>>,
+    model: Arc<Mutex<Model>>,
     lexical: Arc<kaeru_engine::LexicalPredictor<kaeru_engine::VocabTrie>>,
 }
 
 impl Neural {
-    fn lock(&self) -> std::sync::MutexGuard<'_, NeuralEngine> {
+    fn convert(
+        &self,
+        engine: &mut NeuralEngine,
+        request: &kaeru_engine::ConvertRequest,
+        prepared: Option<Prepared>,
+    ) -> Result<kaeru_engine::ConvertResult, String> {
+        if let Some(ready) = prepared {
+            if ready.request == *request && Arc::ptr_eq(&ready.personal, &self.lexical.personal()) {
+                return Ok(ready.result);
+            }
+        }
+        let result = engine.convert(request)?;
+        log_neural_conversion(&result, request.reading.chars().count(), request.private);
+        Ok(result)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Model> {
         self.model.lock().expect("neural inference worker panicked")
     }
 }
@@ -85,14 +131,21 @@ pub(crate) fn merge_predictions(
     if converted.is_empty() {
         converted = prefix;
     } else {
+        // Short readings need room for homophones as well as the first completion.
+        let alternatives = converted.split_off(1);
+        let mut prefix = prefix.into_iter();
         if len < 5 {
-            if let Some(word) = prefix.iter().find(|w| **w != converted[0]) {
-                converted.retain(|w| w != word);
-                converted.insert(1, word.clone());
+            if let Some(word) = prefix.find(|w| *w != converted[0]) {
+                converted.push(word);
             }
+            append_unique(
+                &mut converted,
+                alternatives.into_iter().chain(prefix),
+                limit.max(4),
+            );
+        } else {
+            append_unique(&mut converted, prefix.chain(alternatives), limit.max(4));
         }
-        append_unique(&mut converted, prefix, limit.max(4));
-        converted.truncate(limit.max(4));
     }
     if !extra.is_empty() {
         let mut pos = converted.len().min(if len >= 5 { 1 } else { 2 });
@@ -119,7 +172,7 @@ struct ActiveSession {
 }
 
 #[cfg(test)]
-pub(crate) type TestLiveConvertFn = fn(&str, &str, &str) -> Vec<String>;
+pub(crate) type TestConvertFn = fn(&str, &str, &str) -> Vec<String>;
 
 pub struct Session {
     pub engine: Engine,
@@ -134,7 +187,7 @@ pub struct Session {
     #[cfg(test)]
     test_english: Option<kaeru_engine::EnglishAssist>,
     #[cfg(test)]
-    test_live_convert: Option<TestLiveConvertFn>,
+    test_convert: Option<TestConvertFn>,
 }
 
 impl Session {
@@ -152,13 +205,13 @@ impl Session {
             #[cfg(test)]
             test_english: None,
             #[cfg(test)]
-            test_live_convert: None,
+            test_convert: None,
         }
     }
     pub fn is_v2(&self) -> bool {
         #[cfg(test)]
         {
-            self.v2.is_some() || self.test_live_convert.is_some()
+            self.v2.is_some() || self.test_convert.is_some()
         }
         #[cfg(not(test))]
         self.v2.is_some()
@@ -204,7 +257,7 @@ impl Session {
         right_context: &str,
     ) -> Option<kaeru_engine::RetroactiveFix> {
         let v2 = self.v2.as_mut()?;
-        v2.lock().check_retroactive_fix(
+        v2.lock().get().ok()?.check_retroactive_fix(
             before_prev,
             prev_reading,
             prev_committed,
@@ -233,78 +286,53 @@ impl Session {
             new_surface,
         );
     }
-    /// Fast live-conversion helper for Kaeru v2 with raw ASCII keystrokes for bilingual English/acronym recovery.
-    pub fn live_convert_v2_with_raw_ascii(
-        &mut self,
+    pub(crate) fn live_commit(
+        &self,
         reading: &str,
         raw_ascii: &str,
-        left_context: &str,
-        private: bool,
+        context: &str,
         user_dict: &[crate::config::UserDictEntry],
-    ) -> Vec<String> {
-        let rchars = reading.chars().count();
-        if rchars == 0 || rchars > 256 {
-            return Vec::new();
+        prepared: Option<Prepared>,
+    ) -> Option<String> {
+        if !(2..=256).contains(&reading.chars().count()) {
+            return None;
         }
         #[cfg(test)]
-        if let Some(f) = self.test_live_convert {
-            if !private {
-                return f(reading, raw_ascii, left_context);
-            }
+        if let Some(f) = self.test_convert {
+            return f(reading, raw_ascii, context).into_iter().next();
         }
-        let Some(v2) = self.v2.as_mut() else {
-            return Vec::new();
-        };
-        Self::convert_live(
-            &mut v2.lock(),
-            reading,
-            raw_ascii,
-            left_context,
-            private,
-            user_dict,
-            &self.style_rules,
-        )
+        let model = self.v2.as_ref()?;
+        let req = full_request(
+            reading.into(),
+            raw_ascii.into(),
+            context.into(),
+            false,
+            self.max_candidates,
+        );
+        let result = model
+            .convert(model.lock().get().ok()?, &req, prepared)
+            .ok()?;
+        Self::display_candidates(&result, reading, user_dict, &self.style_rules)
+            .into_iter()
+            .next()
     }
 
-    fn convert_live(
-        v2: &mut NeuralEngine,
+    fn display_candidates(
+        res: &kaeru_engine::ConvertResult,
         reading: &str,
-        raw_ascii: &str,
-        left_context: &str,
-        private: bool,
         user_dict: &[crate::config::UserDictEntry],
         style_rules: &[crate::config::StyleRule],
     ) -> Vec<String> {
-        let rchars = reading.chars().count();
-        let budget_ms = (350 + (rchars * 10) as u32).min(1600);
-        let Ok(res) = v2.convert_live(&kaeru_engine::ConvertRequest {
-            reading: reading.to_string(),
-            left_context: left_context.to_string(),
-            raw_ascii: raw_ascii.to_string(),
-            private,
-            max_candidates: 6,
-            budget_ms,
-            allow_typos: true,
-        }) else {
-            log(LogEvent::RequestFailed {
-                op: Op::LiveConvert,
-                cause: Cause::ConversionFailed,
-            });
-            return Vec::new();
-        };
-        log_neural_conversion(&res, rchars, private);
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         let norm_r = normalize(reading);
-        if !private {
-            for entry in user_dict {
-                if normalize(&entry.reading) == norm_r && seen.insert(entry.surface.clone()) {
-                    out.push(entry.surface.clone());
-                }
+        for entry in user_dict {
+            if normalize(&entry.reading) == norm_r && seen.insert(entry.surface.clone()) {
+                out.push(entry.surface.clone());
             }
         }
-        for cand in res.candidates {
-            let mut t = cand.text;
+        for cand in res.candidates.iter().take(6) {
+            let mut t = cand.text.clone();
             for rule in style_rules {
                 if t.contains(&rule.from) {
                     t = t.replace(&rule.from, &rule.to);
@@ -317,22 +345,25 @@ impl Session {
         out
     }
     /// Capture only the immutable inputs. The worker cannot access the resident controller.
-    pub(crate) fn prediction_task(
+    pub(crate) fn conversion_task(
         &self,
         reading: String,
         raw: String,
         context: String,
         cfg: Arc<crate::config::UserConfig>,
         mut prefix: Vec<String>,
-    ) -> impl FnOnce(Instant, Arc<AtomicBool>) -> Vec<String> + Send + 'static {
+    ) -> impl FnOnce(Instant, Arc<AtomicBool>, std::sync::mpsc::Sender<Prepared>) -> Vec<String>
+           + Send
+           + 'static {
         let model = self.v2.as_ref().map(|v| Arc::clone(&v.model));
+        let max_candidates = self.max_candidates;
         let rules = self.style_rules.clone();
         let live = cfg.live_conversion_enabled;
         let neural = cfg.prediction_ai_rerank;
         let limit = cfg.prediction_limit;
         #[cfg(test)]
-        let fake = self.test_live_convert;
-        move |deadline, cancel| {
+        let fake = self.test_convert;
+        move |deadline, cancel, full| {
             let dict = &cfg.user_dictionary;
             let len = reading.chars().count();
             if !(1..=256).contains(&len) {
@@ -356,9 +387,54 @@ impl Session {
             if Instant::now() >= deadline || cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Vec::new();
             }
+            let Ok(engine) = engine.get() else {
+                log(LogEvent::RequestFailed {
+                    op: Op::LiveConvert,
+                    cause: Cause::ConversionFailed,
+                });
+                return Vec::new();
+            };
             engine.with_inference_limits(deadline, Arc::clone(&cancel), |v2| {
-                let left = context.split(" ||| ").next().unwrap_or_default();
-                if !live && !left.is_empty() && !prefix.is_empty() {
+                let req = full_request(reading.clone(), raw, context, false, max_candidates);
+                let personal = v2.lexical_predictor().personal();
+                let Ok(result) = v2.convert(&req) else {
+                    log(LogEvent::RequestFailed {
+                        op: Op::LiveConvert,
+                        cause: Cause::ConversionFailed,
+                    });
+                    return Vec::new();
+                };
+                if Instant::now() >= deadline || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                log_neural_conversion(&result, len, false);
+                let converted = Self::display_candidates(&result, &reading, dict, &rules);
+                let left = req
+                    .left_context
+                    .split(" ||| ")
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                if !result.candidates.is_empty()
+                    && !result.candidates.iter().any(|c| {
+                        matches!(
+                            c.source.as_str(),
+                            "delegate_date" | "delegate_epoch" | "delegate_uuid"
+                        )
+                    })
+                {
+                    let _ = full.send(Prepared {
+                        request: req,
+                        personal,
+                        result,
+                    });
+                }
+                drop(full);
+                if live {
+                    return converted;
+                }
+                let left = left.as_str();
+                if !left.is_empty() && !prefix.is_empty() {
                     let mut user = user_prefix(&reading, dict, limit);
                     if user.len() < limit {
                         if let Ok(pred) = v2.predict(&kaeru_engine::PredictRequest {
@@ -381,11 +457,6 @@ impl Session {
                 }
                 if len < 2 {
                     return prefix;
-                }
-                let converted =
-                    Self::convert_live(v2, &reading, &raw, &context, false, dict, &rules);
-                if live {
-                    return converted;
                 }
                 let mut extra = Vec::new();
                 if neural && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -423,6 +494,8 @@ impl Session {
             .map(|e| e.surface.as_str())
             .collect();
         v2.lock()
+            .get()
+            .ok()?
             .predict_english_neural(left_context, prefix, &user_words, 80)
     }
     pub fn with_v2_engine(
@@ -436,17 +509,19 @@ impl Session {
         };
         self.v2 = Some(Neural {
             lexical: v2.lexical_predictor(),
-            model: Arc::new(Mutex::new(v2)),
+            model: Arc::new(Mutex::new(Model::Loaded(Box::new(v2)))),
         });
         self
     }
-    pub fn maybe_unload_idle_v2(&mut self, idle_secs: u64) -> bool {
-        self.v2.as_mut().is_some_and(|v2| {
-            v2.model
-                .try_lock()
-                .is_ok_and(|mut m| m.maybe_unload_idle_rescorer(idle_secs))
+    pub(crate) fn idle_task(&self) -> Option<impl Fn() + Send + 'static> {
+        let model = Arc::clone(&self.v2.as_ref()?.model);
+        Some(move || {
+            if let Ok(mut engine) = model.try_lock() {
+                engine.unload();
+            }
         })
     }
+
     pub fn apply_user_config(&mut self, cfg: &crate::config::UserConfig) {
         self.engine.set_ai_enabled(cfg.ai_rerank_enabled);
         self.engine.set_history_limit(cfg.history_limit);
@@ -471,9 +546,10 @@ impl Session {
                 .map(|e| (e.reading.clone(), e.surface.clone()))
                 .collect();
             v2.lexical.personal_mut().replace_user_entries(&pairs);
-            let mut v2 = v2.lock();
-            v2.config.conversion_profile = cfg.conversion_profile.clone();
-            v2.config.rewriters = cfg.rewriters.clone();
+            let mut model = v2.lock();
+            let config = model.config_mut();
+            config.conversion_profile = cfg.conversion_profile.clone();
+            config.rewriters = cfg.rewriters.clone();
         }
         self.sync_v2_history(cfg.learning_history_enabled, cfg.history_limit);
         self.candidate_cost_cutoff = cfg.candidate_cost_cutoff;
@@ -550,7 +626,10 @@ impl Session {
         let Some(v2) = self.v2.as_mut() else {
             return Vec::new();
         };
-        v2.lock().predict_zero_query_neural(left_context, limit, 90)
+        v2.lock()
+            .get()
+            .map(|engine| engine.predict_zero_query_neural(left_context, limit, 90))
+            .unwrap_or_default()
     }
 
     /// Exposes the loaded `EnglishAssist` spell-correction and bigram completion engine (if available).
@@ -570,8 +649,8 @@ impl Session {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_live_convert(&mut self, f: TestLiveConvertFn) {
-        self.test_live_convert = Some(f);
+    pub(crate) fn set_test_convert(&mut self, f: TestConvertFn) {
+        self.test_convert = Some(f);
     }
 
     /// Context-aware English word completion for temporary ASCII mode, combining ASCII
@@ -611,7 +690,7 @@ impl Session {
             }
         }
         if let Some(v2) = self.v2.as_ref() {
-            for w in v2.lock().predict_english_word(left_context, prefix, limit) {
+            for w in v2.lexical.predict_english_word(left_context, prefix, limit) {
                 let cased = kaeru_engine::apply_word_case(prefix, &w);
                 if cased != prefix && !out.contains(&cased) {
                     out.push(cased);
@@ -636,7 +715,9 @@ impl Session {
         if let Some(v2) = self.v2.as_mut() {
             return v2
                 .lock()
-                .convert_uppercase_mixed(raw, left_context, private);
+                .get()
+                .map(|engine| engine.convert_uppercase_mixed(raw, left_context, private))
+                .unwrap_or_default();
         }
         let Some(segments) =
             kaeru_engine::ConversionRouteFsm::decompose_uppercase_mixed_segments(raw, None)
@@ -800,7 +881,7 @@ impl Session {
         self.active = None;
     }
     pub fn submit(&mut self, request: Request) -> Result<Value, String> {
-        self.submit_inner_options(request, "", &[], false, true)
+        self.submit_inner_options(request, "", &[], false, true, None)
     }
     pub fn submit_unified(
         &mut self,
@@ -809,7 +890,7 @@ impl Session {
         include_prefix: bool,
         start_ai: bool,
     ) -> Result<Value, String> {
-        self.submit_inner_options(request, "", user_dict, include_prefix, start_ai)
+        self.submit_inner_options(request, "", user_dict, include_prefix, start_ai, None)
     }
     pub fn submit_unified_with_raw_ascii(
         &mut self,
@@ -819,15 +900,23 @@ impl Session {
         include_prefix: bool,
         start_ai: bool,
     ) -> Result<Value, String> {
-        self.submit_inner_options(request, raw_ascii, user_dict, include_prefix, start_ai)
+        self.submit_inner_options(
+            request,
+            raw_ascii,
+            user_dict,
+            include_prefix,
+            start_ai,
+            None,
+        )
     }
-    fn submit_inner_options(
+    pub(crate) fn submit_inner_options(
         &mut self,
         request: Request,
         raw_ascii: &str,
         user_dict: &[crate::config::UserDictEntry],
         include_prefix: bool,
         start_ai: bool,
+        prepared: Option<Prepared>,
     ) -> Result<Value, String> {
         self.cancel();
         validate_request(&request).map_err(str::to_owned)?;
@@ -837,31 +926,17 @@ impl Session {
             return Ok(json!(snapshot));
         }
         // Fast path: 100% Mozc-free Kaeru v2 Neural Reading-Cursor Engine
-        if let Some(v2) = self.v2.as_mut() {
-            let mut v2 = v2.lock();
-            let reading_chars = request.reading.chars().count();
-            let v2_budget_ms = (800 + (reading_chars * 14) as u32).min(2800);
-            let v2_cands = {
-                // For short/single-word Space conversion (<= 6 chars), always offer rich Kanji
-                // variety (48..=64 candidates across pages) so single-kanji & homophone lists
-                // never feel truncated!
-                let conv_max_cands = if reading_chars <= 6 {
-                    self.max_candidates.max(48).clamp(48, 64)
-                } else {
-                    self.max_candidates.clamp(12, 48)
-                };
-                let result = v2.convert(&kaeru_engine::ConvertRequest {
-                    reading: request.reading.clone(),
-                    left_context: request.context.clone(),
-                    raw_ascii: raw_ascii.to_string(),
-                    private: request.private,
-                    max_candidates: conv_max_cands,
-                    budget_ms: v2_budget_ms,
-                    allow_typos: true,
-                })?;
-                log_neural_conversion(&result, reading_chars, request.private);
-                result.candidates
-            };
+        if let Some(model) = &self.v2 {
+            let mut state = model.lock();
+            let v2 = state.get()?;
+            let req = full_request(
+                request.reading.clone(),
+                raw_ascii.into(),
+                request.context.clone(),
+                request.private,
+                self.max_candidates,
+            );
+            let v2_cands = model.convert(v2, &req, prepared)?.candidates;
             let apply_style = |raw: &str, rules: &[crate::config::StyleRule]| -> String {
                 let mut text = raw.to_string();
                 for rule in rules {
@@ -986,7 +1061,7 @@ impl Session {
                     }]
                 }
             };
-            drop(v2);
+            drop(state);
 
             let meta: Vec<CandidateMetadata> = texts
                 .iter()
@@ -1477,7 +1552,8 @@ impl Session {
             .unwrap_or_default();
 
         if let Some(v2) = self.v2.as_mut() {
-            let mut v2 = v2.lock();
+            let mut state = v2.lock();
+            let v2 = state.get()?;
             let base_left = self
                 .active
                 .as_ref()

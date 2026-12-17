@@ -133,8 +133,8 @@ def evaluate(report, baseline):
     if report.get("edits_passed") is not True or "startup_ms" not in report:
         errors.append("Incomplete startup or editing checks. Inspect the engine responses.")
     intents = Counter(m["intent"] for m in report["metrics"])
-    if intents != {"full": 100, "live": 10}:
-        errors.append(f"expected 100 conversions and 10 predictions, got {intents}. Check KAERU_RELEASE_METRICS.")
+    if intents != {"full": 100, "prepared": 10}:
+        errors.append(f"expected 100 explicit and 10 prepared full conversions, got {intents}. Check KAERU_RELEASE_METRICS.")
     if len(report["required"]) != 10 or Counter(r["category"] for r in results) != COUNTS:
         errors.append("Incomplete repeated conversions or quality cases. Inspect the engine log.")
     for i, metric in enumerate(report["metrics"][:10]):

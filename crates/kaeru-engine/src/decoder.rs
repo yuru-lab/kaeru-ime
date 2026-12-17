@@ -2,12 +2,12 @@
 //! (`ReadingCursorBeam`, `NeuralLattice`, `HybridAlignBeam`) + `RawGreedy` baseline.
 use crate::candidate_fsm::{is_noisy_lexicon_surface, CandidateEvent, CandidateMenuFsm};
 use crate::candidate_pool::{CandidateLayer, CandidatePool};
-use crate::conversion_fsm::{ConversionPipelineFsm, ConversionTrace, ConvertIntent};
+use crate::conversion_fsm::{ConversionPipelineFsm, ConversionTrace};
 use crate::english::EnglishAssist;
 use crate::graph::KnowledgeGraph;
 use crate::lattice::LatticeBuilder;
 use crate::lexicon::{KanjiReadingsTable, LexiconProvider};
-use crate::llama_ffi::{greedy_token, top_k_log_probs, InferenceLimits, LlamaConfig, LlamaRuntime};
+use crate::llama_ffi::{greedy_token, top_k_log_probs, InferenceLimits, LlamaRuntime, ModelSource};
 use crate::personal::PersonalIndex;
 use crate::reading_cursor::{CursorState, ReadingAligner};
 use crate::tankanji::TankanjiIndex;
@@ -15,7 +15,6 @@ use crate::typo::{expand_typo_variants, normalize_hiragana, to_katakana, EditKin
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
-use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -52,7 +51,7 @@ pub enum PromptFormat {
     PlainJapaneseLm,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConvertRequest {
     pub reading: String,
     pub left_context: String,
@@ -168,11 +167,59 @@ impl Default for EngineConfig {
 pub struct ConversionEngine<L: LexiconProvider> {
     pub llama: LlamaRuntime,
     pub rescorer: Option<LlamaRuntime>,
-    rescorer_spec: Option<(PathBuf, PathBuf, LlamaConfig)>,
-    last_rescore_used: Instant,
     pub tankanji: TankanjiIndex,
     pub(crate) lexical: Arc<LexicalPredictor<L>>,
     pub config: EngineConfig,
+}
+
+pub enum ResidentEngine<L: LexiconProvider> {
+    Loaded(Box<ConversionEngine<L>>),
+    Dormant(Box<DormantEngine<L>>),
+}
+
+/// Dictionaries and settings survive idle periods. Models and KV allocations do not.
+pub struct DormantEngine<L: LexiconProvider> {
+    llama: ModelSource,
+    rescorer: Option<ModelSource>,
+    tankanji: TankanjiIndex,
+    lexical: Arc<LexicalPredictor<L>>,
+    config: EngineConfig,
+}
+
+impl<L: LexiconProvider> ResidentEngine<L> {
+    pub fn unload(&mut self) {
+        if let Self::Loaded(engine) = self {
+            *self = Self::Dormant(Box::new(DormantEngine {
+                llama: engine.llama.source(),
+                rescorer: engine.rescorer.as_ref().map(LlamaRuntime::source),
+                tankanji: std::mem::take(&mut engine.tankanji),
+                lexical: engine.lexical.clone(),
+                config: engine.config.clone(),
+            }));
+        }
+    }
+
+    pub fn config_mut(&mut self) -> &mut EngineConfig {
+        match self {
+            Self::Loaded(engine) => &mut engine.config,
+            Self::Dormant(engine) => &mut engine.config,
+        }
+    }
+
+    pub fn get(&mut self) -> Result<&mut ConversionEngine<L>, String> {
+        if let Self::Dormant(engine) = self {
+            // Preserve the dormant state for retry if either load fails.
+            *self = Self::Loaded(Box::new(ConversionEngine {
+                llama: engine.llama.load()?,
+                rescorer: engine.rescorer.as_ref().map(ModelSource::load).transpose()?,
+                tankanji: std::mem::take(&mut engine.tankanji),
+                lexical: engine.lexical.clone(),
+                config: engine.config.clone(),
+            }));
+        }
+        let Self::Loaded(engine) = self else { unreachable!() };
+        Ok(engine)
+    }
 }
 
 /// Shared with the input thread. Only the model owner can access the runtime and KV cache.
@@ -212,8 +259,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         Self {
             llama,
             rescorer: None,
-            rescorer_spec: None,
-            last_rescore_used: Instant::now(),
             tankanji,
             lexical: Arc::new(LexicalPredictor {
                 kanji,
@@ -311,63 +356,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
     pub fn with_rescorer(mut self, rescorer: LlamaRuntime) -> Self {
         self.rescorer = Some(rescorer);
-        self.last_rescore_used = Instant::now();
-        self
-    }
-
-    /// Registers a Stage-2 rescorer along with its reload spec so it can be automatically
-    /// unloaded after idle timeout to save ~150-180 MiB RAM and reloaded transparently on demand.
-    pub fn with_rescorer_spec(
-        mut self,
-        rescorer: LlamaRuntime,
-        dylib_path: PathBuf,
-        model_path: PathBuf,
-        cfg: LlamaConfig,
-    ) -> Self {
-        self.rescorer = Some(rescorer);
-        self.rescorer_spec = Some((dylib_path, model_path, cfg));
-        self.last_rescore_used = Instant::now();
         self
     }
 
     pub fn has_rescorer(&self) -> bool {
-        self.rescorer.is_some() || self.rescorer_spec.is_some()
-    }
-
-    fn ensure_rescorer_loaded(&mut self) -> bool {
-        if self.rescorer.is_some() {
-            self.last_rescore_used = Instant::now();
-            return true;
-        }
-        let Some((dylib, model, cfg)) = self.rescorer_spec.clone() else {
-            return false;
-        };
-        match LlamaRuntime::load(&dylib, &model, cfg) {
-            Ok(mut rt) => {
-                rt.set_job(self.llama.job().cloned());
-                self.rescorer = Some(rt);
-                self.last_rescore_used = Instant::now();
-                true
-            }
-            Err(_) => {
-                crate::release_metrics::record_failure();
-                false
-            }
-        }
-    }
-
-    /// Unloads the optional Stage-2 rescorer model after `idle_secs` of inactivity to slash
-    /// background resident RAM (~150-180 MiB saved); it reloads transparently on next use.
-    pub fn maybe_unload_idle_rescorer(&mut self, idle_secs: u64) -> bool {
-        if self.rescorer.is_some()
-            && self.rescorer_spec.is_some()
-            && self.last_rescore_used.elapsed() >= Duration::from_secs(idle_secs)
-        {
-            self.rescorer = None;
-            true
-        } else {
-            false
-        }
+        self.rescorer.is_some()
     }
 
     /// Extracts a clean single-line left context tail for `ZenzV3` (`\u{ee02}...\u{ee00}`).
@@ -1028,24 +1021,9 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         out
     }
 
-    /// Full conversion entry point (Space / commit): delegates to `ConversionPipelineFsm` with `ConvertIntent::FullConvert`.
+    /// Shared by automatic and explicit conversion.
     pub fn convert(&mut self, req: &ConvertRequest) -> Result<ConvertResult, String> {
-        ConversionPipelineFsm::run(self, req, ConvertIntent::FullConvert)
-    }
-
-    /// Fast live-conversion entry point (typing preview): delegates to `ConversionPipelineFsm`
-    /// with `ConvertIntent::LivePreview` (skips Rank-#2+ typo evaluation & heavy 48-kanji expansion).
-    pub fn convert_live(&mut self, req: &ConvertRequest) -> Result<ConvertResult, String> {
-        ConversionPipelineFsm::run(self, req, ConvertIntent::LivePreview)
-    }
-
-    /// Explicit intent-parameterized entry point into `ConversionPipelineFsm`.
-    pub fn convert_with_intent(
-        &mut self,
-        req: &ConvertRequest,
-        intent: ConvertIntent,
-    ) -> Result<ConvertResult, String> {
-        ConversionPipelineFsm::run(self, req, intent)
+        ConversionPipelineFsm::run(self, req)
     }
 
     /// Non-recursive pure-Japanese sub-segment decoder used by `ConversionPipelineFsm::ComposeMixedSegments`.
@@ -1058,7 +1036,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         kana: &str,
         req: &ConvertRequest,
         after_ascii: bool,
-        _intent: ConvertIntent,
     ) -> Result<(Vec<String>, usize), String> {
         let norm = normalize_hiragana(kana);
         if norm.is_empty() {
@@ -1979,9 +1956,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         cands: &mut [CandidateItem],
         budget_ms: u32,
     ) {
-        if !self.ensure_rescorer_loaded() {
-            return;
-        }
         let Some(rescorer) = self.rescorer.as_mut() else {
             return;
         };
@@ -2770,7 +2744,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let use_rescorer = self.rescorer.is_some();
         let scores_opt: Option<Vec<f32>> = if use_rescorer {
             let lm = self.rescorer.as_mut()?;
-            self.last_rescore_used = Instant::now();
             lm.set_deadline(Duration::from_millis(120));
             let r = (|| -> Option<Vec<f32>> {
                 let pref = lm.tokenize(&prompt, true, false).ok()?;
@@ -3042,6 +3015,19 @@ fn promote_shared_word(words: &mut Vec<CandidateItem>, surface: String) -> bool 
 }
 
 impl<L: LexiconProvider> LexicalPredictor<L> {
+    /// Fast `<0.2ms` contextual English word completion using loaded `EnglishAssist`.
+    pub fn predict_english_word(
+        &self,
+        left_context: &str,
+        prefix: &str,
+        limit: usize,
+    ) -> Vec<String> {
+        self.english
+            .as_ref()
+            .map(|e| e.predict_words(left_context, prefix, limit))
+            .unwrap_or_default()
+    }
+
     /// Snapshot the index without holding its lock during lookup, alignment or inference.
     pub fn personal(&self) -> Arc<PersonalIndex> {
         self.personal
@@ -3649,7 +3635,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 || self.llama.is_kaeru_v2()
                 || self.llama.has_v2_pua_tags());
         let lm = if let Some(r) = self.rescorer.as_mut() {
-            self.last_rescore_used = Instant::now();
             r
         } else if use_primary {
             &mut self.llama
@@ -4367,20 +4352,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         Ok((text, t0.elapsed().as_micros() as u64, forwards, toks, acc))
     }
 
-    /// Fast `<0.2ms` contextual English word completion using loaded `EnglishAssist`.
-    pub fn predict_english_word(
-        &self,
-        left_context: &str,
-        prefix: &str,
-        limit: usize,
-    ) -> Vec<String> {
-        self.lexical
-            .english
-            .as_ref()
-            .map(|e| e.predict_words(left_context, prefix, limit))
-            .unwrap_or_default()
-    }
-
     /// Converts an uppercase-started mixed ASCII+Japanese string (`AtoB` -> `AとB`, `Cgengo` -> `C言語`,
     /// `Rustwotsukau` -> `Rustを使う`) using `ConversionRouteFsm::decompose_uppercase_mixed_segments`.
     pub fn convert_uppercase_mixed(
@@ -4428,7 +4399,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         kana,
                         &req,
                         after_ascii,
-                        ConvertIntent::LivePreview,
                     ) {
                         Ok((cands, _)) if !cands.is_empty() => {
                             running_ctx.push_str(&cands[0]);

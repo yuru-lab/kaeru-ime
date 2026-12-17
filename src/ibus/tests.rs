@@ -1580,7 +1580,7 @@ fn live_conversion_enter_via_tsf_wire_json_commits_with_combined_context() {
     });
     // Context-sensitive live converter stub: picks "橋を渡る" only when right_context ("を渡る")
     // is present in combined_context (`left ||| right`), matching the background prediction.
-    bridge.session.set_test_live_convert(|reading, _raw, ctx| {
+    bridge.session.set_test_convert(|reading, _raw, ctx| {
         if reading == "はし" {
             if ctx.contains("|||") && ctx.contains("を渡る") {
                 vec!["橋".to_string()]
@@ -1617,7 +1617,7 @@ fn live_conversion_enter_via_tsf_wire_json_commits_with_combined_context() {
     assert_eq!(surr_resp["type"], json!("surrounding_ok"));
 
     // Type "hashi" (2 hiragana chars, not a clause boundary) and press Enter immediately
-    // before poll runs so ComposingEnter invokes live_convert_v2_with_raw_ascii directly.
+    // before poll runs so ComposingEnter invokes live_commit directly.
     for ch in "hashi".chars() {
         let resp = handle_stdio_command_json(
             &mut bridge,
@@ -1668,7 +1668,7 @@ fn live_conversion_enter_via_tsf_wire_json_commits_with_combined_context() {
     assert_eq!(
         enter_resp["commit_text"],
         json!("橋"),
-        "ComposingEnter must pass combined_context (including right_context) to live_convert_v2_with_raw_ascii, matching the background prediction"
+        "ComposingEnter must pass combined_context (including right_context) to live_commit, matching the background prediction"
     );
 }
 
@@ -1685,7 +1685,7 @@ fn live_conversion_poll_then_enter_via_tsf_wire_json_commits_converted_text() {
         zero_query_prediction_enabled: false,
         ..crate::config::UserConfig::default()
     });
-    bridge.session.set_test_live_convert(|reading, _raw, _ctx| match reading {
+    bridge.session.set_test_convert(|reading, _raw, _ctx| match reading {
         "きょうは" => vec!["今日は".to_string()],
         "きょうははれ" => vec!["今日は晴れ".to_string()],
         _ => vec![reading.to_string()],
@@ -1764,7 +1764,7 @@ fn short_reading_keeps_a_distinct_completion_before_neural_continuations() {
         ],
         ..crate::config::UserConfig::default()
     });
-    bridge.session.set_test_live_convert(|_, _, _| {
+    bridge.session.set_test_convert(|_, _, _| {
         vec!["今に".into(), "こんに".into(), "コンニ".into(), "こんにちは".into()]
     });
     bridge.focus_in("prefix");
@@ -1780,6 +1780,27 @@ fn short_reading_keeps_a_distinct_completion_before_neural_continuations() {
 }
 
 #[test]
+fn normal_candidates_keep_short_homophones_and_long_completions() {
+    use crate::interaction::merge_predictions;
+    let short = merge_predictions(
+        ["構成", "厚生", "更生"].map(String::from).into(),
+        ["構成主義", "厚生労働省", "校正者"].map(String::from).into(),
+        vec![],
+        4,
+        4,
+    );
+    assert_eq!(short, ["構成", "構成主義", "厚生", "更生"]);
+    let long = merge_predictions(
+        ["携帯電", "携帯伝", "携帯でん", "ケイタイデン"].map(String::from).into(),
+        ["携帯電話", "携帯電話番号"].map(String::from).into(),
+        vec![],
+        6,
+        4,
+    );
+    assert_eq!(long, ["携帯電", "携帯電話", "携帯電話番号", "携帯伝"]);
+}
+
+#[test]
 fn extending_live_reading_never_selects_or_learns_the_old_prefix() {
     for key in [kaeru_engine::ImeKey::Down, kaeru_engine::ImeKey::BackTab] {
         let mut bridge = make_bridge(false);
@@ -1788,7 +1809,7 @@ fn extending_live_reading_never_selects_or_learns_the_old_prefix() {
             zero_query_prediction_enabled: false,
             ..Default::default()
         });
-        bridge.session.set_test_live_convert(|reading, _, _| match reading {
+        bridge.session.set_test_convert(|reading, _, _| match reading {
             "あした" => vec!["明日".into()],
             "あしたな" => vec!["明日な".into()],
             _ => vec![],
@@ -1820,7 +1841,7 @@ fn blocked_worker_does_not_block_editing_or_publish_an_obsolete_result() {
         live_conversion_enabled: true,
         ..Default::default()
     });
-    bridge.session.set_test_live_convert(|reading, _, _| {
+    bridge.session.set_test_convert(|reading, _, _| {
         if reading == "あした" {
             START.get().unwrap().send(()).unwrap();
             RELEASE
@@ -1864,7 +1885,7 @@ fn keep_and_permission_changes_respect_the_current_reservation() {
         });
         bridge
             .session
-            .set_test_live_convert(|_, _, _| vec!["明日".into()]);
+            .set_test_convert(|_, _, _| vec!["明日".into()]);
         let first = type_ascii(&mut bridge, "a", raw);
         let id = first.poll_id.unwrap();
         for key in [ImeKey::Up, ImeKey::Other, ImeKey::PageUp] {

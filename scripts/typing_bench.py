@@ -97,6 +97,36 @@ def latency(command):
         report("normal left resume", times)
 
 
+def verify_reuse(command):
+    # Two kana avoid triggering speculative work on an earlier live boundary.
+    for live in (False, True):
+        metrics = []
+        cfg = dict(live_conversion_enabled=live, learning_history_enabled=False)
+        with engine(command, config=cfg, metrics=metrics) as client:
+            for stage in ("immediate", "running", "settled"):
+                reset(client, LEFT)
+                action = client.type_text("hashi")
+                if stage == "running":
+                    sleep(action["poll_after_ms"] / 1000)
+                    action = client.send("poll", poll_id=action["poll_id"])
+                    require(action.get("poll_id"), f"Expected pending work before Space, got {action}")
+                elif stage == "settled":
+                    settle(client, action)
+                words = client.key("space")["lookup"]["candidates"]
+                if stage == "immediate":
+                    expected = words
+                require(words and words == expected,
+                        f"Space order changed at {stage} (live={live}): {words} vs {expected}")
+                if stage == "running":
+                    stale = client.send("poll", poll_id=action["poll_id"])
+                    require(not stale["handled"] and not stale["commit_text"],
+                            f"Obsolete prediction affected Space: {stale}")
+        intents = [m["intent"] for m in metrics if m["intent"] != "auxiliary"]
+        require(intents == ["full", "prepared", "prepared"],
+                f"Expected one conversion per Space (live={live}), got {intents}. Check job reuse.")
+    print("Space matched immediate conversion in both modes with one search per input.")
+
+
 def early_tab(command):
     # This checks the compound itself, not the full sentence or the Kaeru-Bench B1 score.
     with engine(command, config={"learning_history_enabled": False}) as client:
@@ -123,3 +153,4 @@ if __name__ == "__main__":
         sys.exit("Usage: python3 scripts/typing_bench.py -- <kaeru-ime> ibus-stdio --user-config <model options>")
     latency(sys.argv[2:])
     early_tab(sys.argv[2:])
+    verify_reuse(sys.argv[2:])
