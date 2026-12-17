@@ -21,6 +21,11 @@ use std::time::{Duration, Instant};
 type Model = kaeru_engine::decoder::ResidentEngine<kaeru_engine::VocabTrie>;
 type NeuralEngine = kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>;
 
+pub(crate) struct Delivery {
+    pub full: std::sync::mpsc::Sender<Prepared>,
+    pub demanded: Arc<AtomicBool>,
+}
+
 pub(crate) struct Prepared {
     request: kaeru_engine::ConvertRequest,
     personal: Arc<kaeru_engine::PersonalIndex>,
@@ -120,40 +125,8 @@ fn user_prefix(reading: &str, dict: &[crate::config::UserDictEntry], limit: usiz
     out
 }
 
-pub(crate) fn merge_predictions(
-    mut converted: Vec<String>,
-    prefix: Vec<String>,
-    extra: Vec<String>,
-    len: usize,
-    limit: usize,
-) -> Vec<String> {
-    if converted.is_empty() {
-        converted = prefix;
-    } else {
-        // Reserve a homophone even when completions would fill the entire popup.
-        let mut alternatives = converted.split_off(1).into_iter();
-        let mut prefix = prefix.into_iter();
-        let limit = limit.max(4);
-        append_unique(&mut converted, &mut prefix, if len < 5 { 2 } else { 3 });
-        append_unique(
-            &mut converted,
-            &mut alternatives,
-            if len < 5 { limit } else { 4 },
-        );
-        append_unique(&mut converted, prefix.chain(alternatives), limit);
-    }
-    if !extra.is_empty() {
-        let mut pos = converted.len().min(if len >= 5 { 1 } else { 2 });
-        for word in extra {
-            if !converted.contains(&word) {
-                converted.insert(pos, word);
-                pos += 1;
-            }
-        }
-        converted.truncate(limit.max(6));
-    }
-    converted
-}
+mod ranking;
+pub(crate) use ranking::Popup;
 
 struct ActiveSession {
     revision: u64,
@@ -211,6 +184,33 @@ impl Session {
         #[cfg(not(test))]
         self.v2.is_some()
     }
+    /// Never teach the exact converter that a longer completion is the typed prefix.
+    /// A generated continuation without a verified reading isn't a learning pair.
+    pub(crate) fn prediction_reading(&self, reading: &str, text: &str) -> Option<String> {
+        if !self.is_v2() {
+            return Some(reading.to_owned());
+        }
+        let kana = kaeru_engine::typo::normalize_hiragana(text);
+        if kana
+            .chars()
+            .all(|c| ('ぁ'..='ゖ').contains(&c) || c == 'ー')
+        {
+            return kana.starts_with(reading).then_some(kana);
+        }
+        let lex = &self.v2.as_ref()?.lexical;
+        let aligner = kaeru_engine::ReadingAligner::new(&lex.kanji, None);
+        if aligner.verify_surface(reading, text, 0).complete {
+            return Some(reading.to_owned());
+        }
+        let mut matches = lex
+            .kanji
+            .multi_readings(text)
+            .into_iter()
+            .filter(|r| r.starts_with(reading));
+        let full = matches.next()?;
+        matches.next().is_none().then(|| full.to_owned())
+    }
+
     pub fn clear_v2_commit_chain(&mut self) {
         self.last_v2_commit_surface = None;
     }
@@ -286,7 +286,6 @@ impl Session {
         reading: &str,
         raw_ascii: &str,
         context: &str,
-        user_dict: &[crate::config::UserDictEntry],
         prepared: Option<Prepared>,
     ) -> Option<String> {
         if !(2..=256).contains(&reading.chars().count()) {
@@ -307,25 +306,17 @@ impl Session {
         let result = model
             .convert(model.lock().get().ok()?, &req, prepared)
             .ok()?;
-        Self::display_candidates(&result, reading, user_dict, &self.style_rules)
+        Self::display_candidates(&result, &self.style_rules)
             .into_iter()
             .next()
     }
 
     fn display_candidates(
         res: &kaeru_engine::ConvertResult,
-        reading: &str,
-        user_dict: &[crate::config::UserDictEntry],
         style_rules: &[crate::config::StyleRule],
     ) -> Vec<String> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let norm_r = normalize(reading);
-        for entry in user_dict {
-            if normalize(&entry.reading) == norm_r && seen.insert(entry.surface.clone()) {
-                out.push(entry.surface.clone());
-            }
-        }
         for cand in res.candidates.iter().take(6) {
             let mut t = cand.text.clone();
             for rule in style_rules {
@@ -346,12 +337,12 @@ impl Session {
         raw: String,
         context: String,
         cfg: Arc<crate::config::UserConfig>,
-        mut prefix: Vec<String>,
+        prefix: (Vec<String>, Vec<f32>),
     ) -> impl FnOnce(
         Instant,
         Arc<AtomicBool>,
         Option<kaeru_engine::llama_ffi::GenerationGate>,
-        std::sync::mpsc::Sender<Prepared>,
+        Delivery,
     ) -> Vec<String>
            + Send
            + 'static {
@@ -363,7 +354,8 @@ impl Session {
         let limit = cfg.prediction_limit;
         #[cfg(test)]
         let fake = self.test_convert;
-        move |deadline, cancel, gate, full| {
+        move |deadline, cancel, gate, delivery| {
+            let (mut prefix, priors) = prefix;
             let dict = &cfg.user_dictionary;
             let len = reading.chars().count();
             if !(1..=256).contains(&len) {
@@ -375,7 +367,7 @@ impl Session {
                 return if live {
                     converted
                 } else {
-                    merge_predictions(converted, prefix, Vec::new(), len, limit)
+                    Popup::new(converted, &reading).rank(prefix, &priors, &[], &[], limit)
                 };
             }
             let Some(model) = model else {
@@ -411,7 +403,14 @@ impl Session {
                     return Vec::new();
                 }
                 log_neural_conversion(&result, len, false);
-                let converted = Self::display_candidates(&result, &reading, dict, &rules);
+                let converted = Self::display_candidates(&result, &rules);
+                let confidence = result.confidence;
+                let protected = result.candidates.first().is_some_and(|c| {
+                    matches!(
+                        c.source.as_str(),
+                        "user_dictionary" | "delegate_calc" | "delegate_number"
+                    )
+                });
                 let left = req
                     .left_context
                     .split(" ||| ")
@@ -426,39 +425,34 @@ impl Session {
                         )
                     })
                 {
-                    let _ = full.send(Prepared {
+                    let _ = delivery.full.send(Prepared {
                         request: req,
                         personal,
                         result,
                     });
                 }
-                drop(full);
-                if live {
+                drop(delivery.full);
+                if live || delivery.demanded.load(std::sync::atomic::Ordering::Acquire) {
                     return converted;
                 }
                 let left = left.as_str();
-                if !left.is_empty() && !prefix.is_empty() {
-                    let mut user = user_prefix(&reading, dict, limit);
-                    if user.len() < limit {
-                        if let Ok(pred) = v2.predict(&kaeru_engine::PredictRequest {
-                            prefix_reading: reading.clone(),
-                            left_context: left.to_owned(),
-                            private: false,
-                            limit,
-                            budget_ms: 150,
-                        }) {
-                            append_unique(
-                                &mut user,
-                                pred.candidates.into_iter().map(|c| c.text),
-                                limit,
-                            );
-                            if !user.is_empty() {
-                                prefix = user;
-                            }
-                        }
+                let mut rescored = Vec::new();
+                if !left.is_empty() && !priors.is_empty() {
+                    if let Ok(pred) = v2.predict(&kaeru_engine::PredictRequest {
+                        prefix_reading: reading.clone(),
+                        left_context: left.to_owned(),
+                        private: false,
+                        limit,
+                        budget_ms: 150,
+                    }) {
+                        rescored = pred.candidates;
                     }
                 }
                 if len < 2 {
+                    if !rescored.is_empty() {
+                        prefix = user_prefix(&reading, dict, limit);
+                        append_unique(&mut prefix, rescored.into_iter().map(|c| c.text), limit);
+                    }
                     return prefix;
                 }
                 let mut extra = Vec::new();
@@ -466,15 +460,17 @@ impl Session {
                     extra = v2.predict_japanese_neural(left, &reading, 2, 90);
                     if (3..=64).contains(&len) {
                         if let Some(top) = converted.first() {
-                            append_unique(
-                                &mut extra,
-                                v2.predict_continuations(left, top, 2, 120),
-                                4,
-                            );
+                            extra.extend(v2.predict_continuations(left, top, 2, 120));
                         }
                     }
                 }
-                merge_predictions(converted, prefix, extra, len, limit)
+                Popup {
+                    converted,
+                    reading: &reading,
+                    confidence,
+                    protected,
+                }
+                .rank(prefix, &priors, &rescored, &extra, limit)
             })
         }
     }
@@ -771,14 +767,14 @@ impl Session {
         private: bool,
         limit: usize,
         user_dict: &[crate::config::UserDictEntry],
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Vec<f32>) {
         let trimmed = reading.trim();
         if trimmed.is_empty() || limit == 0 {
-            return Vec::new();
+            return Default::default();
         }
         let mut out = user_prefix(trimmed, user_dict, limit);
         if out.len() == limit {
-            return out;
+            return (out, vec![]);
         }
         if let Some(v2) = &self.v2 {
             let pred = v2.lexical.predict(&kaeru_engine::PredictRequest {
@@ -788,8 +784,17 @@ impl Session {
                 limit,
                 budget_ms: 0,
             });
-            append_unique(&mut out, pred.candidates.into_iter().map(|c| c.text), limit);
-            return out;
+            let mut priors = vec![4.5; out.len()];
+            for item in pred.candidates {
+                if !out.contains(&item.text) {
+                    priors.push(item.score);
+                    out.push(item.text);
+                    if out.len() == limit {
+                        break;
+                    }
+                }
+            }
+            return (out, priors);
         }
         let norm_reading = normalize(trimmed);
         let mut seen: HashSet<_> = out.iter().cloned().collect();
@@ -811,7 +816,7 @@ impl Session {
                 if seen.insert(s.clone()) {
                     out.push(s);
                     if out.len() >= limit {
-                        return out;
+                        return (out, vec![]);
                     }
                 }
             }
@@ -824,7 +829,7 @@ impl Session {
                 }
             }
         }
-        out
+        (out, vec![])
     }
     pub fn start_prediction_rerank(
         &mut self,
@@ -965,29 +970,6 @@ impl Session {
                         source: cand.source,
                         cost: None,
                     });
-                }
-            }
-            if include_prefix && !user_dict.is_empty() {
-                let norm_r = normalize(&request.reading);
-                let mut insert_at = 0usize;
-                for entry in user_dict {
-                    let norm_e = normalize(&entry.reading);
-                    if !norm_e.is_empty()
-                        && norm_e.starts_with(&norm_r)
-                        && seen.insert(entry.surface.clone())
-                    {
-                        user_surfaces.insert(entry.surface.clone());
-                        texts.insert(insert_at, entry.surface.clone());
-                        seg_cands.insert(
-                            insert_at,
-                            SegmentCandidate {
-                                text: entry.surface.clone(),
-                                source: "user_dictionary".into(),
-                                cost: None,
-                            },
-                        );
-                        insert_at += 1;
-                    }
                 }
             }
             let norm_hira = normalize(&request.reading);
@@ -1706,7 +1688,10 @@ impl Session {
         Ok(self.project(snapshot))
     }
     fn project(&mut self, mut snapshot: Snapshot) -> Value {
-        if !self.explicit_user_surfaces.is_empty() && snapshot.candidates.len() > 2 {
+        if self.v2.is_none()
+            && !self.explicit_user_surfaces.is_empty()
+            && snapshot.candidates.len() > 2
+        {
             // Keep explicitly user-registered words visible near the top (at most rank 2)
             // even after AI reranking, so personal names/terms never vanish off page 1.
             let is_pinned = |text: &str| {

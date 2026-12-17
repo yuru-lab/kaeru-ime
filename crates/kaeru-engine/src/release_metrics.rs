@@ -179,6 +179,7 @@ mod tests {
             mode: DecoderMode::ReadingCursorBeam,
             elapsed_us: 0,
             hallucination_blocked: 0,
+            confidence: 0.,
             trace: Default::default(),
         }
     }

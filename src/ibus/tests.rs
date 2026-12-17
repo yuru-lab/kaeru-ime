@@ -1771,8 +1771,23 @@ fn short_reading_keeps_a_distinct_completion_before_neural_continuations() {
     let typed = type_ascii(&mut bridge, "prefix", "konnni");
     let mut candidates = settle(&mut bridge, typed).lookup.candidates;
     assert_eq!(candidates.iter().filter(|c| *c == "こんにちは").count(), 1);
-    let neural = ["今日は", "こ", "今になって", "今における"].map(String::from);
-    candidates = crate::interaction::merge_predictions(candidates, vec![], neural.into(), 3, 6);
+    let neural = [
+        ("今日は", -0.33),
+        ("こ", -0.9),
+        ("今になって", -0.7),
+        ("今における", -0.8),
+    ]
+    .map(|(text, mean_log_prob)| kaeru_engine::decoder::Completion {
+        text: text.into(),
+        mean_log_prob,
+    });
+    candidates = crate::interaction::Popup::new(candidates, "こんに").rank(
+        vec!["こんにちは".into()],
+        &[1.1],
+        &[],
+        &neural,
+        6,
+    );
     assert_eq!(
         candidates,
         ["今に", "こんにちは", "今日は", "こ", "今になって", "今における"]
@@ -1781,23 +1796,56 @@ fn short_reading_keeps_a_distinct_completion_before_neural_continuations() {
 
 #[test]
 fn normal_candidates_keep_short_homophones_and_long_completions() {
-    use crate::interaction::merge_predictions;
-    let short = merge_predictions(
+    use crate::interaction::Popup;
+    let short = Popup::new(
         ["構成", "厚生", "更生"].map(String::from).into(),
-        ["構成主義", "厚生労働省", "校正者"].map(String::from).into(),
-        vec![],
-        4,
+        "こうせい",
+    )
+    .rank(
+        ["構成主義", "厚生労働省", "校正者"]
+            .map(String::from)
+            .into(),
+        &[1., -1.5, -1.6],
+        &[],
+        &[],
         4,
     );
     assert_eq!(short, ["構成", "構成主義", "厚生", "更生"]);
-    let long = merge_predictions(
-        ["携帯電", "携帯伝", "携帯でん", "ケイタイデン"].map(String::from).into(),
-        ["携帯電話", "携帯電話番号", "携帯電話会社"].map(String::from).into(),
-        vec![],
-        6,
+    let long = Popup::new(
+        ["携帯電", "携帯伝", "携帯でん", "ケイタイデン"]
+            .map(String::from)
+            .into(),
+        "けいたいでん",
+    )
+    .rank(
+        ["携帯電話", "携帯電話番号", "携帯電話会社"]
+            .map(String::from)
+            .into(),
+        &[3., 2., 0.],
+        &[],
+        &[],
         4,
     );
     assert_eq!(long, ["携帯電", "携帯電話", "携帯電話番号", "携帯伝"]);
+}
+
+#[test]
+fn supported_completion_can_lead_without_displacing_a_confident_conversion() {
+    use crate::interaction::Popup;
+    let choices = |confidence, protected, lp| {
+        let mut popup = Popup::new(vec!["おはよ".into()], "おはよ");
+        popup.confidence = confidence;
+        popup.protected = protected;
+        let generated = kaeru_engine::decoder::Completion {
+            text: "おはよう".into(),
+            mean_log_prob: lp,
+        };
+        popup.rank(vec!["おはよう".into()], &[1.], &[], &[generated], 2)
+    };
+    assert_eq!(choices(0., false, -0.4), ["おはよう", "おはよ"]);
+    assert_eq!(choices(1., false, -0.4), ["おはよ", "おはよう"]);
+    assert_eq!(choices(0., true, -0.4), ["おはよ", "おはよう"]);
+    assert_eq!(choices(0., false, f32::NAN), ["おはよ", "おはよう"]);
 }
 
 #[test]
@@ -1973,4 +2021,47 @@ fn reconnecting_pipe_cannot_steal_or_cancel_a_composition_with_the_same_name() {
     );
     b.disconnect(&mut bridge);
     assert!(bridge.contexts.is_empty());
+}
+
+#[test]
+fn repeated_popup_acceptance_never_teaches_the_prefix_as_an_exact_reading() {
+    let mut bridge = make_bridge(false);
+    bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+        prediction_debounce_ms: 10,
+        zero_query_prediction_enabled: false,
+        ..Default::default()
+    });
+    bridge
+        .session
+        .set_test_convert(|_, _, _| vec!["ありがとう".into(), "未確認の続き".into()]);
+    bridge.session.engine.set_history(true);
+    bridge.focus_in("completion");
+    for expected in [
+        "ありがとう",
+        "ありがとう",
+        "ありがとう",
+        "ありがとう",
+        "未確認の続き",
+    ] {
+        let typed = type_ascii(&mut bridge, "completion", "ariga");
+        let settled = settle(&mut bridge, typed);
+        let i = settled
+            .lookup
+            .candidates
+            .iter()
+            .position(|c| c == expected)
+            .unwrap();
+        let clicked = bridge
+            .candidate_clicked("completion", i, settled.lookup.candidate_id)
+            .unwrap();
+        assert_eq!(clicked.commit_text.as_deref(), Some(expected));
+    }
+    let history = bridge.session.engine.history_entries_snapshot();
+    assert!(
+        history.iter().all(|(r, _, _, _)| r != "ありが"),
+        "prefix leaked into exact history: {history:?}"
+    );
+    assert!(history
+        .iter()
+        .any(|(r, t, _, _)| r == "ありがとう" && t == "ありがとう"));
 }

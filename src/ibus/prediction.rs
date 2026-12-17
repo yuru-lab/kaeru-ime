@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::interaction::Prepared;
+use crate::interaction::{Delivery, Prepared};
 use kaeru_engine::llama_ffi::GenerationGate;
 
 const AMBIGUOUS_PAUSE: Duration = Duration::from_millis(110);
@@ -53,7 +53,7 @@ impl Timer {
 enum Choices {
     #[default]
     None,
-    Light(Vec<String>),
+    Light(Vec<String>, Vec<f32>),
     Popup(Vec<String>),
     Live(Vec<String>),
     Transform(String),
@@ -63,7 +63,7 @@ impl Choices {
     fn words(&self) -> &[String] {
         match self {
             Self::None => &[],
-            Self::Light(items) | Self::Popup(items) | Self::Live(items) => items,
+            Self::Light(items, _) | Self::Popup(items) | Self::Live(items) => items,
             Self::Transform(word) => std::slice::from_ref(word),
         }
     }
@@ -102,6 +102,7 @@ pub(super) enum Event {
     Edit {
         reading: String,
         words: Vec<String>,
+        priors: Vec<f32>,
         request: Option<Request>,
         delay_ms: u32,
         append: bool,
@@ -139,6 +140,12 @@ impl Prediction {
 
     pub fn words(&self) -> &[String] {
         self.choices().words()
+    }
+    pub fn priors(&self) -> &[f32] {
+        match self.choices() {
+            Choices::Light(_, scores) => scores,
+            _ => &[],
+        }
     }
     pub fn reading(&self) -> &str {
         &self.reading
@@ -266,6 +273,7 @@ impl Prediction {
             Event::Edit {
                 reading,
                 words,
+                priors,
                 request,
                 delay_ms,
                 append,
@@ -275,7 +283,7 @@ impl Prediction {
                 self.prefix = self.prefix.take().filter(|p| {
                     append && request == Some(Request::Live) && self.reading.starts_with(&p.reading)
                 });
-                let choices = Choices::Light(words);
+                let choices = Choices::Light(words, priors);
                 match request {
                     None => Phase::Editing(choices),
                     Some(Request::Live) => {
@@ -461,6 +469,7 @@ struct Active {
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<Vec<String>>,
     prepared: mpsc::Receiver<Prepared>,
+    demanded: Arc<AtomicBool>,
     promote: Option<mpsc::Sender<()>>,
 }
 
@@ -483,12 +492,7 @@ impl Predictions {
     pub fn start(
         &mut self,
         job: Job,
-        task: impl FnOnce(
-                Instant,
-                Arc<AtomicBool>,
-                Option<GenerationGate>,
-                mpsc::Sender<Prepared>,
-            ) -> Vec<String>
+        task: impl FnOnce(Instant, Arc<AtomicBool>, Option<GenerationGate>, Delivery) -> Vec<String>
             + Send
             + 'static,
     ) {
@@ -512,7 +516,9 @@ impl Predictions {
         } else {
             (None, None)
         };
+        let demanded = Arc::new(AtomicBool::new(false));
         self.active = Some(Active {
+            demanded: demanded.clone(),
             promote,
             job,
             cancel: cancel.clone(),
@@ -521,7 +527,7 @@ impl Predictions {
         });
         *worker.slot.lock().unwrap() = Some(Box::new(move || {
             if Instant::now() < job.deadline && !cancel.load(Ordering::Relaxed) {
-                let words = task(job.deadline, cancel, gate, full);
+                let words = task(job.deadline, cancel, gate, Delivery { full, demanded });
                 let _ = tx.send(words);
             }
         }));
@@ -542,6 +548,7 @@ impl Predictions {
     // Only explicit conversion may wait. The producer sends before starting completions.
     pub fn take_full(&self, job: Job) -> Option<Prepared> {
         let active = self.active.as_ref().filter(|a| a.job == job)?;
+        active.demanded.store(true, Ordering::Release);
         if let Some(promote) = &active.promote {
             let _ = promote.send(());
         }
@@ -580,6 +587,7 @@ mod tests {
     fn edit(reading: &str, request: Option<Request>, complete: bool) -> Event {
         Event::Edit {
             reading: reading.into(),
+            priors: Vec::new(),
             words: if request == Some(Request::Live) {
                 vec![]
             } else {
@@ -758,9 +766,10 @@ mod tests {
             let mut job = p.conversion_job(now).unwrap();
             job.generate_at = job.deadline;
             let (tx, rx) = mpsc::channel();
-            work.start(job, move |_, cancel, gate, _| {
+            work.start(job, move |_, cancel, gate, delivery| {
                 tx.send(None).unwrap();
                 let demanded = gate.unwrap().demand.recv_timeout(Duration::from_secs(2));
+                assert_eq!(delivery.demanded.load(Ordering::Acquire), demanded.is_ok());
                 tx.send(Some((demanded, cancel.load(Ordering::Relaxed))))
                     .unwrap();
                 vec![]

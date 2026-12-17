@@ -267,7 +267,9 @@ fn kaeru_v2_neural_japanese_english_and_zero_query_predictions_probe() {
     // 2. Contextual Japanese neural prefix prediction (`明日の` + `よて` -> `予定`)
     let jp_preds = eng_builder.predict_japanese_neural("明日の", "よて", 2, 120);
     assert!(
-        jp_preds.iter().any(|p| p.starts_with("予定")),
+        jp_preds
+            .iter()
+            .any(|p| p.text.starts_with("予定") && p.mean_log_prob.is_finite()),
         "expected neural Japanese prefix prediction starting with 予定, got {jp_preds:?}"
     );
 

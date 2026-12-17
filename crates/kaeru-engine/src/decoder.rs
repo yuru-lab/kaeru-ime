@@ -103,6 +103,9 @@ pub struct ConvertResult {
     pub mode: DecoderMode,
     pub hallucination_blocked: usize,
     pub trace: ConversionTrace,
+    /// Top-two exact surface log-likelihood gap per reading character, clipped to [0, 1].
+    #[serde(skip)]
+    pub confidence: f32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -245,6 +248,69 @@ impl DerefMut for PersonalUpdate<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         Arc::make_mut(&mut self.0)
     }
+}
+
+// Only EOS completions have log probabilities. An active beam rescued at the
+// reading boundary has a synthetic score and must never affect confidence.
+fn record_beam_evidence(
+    pool: &mut CandidatePool,
+    finished: &[CandidateItem],
+    log_probs: &[f32],
+    reading_len: usize,
+) {
+    if log_probs.len() < 2 || reading_len == 0 {
+        return;
+    }
+    let mut exact = std::collections::HashMap::<&str, f32>::new();
+    for (item, &lp) in finished.iter().zip(log_probs) {
+        if item.edit_kind != EditKind::Exact || !item.reading_verified {
+            continue;
+        }
+        if !lp.is_finite() {
+            return;
+        }
+        let best = exact.entry(&item.text).or_insert(lp);
+        *best = best.max(lp);
+    }
+    if exact.len() < 2 {
+        return;
+    }
+    let mut top = f32::NEG_INFINITY;
+    let mut second = f32::NEG_INFINITY;
+    for &lp in exact.values() {
+        second = second.max(top.min(lp));
+        top = top.max(lp);
+    }
+    let len = reading_len as f32;
+    pool.set_confidence(((top - second) / len).min(1.0));
+    for (text, lp) in exact {
+        pool.support(text, ((lp - top) / len).max(-1.0), 0.0);
+    }
+}
+
+#[test]
+fn confidence_compares_distinct_exact_surfaces_before_alignment_penalties() {
+    let beam = |text: &str, edit_kind| CandidateItem {
+        text: text.into(),
+        source: "cursor_beam".into(),
+        score: -5.0,
+        edit_kind,
+        reading_verified: true,
+    };
+    let beams = [
+        beam("橋", EditKind::Exact),
+        beam("橋", EditKind::Exact),
+        beam("箸", EditKind::CommonSlip),
+        beam("端", EditKind::Exact),
+    ];
+    let confidence = |scores: &[f32]| {
+        let mut pool = CandidatePool::new();
+        record_beam_evidence(&mut pool, &beams, scores, 2);
+        pool.confidence()
+    };
+    assert_eq!(confidence(&[-1.25, -1.0, -0.5, -2.0]), 0.5);
+    assert_eq!(confidence(&[-1.25, -1.0, -0.5]), 0.0);
+    assert_eq!(confidence(&[-1.25, -1.0, -0.5, f32::NAN]), 0.0);
 }
 
 impl<L: LexiconProvider> ConversionEngine<L> {
@@ -1059,7 +1125,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             allow_typos: false,
         };
         self.llama.set_deadline(budget);
-        let direct = self.decode_exact_beams(&norm, &direct_req);
+        let direct = self.decode_exact_beams(&norm, &direct_req, None);
         self.llama.clear_deadline();
         let (mut direct_beams, blk, _) = direct?;
         total_blocked += blk;
@@ -1088,7 +1154,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     };
                     let half_budget = Duration::from_millis(rest_req.budget_ms as u64);
                     self.llama.set_deadline(half_budget);
-                    let rest_decoded = self.decode_exact_beams(rest, &rest_req);
+                    let rest_decoded = self.decode_exact_beams(rest, &rest_req, None);
                     self.llama.clear_deadline();
                     if let Ok((rest_beams, rblk, _)) = rest_decoded {
                         total_blocked += rblk;
@@ -1145,13 +1211,16 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         &mut self,
         norm: &str,
         req: &ConvertRequest,
+        pool: Option<&mut CandidatePool>,
     ) -> Result<(Vec<CandidateItem>, usize, bool), String> {
         match self.config.mode {
             DecoderMode::RawGreedy => {
                 let (cands, blk) = self.convert_raw_greedy(norm, req)?;
                 Ok((cands, blk, false))
             }
-            DecoderMode::ReadingCursorBeam => self.decode_reading_cursor_exact_beams(norm, req),
+            DecoderMode::ReadingCursorBeam => {
+                self.decode_reading_cursor_exact_beams(norm, req, pool)
+            }
             DecoderMode::NeuralLattice => {
                 let (cands, blk) = self.convert_neural_lattice(norm, req)?;
                 Ok((cands, blk, false))
@@ -1170,7 +1239,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         norm: &str,
         req: &ConvertRequest,
         exact_top: Option<&CandidateItem>,
-    ) -> (Vec<CandidateItem>, usize) {
+    ) -> (Vec<(CandidateItem, f32)>, usize) {
         if !req.allow_typos || self.llama.is_aborted() {
             return (Vec::new(), 0);
         }
@@ -1186,7 +1255,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         });
 
         let mut total_blocked = 0usize;
-        let mut ranked_typos: Vec<(f32, CandidateItem)> = Vec::new();
+        let mut repairs = Vec::new();
 
         // Native Kaeru v2 `<BOTAG>TYPO` neural typo-repair pass (strictly destined for Rank #2+
         // `VerifiedTypoRepair`, preserving `typo_cannot_hijack_primary_exact` invariant!).
@@ -1235,16 +1304,15 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         let natural_ok =
                             exact_is_kata_fallback || lm_delta.is_none_or(|d| d >= -0.75);
                         if natural_ok {
-                            let rank_key = lm_delta.unwrap_or(0.5) + 0.35;
-                            ranked_typos.push((
-                                rank_key,
+                            repairs.push((
                                 CandidateItem {
                                     text: neural_text,
                                     source: "kaeru_neural_typo".into(),
-                                    score: exact_top.map(|c| c.score - 0.20).unwrap_or(-5.0),
+                                    score: 0.0,
                                     edit_kind: EditKind::CommonSlip,
                                     reading_verified: true,
                                 },
+                                lm_delta.unwrap_or_default(),
                             ));
                         }
                     }
@@ -1257,10 +1325,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 break;
             }
             if let Ok((typo_done, blk)) =
-                self.run_cursor_beam_for_reading(&req.left_context, &vread, kind, 0.0, 0)
+                self.run_cursor_beam_for_reading(&req.left_context, &vread, kind, None, 0)
             {
                 total_blocked += blk;
                 if let Some(mut best_typo) = typo_done.into_iter().next() {
+                    best_typo.score = 0.0;
                     if let Some(best_exact) = exact_top {
                         if best_exact.text != best_typo.text
                             && !Self::has_tail_kata_corruption(&best_typo.text)
@@ -1279,28 +1348,16 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                                 && kind != EditKind::AdjacentKey)
                                 || lm_delta.is_none_or(|d| d >= min_delta);
                             if natural_enough {
-                                let rank_key = lm_delta.unwrap_or(0.0) - (kind.penalty() * 0.25);
-                                best_typo.score = best_exact.score - 0.25;
-                                ranked_typos.push((rank_key, best_typo));
+                                repairs.push((best_typo, lm_delta.unwrap_or_default()));
                             }
                         }
                     } else if !Self::has_tail_kata_corruption(&best_typo.text) {
-                        ranked_typos.push((-(kind.penalty() * 0.25), best_typo));
+                        repairs.push((best_typo, 0.0));
                     }
                 }
             }
         }
-        ranked_typos.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let anchor_score = exact_top.map(|c| c.score).unwrap_or(-5.0);
-        let out = ranked_typos
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (_, mut item))| {
-                item.score = anchor_score - 0.25 - (idx as f32) * 0.15;
-                item
-            })
-            .collect();
-        (out, total_blocked)
+        (repairs, total_blocked)
     }
 
     /// Runs a single fast greedy pass with the native Kaeru v2 `<BOTAG>TYPO` (`\u{ee03}TYPO`)
@@ -1351,6 +1408,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         norm: &str,
         req: &ConvertRequest,
         exact_beams: &mut [CandidateItem],
+        pool: &mut CandidatePool,
     ) {
         if exact_beams.len() < 2 {
             return;
@@ -1360,7 +1418,13 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             let margin = exact_beams[0].score - exact_beams[1].score;
             if margin < self.config.rescore_skip_margin {
                 let top_n = exact_beams.len().min(6);
-                self.apply_pro_rescore(&req.left_context, norm, &mut exact_beams[..top_n], req.budget_ms);
+                self.apply_pro_rescore(
+                    &req.left_context,
+                    norm,
+                    &mut exact_beams[..top_n],
+                    req.budget_ms,
+                    pool,
+                );
                 exact_beams[..top_n].sort_by(|a, b| b.score.total_cmp(&a.score));
             }
         } else if !self.has_rescorer()
@@ -1375,7 +1439,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             let margin = exact_beams[0].score - exact_beams[1].score;
             if margin < self.config.rescore_skip_margin {
                 let top_n = exact_beams.len().min(6);
-                self.apply_self_rescore(&req.left_context, &mut exact_beams[..top_n]);
+                self.apply_self_rescore(&req.left_context, norm, &mut exact_beams[..top_n], pool);
                 exact_beams[..top_n].sort_by(|a, b| b.score.total_cmp(&a.score));
             }
         }
@@ -1786,6 +1850,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         &mut self,
         norm: &str,
         req: &ConvertRequest,
+        pool: Option<&mut CandidatePool>,
     ) -> Result<(Vec<CandidateItem>, usize, bool), String> {
         let is_kaeru_core = matches!(
             self.config.prompt_format,
@@ -1807,7 +1872,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 return Ok((cands, blk, true));
             }
         }
-        let (cands, blk) = self.decode_single_exact_beam(norm, req)?;
+        let (cands, blk) = self.decode_single_exact_beam(norm, req, pool)?;
         Ok((cands, blk, false))
     }
 
@@ -1850,7 +1915,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 allow_typos: req.allow_typos,
             };
             let (mut cands, blk) = self
-                .decode_single_exact_beam(chunk, &sub_req)
+                .decode_single_exact_beam(chunk, &sub_req, None)
                 .unwrap_or_default();
             total_blocked += blk;
             if cands.is_empty() {
@@ -1931,12 +1996,13 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         &mut self,
         norm: &str,
         req: &ConvertRequest,
+        pool: Option<&mut CandidatePool>,
     ) -> Result<(Vec<CandidateItem>, usize), String> {
         let (mut exact_done, blocked) = self.run_cursor_beam_for_reading(
             &req.left_context,
             norm,
             EditKind::Exact,
-            0.0,
+            pool,
             if req.allow_typos {
                 self.config.max_typo_edits
             } else {
@@ -1960,6 +2026,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         reading_hira: &str,
         cands: &mut [CandidateItem],
         budget_ms: u32,
+        pool: &mut CandidatePool,
     ) {
         let Some(rescorer) = self.rescorer.as_mut() else {
             return;
@@ -2065,26 +2132,26 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         })();
         rescorer.clear_deadline();
         if let Ok(lm_scores) = res {
-            if is_zenz {
-                // Both draft and rescorer output exact zenz PUA log-probs -> direct convex blend!
-                let w = self.config.rescore_alpha.clamp(0.0, 1.0);
-                for (c, s) in cands.iter_mut().zip(lm_scores) {
-                    c.score = (1.0 - w) * c.score + w * s;
-                }
-            } else {
-                // Normalize by subtracting mean so scale combines cleanly with zenz beam scores
-                let mean = lm_scores.iter().sum::<f32>() / (lm_scores.len() as f32);
-                let alpha = self.config.rescore_alpha;
-                for (c, s) in cands.iter_mut().zip(lm_scores) {
-                    c.score += alpha * (s - mean);
-                }
-            }
+            Self::apply_rescore(
+                cands,
+                lm_scores,
+                self.config.rescore_alpha,
+                is_zenz,
+                reading_hira,
+                pool,
+            );
         }
     }
 
     /// Single-model `DELEGATE:DEEP_RETHINK` self-rescoring using the unified Kaeru-Core model's
     /// teacher-distilled plain Japanese continuation likelihood `P_LM(candidate | left_context)`.
-    fn apply_self_rescore(&mut self, left_context: &str, cands: &mut [CandidateItem]) {
+    fn apply_self_rescore(
+        &mut self,
+        left_context: &str,
+        reading_hira: &str,
+        cands: &mut [CandidateItem],
+        pool: &mut CandidatePool,
+    ) {
         if cands.len() < 2 || self.llama.is_aborted() {
             return;
         }
@@ -2158,10 +2225,44 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             }
         })();
         if let Ok(lm_scores) = res {
-            let mean = lm_scores.iter().sum::<f32>() / (lm_scores.len() as f32);
-            let alpha = self.config.self_rescore_alpha;
-            for (c, s) in cands.iter_mut().zip(lm_scores) {
-                c.score += alpha * (s - mean);
+            Self::apply_rescore(
+                cands,
+                lm_scores,
+                self.config.self_rescore_alpha,
+                false,
+                reading_hira,
+                pool,
+            );
+        }
+    }
+
+    fn apply_rescore(
+        cands: &mut [CandidateItem],
+        scores: Vec<f32>,
+        alpha: f32,
+        blend: bool,
+        reading: &str,
+        pool: &mut CandidatePool,
+    ) {
+        let mean = scores.iter().sum::<f32>() / scores.len() as f32;
+        if !mean.is_finite() || !alpha.is_finite() {
+            return;
+        }
+        let len = reading.chars().count().max(1) as f32;
+        let weight = if blend { alpha.clamp(0.0, 1.0) } else { alpha };
+        for (c, score) in cands.iter_mut().zip(scores) {
+            let delta = weight * (score - mean);
+            // Keep the search anchor's existing blend, but only the rescorer's
+            // own centered evidence participates in final ranking.
+            if blend {
+                c.score = (1.0 - weight) * c.score + weight * score;
+            } else {
+                c.score += delta;
+            }
+            if c.edit_kind == EditKind::Exact && c.reading_verified {
+                // The beam order already includes this rescore. Bound its secondary
+                // effect on alternatives so it cannot reverse its own chosen leader.
+                pool.support(&c.text, 0.0, (delta / len).clamp(-0.15, 0.15));
             }
         }
     }
@@ -2171,7 +2272,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         left_context: &str,
         reading: &str,
         base_edit_kind: EditKind,
-        base_penalty: f32,
+        pool: Option<&mut CandidatePool>,
         inline_max_typos: u8,
     ) -> Result<(Vec<CandidateItem>, usize), String> {
         let rchars: Vec<char> = reading.chars().collect();
@@ -2209,6 +2310,27 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
         let mut blocked = 0usize;
         let mut finished: Vec<CandidateItem> = Vec::new();
+        let mut eos_log_probs = Vec::new();
+        let mut finish = |beam: &Beam, lp: f32| {
+            let (edits, penalty) = beam.cursor.complete_penalty(rlen)?;
+            let log_prob = beam.log_prob + lp;
+            if pool.is_some() {
+                eos_log_probs.push(log_prob);
+            }
+            Some(CandidateItem {
+                text: beam.text.clone(),
+                source: "cursor_beam".into(),
+                score: log_prob - penalty,
+                edit_kind: if base_edit_kind != EditKind::Exact {
+                    base_edit_kind
+                } else if edits > 0 {
+                    EditKind::CommonSlip
+                } else {
+                    EditKind::Exact
+                },
+                reading_verified: true,
+            })
+        };
 
         // Expand Step 0 directly from prefix logits on seq 0
         let first_top = top_k_log_probs(self.llama.logits_slice(first_idx)?, top_k);
@@ -2312,21 +2434,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 let top = top_k_log_probs(self.llama.logits_slice(logit_idxs[bi])?, top_k);
                 for (tok, lp) in top {
                     if self.llama.is_stop_token(tok) {
-                        if let Some((edits, pen)) = beam.cursor.complete_penalty(rlen) {
-                            let total_score = beam.log_prob + lp - pen - base_penalty;
-                            finished.push(CandidateItem {
-                                text: beam.text.clone(),
-                                source: "cursor_beam".into(),
-                                score: total_score,
-                                edit_kind: if base_edit_kind != EditKind::Exact {
-                                    base_edit_kind
-                                } else if edits > 0 {
-                                    EditKind::CommonSlip
-                                } else {
-                                    EditKind::Exact
-                                },
-                                reading_verified: true,
-                            });
+                        if let Some(item) = finish(beam, lp) {
+                            finished.push(item);
                         } else {
                             // Premature EOS (e.g. `やきかき -> 下記`) blocked mid-decoding!
                             blocked += 1;
@@ -2363,20 +2472,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     let wide_top = top_k_log_probs(self.llama.logits_slice(logit_idxs[bi])?, 512);
                     for (tok, lp) in wide_top.into_iter().skip(top_k) {
                         if self.llama.is_stop_token(tok) {
-                            if let Some((edits, pen)) = beam.cursor.complete_penalty(rlen) {
-                                finished.push(CandidateItem {
-                                    text: beam.text.clone(),
-                                    source: "cursor_beam".into(),
-                                    score: beam.log_prob + lp - pen - base_penalty,
-                                    edit_kind: if base_edit_kind != EditKind::Exact {
-                                        base_edit_kind
-                                    } else if edits > 0 {
-                                        EditKind::CommonSlip
-                                    } else {
-                                        EditKind::Exact
-                                    },
-                                    reading_verified: true,
-                                });
+                            if let Some(item) = finish(beam, lp) {
+                                finished.push(item);
                             }
                             continue;
                         }
@@ -2407,10 +2504,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 }
             }
 
-            // Early exit once we have enough high-confidence finished hypotheses
-            if finished.len() >= beam_w && proposals.is_empty() {
-                break;
-            }
             proposals.sort_by(|a, b| {
                 let sa = a.log_prob - a.cursor.min_penalty();
                 let sb = b.log_prob - b.cursor.min_penalty();
@@ -2424,6 +2517,9 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 proposals.retain(|p| (p.log_prob - p.cursor.min_penalty()) >= best_active - prune_margin);
             }
             if proposals.is_empty() {
+                if let Some(pool) = pool.filter(|_| !self.llama.is_aborted()) {
+                    record_beam_evidence(pool, &finished, &eos_log_probs, rlen);
+                }
                 break;
             }
             // Early exit if we already have >= 2 finished candidates and even the best active beam
@@ -2485,7 +2581,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 finished.push(CandidateItem {
                     text: beam.text,
                     source: "cursor_beam".into(),
-                    score: beam.log_prob - pen - base_penalty - 0.5,
+                    score: beam.log_prob - pen - 0.5,
                     edit_kind: if base_edit_kind != EditKind::Exact {
                         base_edit_kind
                     } else if edits > 0 {
@@ -3001,6 +3097,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub struct Completion {
+    pub text: String,
+    pub mean_log_prob: f32,
 }
 
 fn promote_shared_word(words: &mut Vec<CandidateItem>, surface: String) -> bool {
@@ -3626,14 +3728,14 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
     /// True Neural Forward Continuation Prediction (先の文字・文節予測) using the loaded
     /// Japanese Causal LM (`llm-jp-3` rescorer when available).
-    /// Runs only after debounce (~15–35 ms) to suggest natural continuations beyond what was typed.
+    /// Runs after the full conversion has been handed off to Space.
     pub fn predict_continuations(
         &mut self,
         left_context: &str,
         converted_prefix: &str,
         max_items: usize,
         budget_ms: u32,
-    ) -> Vec<String> {
+    ) -> Vec<Completion> {
         // Use Stage-2 rescorer if loaded; or reuse the primary Kaeru model directly!
         let use_primary = self.rescorer.is_none()
             && (self.config.prompt_format == PromptFormat::KaeruCoreV1
@@ -3663,7 +3765,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             format!("{left_tail}\n{converted_prefix}")
         };
         lm.set_deadline(Duration::from_millis(budget_ms.clamp(15, 250) as u64));
-        let result = (|| -> Result<Vec<String>, String> {
+        let result = (|| -> Result<Vec<Completion>, String> {
             let pref = lm.tokenize(&prompt, true, false)?;
             if pref.is_empty() || pref.len() + 12 >= lm.n_ctx() as usize {
                 return Ok(Vec::new());
@@ -3685,7 +3787,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 matches!(c, '。' | '、' | '！' | '？' | '!' | '?' | '\n')
             };
 
-            let mut seeds: Vec<(i32, String)> = Vec::new();
+            let mut seeds: Vec<(i32, f32, String)> = Vec::new();
             for (tok, lp) in top {
                 if lp < -4.5 || lm.is_stop_token(tok) {
                     continue;
@@ -3694,17 +3796,17 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 if !is_clean_piece(piece) || piece.chars().all(is_boundary_char) {
                     continue;
                 }
-                if !seeds.iter().any(|(_, p)| p == piece) {
-                    seeds.push((tok, piece.to_string()));
+                if !seeds.iter().any(|(_, _, p)| p == piece) {
+                    seeds.push((tok, lp, piece.to_string()));
                     if seeds.len() >= max_items.min(3) {
                         break;
                     }
                 }
             }
 
-            let mut out: Vec<String> = Vec::new();
+            let mut out: Vec<Completion> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            for (bi, (first_tok, first_piece)) in seeds.into_iter().enumerate() {
+            for (bi, (first_tok, first_lp, first_piece)) in seeds.into_iter().enumerate() {
                 if lm.is_aborted() {
                     break;
                 }
@@ -3712,6 +3814,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 lm.rm_seq(seq_id, -1, -1);
                 lm.cp_seq(source, seq_id, 0, pref_len);
                 let mut cont = first_piece;
+                let mut sum_lp = first_lp;
+                let mut n_tok = 1;
                 let mut cur_tok = first_tok;
 
                 for pos in pref_len..(pref_len + 4) {
@@ -3744,6 +3848,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         break;
                     }
                     cont.push_str(&trimmed);
+                    sum_lp += nlp;
+                    n_tok += 1;
                     if trimmed.len() < piece.len() {
                         break;
                     }
@@ -3754,7 +3860,10 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 if !trimmed_cont.is_empty() {
                     let full = format!("{converted_prefix}{trimmed_cont}");
                     if full.chars().count() <= 256 && seen.insert(full.clone()) {
-                        out.push(full);
+                        out.push(Completion {
+                            text: full,
+                            mean_log_prob: sum_lp / n_tok as f32,
+                        });
                     }
                 }
             }
@@ -3874,7 +3983,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         prefix_reading: &str,
         max_items: usize,
         budget_ms: u32,
-    ) -> Vec<String> {
+    ) -> Vec<Completion> {
         if !self.llama.has_v2_pua_tags() || max_items == 0 {
             return Vec::new();
         }
@@ -3887,7 +3996,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let prompt = Self::format_v2_pua_prompt(left_context, &norm, Some('\u{ee0a}'), true, 64, 32);
         self.llama
             .set_deadline(Duration::from_millis(budget_ms.clamp(20, 180) as u64));
-        let result = (|| -> Result<Vec<String>, String> {
+        let result = (|| -> Result<Vec<Completion>, String> {
             let pref = self.tokenize_prompt(&prompt)?;
             if pref.is_empty() || pref.len() + 10 >= self.llama.n_ctx() as usize {
                 return Ok(Vec::new());
@@ -3935,7 +4044,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 }
             }
 
-            let mut out: Vec<String> = Vec::new();
+            let mut out: Vec<Completion> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
             for (bi, (first_tok, first_lp, first_piece)) in seeds.into_iter().enumerate() {
                 if self.llama.is_aborted() {
@@ -3998,7 +4107,10 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     && (allow_digits || !has_digit(cand))
                     && seen.insert(cand.to_string())
                 {
-                    out.push(cand.to_string());
+                    out.push(Completion {
+                        text: cand.to_string(),
+                        mean_log_prob: avg_lp,
+                    });
                 }
             }
             self.llama.keep_only_seq(0);

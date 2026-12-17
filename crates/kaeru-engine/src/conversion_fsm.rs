@@ -1,7 +1,7 @@
 //! Explicit, non-recursive Finite State Machine (FSM) for Kaeru IME conversion execution.
 //!
 //! Orchestrates every conversion request through a deterministic, auditable sequence of
-//! single-responsibility stages (`PipelineStage`) feeding a priority-layered `CandidatePool`:
+//! single-responsibility stages (`PipelineStage`) feeding a `CandidatePool`:
 //!
 //! ```text
 //! ClassifyRoute
@@ -152,6 +152,7 @@ impl ConversionPipelineFsm {
             };
         }
 
+        let confidence = ctx.pool.confidence();
         let (candidates, layer_counts) = if matches!(ctx.route, ConversionRoute::Empty) {
             (Vec::new(), [0; NUM_CANDIDATE_LAYERS])
         } else {
@@ -172,6 +173,7 @@ impl ConversionPipelineFsm {
         }
         Ok(ConvertResult {
             candidates,
+            confidence,
             elapsed_us,
             mode: engine.config.mode,
             hallucination_blocked: ctx.blocked,
@@ -443,7 +445,7 @@ impl ConversionPipelineFsm {
 
         let budget = Duration::from_millis(req.budget_ms.max(10) as u64);
         engine.llama.set_deadline(budget);
-        let decoded = engine.decode_exact_beams(&ctx.norm, &ctx.effective_req);
+        let decoded = engine.decode_exact_beams(&ctx.norm, &ctx.effective_req, Some(&mut ctx.pool));
         engine.llama.clear_deadline();
 
         let (mut beams, mut blocked, is_chunked) = match decoded {
@@ -470,7 +472,9 @@ impl ConversionPipelineFsm {
             no_ctx_req.left_context.clear();
             let rescue_budget = Duration::from_millis((req.budget_ms / 2).max(120) as u64);
             engine.llama.set_deadline(rescue_budget);
-            let rescue_res = engine.decode_exact_beams(&ctx.norm, &no_ctx_req);
+            let mut rescue_pool = CandidatePool::new();
+            let rescue_res =
+                engine.decode_exact_beams(&ctx.norm, &no_ctx_req, Some(&mut rescue_pool));
             engine.llama.clear_deadline();
             if let Ok((no_ctx_beams, rblk, _)) = rescue_res {
                 blocked += rblk;
@@ -491,6 +495,8 @@ impl ConversionPipelineFsm {
                                 merged.push(c);
                             }
                         }
+                        // Keep only the chosen prompt's evidence. The merged scores are synthetic.
+                        ctx.pool = rescue_pool;
                         beams = merged;
                     }
                 }
@@ -588,14 +594,18 @@ impl ConversionPipelineFsm {
     ) -> PipelineStage {
         let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
         engine.llama.set_deadline(budget);
-        let exact_top = ctx.exact_beams.first().cloned();
+        let exact_top = ctx.exact_beams.first();
         let (typo_items, blk) =
-            engine.evaluate_typo_repairs(&ctx.norm, &ctx.effective_req, exact_top.as_ref());
+            engine.evaluate_typo_repairs(&ctx.norm, &ctx.effective_req, exact_top);
         engine.llama.clear_deadline();
         ctx.blocked += blk;
 
         // Structural invariant: typo candidates ALWAYS enter `VerifiedTypoRepair` (Rank #2+!)
-        for item in typo_items {
+        for (item, delta) in typo_items {
+            if let Some(reference) = exact_top.filter(|_| delta.is_finite() && delta != 0.0) {
+                ctx.pool
+                    .typo_support(&reference.text, &item.text, (delta / 3.0).clamp(-1.0, 1.0));
+            }
             ctx.pool.push(CandidateLayer::VerifiedTypoRepair, item);
         }
         PipelineStage::RescoreContext
@@ -613,6 +623,7 @@ impl ConversionPipelineFsm {
                 &ctx.norm,
                 &ctx.effective_req,
                 &mut ctx.exact_beams,
+                &mut ctx.pool,
             );
             engine.llama.clear_deadline();
         }
@@ -900,7 +911,7 @@ impl ConversionPipelineFsm {
             return;
         }
         let s0 = g.score_candidate_against_anchors(&ctx_anchors, &primary.text);
-        let mut best_winner: Option<(f32, CandidateItem)> = None;
+        let mut support = std::collections::HashMap::new();
         for layer in [
             CandidateLayer::ContextualAltsAndRewrites,
             CandidateLayer::LexiconCommonKanji,
@@ -918,21 +929,17 @@ impl ConversionPipelineFsm {
                 let si = g.score_candidate_against_anchors(&ctx_anchors, &c.text);
                 if si >= 2.5 && si >= s0 + 2.0 {
                     let delta = ((si - s0) * 0.70).min(3.5);
-                    let boosted_score = c.score + delta;
-                    if boosted_score > primary.score
-                        && best_winner
-                            .as_ref()
-                            .is_none_or(|(bs, _)| boosted_score > *bs)
-                    {
-                        let mut promoted = c.clone();
-                        promoted.score = boosted_score;
-                        best_winner = Some((boosted_score, promoted));
+                    // A graph match is evidence, not a replacement search anchor.
+                    // Only let it overturn the original score gap when it clears it.
+                    let advantage = c.score + delta - primary.score;
+                    if advantage > 0. {
+                        support.insert(c.text.clone(), delta / 3.5);
                     }
                 }
             }
         }
-        if let Some((_, winner)) = best_winner {
-            ctx.pool.promote_to_primary(vec![winner]);
+        for (text, delta) in support {
+            ctx.pool.support(&text, 0.0, delta);
         }
     }
 

@@ -335,6 +335,33 @@ impl IbusBridge {
         }
     }
 
+    fn record_prediction_commit(
+        &mut self,
+        context_id: &str,
+        reading: &str,
+        text: &str,
+        learn: bool,
+    ) {
+        let verified = if learn
+            && self.session.engine.history_enabled()
+            && self
+                .contexts
+                .get(context_id)
+                .is_some_and(|c| !c.purpose_sensitive && !c.hint_private)
+        {
+            self.config
+                .get()
+                .user_dictionary
+                .iter()
+                .find(|e| e.surface == text && e.reading.starts_with(reading))
+                .map(|e| e.reading.clone())
+                .or_else(|| self.session.prediction_reading(reading, text))
+        } else {
+            None
+        };
+        self.record_commit_side_effects(context_id, verified.as_deref(), text, verified.is_some());
+    }
+
     fn record_commit_side_effects(
         &mut self,
         context_id: &str,
@@ -707,6 +734,7 @@ impl IbusBridge {
                 Event::Edit {
                     reading: comp.buf.display_text(),
                     words,
+                    priors: Vec::new(),
                     request: None,
                     delay_ms: 0,
                     append: false,
@@ -734,6 +762,7 @@ impl IbusBridge {
         let len = kana.chars().count();
         let ai = cfg.ai_rerank_enabled && !private;
         let mut words = vec![];
+        let mut priors = Vec::new();
         let request = if len == 0 {
             None
         } else if live {
@@ -754,7 +783,7 @@ impl IbusBridge {
                 }
             }
             if words.is_empty() {
-                words = self.session.predict(
+                (words, priors) = self.session.predict(
                     &kana,
                     &ctx.left_context,
                     private,
@@ -781,6 +810,7 @@ impl IbusBridge {
             Event::Edit {
                 reading: kana,
                 words,
+                priors,
                 request,
                 delay_ms: cfg.prediction_debounce_ms,
                 append,
@@ -815,7 +845,7 @@ impl IbusBridge {
                 raw.strip_suffix(tail.as_str()).unwrap_or(raw).to_owned(),
                 context,
                 self.config.snapshot(),
-                words.to_vec(),
+                (words.to_vec(), comp.prediction.priors().to_vec()),
             ),
         );
     }
@@ -1965,12 +1995,7 @@ impl IbusBridge {
                 let ctx = self.contexts.get_mut(context_id).unwrap();
                 ctx.append_context(&text);
                 ctx.mode = ContextMode::Idle;
-                self.record_commit_side_effects(
-                    context_id,
-                    Some(&pred_reading),
-                    &text,
-                    should_learn,
-                );
+                self.record_prediction_commit(context_id, &pred_reading, &text, should_learn);
                 return Ok(self.finish_commit_to_idle(context_id, text));
             }
             return Ok(self.empty_action(context_id, false, None));
@@ -2799,13 +2824,7 @@ impl IbusBridge {
                     } else if raw_reading.chars().count() >= 2 {
                         let live = self
                             .session
-                            .live_commit(
-                                &raw_reading,
-                                &raw_ascii,
-                                &combined_context,
-                                &cfg.user_dictionary,
-                                prepared,
-                            )
+                            .live_commit(&raw_reading, &raw_ascii, &combined_context, prepared)
                             .unwrap_or_else(|| raw_reading.clone());
                         let learn = live != raw_reading;
                         (live, learn)
@@ -2818,12 +2837,7 @@ impl IbusBridge {
                 let ctx = self.contexts.get_mut(context_id).unwrap();
                 ctx.append_context(&committed);
                 ctx.mode = ContextMode::Idle;
-                self.record_commit_side_effects(
-                    context_id,
-                    Some(&raw_reading),
-                    &committed,
-                    should_learn,
-                );
+                self.record_prediction_commit(context_id, &raw_reading, &committed, should_learn);
                 self.maybe_record_compound_suggestion(context_id, &raw_reading, &committed);
                 Ok(self.finish_commit_to_idle(context_id, committed))
             }
@@ -2848,12 +2862,7 @@ impl IbusBridge {
                             ctx.append_context(&committed);
                             ctx.mode = ContextMode::Idle;
                         }
-                        self.record_commit_side_effects(
-                            context_id,
-                            Some(&raw_reading),
-                            &committed,
-                            true,
-                        );
+                        self.record_prediction_commit(context_id, &raw_reading, &committed, true);
                         self.maybe_record_compound_suggestion(context_id, &raw_reading, &committed);
                         return Ok(self.finish_commit_to_idle(context_id, committed));
                     }
@@ -2900,12 +2909,7 @@ impl IbusBridge {
                         ctx.append_context(&committed);
                         ctx.mode = ContextMode::Idle;
                     }
-                    self.record_commit_side_effects(
-                        context_id,
-                        Some(&raw_reading),
-                        &committed,
-                        true,
-                    );
+                    self.record_prediction_commit(context_id, &raw_reading, &committed, true);
                     self.maybe_record_compound_suggestion(context_id, &raw_reading, &committed);
                     return Ok(self.finish_commit_to_idle(context_id, committed));
                 }
@@ -3071,9 +3075,9 @@ impl IbusBridge {
                             ctx.composition_id = ctx.composition_id.wrapping_add(1);
                             ctx.composition_id
                         };
-                        self.record_commit_side_effects(
+                        self.record_prediction_commit(
                             context_id,
-                            Some(&raw_reading),
+                            &raw_reading,
                             &committed,
                             !comp.temp_ascii || comp.temp_ascii_mixed_mode,
                         );

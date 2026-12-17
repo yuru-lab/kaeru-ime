@@ -14,6 +14,7 @@ pub mod lattice;
 pub mod lexicon;
 pub mod llama_ffi;
 pub mod personal;
+pub mod ranking;
 pub mod reading_cursor;
 mod release_metrics;
 pub mod rewriters;
