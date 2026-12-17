@@ -492,3 +492,69 @@ Use the [previous commands](#draft-verification) with the two builds above and r
 python3 scripts/repair_bench.py --fixture scripts/promotion_holdout.tsv "$OLD" "$NEW" "${args[@]}" > target/promotion.json
 python3 scripts/ranking_bench.py --fixture scripts/ranking_blind.tsv -- "$NEW" "${args[@]}" > target/ranking.json
 ```
+
+## Candidate generation
+
+We traced the [52 missing answers](generation-audit.tsv) from [repair promotion](#repair-promotion) in a separately instrumented copy of `38c6e01`. Its 390 requests reproduced the original 309 / 326 / 329 hits and 5,928 decode calls. For all 52, EE09 ran and its greedy output missed the accepted answer. It repeated the ordinary surface 26 times. The ordinary reading-constrained beam also missed all 52. Two alternative-reading searches produced the answer, but neither answer entered the pool. No loss among these 52 occurred during final ranking or display.
+
+| First observed failure | Missing | Recovered in Top 3 |
+|---|---:|---:|
+| No alternative reading generated (`no_variant`) | 26 | 8 |
+| All proposed readings filtered before search (`filtered`) | 8 | 1 |
+| Up to two alternative readings searched without a matching completion (`no_hit`) | 16 | 3 |
+| First completion selected before comparing scores (`first_finish`) | 1 | 1 |
+| Naturalness check rejected a supported ending (`naturalness`) | 1 | 1 |
+
+A proposed reading need not be the intended one. For がこうにいく, 学校に行 finished first with score −7.37, then 学校に行く scored −0.073. For かいものにいってきまし, 買い物に行ってきます scored −0.163. Both now appear second. The [shared FSM](models/japanese-preedit.md) also uses competing tokens from the existing EE09 evaluation. A local edit must explain the full reading. Its suffix has not been decoded on that branch, so the alternative can only be selected manually.
+
+Paired Space measurements compare uninstrumented `38c6e01` and `bc2fc43` on a shared Linux i5-12600 CPU with Kaeru Large Q5_K_M, four threads, no GPU layers and beam setting 1. Both resident builds received the same keys, alternating order with learning disabled, as in [draft verification](#draft-verification). Timings include the round trip through ibus-stdio. No weights or deadlines changed.
+
+| Input set | Count | Previous Top 1 / 3 / 10 | New Top 1 / 3 / 10 | Median ms, previous → new | p95 ms, previous → new |
+|---|---:|---:|---:|---:|---:|
+| Release, clean | 80 | 72 / 75 / 76 | 73 / 75 / 76 | 145.1 → 143.2 | 475.4 → 374.4 |
+| Release, typo | 10 | 4 / 4 / 4 | 4 / 8 / 8 | 183.3 → 182.0 | 387.1 → 286.5 |
+| Original, clean | 70 | 67 / 68 / 69 | 67 / 68 / 69 | 91.6 → 88.9 | 190.1 → 152.1 |
+| Original, typo | 30 | 15 / 17 / 17 | 16 / 22 / 22 | 127.2 → 143.3 | 292.1 → 282.7 |
+| Additional, clean | 70 | 66 / 68 / 69 | 66 / 68 / 69 | 95.6 → 103.8 | 200.8 → 214.8 |
+| Additional, typo | 30 | 9 / 13 / 13 | 9 / 17 / 17 | 161.2 → 160.9 | 322.1 → 290.6 |
+| Previous holdout, clean | 70 | 66 / 67 / 67 | 66 / 67 / 67 | 97.8 → 105.8 | 213.5 → 227.0 |
+| Previous holdout, typo | 30 | 10 / 14 / 14 | 11 / 15 / 15 | 143.6 → 156.2 | 291.4 → 239.6 |
+| All clean | 290 | 271 / 278 / 281 | 272 / 278 / 281 | 105.1 → 109.7 | 325.4 → 319.3 |
+| All typos | 100 | 38 / 48 / 48 | 40 / 62 / 62 | 146.6 → 157.2 | 302.0 → 286.5 |
+| All conversions | 390 | 309 / 326 / 329 | 312 / 340 / 343 | 117.2 → 122.1 | 317.9 → 294.3 |
+
+All 14 recovered answers ranked second (11) or third (3). Of the original 100 typos, 22 now require selection and 38 still have no accepted answer in the top ten. Two existing second choices moved to first, 鍵を忘れました and 必ず戻ります. Among the 290 clean cases, 今駅に着きました replaced 今役につきました.
+
+The [additional 100 cases](../scripts/generation_holdout.tsv) were written separately before testing. On the first run the 30 typos gained 写真を撮りたい but lost 学校に遅れる, leaving nine Top 10 hits. Weak agreement between both passes now permits lexical search. That change makes this sample a regression check. One gain on the 70 clean cases is a spelling preference, 知らないふりはできない over 知らないフリはできない. Both clean gains across the 490 cases came from the correction path, so those selections bypass learning.
+
+| Inputs including the additional sample | Count | Previous Top 1 / 3 / 10 | New Top 1 / 3 / 10 | Median ms, previous → new | p95 ms, previous → new |
+|---|---:|---:|---:|---:|---:|
+| Additional sample, clean | 70 | 64 / 67 / 67 | 65 / 67 / 67 | 101.9 → 99.1 | 298.1 → 213.0 |
+| Additional sample, typo | 30 | 7 / 9 / 9 | 7 / 10 / 10 | 126.5 → 126.7 | 342.5 → 296.3 |
+| All clean | 360 | 335 / 345 / 348 | 337 / 345 / 348 | 104.4 → 109.3 | 317.9 → 294.3 |
+| All typos | 130 | 45 / 57 / 57 | 47 / 72 / 72 | 144.2 → 148.7 | 306.1 → 287.6 |
+| All conversions | 490 | 380 / 402 / 405 | 384 / 417 / 420 | 115.9 → 120.1 | 317.9 → 290.3 |
+
+No accepted leader or Top 10 answer was lost across 490 inputs. All 45 top-ranked repairs matched an accepted answer. Lower choices can still be noisy, including ビールの入り口 for びるのいりぐち.
+
+All 980 paired conversions succeeded. Decode calls fell from 7,431 to 7,318 (clean 5,060 → 5,013). Seven inputs used fewer calls and one needed more, 今更引くに引けない (11 → 36). The median of paired differences was +0.2 ms overall and −0.1 ms on clean inputs. The table compares the two distributions separately. The higher medians and variable load preclude a general speedup claim. Mean Space latency rose from 141.5 to 148.8 ms including one 4,940 ms result for ぎたーをひく (previously 52 ms, eight calls on each build).
+
+On the ten release typos, Space immediately, during inference and after settling gave identical lists, and live agreed on first choice. There were 20 prepared and 10 direct searches plus two auxiliary failure or deadline records. On twelve inputs paced at 60 ms per key, immediate Space took 91.3 ms at the median and reused 156 of 223 prompt tokens. Live preview took 115.2 ms at the median. Native macOS UI latency remains unverified.
+
+The contextual ranking test **failed the inference gate on both builds**. The baseline produced 14 auxiliary failure or deadline events and the new build produced six. The 90 Space lists agreed across builds, and each build scored 84/90 first choices on completed popups and Space with zero takeovers. Six popup lists differed. During an overlapping run, the English prediction probe with a 120 ms budget returned no result for “I am not huma”. The cause is unverified. All 172 workspace tests passed when run separately with the same deadlines.
+
+The release suite including predictions scored 89.7 with Top 1 / 3 / 10 of 81 / 93 / 94, key p95 of 0.298 ms and short Space p95 of 230.2 ms. **It failed the release gate** with four auxiliary failure or deadline events. Counts of events can include two records from the same request.
+
+A separate alternating replay of ぎたーをひく and いつもありがとうございます ten times each per build did not reproduce the multi-second stalls. For ぎたーをひく, the median was 248.9 → 248.7 ms, with a maximum of 510.6 → 575.8 ms. For いつもありがとうございます, which had taken 10.3 s on an intermediate build, the median was 528.0 → 406.2 ms and the maximum was 941.4 → 1,068.4 ms. Leaders and decode counts agreed across the builds. The cause of the outliers remains unverified.
+
+A follow-up release check with both builds restricted to logical CPUs 2, 4, 6 and 8 under heavy contention failed before completion on each build. A full conversion exceeded its 926 ms budget with zero recorded decode calls in both runs. These runs provide no comparable quality scores. The paired measurements above used the default scheduler.
+
+Use the [inference audit arguments](#inference-audit) with the two release binaries and the same lexicon. The diagnostic traces were taken outside the timed builds.
+
+```bash
+for fixture in repair_controls repair_blind promotion_holdout generation_holdout; do
+  python3 scripts/repair_bench.py --fixture "scripts/$fixture.tsv" "$OLD" "$NEW" "${args[@]}" >"target/$fixture.json"
+done
+python3 scripts/release_quality.py --report target/generation-release.json -- "$NEW" "${args[@]}"
+python3 scripts/ranking_bench.py --fixture scripts/ranking_blind.tsv -- "$NEW" "${args[@]}" >target/generation-ranking.json
+```
