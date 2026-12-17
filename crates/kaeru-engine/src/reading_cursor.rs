@@ -387,6 +387,7 @@ impl CursorState {
             a.penalty
                 .total_cmp(&b.penalty)
                 .then_with(|| b.pos.cmp(&a.pos))
+                .then_with(|| a.pending.cmp(&b.pending))
         });
         vals.truncate(24);
         self.points = vals;
@@ -1214,4 +1215,22 @@ pub fn japanese_number_reading(val: u64) -> String {
         });
     }
     s
+}
+
+#[test]
+fn prune_breaks_ties_before_the_24_state_cutoff() {
+    let mut state = CursorState::initial();
+    let start = state.points[0].clone();
+    state.points.extend(('A'..='X').rev().map(|ch| CursorPoint {
+        pending: ch.to_string(),
+        ..start.clone()
+    }));
+
+    state.prune();
+
+    assert_eq!(state.points.len(), 24);
+    assert!(state.points[0].pending.is_empty(), "lost the completed path");
+    for (point, ch) in state.points[1..].iter().zip('A'..='W') {
+        assert_eq!(point.pending, ch.to_string(), "unexpected tied path at cutoff");
+    }
 }
