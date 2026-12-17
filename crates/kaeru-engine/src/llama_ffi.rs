@@ -11,6 +11,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DraftConfidence {
+    pub mean_logp: f32,
+    pub change_logp: Option<f32>,
+}
+
 static ACTIVE_LLAMA_RUNTIMES: AtomicUsize = AtomicUsize::new(0);
 
 /// The llama.cpp tag this FFI mirrors; CI and release builds read the same file.
@@ -920,12 +926,13 @@ impl LlamaRuntime {
         prefix: &[i32],
         draft: &str,
         limit: usize,
-    ) -> Result<(String, f32), String> {
+    ) -> Result<(String, DraftConfidence), String> {
         let draft = self.tokenize(draft, false, false)?;
         let (seq, mut idx, mut batch) =
             self.prefill_auxiliary(prefix, &draft[..draft.len().min(limit).min(64)])?;
         let mut text = String::new();
         let mut logp = 0.;
+        let mut change_logp = None;
         for step in 0..limit {
             if self.is_aborted() {
                 return Err("correction cancelled before EOS".into());
@@ -933,12 +940,25 @@ impl LlamaRuntime {
             let logits = self.logits_slice(idx)?;
             let tok = greedy_token(logits).ok_or("missing correction logits")?;
             let best = logits[tok as usize];
-            logp += best - log_sum_exp_with_max(logits, best);
+            let token_logp = best - log_sum_exp_with_max(logits, best);
+            logp += token_logp;
+            if change_logp.is_none()
+                && draft.get(step) != Some(&tok)
+                && (step < draft.len() || !self.is_eog(tok))
+            {
+                change_logp = Some(token_logp);
+            }
             if !logp.is_finite() {
                 return Err("non-finite correction probability".into());
             }
             if self.is_eog(tok) {
-                return Ok((text, logp / (step + 1) as f32));
+                return Ok((
+                    text,
+                    DraftConfidence {
+                        mean_logp: logp / (step + 1) as f32,
+                        change_logp,
+                    },
+                ));
             }
             if self.is_stop_token(tok) {
                 return Err("unexpected control marker before correction EOS".into());
@@ -1319,7 +1339,11 @@ fn greedy_draft_preserves_output_and_conversion_cache() {
     ] {
         let (text, score) = rt.greedy_with_draft(&repair, draft, 24).unwrap();
         assert_eq!(text, expected, "draft {draft}");
-        assert!((score - lp).abs() < 0.01, "draft {draft}: {score} vs {lp}");
+        assert!(
+            (score.mean_logp - lp.mean_logp).abs() < 0.01,
+            "draft {draft}: {score:?} vs {lp:?}"
+        );
+        assert_eq!(score.change_logp.is_none(), draft == expected);
         assert_eq!(rt.cached_prefix, normal);
     }
     let pair = [

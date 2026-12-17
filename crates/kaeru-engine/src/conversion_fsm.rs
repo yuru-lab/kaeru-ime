@@ -11,8 +11,9 @@
 //!   └── PureJapanese / RomajiConsonantRescue
 //!         -> DecodeJapanese
 //!         -> RescoreContext (exact beams only)
+//!         -> ResolveAnchor (rewrites and dictionary when no beam completed)
 //!         -> [EvaluateTypo -> [VerifyCorrection] -> [ExpandReadings]]
-//!         -> EnrichCandidates (Rewriters / Acronym / Homophones / Kanji Tiers / Literals)
+//!         -> EnrichCandidates (Acronym / Homophones / Kanji Tiers / Literals)
 //!         -> ApplyPersonal (private == false only)
 //!         -> FinalizePool (dedup + 2-slot literal reservation + trace)
 //!         -> Done
@@ -40,6 +41,7 @@ pub enum PipelineStage {
     ComposeMixedSegments,
     DecodeJapanese,
     RescoreContext,
+    ResolveAnchor,
     EvaluateTypo,
     VerifyCorrection,
     ExpandReadings,
@@ -90,6 +92,7 @@ struct PipelineContext {
     personal_fallback_key: Option<String>,
     effective_req: ConvertRequest,
     exact_beams: Vec<CandidateItem>,
+    enrichment_score: f32,
     variants: Vec<(String, EditKind, f32)>,
     is_chunked: bool,
     blocked: usize,
@@ -125,6 +128,7 @@ impl ConversionPipelineFsm {
             personal_fallback_key: None,
             effective_req: req.clone(),
             exact_beams: Vec::new(),
+            enrichment_score: 0.,
             variants: Vec::new(),
             is_chunked: false,
             blocked: 0,
@@ -145,6 +149,7 @@ impl ConversionPipelineFsm {
                     Self::step_compose_mixed_segments(engine, req, &mut ctx)?
                 }
                 PipelineStage::DecodeJapanese => Self::step_decode_japanese(engine, req, &mut ctx)?,
+                PipelineStage::ResolveAnchor => Self::step_resolve_anchor(engine, &mut ctx),
                 PipelineStage::EvaluateTypo => {
                     let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
                     engine.llama.set_deadline(budget);
@@ -158,13 +163,7 @@ impl ConversionPipelineFsm {
                         &ctx.effective_req.left_context,
                         &mut ctx.pool,
                     );
-                    // Lexical edits compete with the tag. Grammar variants are independent.
-                    if ctx
-                        .pool
-                        .layer_items(CandidateLayer::VerifiedTypoRepair)
-                        .iter()
-                        .all(|c| c.reading_verified)
-                    {
+                    if !ctx.pool.needs_lexical_alternatives() {
                         ctx.variants.retain(|(_, kind, _)| {
                             matches!(kind, EditKind::ParticleSlip | EditKind::TrailingSlip)
                         });
@@ -667,17 +666,10 @@ impl ConversionPipelineFsm {
                 }
             }
         }
-        let should_eval_typo = ctx.effective_req.allow_typos
-            && !ctx.is_chunked
-            && engine.config.mode == DecoderMode::ReadingCursorBeam;
-        if should_eval_typo {
-            PipelineStage::EvaluateTypo
-        } else {
-            PipelineStage::EnrichCandidates
-        }
+        PipelineStage::ResolveAnchor
     }
 
-    fn step_enrich_candidates<L: LexiconProvider>(
+    fn step_resolve_anchor<L: LexiconProvider>(
         engine: &ConversionEngine<L>,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
@@ -718,7 +710,13 @@ impl ConversionPipelineFsm {
         // 3. Emergency exact anchor if neural beam returned nothing
         //    Runs BEFORE `enrich_pure_kana_ascii` so pure-kana short acronyms (`ai` -> `AI`/`ai`)
         //    are ALWAYS enriched even when neural beam returns empty or AI is disabled!
+        let should_eval_typo = ctx.effective_req.allow_typos
+            && !ctx.pool.has_layer(CandidateLayer::ExplicitDelegate)
+            && !ctx.is_chunked
+            && engine.config.mode == DecoderMode::ReadingCursorBeam;
+        // Synthetic anchors and repairs must not shift the scale for homophones.
         let base_score = ctx.pool.last_body_score(-10.0) - 2.0;
+        ctx.enrichment_score = base_score;
         if !ctx.pool.has_layer(CandidateLayer::PrimaryExact)
             && !ctx.pool.has_layer(CandidateLayer::ExplicitDelegate)
         {
@@ -757,9 +755,7 @@ impl ConversionPipelineFsm {
                     };
                     ctx.pool.push(layer, item);
                 }
-                if !ctx.pool.has_layer(CandidateLayer::PrimaryExact)
-                    && ctx.pool.has_layer(CandidateLayer::VerifiedTypoRepair)
-                {
+                if should_eval_typo && !ctx.pool.has_layer(CandidateLayer::PrimaryExact) {
                     ctx.pool.push(
                         CandidateLayer::PrimaryExact,
                         CandidateItem {
@@ -774,6 +770,19 @@ impl ConversionPipelineFsm {
             }
         }
 
+        if should_eval_typo {
+            PipelineStage::EvaluateTypo
+        } else {
+            PipelineStage::EnrichCandidates
+        }
+    }
+
+    fn step_enrich_candidates<L: LexiconProvider>(
+        engine: &ConversionEngine<L>,
+        ctx: &mut PipelineContext,
+    ) -> PipelineStage {
+        let norm = ctx.norm.clone();
+        let base_score = ctx.enrichment_score;
         // 4. Romaji consonant rescue raw fallback OR Pure-kana Katakana-fallback English/acronym recovery
         //    Policy (agreed in /grill-me):
         //      - Valid Japanese words (`負け`, `でも`, `これは`, `愛`) ALWAYS stay Rank #1.
@@ -781,7 +790,7 @@ impl ConversionPipelineFsm {
         //        promote clean English/acronyms (`IME`, `API`, `code`) to `PrimaryExact`.
         //      - Short 2-3 letter ASCII inputs (`ai`, `ui`, `it`, `id`, `pc`, `go`) ALWAYS offer
         //        both UPPERCASE & lowercase forms (`AI`/`ai`, `UI`/`ui`) as clean alternatives!
-        let anchor_score = ctx.pool.primary_exact().map(|c| c.score).unwrap_or(top_score);
+        let anchor_score = ctx.pool.primary_exact().map(|c| c.score).unwrap_or(0.0);
         if let Some(raw_fb) = ctx.rescued_raw_fallback.take() {
             ctx.pool.push(
                 CandidateLayer::ContextualAltsAndRewrites,

@@ -212,11 +212,12 @@ fn conversion_fsm_traces_all_routes_and_layer_invariants() {
     );
 
     assert!(
-        res_typo
-            .trace
-            .stages
-            .windows(2)
-            .any(|pair| pair == [PipelineStage::RescoreContext, PipelineStage::EvaluateTypo]),
+        res_typo.trace.stages.windows(3).any(|steps| steps
+            == [
+                PipelineStage::RescoreContext,
+                PipelineStage::ResolveAnchor,
+                PipelineStage::EvaluateTypo
+            ]),
         "compare repairs only after exact rescoring: {:?}",
         res_typo.trace.stages
     );
@@ -385,4 +386,33 @@ fn typed_correction_uses_the_same_fsm_before_and_after_space() {
         .trace
         .stages
         .contains(&PipelineStage::EvaluateTypo));
+
+    req.allow_typos = true;
+    for (keys, expected) in [
+        ("yoyakuwotorikekesu", "予約を取り消す"),
+        ("kennsakukekawohixyouzisuru", "検索結果を表示する"),
+        ("osakinisitureisiasu", "お先に失礼します"),
+    ] {
+        req.raw_ascii = keys.into();
+        req.reading = roman_to_kana(keys, true);
+        let result = engine.convert(&req).unwrap();
+        assert_eq!(
+            result.candidates[0].text, expected,
+            "check repair evidence for {keys}: {:?}",
+            result.candidates
+        );
+    }
+    req.raw_ascii = "kipuwonakusita".into();
+    req.reading = roman_to_kana(&req.raw_ascii, true);
+    let manual = engine.convert(&req).unwrap();
+    assert!(manual.trace.stages.contains(&PipelineStage::ExpandReadings));
+    assert!(
+        manual
+            .candidates
+            .iter()
+            .take(10)
+            .any(|c| c.text == "切符をなくした"),
+        "a weak tagged proposal hid the dictionary repair: {:?}",
+        manual.candidates
+    );
 }

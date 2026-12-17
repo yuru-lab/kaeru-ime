@@ -9,8 +9,8 @@
 use crate::lexicon::KanjiReadingsTable;
 use crate::personal::PersonalIndex;
 use crate::typo::{
-    is_dakuten_pair, is_particle_or_slip_pair, is_small_kana_pair, normalize_hiragana,
-    rendaku_variants, EditKind,
+    hiragana_to_cv, is_dakuten_pair, is_particle_or_slip_pair, is_small_kana_pair,
+    normalize_hiragana, qwerty_kana_distance, rendaku_variants, EditKind,
 };
 use std::collections::HashMap;
 
@@ -425,38 +425,66 @@ impl<'a> ReadingAligner<'a> {
     /// Require an exact alignment after one local edit. An unconstrained
     /// rewrite can otherwise delete a word or silently change a proper name.
     pub(crate) fn verifies_repair(&self, reading: &str, surface: &str) -> bool {
-        let mut chars: Vec<_> = reading.chars().collect();
-        if !Self::correction_eligible(reading) || self.verify_surface(reading, surface, 0).complete
-        {
+        if !Self::correction_eligible(reading) || reading == surface {
             return false;
         }
-        let matches = |edited: &[char]| {
-            let report = self.verify_surface(&edited.iter().collect::<String>(), surface, 0);
-            report.complete && report.penalty == 0.
+        // Single-kanji readings can accept the typo too. Require a distinct
+        // edited path, even when the unedited path happens to reach the end.
+        let mut chars: Vec<_> = reading.chars().collect();
+        let matches = |edited: &[char], surface: &str| {
+            self.advance(edited, &CursorState::initial(), surface, 0)
+                .complete_penalty(edited.len())
+                == Some((0, 0.))
         };
         for i in 1..chars.len() {
             let repeated_vowel = matches!(
-                (crate::typo::hiragana_to_cv(chars[i]), chars.get(i+1).copied().and_then(crate::typo::hiragana_to_cv)),
+                (hiragana_to_cv(chars[i]), chars.get(i+1).copied().and_then(hiragana_to_cv)),
                 (Some((None, a)), Some((Some(_), b))) if a == b
             );
             if chars[i - 1] == chars[i] || chars[i] == 'っ' || repeated_vowel {
                 let c = chars.remove(i);
-                if matches(&chars) {
+                if matches(&chars, surface) {
                     return true;
                 }
                 chars.insert(i, c);
             }
-            chars.swap(i - 1, i);
-            if matches(&chars) {
-                return true;
+            if chars[i - 1] != chars[i] {
+                chars.swap(i - 1, i);
+                if matches(&chars, surface) {
+                    return true;
+                }
+                chars.swap(i - 1, i);
             }
-            chars.swap(i - 1, i);
             for c in ['ん', 'っ', 'う'] {
                 chars.insert(i, c);
-                if matches(&chars) {
+                if matches(&chars, surface) {
                     return true;
                 }
                 chars.remove(i);
+            }
+            // The changed kana must occur at the edit, not elsewhere in the sentence.
+            let typed = chars[i];
+            for (j, c) in surface.char_indices() {
+                let skip = if c == 'ー' {
+                    0
+                } else if is_hiragana(c) && c != typed {
+                    let dropped = matches!((hiragana_to_cv(typed), hiragana_to_cv(c)),
+                        (Some((None, a)), Some((Some(_), b))) if a == b);
+                    if !dropped
+                        && !is_dakuten_pair(typed, c)
+                        && qwerty_kana_distance(typed, c).is_none()
+                    {
+                        continue;
+                    }
+                    1
+                } else {
+                    continue;
+                };
+                if matches(&chars[..i], &surface[..j])
+                    && matches(&chars[i + skip..], &surface[j + c.len_utf8()..])
+                {
+                    return true;
+                }
             }
         }
         false
@@ -1301,6 +1329,12 @@ mod tests {
         assert!(a.verifies_repair("やぱりそうです", "やっぱりそうです"));
         assert!(a.verifies_repair("きょはあめ", "きょうはあめ"));
         assert!(a.verifies_repair("おくりあます", "おくります"));
+        assert!(a.verifies_repair("いってきあす", "いってきます"));
+        assert!(!a.verifies_repair("こせんちゅう", "ごぜんちゅう"));
+        assert!(a.verifies_repair("いまいそかしい", "いまいそがしい"));
+        assert!(!a.verifies_repair("あのからすがきになる", "あのガラスがきになる"));
+        assert!(!a.verifies_repair("あのからすはきになる", "あのガラスはきになる"));
+        assert!(!a.verifies_repair("ここにいます", "ここにいます"));
         assert!(!a.verifies_repair("おくりまおす", "おくります"));
         assert!(!a.verifies_repair("やぱりそです", "やっぱりそうです"));
         assert!(!a.verifies_repair("１０００です", "100です"));

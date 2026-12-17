@@ -1244,7 +1244,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         };
         let base = pool.primary_exact().map(|c| c.text.as_str());
         let limit = norm.chars().count() * 2 + 6;
-        let Ok((mut text, logp)) =
+        let Ok((mut text, confidence)) =
             self.llama
                 .greedy_with_draft(&prefix, base.unwrap_or_default(), limit)
         else {
@@ -1276,7 +1276,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 reading_verified: verified,
             },
             delta,
-            verified && logp >= -0.15,
+            Some(confidence),
         );
     }
 
@@ -1328,7 +1328,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             if !self.llama.is_aborted() && delta.is_none_or(|d| d >= minimum) {
                 item.score = 0.;
                 item.source = "kaeru_neural_typo".into();
-                pool.add_repair(item, delta, false);
+                pool.add_repair(item, delta, None);
             }
         }
         blocked

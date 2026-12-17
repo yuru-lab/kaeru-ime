@@ -1,6 +1,7 @@
 //! Group contributions by origin for generation and tracing. The display order is
 //! decided once, after context scoring and before reserving missing literals.
 use crate::decoder::CandidateItem;
+use crate::llama_ffi::DraftConfidence;
 use crate::ranking::{rank, Evidence};
 use crate::typo::EditKind;
 use std::collections::HashMap;
@@ -39,13 +40,36 @@ impl CandidateLayer {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RepairSupport {
+    base: String,
+    text: String,
+    delta: f32,
+    can_lead: bool,
+}
+
+impl DraftConfidence {
+    fn supports_repair(self, delta: f32) -> bool {
+        let Some(change) = self.change_logp else {
+            return false;
+        };
+        // The changed token must beat all alternatives combined. An easy
+        // prefix or suffix can otherwise mask an uncertain rewrite.
+        if !(change >= -std::f32::consts::LN_2 && self.mean_logp >= -0.15) {
+            return false;
+        }
+        let decisive = change >= 0.8_f32.ln() && self.mean_logp >= 0.95_f32.ln();
+        delta >= if decisive { 0.75 } else { 1.5 }
+    }
+}
+
 /// Request-local accumulator. The two support components have different units.
 #[derive(Clone, Debug)]
 pub struct CandidatePool {
     buckets: [Vec<CandidateItem>; NUM_CANDIDATE_LAYERS],
     confidence: f32,
     evidence: HashMap<String, (f32, f32)>,
-    repairs: Vec<(String, String, f32, bool)>,
+    repairs: Vec<RepairSupport>,
 }
 
 impl Default for CandidatePool {
@@ -107,13 +131,29 @@ impl CandidatePool {
     pub(crate) fn confidence(&self) -> f32 {
         self.confidence
     }
-    pub(crate) fn add_repair(&mut self, item: CandidateItem, delta: Option<f32>, confirmed: bool) {
+    pub(crate) fn add_repair(
+        &mut self,
+        item: CandidateItem,
+        delta: Option<f32>,
+        confidence: Option<DraftConfidence>,
+    ) {
         if let (Some(base), Some(delta)) = (self.primary_exact(), delta.filter(|d| d.is_finite())) {
-            self.repairs
-                .push((base.text.clone(), item.text.clone(), delta, confirmed));
+            self.repairs.push(RepairSupport {
+                base: base.text.clone(),
+                text: item.text.clone(),
+                delta,
+                can_lead: item.reading_verified
+                    && confidence.is_some_and(|c| c.supports_repair(delta)),
+            });
         }
         self.push(CandidateLayer::VerifiedTypoRepair, item);
     }
+    // A manual proposal must not crowd out other plausible spelling repairs.
+    pub(crate) fn needs_lexical_alternatives(&self) -> bool {
+        self.has_layer(CandidateLayer::VerifiedTypoRepair)
+            && !self.repairs.iter().any(|s| s.can_lead)
+    }
+
     pub(crate) fn support(&mut self, text: &str, model: f32, context: f32) {
         let entry = self.evidence.entry(text.to_owned()).or_default();
         if model.is_finite() && model != 0. {
@@ -272,26 +312,26 @@ impl CandidatePool {
             self.confidence,
         );
         // Discard evidence against an anchor superseded by context.
-        if !self.repairs.is_empty() {
-            if let Some(&first) = order.first() {
-                let mut changed = false;
-                for (base, text, delta, confirmed) in self.repairs {
-                    if base == body[first].0.text {
-                        if let Some((_, e)) =
-                            body.iter_mut().find(|(c, e)| e.repair && c.text == text)
-                        {
-                            e.context = (delta / 3.).clamp(-1., 1.);
-                            e.corroborated = confirmed && delta >= 1.5;
-                            changed = true;
-                        }
-                    }
+        if let Some(&first) = order.first() {
+            let mut changed = false;
+            for support in self.repairs {
+                if support.base != body[first].0.text {
+                    continue;
                 }
-                if changed {
-                    order = rank(
-                        body.iter().map(|(item, e)| (item.text.as_str(), *e)),
-                        self.confidence,
-                    );
+                if let Some((_, e)) = body
+                    .iter_mut()
+                    .find(|(c, e)| e.repair && c.text == support.text)
+                {
+                    e.context = (support.delta / 3.).clamp(-1., 1.);
+                    e.corroborated = support.can_lead;
+                    changed = true;
                 }
+            }
+            if changed {
+                order = rank(
+                    body.iter().map(|(item, e)| (item.text.as_str(), *e)),
+                    self.confidence,
+                );
             }
         }
         let mut body: Vec<_> = body.into_iter().map(|(item, _)| Some(item)).collect();
@@ -444,16 +484,49 @@ mod tests {
     fn repair_needs_confirmation_against_the_actual_winner() {
         let mut pool = CandidatePool::new();
         pool.push(CandidateLayer::PrimaryExact, mk("ああ", EditKind::Exact));
-        for (delta, confirmed, first) in
-            [(3., false, "ああ"), (0.5, true, "ああ"), (3., true, "あ")]
-        {
+        assert!(!pool.needs_lexical_alternatives());
+        let strong = DraftConfidence {
+            mean_logp: -0.01,
+            change_logp: Some(-0.01),
+        };
+        for (delta, confirmed, first) in [
+            (3., None, "ああ"),
+            (0.5, Some(strong), "ああ"),
+            (3., Some(strong), "あ"),
+            (1., Some(strong), "あ"),
+            (
+                3.,
+                Some(DraftConfidence {
+                    change_logp: Some(-1.),
+                    ..strong
+                }),
+                "ああ",
+            ),
+            (
+                3.,
+                Some(DraftConfidence {
+                    change_logp: None,
+                    ..strong
+                }),
+                "ああ",
+            ),
+            (
+                1.,
+                Some(DraftConfidence {
+                    mean_logp: -0.12,
+                    ..strong
+                }),
+                "ああ",
+            ),
+        ] {
             let mut trial = pool.clone();
             trial.add_repair(mk("あ", EditKind::CommonSlip), Some(delta), confirmed);
+            assert_eq!(trial.needs_lexical_alternatives(), first == "ああ");
             let (out, _) = trial.finalize(10);
-            assert_eq!(out[0].text, first, "{delta}, {confirmed}");
+            assert_eq!(out[0].text, first, "{delta}, {confirmed:?}");
             assert_eq!(out.len(), 2);
         }
-        pool.add_repair(mk("あ", EditKind::CommonSlip), Some(3.), true);
+        pool.add_repair(mk("あ", EditKind::CommonSlip), Some(3.), Some(strong));
         pool.promote_to_primary(vec![mk("別", EditKind::Exact)]);
         assert_eq!(pool.clone().finalize(10).0[0].text, "別");
         pool.push(CandidateLayer::PersonalExact, mk("登録", EditKind::Exact));
