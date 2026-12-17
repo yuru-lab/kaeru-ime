@@ -1232,14 +1232,13 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
     }
 
-    /// Evaluates up to 2 top algorithmic typo variants (`ふいんき -> ふんいき`, `もだいがある -> もんだいがある`)
-    /// with LM naturalness verification, returning clean candidates strictly destined for `VerifiedTypoRepair` (Rank #2+).
     pub(crate) fn evaluate_typo_repairs(
         &mut self,
         norm: &str,
         req: &ConvertRequest,
         exact_top: Option<&CandidateItem>,
-    ) -> (Vec<(CandidateItem, f32)>, usize) {
+        search_logp: Option<f32>,
+    ) -> (Vec<(CandidateItem, f32, bool)>, usize) {
         if !req.allow_typos || self.llama.is_aborted() {
             return (Vec::new(), 0);
         }
@@ -1257,34 +1256,26 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let mut total_blocked = 0usize;
         let mut repairs = Vec::new();
 
-        // Native Kaeru v2 `<BOTAG>TYPO` neural typo-repair pass (strictly destined for Rank #2+
-        // `VerifiedTypoRepair`, preserving `typo_cannot_hijack_primary_exact` invariant!).
-        // Confidence-gated so high-confidence clean inputs incur 0 ms extra latency.
-        let norm_chars = norm.chars().count().max(1) as f32;
-        let exact_low_conf = exact_top.is_none_or(|e| {
-            e.text == norm
-                || e.edit_kind != EditKind::Exact
-                || (e.score / norm_chars) < -0.22
+        // A copied repeat can have high probability even when the input bounced.
+        let repeated = exact_top.is_some_and(|e| {
+            e.text
+                .chars()
+                .zip(e.text.chars().skip(1))
+                .any(|(a, b)| a == b && ('ぁ'..='ゖ').contains(&a) && !"あいうえお".contains(a))
         });
-        let has_typo_cue = norm.ends_with('わ')
-            || norm.ends_with("しまし")
-            || norm.ends_with("てす")
-            || norm.contains("すいません")
-            || norm.contains("ふいんき")
-            || norm.contains("おたべ")
-            || norm.contains("えいく")
-            || norm.contains("えいって")
-            || norm.contains("きよう")
-            || norm.contains("しりよう")
-            || norm.contains("かいしや")
-            || norm.contains("じようぶ")
-            || norm.contains("げにん");
+        let has_typo_cue = repeated
+            || variants.first().is_some_and(|(_, kind, _)| {
+                matches!(kind, EditKind::CommonSlip | EditKind::SingleNOmission)
+                    && search_logp.is_some_and(|lp| lp < -0.1)
+            });
         if (self.llama.is_kaeru_v2() || self.llama.has_v2_pua_tags())
             && self.config.prompt_format == PromptFormat::ZenzV3
             && !self.llama.is_aborted()
-            && (exact_is_kata_fallback || exact_low_conf || has_typo_cue)
+            && (exact_is_kata_fallback || search_logp.is_none_or(|lp| lp < -0.22) || has_typo_cue)
         {
-            if let Ok(mut neural_text) = self.run_kaeru_typo_tag_greedy(&req.left_context, norm) {
+            if let Ok((mut neural_text, logp)) =
+                self.run_kaeru_typo_tag_greedy(&req.left_context, norm)
+            {
                 if !norm.ends_with('。') && neural_text.ends_with('。') {
                     neural_text.pop();
                 }
@@ -1304,15 +1295,18 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         let natural_ok =
                             exact_is_kata_fallback || lm_delta.is_none_or(|d| d >= -0.75);
                         if natural_ok {
+                            let verified = ReadingAligner::new(&self.lexical.kanji, None)
+                                .verifies_repair(norm, &neural_text);
                             repairs.push((
                                 CandidateItem {
                                     text: neural_text,
                                     source: "kaeru_neural_typo".into(),
                                     score: 0.0,
                                     edit_kind: EditKind::CommonSlip,
-                                    reading_verified: true,
+                                    reading_verified: verified,
                                 },
                                 lm_delta.unwrap_or_default(),
+                                verified && logp >= -0.15,
                             ));
                         }
                     }
@@ -1323,6 +1317,13 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         for (v_idx, (vread, kind, _pen)) in variants.into_iter().take(2).enumerate() {
             if self.llama.is_aborted() || (v_idx > 0 && typo_t0.elapsed() >= half_budget) {
                 break;
+            }
+            if repairs.iter().any(|(c, _, _)| {
+                ReadingAligner::new(&self.lexical.kanji, None)
+                    .verify_surface(&vread, &c.text, 0)
+                    .complete
+            }) {
+                continue;
             }
             if let Ok((typo_done, blk)) =
                 self.run_cursor_beam_for_reading(&req.left_context, &vread, kind, None, 0)
@@ -1348,11 +1349,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                                 && kind != EditKind::AdjacentKey)
                                 || lm_delta.is_none_or(|d| d >= min_delta);
                             if natural_enough {
-                                repairs.push((best_typo, lm_delta.unwrap_or_default()));
+                                repairs.push((best_typo, lm_delta.unwrap_or_default(), false));
                             }
                         }
                     } else if !Self::has_tail_kata_corruption(&best_typo.text) {
-                        repairs.push((best_typo, 0.0));
+                        repairs.push((best_typo, 0.0, false));
                     }
                 }
             }
@@ -1360,14 +1361,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         (repairs, total_blocked)
     }
 
-    /// Runs a single fast greedy pass with the native Kaeru v2 `<BOTAG>TYPO` (`\u{ee03}TYPO`)
-    /// prompt tag to recover Japanese typos (e.g. `こんにちわ -> こんにちは`, `げにん -> 原因`,
-    /// `きようは -> 今日は`, `よろしくおねがいしまし -> よろしくお願いします`).
     fn run_kaeru_typo_tag_greedy(
         &mut self,
         left_context: &str,
         reading_hira: &str,
-    ) -> Result<String, String> {
+    ) -> Result<(String, f32), String> {
         let prompt = if self.llama.has_v2_pua_tags() {
             Self::format_v2_pua_prompt(left_context, reading_hira, Some('\u{ee09}'), true, 64, 32)
         } else {
@@ -1378,31 +1376,27 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let max_steps = (reading_hira.chars().count() * 2 + 6).min(128);
         let mut text = String::new();
         let mut cur_logits_idx = last_idx;
-        for pos in (prefix.len() as i32..).take(max_steps) {
+        let mut logp = 0.;
+        for step in 0..max_steps {
             if self.llama.is_aborted() {
-                break;
+                return Err("typo decoding cancelled".into());
             }
             let logits = self.llama.logits_slice(cur_logits_idx)?;
-            let Some(tok) = greedy_token(logits) else {
-                break;
-            };
+            let (tok, lp) = top_k_log_probs(logits, 1)
+                .into_iter()
+                .next()
+                .ok_or("missing typo logits")?;
+            logp += lp;
             if self.llama.is_stop_token(tok) {
-                break;
+                return Ok((text, logp / (step + 1) as f32));
             }
             text.push_str(self.llama.token_piece(tok));
-            let idxs = match self.llama.decode_step_multi(&[(0, tok, pos)]) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            cur_logits_idx = idxs[0];
+            let pos = (prefix.len() + step) as i32;
+            cur_logits_idx = self.llama.decode_step_multi(&[(0, tok, pos)])?[0];
         }
-        Ok(text)
+        Err("typo decoding reached the token limit before EOS".into())
     }
 
-    /// Runs adaptive Stage-2 Pro/Self rescoring strictly across exact beam candidates
-    /// (so typo repairs can never be promoted to Rank #1). Micro-GraphRAG contextual
-    /// disambiguation runs in `ConversionPipelineFsm::EnrichCandidates` after `LexiconCommonKanji`
-    /// is populated so `beam_width=1` homophones (`橋/端/箸`) participate cleanly!
     pub(crate) fn rescore_and_disambiguate_exact(
         &mut self,
         norm: &str,
@@ -2155,14 +2149,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         if cands.len() < 2 || self.llama.is_aborted() {
             return;
         }
-        let left_tail: String = left_context
-            .chars()
-            .rev()
-            .take(64)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let left_tail = Self::sanitize_zenz_left_context(left_context, 64);
         let res = (|| -> Result<Vec<f32>, String> {
             if left_tail.is_empty() {
                 // Unconditional `P_LM(candidate | <doc_sep>)` handling both BOS-prefixed and BOS-less models
@@ -2310,6 +2297,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
         let mut blocked = 0usize;
         let mut finished: Vec<CandidateItem> = Vec::new();
+        let mut exhausted = false;
         let mut eos_log_probs = Vec::new();
         let mut finish = |beam: &Beam, lp: f32| {
             let (edits, penalty) = beam.cursor.complete_penalty(rlen)?;
@@ -2517,9 +2505,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 proposals.retain(|p| (p.log_prob - p.cursor.min_penalty()) >= best_active - prune_margin);
             }
             if proposals.is_empty() {
-                if let Some(pool) = pool.filter(|_| !self.llama.is_aborted()) {
-                    record_beam_evidence(pool, &finished, &eos_log_probs, rlen);
-                }
+                exhausted = true;
                 break;
             }
             // Early exit if we already have >= 2 finished candidates and even the best active beam
@@ -2573,6 +2559,19 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 });
             }
             active = next_active;
+        }
+
+        if let Some(pool) = pool.filter(|_| !self.llama.is_aborted()) {
+            // Measure the selected prompt before rescue, penalties and rescore change the scores.
+            pool.search_logp = finished
+                .iter()
+                .zip(&eos_log_probs)
+                .filter(|(item, lp)| item.edit_kind == EditKind::Exact && lp.is_finite())
+                .map(|(_, lp)| lp / rlen.max(1) as f32)
+                .reduce(f32::max);
+            if exhausted {
+                record_beam_evidence(pool, &finished, &eos_log_probs, rlen);
+            }
         }
 
         // Also rescue any active beam that already reached reading end (if budget ran out before EOS)
@@ -2949,14 +2948,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         if self.llama.is_aborted() {
             return None;
         }
-        let left_tail: String = left_context
-            .chars()
-            .rev()
-            .take(48)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let left_tail = Self::sanitize_zenz_left_context(left_context, 48);
         let prompt = match self.config.prompt_format {
             PromptFormat::ZenzV3 => format!("\u{ee02}{left_tail}\u{ee01}"),
             PromptFormat::KaeruCoreV1

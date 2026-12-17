@@ -386,6 +386,8 @@ impl CursorState {
         vals.sort_by(|a, b| {
             a.penalty
                 .total_cmp(&b.penalty)
+                // A pending Latin fragment cannot consume the next Japanese particle.
+                .then_with(|| b.pending.is_empty().cmp(&a.pending.is_empty()))
                 .then_with(|| b.pos.cmp(&a.pos))
                 .then_with(|| a.pending.cmp(&b.pending))
         });
@@ -411,6 +413,45 @@ pub struct ReadingAligner<'a> {
 impl<'a> ReadingAligner<'a> {
     pub fn new(kanji: &'a KanjiReadingsTable, personal: Option<&'a PersonalIndex>) -> Self {
         Self { kanji, personal }
+    }
+
+    /// Require an exact alignment after one local edit. An unconstrained
+    /// rewrite can otherwise delete a word or silently change a proper name.
+    pub(crate) fn verifies_repair(&self, reading: &str, surface: &str) -> bool {
+        let mut chars: Vec<_> = reading.chars().collect();
+        if !(5..=24).contains(&chars.len())
+            || !chars
+                .iter()
+                .all(|&c| ('ぁ'..='ゖ').contains(&c) || c == 'ー')
+            || self.verify_surface(reading, surface, 0).complete
+        {
+            return false;
+        }
+        let matches = |edited: &[char]| {
+            let report = self.verify_surface(&edited.iter().collect::<String>(), surface, 0);
+            report.complete && report.penalty == 0.
+        };
+        for i in 1..chars.len() {
+            if chars[i - 1] == chars[i] {
+                let c = chars.remove(i);
+                if matches(&chars) {
+                    return true;
+                }
+                chars.insert(i, c);
+            } else {
+                chars.swap(i - 1, i);
+                if matches(&chars) {
+                    return true;
+                }
+                chars.swap(i - 1, i);
+            }
+            chars.insert(i, 'ん');
+            if matches(&chars) {
+                return true;
+            }
+            chars.remove(i);
+        }
+        false
     }
 
     /// Verifies a complete candidate surface against `reading`.
@@ -1232,5 +1273,24 @@ fn prune_breaks_ties_before_the_24_state_cutoff() {
     assert!(state.points[0].pending.is_empty(), "lost the completed path");
     for (point, ch) in state.points[1..].iter().zip('A'..='W') {
         assert_eq!(point.pending, ch.to_string(), "unexpected tied path at cutoff");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_requires_a_single_kana_edit_and_no_approximate_word_match() {
+        let mut bytes = b"KRUKLX01".to_vec();
+        bytes.resize(24, 0);
+        let table = KanjiReadingsTable::from_bytes(bytes).unwrap();
+        let a = ReadingAligner::new(&table, None);
+        assert!(a.verifies_repair("おねががいします", "おねがいします"));
+        assert!(a.verifies_repair("おねがいしすま", "おねがいします"));
+        assert!(a.verifies_repair("かたんです", "かんたんです"));
+        assert!(!a.verifies_repair("１０００です", "100です"));
+        assert!(!a.verifies_repair("かえるですす", "KZです"));
+        assert!(!a.verifies_repair("そのままです", "そのままです"));
     }
 }

@@ -18,7 +18,7 @@ pub enum CandidateLayer {
     ExplicitDelegate = 1,
     /// Rank #1 exact surface (neural best, GraphRAG/Rescore winner, or unrecognized-kana acronym).
     PrimaryExact = 2,
-    /// Verified typo repairs — strictly Rank #2+ by construction.
+    /// Repair proposals, separate from the exact anchor.
     VerifiedTypoRepair = 3,
     /// Date/digit-width rewriters, neural runner-up beams, phrase homophones (`期待：`), auxiliary ASCII.
     ContextualAltsAndRewrites = 4,
@@ -44,8 +44,9 @@ impl CandidateLayer {
 pub struct CandidatePool {
     buckets: [Vec<CandidateItem>; NUM_CANDIDATE_LAYERS],
     confidence: f32,
+    pub(crate) search_logp: Option<f32>,
     evidence: HashMap<String, (f32, f32)>,
-    repairs: Vec<(String, String, f32)>,
+    repairs: Vec<(String, String, f32, bool)>,
 }
 
 impl Default for CandidatePool {
@@ -59,6 +60,7 @@ impl CandidatePool {
         Self {
             buckets: std::array::from_fn(|_| Vec::new()),
             confidence: 0.,
+            search_logp: None,
             evidence: HashMap::new(),
             repairs: Vec::new(),
         }
@@ -107,8 +109,15 @@ impl CandidatePool {
     pub(crate) fn confidence(&self) -> f32 {
         self.confidence
     }
-    pub(crate) fn typo_support(&mut self, reference: &str, text: &str, delta: f32) {
-        self.repairs.push((reference.into(), text.into(), delta));
+    pub(crate) fn typo_support(
+        &mut self,
+        reference: &str,
+        text: &str,
+        delta: f32,
+        confirmed: bool,
+    ) {
+        self.repairs
+            .push((reference.into(), text.into(), delta, confirmed));
     }
     pub(crate) fn support(&mut self, text: &str, model: f32, context: f32) {
         let entry = self.evidence.entry(text.to_owned()).or_default();
@@ -267,17 +276,18 @@ impl CandidatePool {
             body.iter().map(|(item, e)| (item.text.as_str(), *e)),
             self.confidence,
         );
-        // A repair cannot change the leader. Use a comparison only against the
+        // Use a comparison only against the
         // actual winner, never against an anchor superseded by context.
         if !self.repairs.is_empty() {
             if let Some(&first) = order.first() {
                 let mut changed = false;
-                for (base, text, delta) in self.repairs {
+                for (base, text, delta, confirmed) in self.repairs {
                     if base == body[first].0.text {
                         if let Some((_, e)) =
                             body.iter_mut().find(|(c, e)| e.repair && c.text == text)
                         {
-                            e.context = delta;
+                            e.context = (delta / 3.).clamp(-1., 1.);
+                            e.corroborated = confirmed && delta >= 1.5;
                             changed = true;
                         }
                     }
@@ -434,6 +444,31 @@ mod tests {
         assert_eq!(first(0.1f32, true), "蕎麦");
         assert_eq!(first(0.1, false), "蕎");
         assert_eq!(first(1., true), "蕎");
+    }
+
+    #[test]
+    fn repair_needs_confirmation_against_the_actual_winner() {
+        let mut pool = CandidatePool::new();
+        pool.push(CandidateLayer::PrimaryExact, mk("ああ", EditKind::Exact));
+        pool.push(
+            CandidateLayer::VerifiedTypoRepair,
+            mk("あ", EditKind::CommonSlip),
+        );
+        for (base, delta, confirmed, first) in [
+            ("ああ", 3., false, "ああ"),
+            ("別", 3., true, "ああ"),
+            ("ああ", 0.5, true, "ああ"),
+            ("ああ", 3., true, "あ"),
+        ] {
+            let mut trial = pool.clone();
+            trial.typo_support(base, "あ", delta, confirmed);
+            let (out, _) = trial.finalize(10);
+            assert_eq!(out[0].text, first, "{base}, {delta}, {confirmed}");
+            assert_eq!(out.len(), 2);
+        }
+        pool.typo_support("ああ", "あ", 3., true);
+        pool.push(CandidateLayer::PersonalExact, mk("登録", EditKind::Exact));
+        assert_eq!(pool.finalize(10).0[0].text, "登録");
     }
 
     #[test]

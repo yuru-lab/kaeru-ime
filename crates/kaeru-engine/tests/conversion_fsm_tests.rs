@@ -210,6 +210,16 @@ fn conversion_fsm_traces_all_routes_and_layer_invariants() {
         res_typo.trace.layer_counts
     );
 
+    assert!(
+        res_typo
+            .trace
+            .stages
+            .windows(2)
+            .any(|pair| pair == [PipelineStage::RescoreContext, PipelineStage::EvaluateTypo]),
+        "compare repairs only after exact rescoring: {:?}",
+        res_typo.trace.stages
+    );
+
     // 6. ExplicitDelegate (calculator) > PrimaryExact invariant
     let res_calc = eng
         .convert(&ConvertRequest {

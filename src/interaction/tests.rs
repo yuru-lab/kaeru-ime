@@ -375,3 +375,40 @@ use std::time::{Duration, Instant};
             );
         }
     }
+
+#[test]
+fn selected_segment_repair_is_not_an_exact_history_pair() {
+    let mut session = Session::new(Engine::new(
+        crate::dictionary::Dictionary::demo(),
+        None,
+        Duration::from_millis(30),
+    ));
+    session.engine.set_history(true);
+    let first = session
+        .submit(Request {
+            reading: "きしゃのきしゃ".into(),
+            context: String::new(),
+            kind: InputKind::Normal,
+            private: false,
+        })
+        .unwrap();
+    let edit = session.resize_segment(first["revision"].as_u64().unwrap(), 0, -1).unwrap();
+    let segment = &mut session.active.as_mut().unwrap().segments[0];
+    let index = segment.candidates.len();
+    segment.candidates.push(SegmentCandidate {
+        text: "帰社先".into(),
+        source: "kaeru_neural_typo".into(),
+        cost: None,
+    });
+    let result = session
+        .select_segment(edit["revision"].as_u64().unwrap(), 0, Some(index), None)
+        .unwrap();
+    assert!(session.is_repaired_segment(0, "帰社先"));
+    assert!(!session.is_repaired_segment(1, "帰社先"));
+    let text = session.active.as_ref().unwrap().candidates.iter()
+        .find(|c| c.text.starts_with("帰社先")).unwrap().text.clone();
+    session.last_v2_commit_surface = Some("先日".into());
+    session.commit(result["revision"].as_u64().unwrap(), &text).unwrap();
+    assert_eq!(session.engine.history_len(), 0);
+    assert!(session.engine.history_bigrams_snapshot().is_empty());
+}

@@ -18,6 +18,11 @@ fn aligner_blocks_hallucination_and_allows_jukujikun_and_typos() {
     assert!(aligner.verify_surface("きもの", "着物", 0).complete);
     assert!(aligner.verify_surface("ばくそくすいろん", "爆速推論", 0).complete);
     assert!(aligner.verify_surface("さんびゃく", "３００", 0).complete);
+    let mixed = aligner.verify_surface("ふらったーでかいはつする", "Flutterで開発する", 0);
+    assert!(
+        mixed.complete,
+        "lost the Japanese suffix at the Latin boundary: {mixed:?}"
+    );
     let wowow = aligner.verify_surface(
         "ワウワウガセイサクニカタンスルコトハ",
         "WOWOWが制作に加担することは",

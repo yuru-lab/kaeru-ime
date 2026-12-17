@@ -137,6 +137,7 @@ struct ActiveSession {
     committed: bool,
     candidates: Vec<CombinedChoice>,
     user_surfaces: HashSet<String>,
+    repair_surface: Option<String>,
 }
 
 #[cfg(test)]
@@ -411,12 +412,7 @@ impl Session {
                         "user_dictionary" | "delegate_calc" | "delegate_number"
                     )
                 });
-                let left = req
-                    .left_context
-                    .split(" ||| ")
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
+                let context = req.left_context.clone();
                 if !result.candidates.is_empty()
                     && !result.candidates.iter().any(|c| {
                         matches!(
@@ -435,7 +431,7 @@ impl Session {
                 if live || delivery.demanded.load(std::sync::atomic::Ordering::Acquire) {
                     return converted;
                 }
-                let left = left.as_str();
+                let left = context.split(" ||| ").next().unwrap_or_default();
                 let mut rescored = Vec::new();
                 if !left.is_empty() && !priors.is_empty() {
                     if let Ok(pred) = v2.predict(&kaeru_engine::PredictRequest {
@@ -457,7 +453,7 @@ impl Session {
                 }
                 let mut extra = Vec::new();
                 if neural && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    extra = v2.predict_japanese_neural(left, &reading, 2, 90);
+                    extra = v2.predict_japanese_neural(&context, &reading, 2, 90);
                     if (3..=64).contains(&len) {
                         if let Some(top) = converted.first() {
                             extra.extend(v2.predict_continuations(left, top, 2, 120));
@@ -954,7 +950,6 @@ impl Session {
                 }
                 text
             };
-            let mut texts: Vec<String> = Vec::with_capacity(v2_cands.len() + 2);
             let mut seg_cands: Vec<SegmentCandidate> = Vec::with_capacity(v2_cands.len() + 2);
             let mut seen = HashSet::new();
             let mut user_surfaces = HashSet::new();
@@ -964,7 +959,6 @@ impl Session {
                     if cand.source == "user_dictionary" {
                         user_surfaces.insert(text.clone());
                     }
-                    texts.push(text.clone());
                     seg_cands.push(SegmentCandidate {
                         text,
                         source: cand.source,
@@ -977,9 +971,8 @@ impl Session {
                 if !lit.is_empty()
                     && lit.chars().count() <= 256
                     && seen.insert(lit.clone())
-                    && texts.len() < 64
+                    && seg_cands.len() < 64
                 {
-                    texts.push(lit.clone());
                     seg_cands.push(SegmentCandidate {
                         text: lit,
                         source: "literal".into(),
@@ -987,19 +980,22 @@ impl Session {
                     });
                 }
             }
-            let selected_text = texts
+            let selected_text = seg_cands
                 .first()
-                .cloned()
+                .map(|c| c.text.clone())
                 .unwrap_or_else(|| request.reading.clone());
 
-            // Pure-Rust Bunsetsu Segmentation for multi-clause Space conversion!
+            // Keep the repair whole. The original reading has no verified segment boundaries for it.
+            let repair_surface = seg_cands
+                .iter()
+                .find(|c| c.source == "kaeru_neural_typo")
+                .map(|c| c.text.clone());
             let segments: Vec<SegmentState> = {
-                let segmented = v2.segment_and_candidates(
-                    &request.reading,
-                    &selected_text,
-                    request.private,
-                    48,
-                );
+                let segmented = if repair_surface.as_ref() == Some(&selected_text) {
+                    Vec::new()
+                } else {
+                    v2.segment_and_candidates(&request.reading, &selected_text, request.private, 48)
+                };
                 if segmented.len() > 1 {
                     segmented
                         .into_iter()
@@ -1048,26 +1044,19 @@ impl Session {
             };
             drop(state);
 
-            let meta: Vec<CandidateMetadata> = texts
-                .iter()
-                .enumerate()
-                .map(|(idx, _)| CandidateMetadata {
-                    candidate_id: idx as u32,
-                    original_reading: request.reading.clone(),
-                    candidate_reading: request.reading.clone(),
-                    edit_kind: EditKind::Exact,
-                    mozc_rank: None,
-                    mozc_cost: None,
+            let candidates = seg_cands
+                .into_iter()
+                .map(|c| crate::Candidate {
+                    text: c.text,
+                    source: c.source,
                 })
                 .collect();
-            let mut snapshot =
-                self.engine
-                    .submit_external_with_metadata(request.clone(), texts, meta)?;
-            for (cand, sc) in snapshot.candidates.iter_mut().zip(seg_cands.iter()) {
-                if cand.text == sc.text && !sc.source.is_empty() {
-                    cand.source = sc.source.clone();
-                }
-            }
+            let snapshot = self.engine.submit_external_candidates_with_segments(
+                request.clone(),
+                candidates,
+                Vec::new(),
+                Vec::new(),
+            )?;
             let n_segs = segments.len();
             let seg0_texts: Vec<String> =
                 segments.iter().map(|s| s.selected_text.clone()).collect();
@@ -1113,6 +1102,7 @@ impl Session {
                 committed: false,
                 candidates,
                 user_surfaces,
+                repair_surface,
             });
             return Ok(self.project(snapshot));
         }
@@ -1384,6 +1374,7 @@ impl Session {
                 committed: false,
                 candidates,
                 user_surfaces,
+                repair_surface: None,
             });
             Ok(self.project(snapshot))
         }
@@ -1811,8 +1802,32 @@ impl Session {
         let snapshot = self.engine.poll(revision).ok_or("stale revision")?;
         Ok(self.project(snapshot))
     }
+    pub(crate) fn is_repaired_segment(&self, index: usize, text: &str) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|a| a.segments.get(index))
+            .is_some_and(|s| {
+                s.candidates
+                    .iter()
+                    .any(|c| c.source == "kaeru_neural_typo" && c.text == text)
+            })
+    }
+
     pub fn commit(&mut self, revision: u64, text: &str) -> Result<Value, String> {
         let committed_text = self.engine.commit_text(revision, text)?;
+        let repaired = self.active.as_ref().is_some_and(|a| {
+            a.repair_surface.as_ref() == Some(&committed_text)
+                || (a.segment_editing
+                    && a.candidates
+                        .iter()
+                        .find(|c| c.text == committed_text)
+                        .is_some_and(|c| {
+                            c.segment_texts
+                                .iter()
+                                .enumerate()
+                                .any(|(i, t)| self.is_repaired_segment(i, t))
+                        }))
+        });
         if let Some(active) = self.active.as_mut().filter(|a| a.revision == revision) {
             if !active.committed {
                 active.committed = true;
@@ -1820,7 +1835,7 @@ impl Session {
                 let reading = active.request.reading.clone();
                 let is_normal_public =
                     !active.request.private && active.request.kind == InputKind::Normal;
-                if is_normal_public && self.engine.history_enabled() {
+                if is_normal_public && self.engine.history_enabled() && !repaired {
                     if let Some(prev) = prev_surface.as_deref() {
                         self.engine
                             .record_history_bigram(prev, &reading, &committed_text);

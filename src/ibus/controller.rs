@@ -3431,6 +3431,7 @@ impl IbusBridge {
                 };
 
                 let mut committed_prefix = String::new();
+                let mut repaired = false;
                 let mut committed_reading = String::new();
                 for (i, seg) in segs.iter().enumerate().take(focused + 1) {
                     let r = seg["reading"].as_str().unwrap_or("");
@@ -3445,6 +3446,7 @@ impl IbusBridge {
                     } else {
                         seg["selected_text"].as_str().unwrap_or(r)
                     };
+                    repaired |= self.session.is_repaired_segment(i, t);
                     committed_prefix.push_str(t);
                 }
                 let mut tail_reading = String::new();
@@ -3468,7 +3470,7 @@ impl IbusBridge {
                     context_id,
                     Some(&committed_reading),
                     &committed_prefix,
-                    true,
+                    !repaired,
                 );
                 let next_snap = self.session.submit_unified_with_raw_ascii(
                     Request {

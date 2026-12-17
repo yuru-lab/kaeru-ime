@@ -73,7 +73,7 @@ pub fn rank<'a>(
     let anchor = unique.iter().find(|r| r.2.anchor).map(|r| r.3);
     let leader = unique.iter().position(|&(_, _, e, score)| {
         e.protected
-            || (!e.repair
+            || ((!e.repair || e.corroborated)
                 && (e.anchor
                     || anchor.is_none_or(|base| {
                         score > base + 0.08 && (bounded(e.context) > 0. || e.corroborated)

@@ -10,8 +10,8 @@
 //!   ├── MixedAsciiJapanese   -> ComposeMixedSegments -> ApplyPersonal -> FinalizePool -> Done
 //!   └── PureJapanese / RomajiConsonantRescue
 //!         -> DecodeJapanese
+//!         -> RescoreContext (exact beams only)
 //!         -> [EvaluateTypo (allow_typos and eligible reading)]
-//!         -> RescoreContext (Pro/Self Rescore + Micro-GraphRAG on Exact beams only)
 //!         -> EnrichCandidates (Rewriters / Acronym / Homophones / Kanji Tiers / Literals)
 //!         -> ApplyPersonal (private == false only)
 //!         -> FinalizePool (dedup + 2-slot literal reservation + trace)
@@ -39,8 +39,8 @@ pub enum PipelineStage {
     BuildStandaloneAscii,
     ComposeMixedSegments,
     DecodeJapanese,
-    EvaluateTypo,
     RescoreContext,
+    EvaluateTypo,
     EnrichCandidates,
     ApplyPersonal,
     FinalizePool,
@@ -505,19 +505,14 @@ impl ConversionPipelineFsm {
 
         engine.config.beam_width = saved_bw;
 
+        if beams.first().is_some_and(|b| b.text == ctx.norm) {
+            ctx.pool.search_logp = None;
+        }
         ctx.exact_beams = beams;
         ctx.blocked += blocked;
         ctx.is_chunked = is_chunked;
 
-        let should_eval_typo = req.allow_typos
-            && !ctx.is_chunked
-            && engine.config.mode == DecoderMode::ReadingCursorBeam;
-
-        if should_eval_typo {
-            Ok(PipelineStage::EvaluateTypo)
-        } else {
-            Ok(PipelineStage::RescoreContext)
-        }
+        Ok(PipelineStage::RescoreContext)
     }
 
     /// Detects short-utterance Top-1 distortions caused by noisy `left_context` (e.g. `ニカイ`,
@@ -594,28 +589,35 @@ impl ConversionPipelineFsm {
     ) -> PipelineStage {
         let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
         engine.llama.set_deadline(budget);
-        let exact_top = ctx.exact_beams.first();
-        let (typo_items, blk) =
-            engine.evaluate_typo_repairs(&ctx.norm, &ctx.effective_req, exact_top);
+        let reference = ctx.pool.primary_exact().cloned();
+        let exact_top = reference.as_ref();
+        let (typo_items, blk) = engine.evaluate_typo_repairs(
+            &ctx.norm,
+            &ctx.effective_req,
+            exact_top,
+            ctx.pool.search_logp,
+        );
         engine.llama.clear_deadline();
         ctx.blocked += blk;
 
-        // Structural invariant: typo candidates ALWAYS enter `VerifiedTypoRepair` (Rank #2+!)
-        for (item, delta) in typo_items {
+        for (item, delta, confirmed) in typo_items {
             if let Some(reference) = exact_top.filter(|_| delta.is_finite() && delta != 0.0) {
-                ctx.pool
-                    .typo_support(&reference.text, &item.text, (delta / 3.0).clamp(-1.0, 1.0));
+                ctx.pool.typo_support(
+                    &reference.text,
+                    &item.text,
+                    delta,
+                    confirmed && ctx.verified_raw_ascii.is_some(),
+                );
             }
             ctx.pool.push(CandidateLayer::VerifiedTypoRepair, item);
         }
-        PipelineStage::RescoreContext
+        PipelineStage::EnrichCandidates
     }
 
     fn step_rescore_context<L: LexiconProvider>(
         engine: &mut ConversionEngine<L>,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
-        // Rescore & GraphRAG operate strictly on `exact_beams` so typo repairs can NEVER be promoted to Rank #1!
         if ctx.exact_beams.len() >= 2 {
             let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
             engine.llama.set_deadline(budget);
@@ -642,7 +644,14 @@ impl ConversionPipelineFsm {
                 }
             }
         }
-        PipelineStage::EnrichCandidates
+        let should_eval_typo = ctx.effective_req.allow_typos
+            && !ctx.is_chunked
+            && engine.config.mode == DecoderMode::ReadingCursorBeam;
+        if should_eval_typo {
+            PipelineStage::EvaluateTypo
+        } else {
+            PipelineStage::EnrichCandidates
+        }
     }
 
     fn step_enrich_candidates<L: LexiconProvider>(
@@ -857,7 +866,7 @@ impl ConversionPipelineFsm {
         // 5c. Micro-GraphRAG zero-copy 1-hop contextual disambiguation (<0.2ms, +0 MiB RssAnon):
         //     Evaluates exact non-rewriter candidates across `ContextualAltsAndRewrites` + `LexiconCommonKanji`
         //     (so `beam_width=1` homophones like `橋/端/箸` get disambiguated cleanly without ever touching
-        //     `ExplicitDelegate` or promoting `VerifiedTypoRepair` to Rank #1!).
+        //     `ExplicitDelegate` or `VerifiedTypoRepair`).
         Self::apply_graph_rag_disambiguation(engine, ctx);
 
         // 6. Guaranteed hiragana & katakana literals (reserved 2 tail slots)

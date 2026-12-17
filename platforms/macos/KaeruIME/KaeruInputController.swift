@@ -664,7 +664,7 @@ final class KaeruInputController: IMKInputController {
         let rightStr = safeReadSubstring(from: textInput, range: rightRange) ?? ""
 
         let combined = leftStr + rightStr
-        let cursorChars = leftStr.count
+        let cursorChars = leftStr.unicodeScalars.count
         _ = KaeruBridge.shared.sendSimple([
             "type": "set_surrounding_text",
             "context_id": contextId,

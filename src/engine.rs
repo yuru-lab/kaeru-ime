@@ -408,7 +408,9 @@ impl Engine {
                 Err("conversion already committed".into())
             };
         }
-        self.history.commit(&current.request, &text);
+        if current.snapshot.candidates[index].source != "kaeru_neural_typo" {
+            self.history.commit(&current.request, &text);
+        }
         current.committed = Some(text.clone());
         // Freeze chosen candidates; a later result can never change a committed value.
         current.waiting = false;
@@ -662,6 +664,24 @@ mod tests {
         let s = e.submit(r("はし")).unwrap();
         assert!(e.commit(s.revision, 999).is_err());
         assert!(e.commit(s.revision + 1, 0).is_err());
+    }
+    #[test]
+    fn corrected_surface_is_not_learned_under_the_mistyped_reading() {
+        let mut e = Engine::new(Dictionary::demo(), None, Duration::from_millis(30));
+        e.set_history(true);
+        let s = e
+            .submit_external_candidates_with_segments(
+                r("おねががい"),
+                vec![Candidate {
+                    text: "お願い".into(),
+                    source: "kaeru_neural_typo".into(),
+                }],
+                vec![],
+                vec![],
+            )
+            .unwrap();
+        e.commit_text(s.revision, "お願い").unwrap();
+        assert_eq!(e.history_len(), 0);
     }
     #[test]
     fn history_changes_rank() {
