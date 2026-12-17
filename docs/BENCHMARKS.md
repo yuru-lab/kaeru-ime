@@ -418,3 +418,38 @@ python3 scripts/release_quality.py --report target/before.json -- "$OLD" "${args
 python3 scripts/release_quality.py --report target/after.json -- "$NEW" "${args[@]}"
 python3 scripts/repair_bench.py "$OLD" "$NEW" "${args[@]}" > target/repairs.json
 ```
+
+## Draft verification
+
+This follow-up compares `34418e3` with `82b9106` using the same Linux CPU, Kaeru Large Q5_K_M, four threads, beam setting, lexicon and JSONL protocol as the [inference audit](#inference-audit). There was no retraining. Each pair ran on two resident release builds, reversing which one went first on successive inputs of each kind. The 90 release conversions alternate by input index and exclude predictions. Each row counts accepted spellings within the first 1, 3 and 10 displayed choices. The timer runs from Space until the candidate list returns. Enter must commit the displayed leader.
+
+| Input set | Count | Previous Top 1 / 3 / 10 | New Top 1 / 3 / 10 | Median ms, previous → new | p95 ms, previous → new |
+|---|---:|---:|---:|---:|---:|
+| Release, clean | 80 | 72 / 74 / 75 | 72 / 75 / 76 | 142.9 → 110.7 | 298.9 → 276.4 |
+| Release, typo | 10 | 4 / 4 / 4 | 4 / 4 / 4 | 117.7 → 99.6 | 218.8 → 310.6 |
+| Existing controls, clean | 70 | 67 / 68 / 69 | 67 / 68 / 69 | 73.7 → 67.1 | 199.6 → 154.2 |
+| Existing controls, typo | 30 | 3 / 10 / 10 | 7 / 17 / 17 | 95.7 → 86.1 | 185.8 → 227.3 |
+| Additional controls, clean | 70 | 66 / 68 / 69 | 66 / 68 / 69 | 64.4 → 79.7 | 167.1 → 173.1 |
+| Additional controls, typo | 30 | 1 / 7 / 7 | 3 / 13 / 13 | 132.2 → 118.8 | 320.4 → 270.1 |
+| All clean | 220 | 205 / 210 / 213 | 205 / 211 / 214 | 77.0 → 83.3 | 274.7 → 245.2 |
+| All typos | 70 | 8 / 21 / 21 | 14 / 34 / 34 | 109.5 → 109.0 | 263.7 → 270.1 |
+| All conversions | 290 | 213 / 231 / 234 | 219 / 245 / 248 | 83.1 → 86.3 | 274.3 → 254.1 |
+
+All 220 clean leaders were identical, including the 15 outside the accepted answers. No repair took first on clean inputs. No accepted Top 10 answer disappeared. The release input 今駅に着きました improved from missing to second. Its leader remains 今役につきました.
+
+On the 30 existing typos, the prior forced EE09 run found 16 accepted answers. The IME previously retained 9 of these in the top ten. It now retains all 16. Of the seven recovered answers, 変更お願いします, 助かりました, 領収書をください and 配達時間を指定する now lead. 調査中です, お先に失礼します and 検索結果を表示する are second. The first implementation also changed にゅうりょくをやりまおす to 入力をやります. Restricting the vowel edit stopped that automatic rewrite. The intended 入力をやり直す remains missing.
+
+The [additional controls](../scripts/repair_blind.tsv) were written separately and frozen before the first run. That run gave 3 / 12 / 12 on typos and exposed a lost ending variant. Preserving independent grammar variants recovered 外で待ってます. Both fixtures are now regression tests. They cannot provide an independent estimate of generalization. The first [fixture](../scripts/repair_controls.tsv) also exposed a lost alternative for きぷをなくした. The tag suggested キープを失くした. Dictionary expansion now retains 切符をなくした as a manual option.
+
+Mean Space latency changed from 113.8 to 107.5 ms. Decoder calls fell from 5,895 to 4,488. The median increased by 3.2 ms across all inputs. For the same input, 131 pairs were faster and 159 slower, with a median paired increase of 8.3 ms. The lower average comes from larger savings on some expensive inputs. A draft still costs a prefill whenever the old trigger would have skipped the model. Timing depends on the input mix and CPU load.
+
+The release check including prediction scored 86.6 against 85.9 previously. Top 1 / 3 / 10 changed from 80 / 88 / 89 to 80 / 89 / 90. The key p95 was 0.146 ms and the short Space p95 was 156.7 ms. On the separate ranking fixture, the completed-input popup and Space each scored 84/90 first choices, with zero takeovers. On the ten release typos, immediate, running and settled Space agreed and live matched the leader. The normal replay used ten direct and twenty prepared searches. At 60 ms between keys on twelve inputs, median immediate Space was 40.156 ms and live preview 85.235 ms. Immediate Space reused 197 of 223 prompt tokens.
+
+A separate high-load run of the same decoder before the final commit bookkeeping fix had a Space median of 203.8 → 191.9 ms and p95 of 763.4 → 567.8 ms across 290 paired inputs. Both 70-input clean subsets had slower medians in that run. Auxiliary predictions exceeded their budgets, the release check failed and a paced live preview disagreed with Space on `hashi`. Some contextual checks overlapped other work. Isolated checks were repeated with the original deadlines. This leaves a risk of missing a live update under saturation. Native macOS performance is unverified.
+
+Use the same `args` as above. The comparison fails if a previously correct clean leader loses credit or an accepted answer leaves the top ten.
+
+```bash
+python3 scripts/repair_bench.py "$OLD" "$NEW" "${args[@]}" > target/controls.json
+python3 scripts/repair_bench.py --fixture scripts/repair_blind.tsv "$OLD" "$NEW" "${args[@]}" > target/extra.json
+```
