@@ -189,6 +189,36 @@ For 22 readings with and without left context in each mode, the settled leader, 
 
 Repeated fresh-process conversion of `redhisuwodounyuusuru` sometimes dropped the suffix in the baseline (3 of 10 trials). The reading cursor now uses pending text to resolve equal penalties at the same position before retaining 24 paths. All 30 trials with this change yielded `Redisを導入する`. This is a regression check on one input.
 
+### Normal candidates and Space
+
+The follow-up compares `d384bd0` with `1e002e7` on the same Linux CPU and assets. Both runs used the updated typing probe below. It times Space after each settled reading and resets without committing. The six phrases, context, warm-up and three passes are as above. Latency is in milliseconds.
+
+| Mode | Left context | Operation | Samples | Median before → after | p95 before → after |
+|---|---|---|---:|---:|---:|
+| Normal | No | Key | 237 | 0.042 → 0.057 | 0.195 → 0.241 |
+| Normal | No | Candidate list | 18 | 571.359 → 500.457 | 602.651 → 500.556 |
+| Normal | No | Space after settlement | 18 | 50.451 → 46.637 | 106.172 → 93.396 |
+| Normal | Yes | Key | 237 | 0.070 → 0.080 | 2.658 → 2.822 |
+| Normal | Yes | Candidate list | 18 | 601.752 → 500.509 | 617.230 → 500.682 |
+| Normal | Yes | Space after settlement | 18 | 77.373 → 56.870 | 105.214 → 82.030 |
+| Live | No | Key | 237 | 0.032 → 0.033 | 0.065 → 0.058 |
+| Live | No | Preview | 18 | 40.664 → 40.704 | 135.735 → 135.763 |
+| Live | No | Space after settlement | 18 | 46.048 → 47.023 | 91.272 → 86.327 |
+| Live | Yes | Key | 237 | 0.032 → 0.032 | 0.062 → 0.057 |
+| Live | Yes | Preview | 18 | 55.829 → 55.825 | 152.252 → 151.221 |
+| Live | Yes | Space after settlement | 18 | 61.185 → 59.069 | 93.819 → 86.323 |
+| Normal | Yes | Resumed typing | 18 | 0.185 → 0.209 | 0.283 → 0.573 |
+
+Previously normal mode began context scoring at the end of the pause. A separate instrumented run over 168 normal requests (28 inputs, two contexts and three passes) measured 77.4 ms median and 117.3 ms p95 from the start of prediction work to the final merge. The worker now starts up to 120 ms before display. The default first poll is at 380 ms. The earliest automatic display remains 500 ms. A pause of 110 ms or less has no advance start. A user who resumes between 380 and 500 ms can trigger extra work that gets cancelled.
+
+In that profile, 4.08 of the 4.37 seconds in the full Japanese decode stage went to model calls. Neural completion and continuation used to replace the conversion prompt in the KV cache. Keeping them on another sequence lets Space reuse matching prompt tokens while still running full search, typo repair and rescoring. Both this cache reuse problem and the macOS host reads predated the FSM. The earlier Space slowdown cannot be attributed solely to the FSM. macOS now skips those synchronous host reads and the IPC round trip while composing. The core accepts surrounding text only while idle.
+
+A separate test used the 22 readings above, with and without context, a 60 ms pause and a fresh process per input, alternating build order. Space after normal predictions fell from 33.402 to 23.889 ms median and 84.109 to 66.148 ms p95 (44 pairs). After live previews it rose from 26.047 to 28.068 ms median and 70.953 to 73.534 ms p95 (44 pairs). Both modes together went from 30.400 to 26.582 ms median and 78.633 to 73.534 ms p95. All 88 pairs matched on preedit, displayed candidates in order, Space list and subsequent Enter commit. In a separate normal-mode run with left context, Space at 5, 45, 83 and 110 ms after dispatch matched immediate Space on all six phrases at each offset. All 24 obsolete polls were ignored.
+
+Space immediately after typing cannot reuse a preview that has yet to run. We ran four alternating passes over 37 release conversions of up to 24 keys with learning disabled (148 samples per build per mode). Normal input took 51.330 → 53.413 ms median and 132.613 → 127.819 ms p95. The candidate lists matched across all pairs. Private input took 56.996 → 53.866 ms median and 146.570 → 155.614 ms p95. The release suite's own single pass had a short Space p95 of 141.624 → 147.689 ms. These measurements do not establish a reliable immediate Space speedup.
+
+The release suite matched every top-ten list and rank on all 100 cases. Top-1/3/10 remained 71/81/86 and the score remained 79.5. Each build recorded 100 full and ten preview conversions with 2,723 decode calls and no reported inference failures. Mac input-to-screen timing, the Swift build and GPU cancellation remain unverified.
+
 ### Reproducing the typing and early Tab checks
 
 Set `LLAMA_LIB`, `MODEL` and `LEXICON` to the local shared library, GGUF file and lexicon directory. Use a release build. The probe isolates settings and history in temporary directories.
