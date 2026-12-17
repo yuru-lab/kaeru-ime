@@ -279,3 +279,76 @@ python3 scripts/release_quality.py --report target/quality.json -- \
   target/release/kaeru-ime ibus-stdio --user-config \
   --llama-dylib "$LLAMA_LIB" --model "$MODEL" --lexicon-dir "$LEXICON"
 ```
+
+## Contextual candidate ranking
+
+Linux x86-64, Core i5-12600, CPU inference, release builds. The comparison runs from `9637e43` (the same code as `a7ac52d`) to `d747548` and uses the same local `kaeru-large-Q5_K_M`, shared library and lexicon. The [release questions](../scripts/release/quality-cases.md) and model hashes matched. These are local JSONL engine results. They do not measure OS rendering or Mac Metal inference.
+
+| Release set | Old Top-1 / 3 / 10 | New Top-1 / 3 / 10 |
+|---|---:|---:|
+| Explicit Space, 90 | 71 / 76 / 77 | 71 / 76 / 77 |
+| Settled predictions, 10 | 0 / 6 / 10 | 4 / 10 / 10 |
+| Combined, 100 | 71 / 82 / 87 | 75 / 86 / 87 |
+
+The weighted score rose from 80.2 to 83.0. All 90 Space winners and all accepted ranks matched, including 15/15 homophones at rank one. Eight predictions moved up and two stayed put. For example, 携帯電話 moved from fifth to second. ありがとう stayed second. Typo repair (21 points) and mixed input (54) remain weak. Neither the 85-point goal nor the 70-point goal for every category is met.
+
+Early Tab stayed at 12/14/16 on 24 development inputs and 175/220/241 on 361 regression inputs (Top-1/3/10). A separate paced replay reused 197 of 223 prompt tokens across twelve immediate conversions. Space reused a single search per input in both modes. The Rust settings and protocol tests passed locally with the workspace, as did Clippy and the macOS ARM64 Rust cross-check. Native macOS and Windows behavior and energy use remain unverified.
+
+### Left context and completion
+
+[ranking_bench.py](../scripts/ranking_bench.py) uses isolated settings, empty history, learning off and private mode off. A 60 ms popup delay shortens correctness runs. Archived baselines A and B used 500 ms and graded the same settled state. Both runs on the third file used 60 ms. Each file has 30 groups of five inputs. Each group pairs two completion requests and two complete inputs with different surrounding text. A fifth input has no context and counts under both intents. Mean reciprocal rank (MRR) gives zero for a missing answer. Higher is better. “Up / down / same” counts all 90 completion ranks, including missing answers.
+
+| Fixture | MRR old → new | Top-3 old → new | Top-10 old → new | Up / down / same | Complete Top-1 in popup and Space, both builds |
+|---|---:|---:|---:|---:|---:|
+| [Regression A](../scripts/ranking_holdout.tsv) | .1665 → .1931 | 30 → 34 | 33 → 39 | 11 / 10 / 69 | 87/90 |
+| [Regression B](../scripts/ranking_confirmation.tsv) | .1934 → .2424 | 34 → 41 | 37 → 45 | 13 / 8 / 69 | 85/90 |
+| [Fresh evaluation](../scripts/ranking_blind.tsv) | .1315 → .2175 | 20 → 35 | 32 → 43 | 23 / 2 / 65 | 84/90 |
+
+The first two sets informed tuning. The third was frozen separately. The first run on that set preceded the final stabilization of lower-ranked alternatives. Completion results and all correct first choices were unchanged by that fix. Its completion MRR rose from .1785 to .2642 with left context and from .0375 to .1242 without it. The two regressions were `soudesu-empty` (4 → 6) and `jikann-extend1` (2 → 4). Even after the change, only 2/90 completions led this list and 47/90 were absent from the visible candidates. No previously correct first choice was lost on the complete-input controls.
+
+All 270 complete inputs had the same final Space list for immediate, in-flight and settled conversion. Every live leader matched Space. Each fixture recorded 240 prepared and 90 direct full searches on the normal path. There were no duplicate conversions, timeouts or inference failures in these final runs. The baseline reported 6, 14 and 5 cancelled auxiliary calls respectively and changed the first choice for `soba-stop1` on immediate Space. Across all three suites, 256/270 complete inputs were correct at rank one in both builds. Of the remaining 14, accepted Space ranks improved for three inputs and fell for three (`tori-empty` from third to fourth, `kata-stop1` and `kata-stop2` from second to third).
+
+To compare two release binaries, set the model variables as above and use fresh result files for each fixture. The baseline can exit 1 on a timing mismatch or cancelled auxiliary work. Inspect the reported errors even when it writes a usable JSON file.
+
+```bash
+args=(ibus-stdio --user-config --llama-dylib "$LLAMA_LIB" --model "$MODEL" --lexicon-dir "$LEXICON")
+python3 scripts/ranking_bench.py --fixture scripts/ranking_blind.tsv -- "$OLD" "${args[@]}" > target/old.json
+python3 scripts/ranking_bench.py --fixture scripts/ranking_blind.tsv --baseline target/old.json -- "$NEW" "${args[@]}" > target/new.json
+```
+
+### What contributed
+
+In a separate instrumented build before the final dictionary tie fix, on the third fixture, zeroing the explicit context term gave .2174 MRR and 36 in the top three. Zeroing the confidence bonus gave .2175 and 35. Both retained 84/90 correct complete inputs and had zero takeovers. These ablations kept generation, its context, and the model's existing rescoring active. They isolate the additional ranking terms only. Neither establishes a material gain from the new term in isolation. Synthetic tests cover situations where either term changes the winner.
+
+All 100 release cases together recorded 2,819 decode calls inside conversion and 32 reused prompt tokens in each build. A separate counter on the ten prediction inputs recorded another 141 calls outside conversion and 144 inside, 285 total in each build. These diagnostic counters and term switches were kept outside production code. When compilation and concurrent model runs saturated the host, an intermediate release run failed a conversion deadline. The completed comparisons below run each binary separately with unmodified inference deadlines.
+
+### Paired latency
+
+Each pair alternates which binary runs first. CPU affinity was 2,4,6,8 with four threads and beam width 1. Each process warmed up on `kaigi`, used the same left context as [typing_bench.py](../scripts/typing_bench.py), then typed `hashi`, `henkan`, `ashitanokaigi` at 60 ms per key and `nihongo`, `keitaidenn`, `ariga` in bursts. Normal mode pressed Space immediately except for `ariga`, where it waited for the default 500 ms popup. Live mode waited for the preview before Space. CPU is child user plus system time per six-input process. Each row compares milliseconds.
+
+The tolerance for each statistic is the 95th percentile of absolute within-pair differences across ten baseline vs baseline pairs. The upper bound is the 97.5th percentile of 3,000 paired bootstrap deltas (new minus old, resampling whole pairs). A smaller observed p95 alone does not establish non-regression.
+
+The first ten pairs on the final build left three tail estimates uncertain. We retained all measurements and added twenty pairs. The table uses only those 30 final pairs (120 processes). Earlier development builds were timed separately and excluded.
+
+| Operation | Old median | New median | Old p95 | New p95 | Upper bound for p95 change | Tolerance |
+|---|---:|---:|---:|---:|---:|---:|
+| Normal key | 0.293 | 0.291 | 2.992 | 3.007 | +0.147 | 0.504 |
+| Space immediately after paced typing | 50.421 | 49.971 | 72.429 | 81.889 | +14.860 | 64.199 |
+| Space immediately after a burst | 45.053 | 45.157 | 61.921 | 78.331 | +37.327 | 24.588 |
+| Normal popup | 500.384 | 500.357 | 500.445 | 501.072 | +2.485 | 0.602 |
+| Space after popup | 0.354 | 0.333 | 0.466 | 0.428 | +0.068 | 0.358 |
+| Live key | 0.157 | 0.153 | 3.158 | 3.214 | +0.190 | 1.933 |
+| Live preview | 85.203 | 85.237 | 159.655 | 160.037 | +46.237 | 165.908 |
+| Space after preview | 0.307 | 0.315 | 1.004 | 1.051 | +0.997 | 0.696 |
+
+All medians were within the premeasured error bounds. Median CPU time was 2,004.3 → 2,004.0 ms in normal mode and 2,802.1 → 2,797.7 ms in live mode. There is no clear speedup. **The mixed workload did not meet the full non-regression criterion.** Its p95 bounds exceeded tolerance for burst Space, popup and Space after preview. The paced Space p95 also rose by 9.46 ms, within a particularly wide tolerance. The burst outliers were on `keitaidenn`, where the median was 51.62 → 51.12 ms but the longest three new runs took 86–102 ms.
+
+To check reproducibility we isolated the three operations, retaining the same commands, warm-up, alternating order and thresholds. These are different workloads and cannot replace the mixed run.
+
+| Focused check | Pairs | Median old → new (ms) | p95 old → new (ms) | Upper bound for p95 change (ms) |
+|---|---:|---:|---:|---:|
+| Normal popup, `ariga` | 80 | 500.396 → 500.382 | 500.946 → 500.726 | +0.135 |
+| Normal Space after bursts, `nihongo` and `keitaidenn` | 60 | 42.940 → 30.513 | 51.874 → 52.933 | +6.049 |
+| Live Space after the same two previews | 60 | 0.206 → 0.208 | 0.985 → 0.316 | +0.251 |
+
+All three focused checks passed their bounds. The original tail differences did not reproduce at the same magnitude. Overall latency non-regression remains unverified for the mixed workload. Keep the change off the release branch until the mixed p95 uncertainty is resolved and the Mac measurements are available.
