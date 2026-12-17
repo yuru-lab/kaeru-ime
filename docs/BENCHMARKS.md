@@ -247,6 +247,26 @@ On the 24 development contexts, normal settled Top-1/3/10 went from 19/19/22 to 
 
 The idle probe on `8098daf` used the same GGUF as both primary model and rescorer. After reset and 62 seconds without input, both mappings disappeared from Linux `/proc/PID/maps`. RSS fell from 223 to 64 MiB and returned to 224 MiB after the next conversion. The earlier run reached 44 MiB idle. Both runs preserved the live text and the entire Space list for `ashitanokaigi`. Typing through live settlement and Space took 118 ms before and 118 ms after idle in one run, 315 and 406 ms in the other. Two observations cannot establish a reliable cold-start cost.
 
+### Inference while typing
+
+The Linux release probe compared `f0596d2` with the prefill implementation in `d2d0a9b`. It used the same CPU, weights and options as the shared conversion tests. In each mode we warmed up once and typed the six phrases above plus `hashi taishou koushou kanji kaeru shiyou` with left context. Each key started 60 ms after the preceding key, with timer processing between keys. Normal Space followed the last key reply immediately, without a final poll. Live measurement stopped at the final preview, then checked Space. Four passes alternated build order. The repeated run preceded a final clamp to the existing job and stage deadlines. The final build also ran the single pass included in the script below.
+
+| Operation | Samples per build | Median ms before → after | p95 ms before → after |
+|---|---:|---:|---:|
+| Normal key | 456 | 0.285 → 0.282 | 3.263 → 3.248 |
+| Immediate normal Space | 48 | 53.369 → 48.608 | 102.183 → 83.772 |
+| Live key | 456 | 0.160 → 0.163 | 0.227 → 0.234 |
+| Live display after the last key | 48 | 93.911 → 82.055 | 181.031 → 141.051 |
+| Space after live display | 48 | 0.298 → 0.315 | 0.774 → 0.747 |
+
+All 96 Space candidate lists matched in order. Every live leader matched Space. In each normal pass 197 of 223 tokens in the first prompts for Space were already in KV. The model still needs to evaluate changed tokens, generate output, correct typos and rescore. The script reports prompt reuse separately from decode work within each search.
+
+The optimization trades CPU time for shorter waits. Total child user and system time over four passes, including process startup and warm-up, increased from 14.28 to 23.66 CPU seconds in normal mode and 34.48 to 47.58 in live mode. An initial trial generating full normal candidates on every completed kana took 15.95 CPU seconds in one cold pass versus 3.21 before. Median immediate Space increased from 53.60 to 60.82 ms in that trial. Allowing up to 80 ms from dispatch before continuing past prefill avoids generating candidates for many intermediate readings. Space ends this wait immediately. An 85 ms display hold on short non-boundary readings suppresses transient output such as 足た while typing あした at 80 ms per key.
+
+In a separate burst test, the client sent 37 normal inputs up to 24 keys long without servicing timers between characters. It pressed Space immediately, alternating build order over four passes. All 148 candidate lists matched, with 2,576 decode calls on each build. Median Space was 56.238 → 58.395 ms, p95 was 148.133 → 148.506 ms. There was no demonstrated speedup without an opportunity to prefill. The original six-phrase burst probe with left context measured 86.261 → 82.610 ms median for live display and 500.439 → 500.331 ms for the normal popup.
+
+The case file and model hashes matched. All 100 release top-ten lists and ranks were identical, with 80.2 points, Top-1/3/10 of 71/82/87 and 2,819 decode calls in each run. The macOS Rust target passed a cross-check. InputMethodKit rendering, Metal timing, power draw and the best delays for Mac hardware remain unverified.
+
 ### Reproducing the typing and early Tab checks
 
 Set `LLAMA_LIB`, `MODEL` and `LEXICON` to the local shared library, GGUF file and lexicon directory. Use a release build. The probe isolates settings and history in temporary directories.

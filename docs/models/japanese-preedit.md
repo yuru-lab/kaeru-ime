@@ -13,7 +13,7 @@
 | 入力先・モード・composition_id・アクセス許可 | 親コントローラ | 遷移への入力。対象の差し替え前に旧編集へ Clear または End を送る |
 | 生のキー列、かな、カーソル | 親の `ComposingState.buf`（`PreeditBuffer`） | キー判定・描画・確定。親が編集後の読みと末尾の状態を渡す |
 | 表示世代、表示用の先頭、現在の候補、選択位置 | `Prediction::step` | 表示・キー判定は射影。選択位置は Selecting だけが持つ |
-| 予約・期限・必要な仕事 | `Prediction::step` | OS のタイマーは予約の写し。OS は仕事の有効性を決めない |
+| 予約・期限・候補生成開始時刻・必要な仕事 | `Prediction::step` | OS のタイマーは予約の写し。OS は仕事の有効性を決めない |
 | モデルと KV キャッシュ、物理的な実行・結果置き場 | セッションの推論実行先 | 依頼の不変な写しを読み、仕事 ID 付きの結果を返す。編集状態に書き込めない |
 
 ## 制御状態とデータ
@@ -22,12 +22,12 @@
 |---|---|
 | Editing | 予約なし。表示用の先頭や現在の候補はあってよい |
 | Waiting | 停止待ちの種類（通常・ライブ）、発火時刻、表示解禁時刻、予約 ID |
-| Running | 依頼済みの仕事 ID、表示解禁時刻、終了期限、次回の予約 ID。実行待ちと回収前の完了を含む |
+| Running | 依頼済みの仕事 ID、候補生成開始時刻、表示解禁時刻、終了期限、次回の予約 ID。実行待ちと回収前の完了を含む |
 | Ready | 回収した表示候補と本変換を照合する仕事 ID。予約なし。時刻依存など再利用できない結果もある |
 | Selecting | 空でない現候補集合と有効な選択位置。予約・仕事なし |
 | Closed | 編集データなし。終端を表す。親が所有権を手放せばよく、終了フラグは不要 |
 
-- 開いている状態は原文を一つ持つ。表示用の先頭は読みの一致する範囲だけを描画に使い、後続かな・未完成のローマ字を必ず連結する。単独では候補にも学習対象にもならない。先頭は対応する読み・表記・成功結果を Poll で受理した単調時刻を一緒に持つ。進捗判定に使う文字数はこの読みから求める。先頭がなければ前回の文字数は 0 で、前回からの時間制限はない。
+- 開いている状態は原文を一つ持つ。表示用の先頭は読みの一致する範囲だけを描画に使い、後続かな・未完成のローマ字を必ず連結する。単独では候補にも学習対象にもならない。先頭は対応する読み・表記を持つ。
 - 候補は「なし」「編集時の軽量候補」「停止後の通常候補」「ライブの全文候補」「手動変形」のいずれか。どれも現編集に属し、旧候補を別フィールドに残さない。Selecting は候補を引き取る。選択解除で同じ集合を戻す。表示可否と `has_predictions` は状態と候補の種類から導出する。未選択なら通常のポップアップは停止後、インラインのみなら軽量候補を即時表示。ライブは自動で一覧を開かない。
 - ライブの候補を選択可能にするには、生のキー列、読み全体、世代が一致し、未完成の末尾がないことが必要。部分結果からは表示用の先頭だけを作る。通常の補完は現在の入力を延ばしてよい。
 
@@ -41,7 +41,7 @@ stateDiagram-v2
     state Active {
         [*] --> Editing
         Editing --> Waiting: Edit (pause)
-        Editing --> Running: Edit (live boundary)
+        Editing --> Running: Edit (live kana)
         Waiting --> Running: Poll (due)
         Running --> Running: Poll (pending)
         Running --> Ready: Poll (conversion available)
@@ -79,7 +79,7 @@ stateDiagram-v2
 
 | 処理 | 入力、条件、次状態と効果 |
 |---|---|
-| 編集 | 開始、追加、削除、再変換からの復帰。原文を更新し世代を進め、旧一覧と選択を捨てる。空なら終了。末尾への追記で読みの先頭が一致する場合は、未完成のローマ字だけが増えた場合も先頭と受理時刻を保つ。その他の編集では両方を捨てる。下の予約規則で次状態を決め、直ちに描画 |
+| 編集 | 開始、追加、削除、再変換からの復帰。原文を更新し世代を進め、旧一覧と選択を捨てる。空なら終了。末尾への追記で読みの先頭が一致する場合は、未完成のローマ字だけが増えた場合も先頭を保つ。その他の編集では先頭を捨てる。下の予約規則で次状態を決め、直ちに描画 |
 | 消去 | 移動・Home・End、入力先の一時離脱、設定・履歴・許可・文脈変更。原文は保ち、必要ならカーソルを移す。世代を進め、先頭・候補・選択を消して Editing。再入時も旧予約を復活させない |
 | 選択 | 通常の候補巡回、↓、逆巡回。順方向は未選択なら先頭、選択済みなら次（末尾の次は先頭）。逆巡回は未選択なら末尾、選択済みなら前（先頭の前は末尾）。位置を決め Selecting。候補なしの ↓ は本変換、ほかは保持。選択中に自動更新しない |
 | 変形 | F6〜F10 等で現原文から一件の変形候補を作り Selecting。元の候補は捨てる |
@@ -99,14 +99,23 @@ stateDiagram-v2
 | 条件 | 次状態と効果 |
 |---|---|
 | 自動更新を許可しない、または検索できる読みがない | Editing。機密入力は親で遮断し、private では自動推論と学習を行わない |
-| ライブで変換対象、かつ未完成の末尾がなく節目に達した | Running。直ちに依頼し回収を予約 |
-| ライブで変換対象、それ以外の位置 | Waiting。末尾の停止待ちを予約 |
-| 通常でポップアップ有効、軽量候補ありまたは自動推論の対象 | Waiting。通常の停止待ちを予約 |
+| ライブで読みが完成 | Running。直ちに依頼。末尾が「か」のときは表示を 110 ms 保留。前回の表示からの増分が 3 文字未満で助詞などの区切りでないときは 85 ms 表示を保留 |
+| 通常で読みが完成し自動推論の対象 | Waiting。最短のタイマーで依頼し、一覧は設定時刻まで保留 |
+| 末尾に未完成のローマ字がある | Waiting。変換対象なら 110 ms 後、通常の設定時刻が先ならその時刻に依頼 |
+| 通常でポップアップ有効、軽量候補のみ | Waiting。設定時刻に表示 |
 | 上記以外 | Editing。通常のインラインのみなら軽量候補だけを使う |
 
-ライブは AI を許可した 2〜256 文字を対象とする。末尾が助詞などの区切りなら即時に依頼する。前回の受理から 3 文字以上進み、120 ms 以上経過したときも同様。最初の 3 文字には時間制限を設けない。未完成のローマ字と「か」で終わる読みは、次の語の一部である可能性があるので、どちらの条件でも即時依頼せず 110 ms 待つ。「あしたのかいぎ」の「か」で「明日の日」に置き換わるのを防ぐ。未完成の子音は原文から描き、語末の n は停止時に「ん」として検索できる。
+ライブは AI を許可した 2〜256 文字を対象とする。「あしたのかいぎ」の「か」で「明日の日」に置き換わるのを防ぐため、計算と表示の開始を分ける。未完成の子音は原文から描き、語末の n は停止時に「ん」として検索できる。
 
-通常も AI を許可した 2〜256 文字が対象。1 文字で左文脈と軽量候補が両方あるときは補完候補を再採点する。通常・ライブとも同じ仕事で Space と同じ探索幅・誤入力補正・文脈再採点・候補上限の本変換を一度だけ計算する。ライブは先頭を描画し、通常は辞書補完と続き予測を加えた表示用リストを作る。通常の 2〜4 文字では最初の補完と同音異義語の枠を残す。5 文字以上では続き予測と辞書補完を優先し、表示枠に余裕があれば本変換の別候補も少なくとも一つ残す。通常の一覧は設定時刻（既定 500 ms）まで開かない。通常の推論は入力が 110 ms 停止した時点、またはそれより短い設定時刻に発火する。ライブは上記の節目で前倒しする。辞書のみの予約とデモの再採点は設定時刻に発火する。
+通常も AI を許可した 2〜256 文字が対象。1 文字で左文脈と軽量候補が両方あるときは補完候補を再採点する。
+
+通常・ライブとも同じ仕事で Space と同じ探索幅・誤入力補正・文脈再採点・候補上限の本変換を一度だけ計算する。ライブは先頭を描画し、通常は辞書補完と続き予測を加えた表示用リストを作る。通常の 2〜4 文字では最初の補完と同音異義語の枠を残す。5 文字以上では続き予測と辞書補完を優先し、表示枠に余裕があれば本変換の別候補も少なくとも一つ残す。通常の一覧は設定時刻（既定 500 ms）まで開かない。辞書のみの予約とデモの再採点は設定時刻に発火する。
+
+通常入力の処理順は次のとおり。打鍵に追い付けなかった世代は捨て、次の入力で最初から候補を探索する。変換の先頭トークンが一致するところまではモデルの KV を使える。
+
+1. 読みが完成したら、最短 1 ms のタイマーで起動する。連続する打鍵が先に届けば古い予約を消す。
+2. モデルは文脈と読みをトークン化し、保存済みの先頭と一致する部分を除いて計算する。次のトークンの分布を得るため最後の 1 トークン以上を必ず計算する。
+3. Running の候補生成開始時刻は、起動から 80 ms と一覧表示の 120 ms 前の早い方とする。すでに過ぎていれば直ちに生成する。この待ちを使うのは先頭のプロンプト処理が終わったときの一度だけ。Space が先に来れば生成を直ちに許可し、入力の変更なら待ちを解いて中断する。待ち時間は仕事とモデルの期限を超えない。
 
 ### 本変換の引き取り
 
@@ -130,14 +139,14 @@ stateDiagram-v2
 | 回収 | 終了期限以上 | 中断要求。下の不成立処理へ。完了と同時なら期限を優先 |
 | 回収 | 表示解禁前 | Running。結果を取り出さず、解禁時刻に再予約 |
 | 回収 | 期限内で未完了 | Running。元の期限を延長せず、残時間以内に再予約 |
-| 回収 | 期限内で現仕事の有効な成功 | 全文一致した通常・ライブの成功は Ready、その他は Editing。結果を一度だけ反映。通常は候補を表示、ライブは先頭と受理時刻を更新し全文一致時だけ選択を許可 |
+| 回収 | 期限内で現仕事の有効な成功 | 全文一致した通常・ライブの成功は Ready、その他は Editing。結果を一度だけ反映。通常は候補を表示、ライブは先頭を更新し全文一致時だけ選択を許可 |
 | 回収 | 空・不正な結果・失敗・中断・実行先切断 | 不成立処理。自動再試行しない |
 
-**不成立処理**　Editing に戻す。通常は現編集の軽量候補があれば表示する。通常のモデル推論で表示解禁前にタイマー登録が失敗した場合は、軽量候補を保持し一覧を開かない。ライブは有効な表示用の先頭と残りの原文を保つ。失敗・失効・遅着で受理時刻を更新しない。自動処理から確定を発行しない。依頼拒否は失敗結果として回収する。登録失敗を検出した OS は対象 ID 付きで TimerFailed を通知する。接続消失なら End とする。
+**不成立処理**　Editing に戻す。通常は現編集の軽量候補があれば表示する。通常のモデル推論で表示解禁前にタイマー登録が失敗した場合は、軽量候補を保持し一覧を開かない。ライブは有効な表示用の先頭と残りの原文を保つ。失敗・失効・遅着で表示を更新しない。自動処理から確定を発行しない。依頼拒否は失敗結果として回収する。登録失敗を検出した OS は対象 ID 付きで TimerFailed を通知する。接続消失なら End とする。
 
 ## OS への通知
 
-- 日本語編集中の予約は `poll_after_ms` と `poll_id` の組で返す。起動時に表示解禁前なら初回は解禁時刻、そうでなければ 10 ms 後、以降は 15 ms を上限に、起動から 1600 ms の期限まで照会する。`handled=false` の再予約は表示を変更しない。`timer_failed` は該当する `poll_id` を返す。編集中のクリックは `lookup.candidate_id` を添える。英数・確定後予測・本変換の照会にはこの予約を使わない。
+- 日本語編集中の予約は `poll_after_ms` と `poll_id` の組で返す。起動時に表示解禁前なら初回は解禁時刻、そうでなければ 10 ms 後、以降はライブで 5 ms、通常で 15 ms を上限に、起動から 1600 ms の期限まで照会する。`handled=false` の再予約は表示を変更しない。`timer_failed` は該当する `poll_id` を返す。編集中のクリックは `lookup.candidate_id` を添える。英数・確定後予測・本変換の照会にはこの予約を使わない。
 - macOS は未確定文字列がある間、Space・変換キーで周辺テキストを取り直さない。Rust が周辺テキストを受け付けるのは Idle のみで、編集中は開始時の左右文脈を使う。macOS は子プロセスの世代と取り消し済みの作業を通信前後に確認する。Windows は接続ごとに入力先を分離し、切断時に破棄する。[TSF の状態](windows-tsf-composition.md) も参照。
 - Linux では GLib の登録番号と、最後に表示した一覧の ID を使う。IBus のクリック通知が渡すのは位置だけなので、一覧を描き替えた後に届く旧一覧の同じ行へのクリックは識別できない。非表示の一覧と無効な位置へのクリックは受け付けない。
 
@@ -145,7 +154,7 @@ stateDiagram-v2
 
 - Waiting と Running はタイマーを一つだけ要求する。Running では実行先が結果を保管し、表示は Poll、引き取りは明示変換と未表示のライブ確定で行う。ワーカー完了の直接コールバックはない。完了しても照会前なら Running である。Ready は編集が変わるまで引き取りを許し、再照会しない。
 - セッション全体で自動計算は実行中一件と置換できる最新依頼一件まで。失効した仕事が終了するまで新しい依頼を待たせても、打鍵は待たせない。明示変換を優先する。旧結果は現結果を上書きせず、空き待ちの最新依頼を追い出さない。
-- 実行先も単調時計で期限を守り、期限切れの待機依頼を開始しない。OS が照会を止めても仕事は無期限に走らない。キャンセルは協調的で、実際の停止時間はバックエンドに依存する。終了時は中断を要求し、所有者が実行終了後に資源を解放する。
+- 中断で書き込み途中の KV を再利用しない。外部ライブラリの期限切れや失敗では KV を消去する。実行先も単調時計で期限を守り、期限切れの待機依頼を開始しない。OS が照会を止めても仕事は無期限に走らない。キャンセルは協調的で、実際の停止時間はバックエンドに依存する。終了時は中断を要求し、所有者が実行終了後に資源を解放する。
 
 ## 不変条件と防止策
 
@@ -163,13 +172,14 @@ stateDiagram-v2
 
 | # | 根拠 | 種別 | 参照 | 見直す条件 |
 |---|---|---|---|---|
-| G1 | 選択中と停止待ちでは Poll の効果が違う | rule | [遷移](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/prediction.rs#L263-L418)、[66 セル](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/prediction.rs#L586-L664) | 編集イベントや状態の追加 |
-| G2 | 推論処理中も次の打鍵と削除に応答する必要がある | requirement | [実行と中断](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/prediction.rs#L420-L553)、[実行を止めるテスト](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/tests.rs#L1831-L1875) | モデル所有者や通信経路の変更 |
-| G3 | 「明日な」で ↓ や逆巡回をすると「明日」だけが確定する不具合があった | incident | [全文条件](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/prediction.rs#L231-L261)、[回帰テスト](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/tests.rs#L1804-L1829) | 部分変換の保持や確定規則の変更 |
-| G4 | 遅れて届く旧予約が現在の結果を消費すると次の更新が失われる | incident | [照合と回収](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/controller.rs#L827-L891)、[タイマーのテスト](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/prediction.rs#L667-L752) | OS が予約の一意性を保証する場合 |
-| G5 | 通常表示の待ち時間と本変換を重ねる。Space は同じ結果を引き取り、編集後の推論では一致する KV を使える | measurement | [計測](../BENCHMARKS.md#shared-conversion)、[予約](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/prediction.rs#L298-L319)、[系列の分離](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/crates/kaeru-engine/src/llama_ffi.rs#L829-L883) | 推論時間やモデルの系列数の変更 |
-| G6 | 編集中に周辺テキストを送っても左右文脈は更新されない | rule | [受理条件](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/controller.rs#L1638-L1654)、[macOS の同期](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/platforms/macos/KaeruIME/KaeruInputController.swift#L330-L340) | 編集中に文脈を更新する場合 |
-| G7 | 推論中の Space と回収後の Space は、いずれも同じ本変換を一度だけ使える | measurement | [引き取り](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/interaction/mod.rs#L24-L74)、[検索回数の検査](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/scripts/typing_bench.py#L100-L127) | 探索条件や文脈の変更 |
-| G8 | 無入力時はモデルを解放し辞書と再開に必要な情報を保持する | rule | [モデルの遷移](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/crates/kaeru-engine/src/decoder.rs#L175-L223)、[待機処理](https://github.com/yuru-lab/kaeru-ime/blob/c408b4f9a9a053cfd29e796decf255ccb62d19cd/src/ibus/prediction.rs#L429-L453) | 再読込時間やメモリ制約の変更 |
+| G1 | 選択中と停止待ちでは Poll の効果が違う | rule | [遷移](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/prediction.rs#L261-L417)、[66 セル](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/prediction.rs#L607-L685) | 編集イベントや状態の追加 |
+| G2 | 推論処理中も次の打鍵と削除に応答する必要がある | requirement | [実行と中断](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/prediction.rs#L419-L574)、[実行を止めるテスト](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/tests.rs#L1831-L1875) | モデル所有者や通信経路の変更 |
+| G3 | 「明日な」で ↓ や逆巡回をすると「明日」だけが確定する不具合があった | incident | [全文条件](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/prediction.rs#L236-L259)、[回帰テスト](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/tests.rs#L1804-L1829) | 部分変換の保持や確定規則の変更 |
+| G4 | 遅れて届く旧予約が現在の結果を消費すると次の更新が失われる | incident | [照合と回収](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/controller.rs#L827-L891)、[タイマーのテスト](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/prediction.rs#L688-L824) | OS が予約の一意性を保証する場合 |
+| G5 | 通常表示の待ち時間と本変換を重ねる。Space は同じ結果を引き取り、編集後の推論では一致する KV を使える | measurement | [計測](../BENCHMARKS.md#shared-conversion)、[予約](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/prediction.rs#L276-L317)、[系列の分離](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/crates/kaeru-engine/src/llama_ffi.rs#L838-L895) | 推論時間やモデルの系列数の変更 |
+| G6 | 編集中に周辺テキストを送っても左右文脈は更新されない | rule | [受理条件](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/controller.rs#L1638-L1654)、[macOS の同期](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/platforms/macos/KaeruIME/KaeruInputController.swift#L330-L340) | 編集中に文脈を更新する場合 |
+| G7 | 推論中の Space と回収後の Space は、いずれも同じ本変換を一度だけ使える | measurement | [引き取り](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/interaction/mod.rs#L24-L74)、[検索回数の検査](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/scripts/typing_bench.py#L147-L174) | 探索条件や文脈の変更 |
+| G8 | 無入力時はモデルを解放し辞書と再開に必要な情報を保持する | rule | [モデルの遷移](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/crates/kaeru-engine/src/decoder.rs#L175-L223)、[待機処理](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/prediction.rs#L428-L452) | 再読込時間やメモリ制約の変更 |
+| G9 | 通常入力で毎回候補生成まで進めると CPU 使用時間が増え、次の読みで再利用できる KV が減る | measurement | [打鍵間隔を設けた計測](../BENCHMARKS.md#inference-while-typing)、[生成開始と中断のテスト](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/src/ibus/prediction.rs#L744-L781) | 機種ごとの電力や速度が判明したとき |
 
 **除外した設計**　独立した予約フラグの併用（G1）、Swift 側の応答破棄だけに頼る方式（G2、G4）、表示用の先頭を候補として共有する方式（G3）。
