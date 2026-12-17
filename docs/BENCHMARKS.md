@@ -352,3 +352,69 @@ To check reproducibility we isolated the three operations, retaining the same co
 | Live Space after the same two previews | 60 | 0.206 → 0.208 | 0.985 → 0.316 | +0.251 |
 
 All three focused checks passed their bounds. The original tail differences did not reproduce at the same magnitude. Overall latency non-regression remains unverified for the mixed workload. Keep the change off the release branch until the mixed p95 uncertainty is resolved and the Mac measurements are available.
+
+## Inference audit
+
+Compared `57f2be9` and `06a92e8` on Linux, i5-12600, CPU only, four threads, Kaeru Large Q5_K_M, llama120 and the same v2 lexicon. Requested beam width 1 still expands to 3 for up to eight characters. No retraining. Each [release input](../scripts/release/quality-cases.jsonl) used an isolated IBus JSONL context with learning disabled. Conversion used the private hint, Space and Enter. The ten prefix predictions are separate. No native macOS application was measured.
+
+### Where the answer went
+
+[Per-input results](inference-audit.tsv) list greedy strings, actual correction tag outputs, naturalness differences and accepted ranks. A dash means absent, an empty tag means no completed tag output. A separate probe captured synthetic inputs only. There is no input logging switch in the distributed binary.
+
+| Step on the same 90 inputs | Top 1 | Top 3 | Top 10 | Generated anywhere | Typo first / 10 | Lost clean first / 71 | Median / p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Ordinary greedy | 70 | 70 | 70 | 70 (77.8%) | 1 | 3 | 66.7 / 294.8 |
+| Forced EE09 greedy | 70 | 70 | 70 | 70 (77.8%) | 4 | 6 | 71.7 / 277.7 |
+| Reading-constrained search | 72 | 74 | 74 | 74 (82.2%) | 0 | 0 | 114.7 / 501.3 |
+| Pool including dictionary and repairs | 72 | 78 | 79 | 79 (87.8%) | 0 | 0 | 233.6 / 681.2 |
+| Ranked and capped | 76 | 78 | 79 | 79 (87.8%) | 4 | 0 | 234.1 / 681.9 |
+| Space through JSONL | 76 | 78 | 79 | 79 (87.8%) | 4 | 0 | 236.5 / 683.5 |
+| Previous Space | 71 | 76 | 77 | 77 (85.6%) | 0 | 0 | 257.1 / 811.0 |
+
+Greedy returns one string. It used separate passes on the same inputs, without the production route or reading checks. Forcing EE09 on every input lost four of 69 correct ordinary greedy clean outputs, including Redis and Flutter. “Lost clean first” instead counts regressions among 71 previously correct IME leaders. Five mixed-script requests go through segment composition and ten long requests through chunking. The search row includes those routes' results. Before ranking there is no display order. For the pool we deduplicated by first occurrence in generation buckets. The last four pipeline times are cumulative, with Space including IPC and segment setup. Diagnostic timing includes probes and varies with CPU load.
+
+- EE09 fired for two of ten typos before and five after. For れんらくくだささい the copied output scored about −0.06 per input character, above the old −0.22 trigger. No spelling variant triggered a search. For もだいがある, a dictionary-guided variant produced the right answer in second place. For ふいんきがいい and かいぎをはじまめす, the tag already found the right answer but an unconditional rank restriction kept it second. All four now lead. Their naturalness advantages over the rescored leaders were 2.34, 4.67, 1.68 and 2.04 respectively, in the same order.
+- In Flutterで開発する, unfinished Latin fragments filled the 24 alignment states and evicted the boundary before で. Preferring resolved matches on a penalty tie preserves the continuation. The cursor beam had also dropped 会議を始めます because the typed reading was transposed. The second prompt now recovers it.
+- No correct constrained leader was lost during merge, ranking or the IME handoff. 今駅に着きました surfaced only in the forced EE09 pass. The exact search and production route chose 今役につきました. Six typos remained wrong even with forced EE09. Exact scoring also penalizes variants such as 1点 versus 一点.
+
+### Prompt and runtime checks
+
+The local training formatter and [benchmark formatter](../benchmarks/kaeru_bench/prompting.py) matched for all 1,668 dev and blind prompts. The local tokenizer and GGUF produced identical IDs for these prompts, including 145 right contexts, 8 typo and 32 English spelling prompts. Twelve additional prediction prompts matched. EE00 through EE0F round-tripped individually as 614 through 629. Automatic BOS 1 was off, EOS 2 ended generation. Training provenance is unverified. A secondary corpus extraction path in the local training checkout grouped EE09 and EE0A with English and could omit right-only Japanese examples. Its use for these weights is unknown.
+
+All 75 unsplit Japanese requests started with the expected EE00, katakana and EE01 sequence. The remaining 15 use route-specific inputs. Runtime normalizes fullwidth digits, trims surrounding context to the current line and may add a profile. No benchmark prompt exercised those differences. A separate JSONL capture preserved both sides of a cursor after a joined family emoji in conversion and EE0A prefix prediction. Causal rescoring now uses just the left side. The Mac frontend sends Unicode scalar offsets. Direct English uses dictionary completion and optional EE0A. EE0B spelling is available through the engine API and benchmark, absent from that typing path. Plain continuations and empty-prefix suggestions have separate prompts.
+
+Per-token lossy UTF-8 decoding remains a risk for rare split characters such as 𠮷 and 龘. None of the 2,869 benchmark reference strings or the release answers needed those split pieces. The literal context separator ` ||| ` is ambiguous inside editor text. Neither issue explains these 90 results.
+
+### Regression and timing checks
+
+The full 100-case release score rose from 83.0 to 85.9. Top 1/3/10 went from 75/86/87 to 80/88/89. All ten prediction scores were included. Both binaries passed the release checks. The typo and mixed category scores remain below 70. The 70 clean [additional controls](../scripts/repair_controls.tsv) retained 67/68/69 and the 30 additional typos moved from 2/6/6 to 3/10/10. No tagged correction led for any of the 150 clean inputs, and no previously correct clean leader was lost (0/138). The separate controls were authored before tuning and the rule was exercised on them during development. They are a small regression set.
+
+The additional typos expose a substantial remaining gap. Ordinary greedy got 3/30 and forced EE09 got 16/30. Of those 16 answers, three led in the IME, six were available below first and seven were absent. **All seven missing answers lacked a tag call.** The IME attempted EE09 on 11 of the 30 typos. For example, けんさくけかをひょうじする produced 検索ケカを表示する, while EE09 produced 検索結果を表示する. The current edit verifier does not infer a missing small っ. For くうこうにとうちゃくしした the right answer reached second place but its 1.10 naturalness advantage fell short of 1.5. Lowering thresholds on these same controls would need fresh validation.
+
+| Additional set | Greedy first | Forced EE09 first | Constrained 1/3/10 | Merged 1/3/10 | Ranked and Space 1/3/10 |
+|---|---:|---:|---:|---:|---:|
+| Correct inputs, 70 | 64 | 66 | 65/68/68 | 67/68/69 | 67/68/69 |
+| Typos, 30 | 3 | 16 | 2/2/2 | 2/10/10 | 3/10/10 |
+
+Two resident processes alternated who went first for each input. The final paired release run recorded the following elapsed Space times. The additional set uses a separate process pair and alternates first runner within each input type. Decode counts come from the instrumented runs.
+
+| Set | Median ms before → after | p95 ms before → after | Decode calls before → after |
+|---|---:|---:|---:|
+| Release Space, 90 | 220.7 → 212.9 | 620.5 → 518.5 | 2,485 → 2,500 |
+| Release clean, 80 | 228.5 → 219.6 | 588.2 → 518.5 | 2,291 → 2,297 |
+| Release typos, 10 | 205.0 → 200.5 | 620.5 → 457.0 | 194 → 203 |
+| Additional clean, 70 | 147.4 → 152.8 | 329.3 → 333.4 | 1,087 → 1,104 |
+| Additional typos, 30 | 203.0 → 194.1 | 407.8 → 400.6 | 589 → 651 |
+
+Additional clean inputs regressed by 5.4 ms at the median. Two clean inputs triggered an extra tag pass. Three earlier trials alternated globally, which put the previous build first on 50 of 70 clean cases. Their pooled clean median rose from 128.3 to 146.7 ms. The table reports the balanced trial. Extra tag calls have a cost. Host load varied, and a general speedup or latency non-regression is unverified. The release check measured key p95 0.264 → 0.253 ms and short-input Space p95 334.0 → 270.0 ms.
+
+On the ten release typos the immediate, running and settled Space lists agreed. Live leaders matched Space. The successful new run counted 10 direct and 20 prepared searches in normal mode. After 60 ms between keys on 12 inputs, median immediate Space was 93.1 → 77.0 ms and live preview 124.1 → 103.9 ms. Reuse was 179 → 197 of 223 prompt tokens. A changed first control token cannot reuse that prompt's prefix. On an earlier saturated run, auxiliary prediction exceeded deadlines and a paced live preview disagreed with Space on `yoroshikuonegaisimasu`. Concurrent measurements overlapped that paced run. The baseline also reported auxiliary timeouts on the typo replay. The live mismatch did not reproduce on the isolated runs. Isolated reruns passed the new release and live checks with deadlines unchanged. There is no guarantee of a preview under saturation.
+
+To reproduce the final IME comparisons, set OLD and NEW to the two release binaries and use the same model, lexicon and shared library on each run. The diagnostic stages used a separate instrumented copy of the source. The table above and the TSV preserve the stage results.
+
+```bash
+args=(ibus-stdio --user-config --model "$MODEL" --lexicon-dir "$LEXICON" --llama-dylib "$LLAMA" --beam-width 1 --threads 4 --gpu-layers 0)
+python3 scripts/release_quality.py --report target/before.json -- "$OLD" "${args[@]}"
+python3 scripts/release_quality.py --report target/after.json -- "$NEW" "${args[@]}"
+python3 scripts/repair_bench.py "$OLD" "$NEW" "${args[@]}" > target/repairs.json
+```

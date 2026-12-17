@@ -1,0 +1,191 @@
+suite	category	keys	reading	greedy	forced_EE09	previous_tag	previous_space	constrained	merged	ranked	space	tag	delta	winner
+release	daily	kyouhaiitennki	きょうはいいてんき	今日はいい天気	今日はいい天気		1	1	1	1	1			今日はいい天気
+release	daily	ashitahaamegafurisou	あしたはあめがふりそう	明日は雨が降りそう	明日は雨が降りそう		1	1	1	1	1			明日は雨が降りそう
+release	daily	imaekinitsukimashita	いまえきにつきました	今役につきました	今駅に着きました		-	-	-	-	-			今役につきました
+release	daily	mousugukaeruyo	もうすぐかえるよ	もうすぐ帰るよ	もうすぐ帰るよ		1	1	1	1	1			もうすぐ帰るよ
+release	daily	dennshagaokureteimasu	でんしゃがおくれています	電車が遅れています	電車が遅れています		1	1	1	1	1			電車が遅れています
+release	daily	nichiyoubihaaiteru	にちようびはあいてる	日曜日は空いてる	日曜日は空いてる		1	1	1	1	1			日曜日は空いてる
+release	daily	mataatoderennrakusurune	またあとでれんらくするね	また後で連絡するね	また後で連絡するね		1	1	1	1	1			また後で連絡するね
+release	daily	kaerinigyuunyuuwokau	かえりにぎゅうにゅうをかう	帰りに牛乳を買う	帰りに牛乳を買う		1	1	1	1	1			帰りに牛乳を買う
+release	daily	kinouhaarigatou	きのうはありがとう	昨日はありがとう	昨日はありがとう		1	1	1	1	1			昨日はありがとう
+release	daily	shashinnwookuttekudasai	しゃしんをおくってください	写真を送ってください	写真を送ってください		1	1	1	1	1			写真を送ってください
+release	daily	ohayougozaimasu	おはようございます	おはようございます	おはようございます	おはようございます	1	1	1	1	1	おはようございます		おはようございます
+release	daily	wakarimashita	わかりました	わかりました	わかりました	わかりました	1	1	1	1	1	わかりました		わかりました
+release	daily	hijikinonimonotokiriboshidaikonnwotsukuru	ひじきのにものときりぼしだいこんをつくる	ひじきの煮物と切り干し大根を作る	ひじきの煮物と切り干し大根を作る		1	1	1	1	1			ひじきの煮物と切り干し大根を作る
+release	daily	daikonnoroshitosudachiwosoetetaberu	だいこんおろしとすだちをそえてたべる	大根おろしとすだちを添えて食べる	大根おろしとすだちを添えて食べる		1	1	1	1	1			大根おろしとすだちを添えて食べる
+release	daily	haretahinikageboshishiteshikkewotobasu	はれたひにかげぼししてしっけをとばす	晴れた日に陰干しして湿気を飛ばす	晴れた日に陰干しして湿気を飛ばす		1	1	1	1	1	晴れた日に陰干しして湿気を飛ばす		晴れた日に陰干しして湿気を飛ばす
+release	daily	taiyanokuukiatsutobure-kinokikiwomiru	たいやのくうきあつとぶれーきのききをみる	タイヤの空気圧とブレーキの効きを見る	タイヤの空気圧とブレーキの効きを見る		1	1	1	1	1			タイヤの空気圧とブレーキの効きを見る
+release	daily	ukkarikakinnshisouninatteabunakatta	うっかりかきんしそうになってあぶなかった	うっかり課金しそうになって危なかった	うっかり課金しそうになって危なかった		1	1	1	1	1			うっかり課金しそうになって危なかった
+release	daily	gyouretsueguikedonarabukachiaru	ぎょうれつえぐいけどならぶかちある	行列エグいけど並ぶ価値ある	行列えんぐいけど並ぶ価値ある		1	1	1	1	1			行列エグいけど並ぶ価値ある
+release	daily	futsuunineochishitetadakedatta	ふつうにねおちしてただけだった	普通に寝落ちしてただけだった	普通に寝落ちしてただけだった		1	1	1	1	1			普通に寝落ちしてただけだった
+release	daily	konnshuudakedesannkaimokayotteru	こんしゅうだけでさんかいもかよってる	今週だけで3回も通ってる	今週だけで3回も通ってる		1	1	1	1	1			今週だけで3回も通ってる
+release	business	osewaninatteorimasu	おせわになっております	お世話になっております	お世話になっております		1	1	1	1	1			お世話になっております
+release	business	itsumoarigatougozaimasu	いつもありがとうございます	いつも有難うございます	いつも有難うございます		4	-	4	4	4			いつも有難うございます
+release	business	gokakuninnwoonegaiitashimasu	ごかくにんをおねがいいたします	ご確認をお願いいたします	ご確認をお願いいたします		1	1	1	1	1			ご確認をお願いいたします
+release	business	yoroshikuonegaishimasu	よろしくおねがいします	よろしくお願いします	よろしくお願いします		1	1	1	1	1			よろしくお願いします
+release	business	kaiginonitteiwochouseisuru	かいぎのにっていをちょうせいする	会議の日程を調整する	会議の日程を調整する		1	1	1	1	1			会議の日程を調整する
+release	business	shiryouwotennpushimasu	しりょうをてんぷします	資料を添付します	資料を添付します		1	1	1	1	1			資料を添付します
+release	business	honnjitsuhakyuukawoitadakimasu	ほんじつはきゅうかをいただきます	本日は休暇をいただきます	本日は休暇をいただきます		1	1	1	1	1			本日は休暇をいただきます
+release	business	mitsumorishowosoufushimashita	みつもりしょをそうふしました	見積書を送付しました	見積書を送付しました		1	1	1	1	1			見積書を送付しました
+release	business	noukiwokakuninnshimasu	のうきをかくにんします	納期を確認します	納期を確認します		1	1	1	1	1			納期を確認します
+release	business	hennshinngaosokunarimoushiwakearimasenn	へんしんがおそくなりもうしわけありません	返信が遅くなり申し訳ありません	返信が遅くなり申し訳ありません		1	1	1	1	1			返信が遅くなり申し訳ありません
+release	business	kakudukekikannnohyoukawokakuninnsuru	かくづけきかんのひょうかをかくにんする	格付け機関の評価を確認する	格付け機関の評価を確認する		1	1	1	1	1			格付け機関の評価を確認する
+release	business	bukkajoushoutojisshitsuchinnginnnosuii	ぶっかじょうしょうとじっしつちんぎんのすいい	物価上昇と実質賃金の推移	物価上昇と実質賃金の推移		1	1	1	1	1			物価上昇と実質賃金の推移
+release	business	kurojihabagazennnenndoukiwouwamawatta	くろじはばがぜんねんどうきをうわまわった	黒字幅が前年同期を上回った	黒字幅が前年同期を上回った		1	1	1	1	1			黒字幅が前年同期を上回った
+release	business	hiyoutaikoukatoseiyakuritsuwokennshousuru	ひようたいこうかとせいやくりつをけんしょうする	費用対効果と成約率を検証する	費用対効果と成約率を検証する		1	1	1	1	1			費用対効果と成約率を検証する
+release	business	keizokuriyoushanomannzokudochousawookonau	けいぞくりようしゃのまんぞくどちょうさをおこなう	継続利用者の満足度調査を行う	継続利用者の満足度調査を行う		1	1	1	1	1			継続利用者の満足度調査を行う
+release	homophone	bijutsukanndemeiganokannshouwotanoshimu	びじゅつかんでめいがのかんしょうをたのしむ	美術館で名画の鑑賞を楽しむ	美術館で名画の鑑賞を楽しむ		1	1	1	1	1			美術館で名画の鑑賞を楽しむ
+release	homophone	takokunonaiseihenokannshouwosakeru	たこくのないせいへのかんしょうをさける	他国の内政への干渉を避ける	他国の内政への干渉を避ける		1	1	1	1	1			他国の内政への干渉を避ける
+release	homophone	shougekiwoyawaragerukannshouzaiwotsumeru	しょうげきをやわらげるかんしょうざいをつめる	衝撃を和らげる緩衝材を詰める	衝撃を和らげる緩衝材を詰める		1	1	1	1	1			衝撃を和らげる緩衝材を詰める
+release	homophone	seihinnnohinnshitsuwohoshousurukeiyakusho	せいひんのひんしつをほしょうするけいやくしょ	製品の品質を保証する契約書	製品の品質を保証する契約書		1	1	1	1	1			製品の品質を保証する契約書
+release	homophone	kihonntekijinnkennnohoshougakennpouniaru	きほんてきじんけんのほしょうがけんぽうにある	基本的人権の保障が憲法にある	基本的人権の保障が憲法にある		1	1	1	1	1			基本的人権の保障が憲法にある
+release	homophone	higaishahesonngaiwohoshousuruseido	ひがいしゃへそんがいをほしょうするせいど	被害者へ損害を補償する制度	被害者へ損害を補償する制度		1	1	1	1	1			被害者へ損害を補償する制度
+release	homophone	toorisugarinohitonimichiwokiku	とおりすがりのひとにみちをきく	通りすがりの人に道を聞く	通りすがりの人に道を聞く		1	1	1	1	1			通りすがりの人に道を聞く
+release	homophone	ho-rudekurashikkuonngakuwokiku	ほーるでくらしっくおんがくをきく	ホールでクラシック音楽を聴く	ホールでクラシック音楽を聴く		1	1	1	1	1			ホールでクラシック音楽を聴く
+release	homophone	nonndazutsuuyakugayokukiku	のんだずつうやくがよくきく	飲んだ頭痛薬がよく効く	飲んだ頭痛薬がよく効く		1	1	1	1	1			飲んだ頭痛薬がよく効く
+release	homophone	natsuyasuminitomodachitofujisannninoboru	なつやすみにともだちとふじさんにのぼる	夏休みに友達と富士山に登る	夏休みに友達と富士山に登る		1	1	1	1	1			夏休みに友達と富士山に登る
+release	homophone	isoidenikainokaidannwonoboru	いそいでにかいのかいだんをのぼる	急いで2階の階段を上る	急いで2階の階段を上る		1	1	1	1	1			急いで2階の階段を上る
+release	homophone	higashinosuiheisennkaraasahiganoboru	ひがしのすいへいせんからあさひがのぼる	東の水平線から朝日が昇る	東の水平線から朝日が昇る		1	1	1	1	1			東の水平線から朝日が昇る
+release	homophone	daigakusotsugyougonishoushanitsutomeru	だいがくそつぎょうごにしょうしゃにつとめる	大学卒業後に商社に勤める	大学卒業後に商社に勤める		1	1	1	1	1			大学卒業後に商社に勤める
+release	homophone	jikonosaihatsuboushinizennryokudetsutomeru	じこのさいはつぼうしにぜんりょくでつとめる	事故の再発防止に全力で努める	事故の再発防止に全力で努める		1	1	1	1	1			事故の再発防止に全力で努める
+release	homophone	konndonoshikitennnoshikaiwotsutomeru	こんどのしきてんのしかいをつとめる	今度の式典の司会を務める	今度の式典の司会を務める		1	1	1	1	1			今度の式典の司会を務める
+release	long	kesanoteireikaigideharaikinoseihinnkaihatsukeikakutoyosannhaibunnnitsuitekannkeibushonosekininnshagakappatsuniikennwokawashita	けさのていれいかいぎではらいきのせいひんかいはつけいかくとよさんはいぶんについてかんけいぶしょのせきにんしゃがかっぱつにいけんをかわした	今朝の定例会議では来期の製品開発計画と予算配分について関係部署の責任者が活発に意見を交わした	検査の定例会議では来期の製品開発計画と予算配分について関係部署の責任者が活発に意見を交わした		1	1	1	1	1			今朝の定例会議では来期の製品開発計画と予算配分について関係部署の責任者が活発に意見を交わした
+release	long	kisetsunokawarimehaasabannnokanndannsagaookikutaichouwokuzushiyasuitamejuubunnnasuiminntoeiyoubarannsunoyoishokujiwokokorogaketai	きせつのかわりめはあさばんのかんだんさがおおきくたいちょうをくずしやすいためじゅうぶんなすいみんとえいようばらんすのよいしょくじをこころがけたい	季節の変わり目は朝晩の寒暖差が大きく体調を崩しやすいため十分な睡眠と栄養バランスの良い食事を心がけたい	季節の変わり目は朝晩の寒暖差が大きく体調を崩しやすいため十分な睡眠と栄養バランスの良い食事を心がけたい		1	1	1	1	1			季節の変わり目は朝晩の寒暖差が大きく体調を崩しやすいため十分な睡眠と栄養バランスの良い食事を心がけたい
+release	long	naganennchiikiniaisaretekitashinisenoshotenngatatemononoroukyuukanitomonairaigetsumatsuwomotteitennshiaratanayosooidesaishuppatsusuruyoteida	ながねんちいきにあいされてきたしにせのしょてんがたてもののろうきゅうかにともないらいげつまつをもっていてんしあらたなよそおいでさいしゅっぱつするよていだ	長年地域に愛されてきた老舗の書店が建物の老朽化に伴い来月末をもって移転し新たな装いで再出発する予定だ	長年地域に愛されてきた老舗の書店が建物の老朽化に伴い来月末をもって移転し新たな装いで再出発する予定だ		1	1	1	1	1			長年地域に愛されてきた老舗の書店が建物の老朽化に伴い来月末をもって移転し新たな装いで再出発する予定だ
+release	long	atarashiigijutsuyashikumiwogennbaniteichakusaserutamenihatannnarudounyuudakedenakuunnyoutejunnnobunnshokatoteineinakennshuugakakasenai	あたらしいぎじゅつやしくみをげんばにていちゃくさせるためにはたんなるどうにゅうだけでなくうんようてじゅんのぶんしょかとていねいなけんしゅうがかかせない	新しい技術や仕組みを現場に定着させるためには単なる導入だけでなく運用手順の文書化と丁寧な研修が欠かせない	新しい技術や仕組みを現場に定着させるためには単なる導入だけでなく運用手順の文書化と丁寧な研修が欠かせない		1	1	1	1	1			新しい技術や仕組みを現場に定着させるためには単なる導入だけでなく運用手順の文書化と丁寧な研修が欠かせない
+release	long	daigakujidainisennkoushiteitagenngogakunochishikigagennzainoshizenngenngoshorimoderuyanyuuryokuhoushikinosekkeiniomowanukatachideyakudatteiru	だいがくじだいにせんこうしていたげんごがくのちしきがげんざいのしぜんげんごしょりもでるやにゅうりょくほうしきのせっけいにおもわぬかたちでやくだっている	大学時代に専攻していた言語学の知識が現在の自然言語処理モデルや入力方式の設計に思わぬ形で役立っている	大学時代に専攻していた言語学の知識が現在の自然言語処理モデルや入力方式の設計に思わぬ形で役立っている		1	1	1	1	1			大学時代に専攻していた言語学の知識が現在の自然言語処理モデルや入力方式の設計に思わぬ形で役立っている
+release	long	furuishiryouwoseirishiteitatokorojuusuunennmaenikaitategakinono-togamitsukaritoujinonetsuitoshikousakugowonatsukashikuomoidashita	ふるいしりょうをせいりしていたところじゅうすうねんまえにかいたてがきののーとがみつかりとうじのねついとしこうさくごをなつかしくおもいだした	古い資料を整理していたところ十数年前に書いた手書きのノートが見つかり当時の熱意と試行錯誤を懐かしく思い出した	古い資料を整理していたところ十数年前に書いた手書きのノートが見つかり当時の熱意と試行錯誤を懐かしく思い出した		1	1	1	1	1			古い資料を整理していたところ十数年前に書いた手書きのノートが見つかり当時の熱意と試行錯誤を懐かしく思い出した
+release	long	kokusaigakkaidenohappyounimuketeeigonosuraidokouseiwonanndomonerinaoshisouteishitsumonnhenokaitoumodouryoutomogirennshuuwokasaneta	こくさいがっかいでのはっぴょうにむけてえいごのすらいどこうせいをなんどもねりなおしそうていしつもんへのかいとうもどうりょうともぎれんしゅうをかさねた	国際学会での発表に向けて英語のスライド構成を何度も練り直し想定質問への回答も同僚と模擬練習を重ねた	国際学会での発表に向けて英語のスライド構成を何度も練り直し想定質問への回答も同僚と模擬練習を重ねた		1	1	1	1	1			国際学会での発表に向けて英語のスライド構成を何度も練り直し想定質問への回答も同僚と模擬練習を重ねた
+release	long	hajimeteotozuretamachidechizuwomizunirojiurawoaruiteirutokoubashiipannnonioigatadayouchiisanameitennniguuzenndeaeta	はじめておとずれたまちでちずをみずにろじうらをあるいているとこうばしいぱんのにおいがただようちいさなめいてんにぐうぜんであえた	初めて訪れた街で地図を見ずに路地裏を歩いていると香ばしいパンの匂いが漂う小さな名店に偶然出会えた	初めて訪れた街で地図を見ずに路地裏を歩いていると香ばしいパンの匂いが漂う小さな名店に偶然出会えた		1	1	1	1	1			初めて訪れた街で地図を見ずに路地裏を歩いていると香ばしいパンの匂いが漂う小さな名店に偶然出会えた
+release	long	shinnkisa-bisunotachiageshokihakinouwotsumekomisugizuriyoushagahonntounikomatteiruichitennwosubayakukaiketsusurukotogajuuyouda	しんきさーびすのたちあげしょきはきのうをつめこみすぎずりようしゃがほんとうにこまっているいちてんをすばやくかいけつすることがじゅうようだ	新規サービスの立ち上げ初期は機能を詰め込みすぎず利用者が本当に困っている1点を素早く解決することが重要だ	新規サービスの立ち上げ初期は機能を詰め込みすぎず利用者が本当に困っている1点を素早く解決することが重要だ		-	-	-	-	-			新規サービスの立ち上げ初期は機能を詰め込みすぎず利用者が本当に困っている1点を素早く解決することが重要だ
+release	long	rainennharunokaigyounimuketeshinnekinoshuuhenndehashougyoushisetsuyahokoushadekkinokennsetsukoujigasaishuudannkainihaitteiru	らいねんはるのかいぎょうにむけてしんえきのしゅうへんではしょうぎょうしせつやほこうしゃでっきのけんせつこうじがさいしゅうだんかいにはいっている	来年春の開業に向けて新駅の周辺では商業施設や歩行者デッキの建設工事が最終段階に入っている	来年春の開業に向けて新駅の周辺では商業施設や歩行者デッキの建設工事が最終段階に入っている		1	1	1	1	1			来年春の開業に向けて新駅の周辺では商業施設や歩行者デッキの建設工事が最終段階に入っている
+release	typo	jissoushimashitta	じっそうしましった	実装しましった	実装しましった		-	-	-	-	-			実装しましった
+release	typo	kouchikushiteimau	こうちくしていまう	構築していまう	構築していまう		-	-	-	-	-			構築していまう
+release	typo	fuinnkigaii	ふいんきがいい	ふいんきがいい	雰囲気がいい	雰囲気がいい	2	-	2	1	1	雰囲気がいい	1.68	雰囲気がいい
+release	typo	modaigaaru	もだいがある	も台がある	問題がある		2	-	2	1	1	問題がある	4.67	問題がある
+release	typo	osewaninateorimasu	おせわになております	お世話になております	お世話になております		-	-	-	-	-			お世話になております
+release	typo	rennrakukudasasai	れんらくくだささい	連絡くだささい	連絡ください		-	-	2	1	1	連絡ください	2.34	連絡ください
+release	typo	kyounoyoteu	きょうのよてう	今日のヨテウ	今日のよう		-	-	-	-	-			今日のヨテウ
+release	typo	otsukaresamadeshitata	おつかれさまでしたた	お疲れ様でしたた	お疲れ様でしたた		-	-	-	-	-	お疲れ様でしたた		お疲れ様でしたた
+release	typo	kaigiwohajimamesu	かいぎをはじまめす	会議を始めます	会議を始めます	会議を始めます	2	-	2	1	1	会議を始めます	2.04	会議を始めます
+release	typo	dennshaninoriokuremashia	でんしゃにのりおくれましあ	電車に乗り遅れマシア	電車に乗り遅れましあ		-	-	-	-	-			電車に乗り遅れマシア
+release	tech	de-tabe-suwokoushinnsuru	でーたべーすをこうしんする	データベースを更新する	データベースを更新する		1	1	1	1	1			データベースを更新する
+release	tech	tsuushinnera-gahasseishita	つうしんえらーがはっせいした	通信エラーが発生した	通信エラーが発生した		1	1	1	1	1			通信エラーが発生した
+release	tech	setteifairuwoyomikomu	せっていふぁいるをよみこむ	設定ファイルを読み込む	設定ファイルを読み込む		1	1	1	1	1			設定ファイルを読み込む
+release	tech	ryoushikatoedagariwokumiawaseta	りょうしかとえだがりをくみあわせた	量子化と枝刈りを組み合わせた	量子化と枝刈りを組み合わせた		1	1	1	1	1			量子化と枝刈りを組み合わせた
+release	tech	jikkoukeikakukaraminaoshitekousokukasuru	じっこうけいかくからみなおしてこうそくかする	実行計画から見直して高速化する	実行計画から見直して高速化する		1	1	1	1	1			実行計画から見直して高速化する
+release	tech	koukaikagianngoutodennshishomeiwosaiyousuru	こうかいかぎあんごうとでんししょめいをさいようする	公開鍵暗号と電子署名を採用する	公開鍵暗号と電子署名を採用する		1	1	1	1	1			公開鍵暗号と電子署名を採用する
+release	tech	ryuuryouseigyotosaisouseigyo	りゅうりょうせいぎょとさいそうせいぎょ	流量制御と再送制御	流量制御と再送制御		1	1	1	1	1			流量制御と再送制御
+release	tech	tekigouritsutosaigennritsunochouwaheikinnwomiru	てきごうりつとさいげんりつのちょうわへいきんをみる	適合率と再現率の調和平均を見る	適合率と再現率の調和平均を見る		1	1	1	1	1			適合率と再現率の調和平均を見る
+release	tech	zoubunnbakkuappuwotsukaiwakeru	ぞうぶんばっくあっぷをつかいわける	増分バックアップを使い分ける	増分バックアップを使い分ける		1	1	1	1	1			増分バックアップを使い分ける
+release	tech	heiretsujikkounokouritsuwokaizennsuru	へいれつじっこうのこうりつをかいぜんする	並列実行の効率を改善する	並列実行の効率を改善する		1	1	1	1	1			並列実行の効率を改善する
+release	mixed	nekusutoje-esudetsukuru	ねくすとじぇーえすでつくる	NEXTJSで作る	ネクストJSで作る		-	-	-	-	-			NEXTJSで作る
+release	mixed	shi-purapuradesaitekikasuru	しーぷらぷらでさいてきかする	シープラプラで最適化する	シープラプラで最適化する		-	-	-	-	-			シープラプラで最適化する
+release	mixed	redhisuwodounyuusuru	れでぃすをどうにゅうする	Redisを導入する	レディースを導入する		1	1	1	1	1			Redisを導入する
+release	mixed	furatta-dekaihatsusuru	ふらったーでかいはつする	Flutterで開発する	フラッターで開発する	フラッターで開発する	-	1	1	1	1			Flutterで開発する
+release	mixed	yamurukaratomurunikaeru	やむるからとむるにかえる	yamlからtamlに変える	ヤムルからトムルに変える	ヤムルからトムルに変える	-	-	-	-	-	ヤムルからトムルに変える	3.23	yam6からtamr2変える
+release	mixed	typowotyekku	tyぽをちぇっく	tyポをチェック	tyポーチをチェック		1	1	1	1	1			typoをチェック
+release	mixed	fsmdemoderukasubekidesune	fsmでもでるかすべきですね	fsmでモデル化すべきですね	fsmでモデル化すべきですね		1	1	1	1	1			FSMでモデル化すべきですね
+release	mixed	pdfwohiraku	pdふぉひらく	pdふぉひらく	pdフォー開く		1	1	1	1	1			PDFを開く
+release	mixed	gitdekanrisuru	ぎtでかんりする	木tで管理する	銀歯で管理する		2	2	2	2	2			gitで管理する
+release	mixed	pythondekaku	pyてょんでかく	pyテョンで書く	pyテンデンンカク		2	2	2	2	2			pythonで書く
+controls	clean	omedetougozaimasu	おめでとうございます	おめでとうございます	おめでとうございます	おめでとうございます	1	1	1	1	1	おめでとうございます		おめでとうございます
+controls	typo	omedetougosaimasu	おめでとうごさいます	おめでとうごさいます	おめでとうございます	おめでとうございます	2	-	2	2	2	おめでとうございます	0.89	おめでとうごさいます
+controls	clean	kakuninnsimasita	かくにんしました	確認しました	確認しました		1	1	1	1	1			確認しました
+controls	typo	kakuninnsisita	かくにんしした	確認した	確認した	確認した	-	-	-	-	-	確認した	1.15	確認しした
+controls	clean	sousinnsimasita	そうしんしました	送信しました	送信しました		1	1	1	1	1			送信しました
+controls	typo	sousinnsimasia	そうしんしましあ	送信しましあ	創新しましあ		-	-	-	-	-			送信しましあ
+controls	clean	kakuninndekimasita	かくにんできました	確認できました	確認できました		1	1	1	1	1			確認できました
+controls	typo	kakuninndekimasia	かくにんできましあ	確認できましあ	確認できましたあ		-	-	-	-	-			確認できましあ
+controls	clean	tixyousatixyuudesu	ちょうさちゅうです	調査中です	調査中です		1	1	1	1	1			調査中です
+controls	typo	tixyousatixyudesu	ちょうさちゅです	調査チュです	調査中です		-	-	-	-	-			超サチュです
+controls	clean	hennkouonegaisimasu	へんこうおねがいします	変更お願いします	変更お願いします		1	1	1	1	1			変更お願いします
+controls	typo	hennkouonegaisiamasu	へんこうおねがいしあます	変更お願いしあます	変更お願いします		-	-	-	-	-			変更お願いしあます
+controls	clean	daizixyoubudesuka	だいじょうぶですか	大丈夫ですか	大丈夫ですか		1	1	1	1	1			大丈夫ですか
+controls	typo	daizixyobudesuka	だいじょぶですか	大丈夫ですか	大丈夫ですか		1	1	1	1	1			大丈夫ですか
+controls	clean	tasukarimasita	たすかりました	助かりました	助かりました		1	1	1	1	1			助かりました
+controls	typo	tasukarimasixtuta	たすかりましった	助かりましった	助かりました		-	-	-	-	-			助かりましった
+controls	clean	mousiwakearimasenn	もうしわけありません	申し訳ありません	申し訳ありません		1	1	1	1	1			申し訳ありません
+controls	typo	mousiwakearimasesenn	もうしわけありませせん	申し訳ありませせん	申し訳ありません先		-	-	-	-	-	申し訳ありません先	0.95	申し訳ありませせん
+controls	clean	tixyoxtutoiidesuka	ちょっといいですか	ちょっといいですか	ちょっといいですか	ちょっといいですか	1	1	1	1	1	ちょっといいですか		ちょっといいですか
+controls	typo	tixyotoiidesuka	ちょといいですか	ちょといいですか	ちょといいですか	ちょといいですか	-	-	-	-	-	ちょといいですか		ちょといいですか
+controls	clean	kixyouhaharedesu	きょうははれです	今日はハレです	今日は晴れです		1	2	1	1	1			今日は晴れです
+controls	typo	kixyouhaharedeu	きょうははれでう	今日は晴れで雨	今日は晴れで雨		-	-	-	-	-			今日は晴れで雨
+controls	clean	rixyousixyuusixyowokudasai	りょうしゅうしょをください	領収書をください	領収書をください		1	1	1	1	1			領収書をください
+controls	typo	rixyousixyusixyowokudasai	りょうしゅしょをください	領主書を下さい	領収書をください		-	-	-	-	-			領主書を下さい
+controls	clean	yoyakuwotorikesu	よやくをとりけす	予約を取り消す	予約を取り消す		1	1	1	1	1			予約を取り消す
+controls	typo	yoyakuwotorikekesu	よやくをとりけけす	予約を取り消け消す	予約を取り消す	予約を取り消す	2	-	2	2	2	予約を取り消す		ヨヤクヲトリケケス
+controls	clean	siharaigakannrixyousita	しはらいがかんりょうした	支払いが完了した	支払いが完了した		1	1	1	1	1			支払いが完了した
+controls	typo	siharaigakarixyousita	しはらいがかりょうした	支払いが下令した	支払いが完了した		-	-	2	2	2	支払いが完了した	2.77	支払いが下令した
+controls	clean	dennwanideraremasenn	でんわにでられません	電話に出られません	電話に出られません		1	1	1	1	1			電話に出られません
+controls	typo	dennwanideraremasann	でんわにでられまさん	電話に出られまさん	電話に出られまさん		-	-	-	-	-			電話に出られまさん
+controls	clean	kuukounitoutixyakusita	くうこうにとうちゃくした	空港に到着した	空港に到着した		1	1	1	1	1			空港に到着した
+controls	typo	kuukounitoutixyakusisita	くうこうにとうちゃくしした	空港に到着しした	空港に到着した		-	-	2	2	2	空港に到着した	1.1	空港に到着しした
+controls	clean	kixtupuwonakusita	きっぷをなくした	切符をなくした	切符を失くした		1	1	1	1	1			切符をなくした
+controls	typo	kipuwonakusita	きぷをなくした	記譜をなくした	キープを失くした		2	-	2	2	2			記譜をなくした
+controls	clean	osakinisitureisimasu	おさきにしつれいします	お先に失礼します	お先に失礼します		1	1	1	1	1			お先に失礼します
+controls	typo	osakinisitureisiasu	おさきにしつれいしあす	お先に失礼し明日	お先に失礼します		-	-	-	-	-			お先に失礼し明日
+controls	clean	gizirokuwokixyouyuusuru	ぎじろくをきょうゆうする	議事録を共有する	議事録を共有する		1	1	1	1	1			議事録を共有する
+controls	typo	gizirokuwokixyouyuususuru	ぎじろくをきょうゆうすする	議事録を共有すする	議事録を共有する		-	-	2	1	1	議事録を共有する	2.17	議事録を共有する
+controls	clean	kennsakukextukawohixyouzisuru	けんさくけっかをひょうじする	検索結果を表示する	検索結果を表示する		1	1	1	1	1			検索結果を表示する
+controls	typo	kennsakukekawohixyouzisuru	けんさくけかをひょうじする	検索ケカを表示する	検索結果を表示する		-	-	-	-	-			検索ケカを表示する
+controls	clean	gamennwokirikaeru	がめんをきりかえる	画面を切り替える	画面を切り替える		1	1	1	1	1			画面を切り替える
+controls	typo	gamennwokirikaeeru	がめんをきりかええる	画面を切り替える	画面を切り替える		1	1	1	1	1			画面を切り替える
+controls	clean	pasuwa-dowohennkousuru	ぱすわーどをへんこうする	パスワードを変更する	パスワードを変更する		1	1	1	1	1			パスワードを変更する
+controls	typo	pasuwa-dowohennkosuru	ぱすわーどをへんこする	パスワードを変更する	パスワードを変更する	パスワードを変更する	2	-	2	2	2	パスワードを変更する		パスワードをヘン鼓する
+controls	clean	nixyuurixyokuwoyarinaosu	にゅうりょくをやりなおす	入力をやり直す	入力をやり直す		1	1	1	1	1			入力をやり直す
+controls	typo	nixyuurixyokuwoyarimaosu	にゅうりょくをやりまおす	入力をやりまおす	入力をやります		-	-	-	-	-			入力をやりまおす
+controls	clean	haitatuzikannwositeisuru	はいたつじかんをしていする	配達時間を指定する	配達時間を指定する		1	1	1	1	1			配達時間を指定する
+controls	typo	haitatuzikannwositeiisuru	はいたつじかんをしていいする	配達時間を指定いする	配達時間を指定する		-	-	-	-	-			配達時間を指定いする
+controls	clean	ekimaedematiawaseru	えきまえでまちあわせる	駅前で待ち合わせる	駅前で待ち合わせる		1	1	1	1	1			駅前で待ち合わせる
+controls	typo	ekimaedematiawasere	えきまえでまちあわせれ	駅前で待ち合わせれ	駅前で待ち合わせれ		-	-	-	-	-			駅前で待ち合わせれ
+controls	clean	kagiwowasuremasita	かぎをわすれました	鍵を忘れました	鍵を忘れました		1	1	1	1	1			鍵を忘れました
+controls	typo	kagiwowasureremasita	かぎをわすれれました	鍵を忘れれました	鍵を忘れました		-	-	2	2	2	鍵を忘れました	1.19	鍵を忘れれました
+controls	clean	zitennsixyadekayoxtuteiru	じてんしゃでかよっている	自転車で通っている	自転車で通っている		1	1	1	1	1			自転車で通っている
+controls	typo	zitennsixyadekayoteiru	じてんしゃでかよている	自転車で通ている	自転車で通ている		-	-	-	-	-			自転車で通ている
+controls	clean	kaimononiixtutekimasu	かいものにいってきます	買い物に行ってきます	買い物に行ってきます		1	1	1	1	1			買い物に行ってきます
+controls	typo	kaimononiixtutekimasi	かいものにいってきまし	買い物に行ってきまし	買い物に行ってきまし		-	-	-	-	-			買い物に行ってきまし
+controls	clean	yuubinnkixyokuniiku	ゆうびんきょくにいく	郵便局に行く	郵便局に行く		1	1	1	1	1			郵便局に行く
+controls	typo	yuubinnkixyokuniniiku	ゆうびんきょくににいく	郵便局にに行く	郵便局にに行く		-	-	-	-	-	郵便局にに行く		郵便局にに行く
+controls	clean	asitahayasumidesu	あしたはやすみです	明日は休みです	明日は休みです		1	1	1	1	1			明日は休みです
+controls	typo	asitahayasumidesi	あしたはやすみでし	明日は休みでし	明日は休みでし		-	-	-	-	-			明日は休みでし
+controls	clean	sixyoutiitasimasita	しょうちいたしました	承知いたしました	承知いたしました		1	1	1	1	1			承知いたしました
+controls	clean	gobusatasiteorimasu	ごぶさたしております	ご無沙汰しております	ご無沙汰しております		1	1	1	1	1			ご無沙汰しております
+controls	clean	matayorosikuonegaisimasu	またよろしくおねがいします	またよろしくお願いします	またよろしくお願いします		1	1	1	1	1			またよろしくお願いします
+controls	clean	hahanohinihanawookuru	ははのひにはなをおくる	母の日に花を贈る	母の日に花を贈る		1	1	1	1	1			母の日に花を贈る
+controls	clean	kokokarakokomade	ここからここまで	ここからここまで	ここからここまで	ここからここまで	1	1	1	1	1	ここからここまで		ここからここまで
+controls	clean	sukosizutususumu	すこしずつすすむ	少しずつ進む	少しずつ進む		1	1	1	1	1			少しずつ進む
+controls	clean	tudukiwoyomu	つづきをよむ	続きを読む	続きを読む		1	1	1	1	1			続きを読む
+controls	clean	hanadigaderu	はなぢがでる	鼻血が出る	鼻血が出る		1	1	1	1	1			鼻血が出る
+controls	clean	tidimiwoyaku	ちぢみをやく	縮を約	縮を約		-	-	-	-	-			縮を約
+controls	clean	ookinaookinaki	おおきなおおきなき	大きな大きな木	大きな大きな木		1	1	1	1	1			大きな大きな木
+controls	clean	atatakaiotixyawonomu	あたたかいおちゃをのむ	温かいお茶を飲む	温かいお茶を飲む		1	1	1	1	1			温かいお茶を飲む
+controls	clean	iiiikatawosagasu	いいいいかたをさがす	いい言い方を探す	いい言い方を探す		1	1	1	1	1			いい言い方を探す
+controls	clean	aoienogu	あおいえのぐ	青い絵具	青い絵具		1	1	1	1	1			青い絵具
+controls	clean	utoutositeita	うとうとしていた	打とうとしていた	うとうとしていた	うとうとしていた	1	1	1	1	1	うとうとしていた		うとうとしていた
+controls	clean	kokorokokoniarazu	こころここにあらず	心ここにあらず	心ここにあらず		1	1	1	1	1	心ここにあらず		心ここにあらず
+controls	clean	oosakaekideoriru	おおさかえきでおりる	大阪駅で降りる	大阪駅で降りる		1	1	1	1	1			大阪駅で降りる
+controls	clean	kanazawamadeiku	かなざわまでいく	金沢まで行く	金沢まで行く		1	1	1	1	1			金沢まで行く
+controls	clean	ootusinisumu	おおつしにすむ	大津市に住む	大津市に住む		1	1	1	1	1			大津市に住む
+controls	clean	sinnzixyukugixyoennwoaruku	しんじゅくぎょえんをあるく	新宿御苑を歩く	新宿御苑を歩く		1	1	1	1	1			新宿御苑を歩く
+controls	clean	kixyoutohunouzisi	きょうとふのうじし	京都府の宇治市	京都府の宇治市		1	1	1	1	1			京都府の宇治市
+controls	clean	kixtutewoharu	きってをはる	切手を貼る	切手を貼る		1	1	1	1	1			切手を貼る
+controls	clean	kikitewoageru	ききてをあげる	聞き手を挙げる	危機を挙げる		1	2	1	1	1	危機を挙げる	-0.96	利き手を上げる
+controls	clean	kisixyagakiziwokaku	きしゃがきじをかく	記者が記事を書く	記者が記事を書く		1	1	1	1	1			記者が記事を書く
+controls	clean	kisixyagaho-munihairu	きしゃがほーむにはいる	記者がホームに入る	記者がホームに入る		5	-	5	5	5			記者がホームに入る
+controls	clean	isinisoudannsuru	いしにそうだんする	医師に相談する	医師に相談する		1	1	1	1	1			医師に相談する
+controls	clean	isiwonageru	いしをなげる	石を投げる	石を投げる		1	1	1	1	1			石を投げる
+controls	clean	atuihonnwoyomu	あついほんをよむ	熱い本を読む	熱い本を読む		2	2	2	2	2			熱い本を読む
+controls	clean	atuisu-puwonomu	あついすーぷをのむ	熱いスープを飲む	熱いスープを飲む		1	1	1	1	1			熱いスープを飲む
+controls	clean	hukuwokiru	ふくをきる	服を着る	服を着る		1	1	1	1	1			服を着る
+controls	clean	huguwotaberu	ふぐをたべる	ふぐを食べる	ふぐを食べる		1	1	1	1	1			ふぐを食べる
+controls	clean	su-pa-debananawokau	すーぱーでばななをかう	スーパーでバナナを買う	スーパーでバナナを買う		1	1	1	1	1			スーパーでバナナを買う
+controls	clean	ke-kiworeizoukoniireru	けーきをれいぞうこにいれる	ケーキを冷蔵庫に入れる	ケーキを冷蔵庫に入れる		1	1	1	1	1			ケーキを冷蔵庫に入れる
+controls	clean	me-runihennsinnsuru	めーるにへんしんする	メールに返信する	メールに返信する		1	1	1	1	1			メールに返信する
+controls	clean	apuriwosaikidousuru	あぷりをさいきどうする	アプリを再起動する	アプリを再起動する		1	1	1	1	1			アプリを再起動する
+controls	clean	e-aiwokatuyousuru	えーあいをかつようする	AIを活用する	AIを活用する		1	1	1	1	1			AIを活用する
+controls	clean	yu-esubi-wosetuzokusuru	ゆーえすびーをせつぞくする	USBを接続する	USBを接続する		1	1	1	1	1			USBを接続する
+controls	clean	sixyougaxtukounotosixyositudekaritahonnwoasitakaesimasu	しょうがっこうのとしょしつでかりたほんをあしたかえします	小学校の図書室で借りた本を明日返します	小学校の図書室で借りた本を明日返します		1	1	1	1	1			小学校の図書室で借りた本を明日返します
+controls	clean	taihuunoeikixyoudekixyounosiaihatixyuusininarimasita	たいふうのえいきょうできょうのしあいはちゅうしになりました	台風の影響で今日の試合は中止になりました	台風の影響で今日の試合は中止になりました		1	1	1	1	1			台風の影響で今日の試合は中止になりました
+controls	clean	ototoikaxtutaatarasiikutuwohaitekouennmadearuita	おとといかったあたらしいくつをはいてこうえんまであるいた	一昨日買った新しい靴を履いて公園まで歩いた	一昨日買った新しい靴を履いて公園まで歩いた		1	1	1	1	1			一昨日買った新しい靴を履いて公園まで歩いた
+controls	clean	madowoakerutosotokarakotorinonakigoegakikoetekita	まどをあけるとそとからことりのなきごえがきこえてきた	窓を開けると外から小鳥の鳴き声が聞こえてきた	窓を開けると外から小鳥の鳴き声が聞こえてきた		1	1	1	1	1			窓を開けると外から小鳥の鳴き声が聞こえてきた
