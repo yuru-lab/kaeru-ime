@@ -150,3 +150,54 @@ LD_LIBRARY_PATH="$LLAMA_LIB_DIR" \
 ```
 
 For greedy decoding, replace `--mode cursor-beam --self-rescore-alpha 0.35` with `--mode raw-greedy`.
+
+## Japanese preedit
+
+The [preedit FSM](models/japanese-preedit.md) was measured against `d0c1c3b` on Linux with a release build of `kaeru-ime`, Kaeru Large Q5_K_M, llama.cpp v1.2.0, the same local lexicon and four CPU threads. The new revision was `43d9f73`. The model and case file checksums matched across both runs. Times are in milliseconds from a synthetic JSONL request to the response, including client overhead. Native IMK, IBus and TSF rendering, GPU cancellation and physical key-to-screen latency remain unverified.
+
+### Typing and resuming
+
+Each mode used six phrases, one warm-up pass and three measured passes. Each key was sent after reading the preceding reply. The left context was `明日の会議について、`. The resume test sent a new key 5 ms after requesting a prediction at the end of the configured 500 ms pause, before reading the poll response.
+
+| Scenario | Samples per build | Median before → after | p95 before → after | Maximum before → after | Above 16.67 ms before → after |
+|---|---:|---:|---:|---:|---:|
+| Normal, empty | 237 | 0.047 → 0.043 | 0.218 → 0.223 | 0.357 → 3.189 | 0 → 0 |
+| Normal, left context | 237 | 19.673 → 0.071 | 30.750 → 2.644 | 48.702 → 3.133 | 144 → 0 |
+| Live, empty | 237 | 0.042 → 0.031 | 11.008 → 0.056 | 26.618 → 0.191 | 5 → 0 |
+| Live, left context | 237 | 0.043 → 0.028 | 13.477 → 0.061 | 24.820 → 1.008 | 8 → 0 |
+| Normal, resume during prediction | 18 | 90.297 → 0.199 | 154.787 → 1.146 | 154.787 → 1.146 | 18 → 0 |
+
+In a separate 80 ms cadence run, the client serviced polls due before the next key and paced each next send from the preceding send time. With left context, normal key p95 fell from 86.448 to 2.790 ms and live key p95 from 24.551 to 0.185 ms. The counts over 16.67 ms fell from 171 and 32 to zero in both modes (237 keys each). This timing includes the effects of CPU idle intervals.
+
+With left context, the median interval from the last key reply to the settled candidate list rose from 572.077 to 601.646 ms in normal mode. It includes the pause, context scoring and result polling. In live mode the median interval to the settled preedit fell from 131.774 to 40.548 ms. Both measurements cover 18 phrases per build.
+
+Space remains synchronous. In a separate run with alternating build order, Space after settlement rose from 27.311 to 31.402 ms median and 67.097 to 81.010 ms p95 across 88 conversions. The test used a 60 ms pause setting for both builds and a fresh process per input. The release suite's separate short Space p95 was 129.534 → 141.624 ms. These are single paired runs and include host scheduling noise.
+
+### Candidate quality
+
+| Check | Cases | Top-1 before → after | Top-3 before → after | Top-10 before → after |
+|---|---:|---:|---:|---:|
+| Release quality | 100 | 71 → 71 | 81 → 81 | 85 → 86 |
+| Of which, homophones | 15 | 15 → 15 | 15 → 15 | 15 → 15 |
+| Of which, predictions | 10 | 0 → 0 | 5 → 5 | 8 → 9 |
+| Early Tab, development compounds | 24 | 10 → 12 | 12 → 14 | 14 → 16 |
+| Early Tab, remaining compounds | 361 | 139 → 175 | 217 → 220 | 236 → 241 |
+
+The existing release score went from 79.2 to 79.5. Both builds passed the regression thresholds. The separate targets of 85 overall and 70 per category remain unmet. The new scores for typos, mixed language and prediction were 21, 54 and 47. The only rank change was `keitaidenn` → `携帯電話` at rank 7, previously outside the first ten. The suite recorded 100 full and ten preview conversions. The early Tab test takes the compound alone as the target, uses the left context from `COMPOUND_CONTRAST_GROUPS` and accepts listed alternatives. The first six groups informed the ranking rule. The remaining 119 groups were evaluated separately. These counts do not measure full-sentence Kaeru-Bench B1 accuracy. Individual results can still regress. On the 24 development cases, settled normal predictions still led with the expected word in 19 cases, as did live previews. Space got 20 right.
+
+For 22 readings with and without left context in each mode, the settled leader, Space leader, Space followed by Enter, and direct Enter matched their respective baselines in all 44 cases per mode. Normal Enter commits the raw reading unless a candidate was selected. Live Enter can commit a full preview. The live preview matched Space in 38 of 44 cases on both builds. At 80 ms per key, `ashitanokaigi` retained `明日のかいぎ` while typing instead of displaying `明日の日いぎ`. With no left context the preview still settled on `あしたの会議` while Space produced `明日の会議`. Down, BackTab, Tab and direct Enter preserved the suffix of `明日な` during waiting, running and timer failure, 12 of 12 checks.
+
+Repeated fresh-process conversion of `redhisuwodounyuusuru` sometimes dropped the suffix in the baseline (3 of 10 trials). The reading cursor now uses pending text to resolve equal penalties at the same position before retaining 24 paths. All 30 trials with this change yielded `Redisを導入する`. This is a regression check on one input.
+
+### Reproducing the typing and early Tab checks
+
+Set `LLAMA_LIB`, `MODEL` and `LEXICON` to the local shared library, GGUF file and lexicon directory. Use a release build. The probe isolates settings and history in temporary directories.
+
+```bash
+python3 scripts/typing_bench.py -- target/release/kaeru-ime ibus-stdio --user-config \
+  --llama-dylib "$LLAMA_LIB" --model "$MODEL" --lexicon-dir "$LEXICON" \
+  --beam-width 1 --threads 4 --gpu-layers 0
+python3 scripts/release_quality.py --report target/quality.json -- \
+  target/release/kaeru-ime ibus-stdio --user-config \
+  --llama-dylib "$LLAMA_LIB" --model "$MODEL" --lexicon-dir "$LEXICON"
+```
