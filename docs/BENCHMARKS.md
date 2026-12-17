@@ -558,3 +558,38 @@ done
 python3 scripts/release_quality.py --report target/generation-release.json -- "$NEW" "${args[@]}"
 python3 scripts/ranking_bench.py --fixture scripts/ranking_blind.tsv -- "$NEW" "${args[@]}" >target/generation-ranking.json
 ```
+
+## CPU contention
+
+Linux CPU, Kaeru Large Q5_K_M, llama.cpp v1.2.0 linked with GNU OpenMP, four threads, Beam 1 and GPU layers 0. The reference is `fe538a1` and the updated build is `65c3642`. The IME and two CPU-bound processes shared logical CPUs 2, 4, 6 and 8 on separate physical cores. Each run used isolated settings. The short Space and key columns are p95 times in milliseconds. The first Space column covers the smoke conversion after engine readiness.
+
+| Build | Competing processes | First Space (ms) | Short Space | Key | Release score | Top 1 / 3 / 10 |
+|---|---:|---:|---:|---:|---:|---|
+| Reference | 0 | 42.1 | 89.2 | 0.211 | 89.7 | 81 / 93 / 94 |
+| Reference | 2 | 1,879.8 | — | — | stopped at smoke | — |
+| Updated | 0 | 51.4 | 93.0 | 0.152 | 89.7 | 81 / 93 / 94 |
+| Updated | 2 | 90.6 | 172.8 | 0.153 | 89.7 | 81 / 93 / 94 |
+
+The reference exceeded the 926 ms budget after one successful decode. It committed 今日配意天気 for きょうはいいてんき. The updated build completed ten calls in that request, spent 87.4 ms in the backend (longest call 38.3 ms), dropped to two threads and committed 今日はいい天気. The first-request times are individual observations. No comparable loaded distribution exists for the reference. All 100 reported lists agreed with the unloaded reference on both updated runs.
+
+With the original engine under the same contention, reducing the fixed thread count from four to two let an 18-input probe finish with median Space of 102.9 ms. Four threads completed only four requests. Separately, limiting GNU OpenMP spinning to 256 iterations with four threads fixed allowed 14 requests to complete at a median of 208.8 ms. This implicates synchronization under oversubscription. The cause of the earlier isolated multi-second delays under the default scheduler remains unverified.
+
+The blind ranking check passed under both loads. All 150 rows matched the unloaded reference, including 84/90 correct first choices in both the normal popup and Space, zero takeovers and 2/35/43 completion hits. Each run counted 240 prepared and 90 direct conversions. The client compared immediate, in-flight and settled Space with live conversion. There were no reported auxiliary failures.
+
+For a smaller stress probe, take every 17th entry modulo the 90 release conversions starting at index zero, then the first 20 settled blind ranking inputs. With two competitors, median / p95 Space was 111.0 / 249.5 ms. With three it was 189.0 / 426.1 ms. Neither run reported an inference failure or missed deadline. All candidate lists agreed between runs. An earlier build with an 8 ms detection threshold and 256 spin iterations recorded two auxiliary errors with three competitors. These small samples cannot exclude intermittent timeouts.
+
+In a separate 30-input test a single worker alternated 3 ms busy and 17 ms sleeping. Median / p95 Space rose from 72.2 / 172.2 ms to 77.5 / 182.2 ms. With the 16 ms threshold and 1,024 spin iterations, 11 of 30 requests used fewer than four threads, down from 19 with the initial settings (86.4 ms median). This comparison cannot isolate each effect.
+
+Under the default scheduler with no synthetic competitors we alternated the binaries over the same [490 conversions](#candidate-generation). Every first choice and accepted rank agreed, including all 45 correct first-place repairs. Both builds made 7,318 successful conversion decode calls.
+
+| Inputs | Top 1 / 3 / 10 on both | Median Space (ms) | p95 Space (ms) |
+|---|---|---:|---:|
+| 360 clean | 337 / 345 / 348 | 46.0 → 50.0 | 101.3 → 109.1 |
+| 130 typo | 47 / 72 / 72 | 64.0 → 66.7 | 129.6 → 135.6 |
+| 490 combined | 384 / 417 / 420 | 51.3 → 54.6 | 121.4 → 129.4 |
+
+The median paired difference was +2.7 ms. Bounded spinning trades some throughput under light load for responsiveness under heavy contention. The clock measures all CPU activity in the process and can miss contention if unrelated work runs concurrently. Hardware, runtime and explicit OpenMP settings affect the result. Native macOS and Windows latency remains unverified.
+
+At 60 ms per keystroke on twelve inputs, immediate Space took 43.0 ms at the median without competing workers and 86.2 ms with two workers. Live preview took 87.4 and 85.3 ms respectively. Both runs reused 197 of 223 prompt tokens for immediate Space. On the ten release typos, immediate, running and settled Space agreed on their lists and live agreed on first choice. Each run used 20 prepared and 10 direct searches.
+
+To reproduce the release and ranking comparisons, use the [inference audit arguments](#inference-audit). Select four separate physical cores with `taskset -c 2,4,6,8` on this host. Run the two commands from [candidate generation](#candidate-generation) separately on each binary with the same affinity, first alone and then alongside two processes on that mask. Each competitor spins on `time.monotonic()` for at most 130 seconds. Stop both when the client exits and cap each client at 120 seconds. Leave `GOMP_SPINCOUNT` and `OMP_WAIT_POLICY` unset. For the paired check, alternate the first binary on successive inputs with learning disabled, using the four fixtures above plus the 90 non-prediction rows from the release suite.

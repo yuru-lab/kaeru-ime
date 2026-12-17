@@ -96,3 +96,5 @@ In [release run 49858770710](https://github.com/yuru-lab/kaeru-ime/actions/runs/
 the packaged macOS engine started but returned an incorrect conversion twice. An engine
 can return dictionary candidates after a neural search stops. A successful process exit
 or a weighted average alone would miss that regression.
+
+The [CPU contention run](../BENCHMARKS.md#cpu-contention) returned a dictionary answer after just one successful decode. [Per-call timing](https://github.com/yuru-lab/kaeru-ime/blob/65c36422bbc79c5e2765700073441d8352106c55/crates/kaeru-engine/src/release_metrics.rs#L64-L83) separates time in the backend from the rest of the request.
