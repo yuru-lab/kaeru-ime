@@ -11,3 +11,4 @@ at each edge, guards with their level, and *Why this shape*.
 | [diagnostics-self-test.md](diagnostics-self-test.md) | The launch self-test run by "診断情報をコピー" in Kaeru Settings (`apps/kaeru-settings/src-tauri`) | Design, not built |
 | [diagnostic-log.md](diagnostic-log.md) | Resident diagnostic file lifecycle and retention | Current |
 | [release-quality.md](release-quality.md) | Packaged engine verification and release publication | Current |
+| [japanese-preedit.md](japanese-preedit.md) | Japanese v2 typing, prediction and live preview scheduling across the Rust controller and OS timers | As built |
