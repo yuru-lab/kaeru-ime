@@ -168,7 +168,7 @@ function inputPage(c: UserConfig) {
         ${select("優先するモデル", "active_model", c.active_model,
           { kaeru_large: "Kaeru Large", kaeru_medium: "Kaeru Medium", kaeru_small: "Kaeru Small" })}
         ${numberField("変換候補の上限", "max_candidates", 4, 64)}
-        ${select("CPUスレッド数", "v2_threads", c.v2_threads, { 1: "1", 2: "2", 4: "4" })}
+        ${select("CPUスレッド数の上限", "v2_threads", c.v2_threads, { 1: "1", 2: "2", 4: "4" })}
         ${toggle("GPUを使う（対応環境のみ）", "gpu_offload", c.gpu_offload)}
         <p>モデルやCPU・GPUの変更は、変換エンジンの再起動後に反映されます。</p>` : ""}
     </div></section>`;

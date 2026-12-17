@@ -1730,3 +1730,37 @@ fn live_conversion_poll_then_enter_via_tsf_wire_json_commits_converted_text() {
     assert_eq!(enter_resp["preedit"]["visible"], json!(false));
     assert_eq!(enter_resp["state"]["mode"]["kind"], json!("idle"));
 }
+
+#[test]
+fn short_reading_keeps_a_distinct_completion_before_neural_continuations() {
+    let mut bridge = make_bridge(false);
+    bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+        prediction_enabled: true,
+        ai_rerank_enabled: true,
+        live_conversion_enabled: false,
+        user_dictionary: vec![
+            crate::config::UserDictEntry {
+                reading: "こんに".into(),
+                surface: "今に".into(),
+            },
+            crate::config::UserDictEntry {
+                reading: "こんにちは".into(),
+                surface: "こんにちは".into(),
+            },
+        ],
+        ..crate::config::UserConfig::default()
+    });
+    bridge.session.set_test_live_convert(|_, _, _| {
+        vec!["今に".into(), "こんに".into(), "コンニ".into(), "こんにちは".into()]
+    });
+    bridge.focus_in("prefix");
+    type_ascii(&mut bridge, "prefix", "konnni");
+    let mut candidates = bridge.poll("prefix").unwrap().lookup.candidates;
+    assert_eq!(candidates.iter().filter(|c| *c == "こんにちは").count(), 1);
+    let neural = ["今日は", "こ", "今になって", "今における"].map(String::from);
+    IbusBridge::insert_neural_predictions(&mut candidates, neural.into(), 3, 6);
+    assert_eq!(
+        candidates,
+        ["今に", "こんにちは", "今日は", "こ", "今になって", "今における"]
+    );
+}

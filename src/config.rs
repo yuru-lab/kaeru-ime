@@ -90,7 +90,7 @@ pub struct UserConfig {
     pub show_candidates_on_second_space: bool,
     /// Enable optional GPU layer offloading for Kaeru v2 (`llama.cpp` CUDA/Vulkan backend when installed).
     pub gpu_offload: bool,
-    /// CPU thread count for Kaeru v2 inference (1 = power-saving single-core, 2 = balanced, 4 = fastest).
+    /// Maximum CPU workers for IME inference. Small hosts can use fewer workers.
     pub v2_threads: u8,
     /// Enable Zenkaku/Hankaku key to toggle direct ASCII input inside Kaeru IME.
     pub toggle_ascii_key: bool,
