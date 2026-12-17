@@ -413,3 +413,89 @@ fn selected_segment_repair_is_not_an_exact_history_pair() {
     assert_eq!(session.engine.history_len(), 0);
     assert!(session.engine.history_bigrams_snapshot().is_empty());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prepared_space_does_not_wait_for_completion_model() {
+    use kaeru_engine::{KanjiReadingsTable, LlamaConfig, LlamaRuntime, PersonalIndex, VocabTrie};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let model = root.join("models/kaeru-large-Q5_K_M.gguf");
+    let lib = root.join(".experiments/llama-build-v2/bin/libllama.so");
+    let lex = root.join(".experiments/v2-assets/lexicon");
+    if !model.is_file() || !lib.is_file() || !lex.is_dir() {
+        eprintln!(
+            "skipped prepared conversion test: install Kaeru Large, libllama and the lexicon"
+        );
+        return;
+    }
+    let engine = NeuralEngine::new(
+        LlamaRuntime::load(
+            &lib,
+            &model,
+            LlamaConfig {
+                gpt2_pretokenizer_compat: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        KanjiReadingsTable::open(&lex.join("kanji_readings.klex")).unwrap(),
+        VocabTrie::open(&lex.join("vocab_trie.klex")).unwrap(),
+        PersonalIndex::new(100),
+        Default::default(),
+    );
+    let session = Session::new(Engine::new(
+        crate::dictionary::Dictionary::demo(),
+        None,
+        Duration::from_secs(1),
+    ))
+    .with_v2_engine(engine);
+    let (full, rx) = std::sync::mpsc::channel();
+    session.conversion_task(
+        "きょうはいいてんき".into(),
+        "kyouhaiitenki".into(),
+        String::new(),
+        Arc::default(),
+        Default::default(),
+    )(
+        Instant::now() + Duration::from_secs(3),
+        Arc::default(),
+        None,
+        Delivery {
+            full,
+            demanded: Arc::new(AtomicBool::new(true)),
+        },
+    );
+    let mut ready = rx
+        .recv()
+        .expect("expected a complete conversion before prediction");
+    let mut dynamic = ready.conversion.result.candidates[0].clone();
+    dynamic.source = "delegate_epoch".into();
+    ready
+        .conversion
+        .segments
+        .push(("いま".into(), "今".into(), vec![dynamic]));
+    assert!(
+        !ready.conversion.reusable(),
+        "time-dependent segment was cached"
+    );
+    ready.conversion.segments.pop();
+    let request = ready.request.clone();
+    let model = session.v2.as_ref().unwrap();
+    std::thread::scope(|scope| {
+        let guard = model.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = tx.send(model.convert(&request, &[], Some(ready)).unwrap());
+        });
+        let result = rx.recv_timeout(Duration::from_secs(1));
+        drop(guard);
+        assert_eq!(
+            result
+                .expect("prepared Space waited for the prediction lock")
+                .result
+                .candidates[0]
+                .text,
+            "今日はいい天気",
+        );
+    });
+}

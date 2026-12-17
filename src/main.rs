@@ -658,6 +658,13 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
+    // Bound the first OpenMP barrier before we have a CPU scheduling sample.
+    // Set this before starting threads or loading the inference backend.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GOMP_SPINCOUNT").is_none() && std::env::var_os("OMP_WAIT_POLICY").is_none()
+    {
+        std::env::set_var("GOMP_SPINCOUNT", "1024");
+    }
     if let Err(error) = run() {
         eprintln!("Error: {error}");
         std::process::exit(1);

@@ -29,7 +29,64 @@ pub(crate) struct Delivery {
 pub(crate) struct Prepared {
     request: kaeru_engine::ConvertRequest,
     personal: Arc<kaeru_engine::PersonalIndex>,
+    rules: Vec<crate::config::StyleRule>,
+    conversion: Conversion,
+}
+
+struct Conversion {
     result: kaeru_engine::ConvertResult,
+    segments: Vec<(String, String, Vec<kaeru_engine::CandidateItem>)>,
+}
+
+fn style(raw: &str, rules: &[crate::config::StyleRule]) -> String {
+    let mut text = raw.to_owned();
+    for rule in rules {
+        if text.contains(&rule.from) {
+            text = text.replace(&rule.from, &rule.to);
+        }
+    }
+    text
+}
+
+impl Conversion {
+    fn reusable(&self) -> bool {
+        !self.result.candidates.is_empty()
+            && !self
+                .result
+                .candidates
+                .iter()
+                .chain(self.segments.iter().flat_map(|(_, _, items)| items))
+                .any(|c| {
+                    matches!(
+                        c.source.as_str(),
+                        "delegate_date" | "delegate_epoch" | "delegate_uuid"
+                    )
+                })
+    }
+
+    fn new(
+        engine: &NeuralEngine,
+        request: &kaeru_engine::ConvertRequest,
+        result: kaeru_engine::ConvertResult,
+        rules: &[crate::config::StyleRule],
+    ) -> Self {
+        // Finish all model-dependent work before handing the result to Space.
+        let mut segments = Vec::new();
+        if let Some((leader, text)) = result.candidates.iter().find_map(|c| {
+            let text = style(&c.text, rules);
+            (!text.is_empty() && text.chars().count() <= 256).then_some((c, text))
+        }) {
+            // The original reading has no verified segment boundaries for a repair.
+            if leader.source != "kaeru_neural_typo" {
+                let parts =
+                    engine.segment_and_candidates(&request.reading, &text, request.private, 48);
+                if parts.len() > 1 {
+                    segments.extend(parts);
+                }
+            }
+        }
+        Self { result, segments }
+    }
 }
 
 fn full_request(
@@ -63,18 +120,23 @@ struct Neural {
 impl Neural {
     fn convert(
         &self,
-        engine: &mut NeuralEngine,
         request: &kaeru_engine::ConvertRequest,
+        rules: &[crate::config::StyleRule],
         prepared: Option<Prepared>,
-    ) -> Result<kaeru_engine::ConvertResult, String> {
+    ) -> Result<Conversion, String> {
         if let Some(ready) = prepared {
-            if ready.request == *request && Arc::ptr_eq(&ready.personal, &self.lexical.personal()) {
-                return Ok(ready.result);
+            if ready.request == *request
+                && ready.rules == rules
+                && Arc::ptr_eq(&ready.personal, &self.lexical.personal())
+            {
+                return Ok(ready.conversion);
             }
         }
+        let mut state = self.lock();
+        let engine = state.get()?;
         let result = engine.convert(request)?;
         log_neural_conversion(&result, request.reading.chars().count(), request.private);
-        Ok(result)
+        Ok(Conversion::new(engine, request, result, rules))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Model> {
@@ -303,10 +365,8 @@ impl Session {
             false,
             self.max_candidates,
         );
-        let result = model
-            .convert(model.lock().get().ok()?, &req, prepared)
-            .ok()?;
-        Self::display_candidates(&result, &self.style_rules)
+        let ready = model.convert(&req, &self.style_rules, prepared).ok()?;
+        Self::display_candidates(&ready.result, &self.style_rules)
             .into_iter()
             .next()
     }
@@ -318,12 +378,7 @@ impl Session {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for cand in res.candidates.iter().take(6) {
-            let mut t = cand.text.clone();
-            for rule in style_rules {
-                if t.contains(&rule.from) {
-                    t = t.replace(&rule.from, &rule.to);
-                }
-            }
+            let t = style(&cand.text, style_rules);
             if !t.is_empty() && seen.insert(t.clone()) {
                 out.push(t);
             }
@@ -412,18 +467,16 @@ impl Session {
                     )
                 });
                 let context = req.left_context.clone();
-                if !result.candidates.is_empty()
-                    && !result.candidates.iter().any(|c| {
-                        matches!(
-                            c.source.as_str(),
-                            "delegate_date" | "delegate_epoch" | "delegate_uuid"
-                        )
-                    })
-                {
+                let conversion = Conversion::new(v2, &req, result, &rules);
+                if Instant::now() >= deadline || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                if conversion.reusable() {
                     let _ = delivery.full.send(Prepared {
                         request: req,
                         personal,
-                        result,
+                        rules,
+                        conversion,
                     });
                 }
                 drop(delivery.full);
@@ -930,8 +983,6 @@ impl Session {
         }
         // Fast path: 100% Mozc-free Kaeru v2 Neural Reading-Cursor Engine
         if let Some(model) = &self.v2 {
-            let mut state = model.lock();
-            let v2 = state.get()?;
             let req = full_request(
                 request.reading.clone(),
                 raw_ascii.into(),
@@ -939,21 +990,13 @@ impl Session {
                 request.private,
                 self.max_candidates,
             );
-            let v2_cands = model.convert(v2, &req, prepared)?.candidates;
-            let apply_style = |raw: &str, rules: &[crate::config::StyleRule]| -> String {
-                let mut text = raw.to_string();
-                for rule in rules {
-                    if text.contains(&rule.from) {
-                        text = text.replace(&rule.from, &rule.to);
-                    }
-                }
-                text
-            };
+            let ready = model.convert(&req, &self.style_rules, prepared)?;
+            let v2_cands = ready.result.candidates;
             let mut seg_cands: Vec<SegmentCandidate> = Vec::with_capacity(v2_cands.len() + 2);
             let mut seen = HashSet::new();
             let mut user_surfaces = HashSet::new();
             for cand in v2_cands {
-                let text = apply_style(&cand.text, &self.style_rules);
+                let text = style(&cand.text, &self.style_rules);
                 if !text.is_empty() && text.chars().count() <= 256 && seen.insert(text.clone()) {
                     if cand.source == "user_dictionary" {
                         user_surfaces.insert(text.clone());
@@ -984,16 +1027,8 @@ impl Session {
                 .map(|c| c.text.clone())
                 .unwrap_or_else(|| request.reading.clone());
 
-            // Keep the repair whole. The original reading has no verified segment boundaries for it.
             let segments: Vec<SegmentState> = {
-                let segmented = if seg_cands
-                    .first()
-                    .is_some_and(|c| c.source == "kaeru_neural_typo")
-                {
-                    Vec::new()
-                } else {
-                    v2.segment_and_candidates(&request.reading, &selected_text, request.private, 48)
-                };
+                let segmented = ready.segments;
                 if segmented.len() > 1 {
                     segmented
                         .into_iter()
@@ -1001,7 +1036,7 @@ impl Session {
                         .map(|(idx, (seg_r, seg_s, items))| {
                             let mut sc_list = Vec::with_capacity(items.len());
                             let mut sc_seen = HashSet::new();
-                            let styled_sel = apply_style(&seg_s, &self.style_rules);
+                            let styled_sel = style(&seg_s, &self.style_rules);
                             if sc_seen.insert(styled_sel.clone()) {
                                 sc_list.push(SegmentCandidate {
                                     text: styled_sel.clone(),
@@ -1010,7 +1045,7 @@ impl Session {
                                 });
                             }
                             for item in items {
-                                let t = apply_style(&item.text, &self.style_rules);
+                                let t = style(&item.text, &self.style_rules);
                                 if !t.is_empty() && sc_seen.insert(t.clone()) {
                                     sc_list.push(SegmentCandidate {
                                         text: t,
@@ -1040,7 +1075,6 @@ impl Session {
                     }]
                 }
             };
-            drop(state);
 
             let candidates = seg_cands
                 .into_iter()

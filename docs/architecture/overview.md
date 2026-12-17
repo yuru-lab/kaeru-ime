@@ -82,7 +82,7 @@ Each part owns one responsibility and avoids duplicating logic across operating 
 
 The controller owns the input buffer. The [preedit state machine](../models/japanese-preedit.md) owns selection, the display prefix, and the current timer and job. The input thread can search shared dictionaries and a snapshot of the personal index while a worker runs the same conversion pipeline as Space. New edits cancel obsolete work and replace the queued request. Only a poll matching the current reservation may publish a result.
 
-Live mode starts a full search on completed kana and holds back ambiguous displays briefly. Normal mode dispatches a prefill on the next timer turn. After prefill, the worker can pause generation for the remainder of an 80 ms window so edits can reuse the prompt KV. Space wakes the worker immediately. The normal popup retains its configured delay and merges completions separately. Space can take the complete conversion before either display updates. It waits for matching work up to the job deadline, or runs the full search synchronously if no usable result exists. Segmentation still runs on Space. After 60 seconds without input or worker activity, the worker releases both models and their KV caches. The dictionaries stay available while the next model request reloads the weights.
+Live mode starts a full search on completed kana and holds back ambiguous displays briefly. Normal mode dispatches a prefill on the next timer turn. After prefill, the worker can pause generation for the remainder of an 80 ms window so edits can reuse the prompt KV. Space wakes the worker immediately. The normal popup retains its configured delay and merges completions separately. Space can take the complete conversion before either display updates. It waits for matching work up to the job deadline, or runs the full search synchronously if no usable result exists. The worker prepares segment choices before handing off the conversion. A single segment reuses the full list. Space checks the request, style rules and personal snapshot before taking the result without the model lock. Dynamic time and UUID choices disqualify the entire result, including its segments. After 60 seconds without input or worker activity, the worker releases both models and their KV caches. The dictionaries stay available while the next model request reloads the weights.
 
 The reading cursor orders equal-cost paths by position and pending text before retaining 24 paths, so a hash iteration tie cannot randomly discard the completed reading.
 
@@ -121,8 +121,9 @@ User state lives as plain JSON files beside `config.json`, whose platform-specif
 
 The configured inference thread count is an upper bound. Both batch and single
 token decoding respect the available CPU count. On a three-CPU system, two
-workers leave a CPU for input and system activity. The conversion deadline applies
-unchanged on all systems.
+workers leave a CPU for input and system activity. CPU-only contexts compare process CPU time with elapsed time inside each model call. A step of at least 16 ms receiving less than two thirds of the requested CPU time halves the worker count. After one second, a successful first prefill batch on sequence zero without contention permits doubling up to the configured limit. Token generation and secondary sequences cannot trigger recovery. The Linux executable defaults GNU OpenMP to 1,024 spin iterations before sleeping unless the user sets a wait policy or spin count. These are empirical scheduling controls. Search width, KV ownership and deadlines stay unchanged.
+
+Japanese prediction, continuation and post-commit suggestions each batch their active branches by token position. Sequence IDs stay fixed until completion, and filtering preserves the original seed order. Aborted batches contribute no suggestions.
 
 The [release verification model](../models/release-quality.md) describes the additional
 checks on installed packages, neural inference and conversion quality. Each platform

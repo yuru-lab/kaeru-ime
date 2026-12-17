@@ -31,6 +31,9 @@ Pass on all three platforms → Verify release files → Publish
   Completion writes one `KAERU_METRIC` JSON record to stderr for the test client.
   It reports intent, elapsed and budget milliseconds, deadline and inference failures,
   successful decode calls, neural candidate presence, top source and completion status.
+  It records total and maximum elapsed milliseconds in backend decode calls (including
+  failed calls) and the smallest CPU team requested for CPU-only decoding. These
+  times exclude model lock waits, the typing gate and work outside the backend.
   The first prompt also reports its token count and the number reused from KV.
   Later rescoring calls do not contribute to those two counts.
   Outside the conversion pipeline, inference errors and expired deadlines (including

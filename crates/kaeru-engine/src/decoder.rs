@@ -2,6 +2,7 @@
 //! (`ReadingCursorBeam`, `NeuralLattice`, `HybridAlignBeam`) + `RawGreedy` baseline.
 use crate::candidate_fsm::{is_noisy_lexicon_surface, CandidateEvent, CandidateMenuFsm};
 use crate::candidate_pool::{CandidateLayer, CandidatePool, RepairEvidence};
+use crate::completion::Prediction;
 use crate::conversion_fsm::{ConversionPipelineFsm, ConversionTrace, ReadingSearch};
 use crate::english::EnglishAssist;
 use crate::graph::KnowledgeGraph;
@@ -1628,14 +1629,14 @@ impl<L: LexiconProvider> ConversionEngine<L> {
     }
 
     /// Segments a converted surface into natural Japanese bunsetsu `(reading, surface, per_segment_candidates)`,
-    /// reusing the exact same `CandidatePool` layer invariants as full-utterance conversion!
+    /// building per-segment pools lazily so a single segment can reuse the full list.
     pub fn segment_and_candidates(
         &self,
         reading: &str,
         surface: &str,
         private: bool,
         max_per_seg: usize,
-    ) -> Vec<(String, String, Vec<CandidateItem>)> {
+    ) -> impl ExactSizeIterator<Item = (String, String, Vec<CandidateItem>)> + '_ {
         let personal = (!private).then(|| self.lexical.personal());
         let segs = crate::segmenter::segment_surface(
             reading,
@@ -1649,7 +1650,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             "は", "が", "を", "に", "で", "と", "の", "へ", "も", "て", "ば", "し", "か", "ね", "よ",
         ];
         segs.into_iter()
-            .map(|(seg_r, seg_s)| {
+            .map(move |(seg_r, seg_s)| {
                 let mut pool = CandidatePool::new();
                 pool.push(
                     CandidateLayer::PrimaryExact,
@@ -1787,7 +1788,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 let (cands, _) = pool.finalize(limit);
                 (seg_r, seg_s, cands)
             })
-            .collect()
     }
 
     /// Detects unnatural tail beam corruption where hiragana is followed by 1-2 stray katakana
@@ -3795,103 +3795,23 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 return Ok(Vec::new());
             }
             let (source, first_idx) = lm.auxiliary_prefix(&pref)?;
-            let pref_len = pref.len() as i32;
-            let top = top_k_log_probs(lm.logits_slice(first_idx)?, 12);
-
-            let is_clean_piece = |s: &str| -> bool {
-                !s.is_empty()
-                    && !s.chars().any(|c| {
-                        c.is_control()
-                            || c.is_whitespace()
-                            || (c as u32) >= 0x1F000
-                            || matches!(c, '「' | '」' | '（' | '）' | '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'')
-                    })
-            };
-            let is_boundary_char = |c: char| -> bool {
-                matches!(c, '。' | '、' | '！' | '？' | '!' | '?' | '\n')
-            };
-
-            let mut seeds: Vec<(i32, f32, String)> = Vec::new();
-            for (tok, lp) in top {
-                if lp < -4.5 || lm.is_stop_token(tok) {
-                    continue;
-                }
-                let piece = lm.token_piece(tok).trim_start_matches(' ');
-                if !is_clean_piece(piece) || piece.chars().all(is_boundary_char) {
-                    continue;
-                }
-                if !seeds.iter().any(|(_, _, p)| p == piece) {
-                    seeds.push((tok, lp, piece.to_string()));
-                    if seeds.len() >= max_items.min(3) {
-                        break;
-                    }
-                }
-            }
-
             let mut out: Vec<Completion> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            for (bi, (first_tok, first_lp, first_piece)) in seeds.into_iter().enumerate() {
-                if lm.is_aborted() {
-                    break;
-                }
-                let seq_id = (bi + 1) as i32;
-                lm.rm_seq(seq_id, -1, -1);
-                lm.cp_seq(source, seq_id, 0, pref_len);
-                let mut cont = first_piece;
-                let mut sum_lp = first_lp;
-                let mut n_tok = 1;
-                let mut cur_tok = first_tok;
-
-                for pos in pref_len..(pref_len + 4) {
-                    if lm.is_aborted()
-                        || cont.chars().count() >= 6
-                        || cont.chars().any(is_boundary_char)
-                    {
-                        break;
-                    }
-                    let Ok(idxs) = lm.decode_step_multi(&[(seq_id, cur_tok, pos)]) else {
-                        break;
-                    };
-                    let Ok(logits) = lm.logits_slice(idxs[0]) else {
-                        break;
-                    };
-                    let next_top = top_k_log_probs(logits, 2);
-                    let Some(&(ntok, nlp)) = next_top.first() else {
-                        break;
-                    };
-                    if nlp < -3.2 || lm.is_stop_token(ntok) {
-                        break;
-                    }
-                    let piece = lm.token_piece(ntok);
-                    if piece.is_empty() || !is_clean_piece(piece) {
-                        break;
-                    }
-                    // Stop cleanly before trailing sentence punctuation
-                    let trimmed: String = piece.chars().take_while(|&c| !is_boundary_char(c)).collect();
-                    if trimmed.is_empty() {
-                        break;
-                    }
-                    cont.push_str(&trimmed);
-                    sum_lp += nlp;
-                    n_tok += 1;
-                    if trimmed.len() < piece.len() {
-                        break;
-                    }
-                    cur_tok = ntok;
-                }
-
-                let trimmed_cont = cont.trim();
+            let branches = Prediction::Continuation.generate(
+                lm, source, first_idx, pref.len() as i32, max_items,
+            )?;
+            for Completion { text, mean_log_prob: avg_lp } in branches {
+                let trimmed_cont = text.trim();
                 if !trimmed_cont.is_empty() {
                     let full = format!("{converted_prefix}{trimmed_cont}");
                     if full.chars().count() <= 256 && seen.insert(full.clone()) {
                         out.push(Completion {
                             text: full,
-                            mean_log_prob: sum_lp / n_tok as f32,
+                            mean_log_prob: avg_lp,
                         });
                     }
                 }
             }
-            lm.keep_only_seq(0);
             Ok(out)
         })();
         lm.clear_deadline();
@@ -4026,103 +3946,18 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 return Ok(Vec::new());
             }
             let (source, first_idx) = self.llama.auxiliary_prefix(&pref)?;
-            let pref_len = pref.len() as i32;
-            let top = top_k_log_probs(self.llama.logits_slice(first_idx)?, 6);
-
-            let is_clean_piece = |s: &str| -> bool {
-                !s.is_empty()
-                    && !s.chars().any(|c| {
-                        c.is_control()
-                            || c.is_whitespace()
-                            || (c as u32) >= 0x1F000
-                            || matches!(
-                                c,
-                                '「' | '」' | '『' | '』' | '（' | '）' | '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\''
-                            )
-                    })
-            };
             let has_digit = |s: &str| -> bool {
                 s.chars()
                     .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
             };
             let allow_digits = has_digit(left_context) || has_digit(prefix_reading);
 
-            let mut seeds: Vec<(i32, f32, String)> = Vec::new();
-            for (tok, lp) in top {
-                if lp < -1.65 || self.llama.is_stop_token(tok) {
-                    continue;
-                }
-                let piece = self.llama.token_piece(tok).trim_start_matches(' ');
-                if !is_clean_piece(piece)
-                    || piece
-                        .chars()
-                        .all(|c| matches!(c, '。' | '、' | '！' | '？' | '!' | '?'))
-                {
-                    continue;
-                }
-                if !seeds.iter().any(|(_, _, p)| p == piece) {
-                    seeds.push((tok, lp, piece.to_string()));
-                    if seeds.len() >= max_items.min(2) {
-                        break;
-                    }
-                }
-            }
-
             let mut out: Vec<Completion> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            for (bi, (first_tok, first_lp, first_piece)) in seeds.into_iter().enumerate() {
-                if self.llama.is_aborted() {
-                    break;
-                }
-                let seq_id = (bi + 1) as i32;
-                self.llama.rm_seq(seq_id, -1, -1);
-                self.llama.cp_seq(source, seq_id, 0, pref_len);
-                let mut text = first_piece;
-                let mut cur_tok = first_tok;
-                let mut sum_lp = first_lp;
-                let mut n_tok = 1usize;
-
-                for pos in pref_len..(pref_len + 6) {
-                    if self.llama.is_aborted()
-                        || text.chars().count() >= 14
-                        || text.ends_with(['。', '！', '？'])
-                    {
-                        break;
-                    }
-                    let Ok(idxs) = self.llama.decode_step_multi(&[(seq_id, cur_tok, pos)]) else {
-                        break;
-                    };
-                    let Ok(logits) = self.llama.logits_slice(idxs[0]) else {
-                        break;
-                    };
-                    let next_top = top_k_log_probs(logits, 1);
-                    let Some(&(ntok, nlp)) = next_top.first() else {
-                        break;
-                    };
-                    if nlp < -2.2 || self.llama.is_stop_token(ntok) {
-                        break;
-                    }
-                    let piece = self.llama.token_piece(ntok);
-                    if !is_clean_piece(piece) {
-                        break;
-                    }
-                    if piece.starts_with('、') {
-                        break;
-                    }
-                    let clean_part: String = piece.chars().take_while(|&c| c != '、').collect();
-                    if clean_part.is_empty() {
-                        break;
-                    }
-                    text.push_str(&clean_part);
-                    sum_lp += nlp;
-                    n_tok += 1;
-                    if clean_part.len() < piece.len() {
-                        break;
-                    }
-                    cur_tok = ntok;
-                }
-
-                let avg_lp = sum_lp / n_tok as f32;
+            let branches = Prediction::Reading.generate(
+                &mut self.llama, source, first_idx, pref.len() as i32, max_items,
+            )?;
+            for Completion { text, mean_log_prob: avg_lp } in branches {
                 let cand = text.trim_matches('、').trim();
                 let cand_chars = cand.chars().count();
                 if avg_lp >= -1.15
@@ -4137,7 +3972,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     });
                 }
             }
-            self.llama.keep_only_seq(0);
             Ok(out)
         })();
         self.llama.clear_deadline();
@@ -4176,109 +4010,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 return Ok(Vec::new());
             }
             let first_idx = self.llama.eval_prefix_cached(&pref)?;
-            let pref_len = pref.len() as i32;
-            let top = top_k_log_probs(self.llama.logits_slice(first_idx)?, 6);
-
-            let is_clean_piece = |s: &str| -> bool {
-                !s.is_empty()
-                    && !s.chars().any(|c| {
-                        c.is_control()
-                            || c.is_whitespace()
-                            || c.is_ascii_digit()
-                            || ('０'..='９').contains(&c)
-                            || (c as u32) >= 0x1F000
-                            || matches!(
-                                c,
-                                '「' | '」'
-                                    | '『'
-                                    | '』'
-                                    | '（'
-                                    | '）'
-                                    | '('
-                                    | ')'
-                                    | '['
-                                    | ']'
-                                    | '<'
-                                    | '>'
-                                    | '"'
-                                    | '\''
-                                    | '/'
-                                    | ':'
-                            )
-                    })
-            };
-
-            let mut seeds: Vec<(i32, f32, String)> = Vec::new();
-            for (tok, lp) in top {
-                if lp < -1.45 || self.llama.is_stop_token(tok) {
-                    continue;
-                }
-                let piece = self.llama.token_piece(tok).trim_start_matches(' ');
-                if !is_clean_piece(piece)
-                    || piece.starts_with(['、', '。', '！', '？', '!', '?'])
-                {
-                    continue;
-                }
-                if !seeds.iter().any(|(_, _, p)| p == piece) {
-                    seeds.push((tok, lp, piece.to_string()));
-                    if seeds.len() >= max_items.min(2) {
-                        break;
-                    }
-                }
-            }
-
             let mut out: Vec<String> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            for (bi, (first_tok, first_lp, first_piece)) in seeds.into_iter().enumerate() {
-                if self.llama.is_aborted() {
-                    break;
-                }
-                let seq_id = (bi + 1) as i32;
-                self.llama.rm_seq(seq_id, -1, -1);
-                self.llama.cp_seq(0, seq_id, 0, pref_len);
-                let mut text = first_piece;
-                let mut cur_tok = first_tok;
-                let mut sum_lp = first_lp;
-                let mut n_tok = 1usize;
-
-                for pos in pref_len..(pref_len + 6) {
-                    if self.llama.is_aborted()
-                        || text.chars().count() >= 10
-                        || text.ends_with(['。', '！', '？'])
-                    {
-                        break;
-                    }
-                    let Ok(idxs) = self.llama.decode_step_multi(&[(seq_id, cur_tok, pos)]) else {
-                        break;
-                    };
-                    let Ok(logits) = self.llama.logits_slice(idxs[0]) else {
-                        break;
-                    };
-                    let next_top = top_k_log_probs(logits, 1);
-                    let Some(&(ntok, nlp)) = next_top.first() else {
-                        break;
-                    };
-                    if nlp < -2.0 || self.llama.is_stop_token(ntok) {
-                        break;
-                    }
-                    let piece = self.llama.token_piece(ntok);
-                    if !is_clean_piece(piece) || piece.starts_with('、') {
-                        break;
-                    }
-                    let clean_part: String = piece.chars().take_while(|&c| c != '、').collect();
-                    if clean_part.is_empty() {
-                        break;
-                    }
-                    text.push_str(&clean_part);
-                    sum_lp += nlp;
-                    n_tok += 1;
-                    if clean_part.len() < piece.len() || text.ends_with(['。', '！', '？']) {
-                        break;
-                    }
-                    cur_tok = ntok;
-                }
-
-                let avg_lp = sum_lp / n_tok as f32;
+            let branches = Prediction::ZeroQuery.generate(
+                &mut self.llama, 0, first_idx, pref.len() as i32, max_items,
+            )?;
+            for Completion { text, mean_log_prob: avg_lp } in branches {
                 let cand = text.trim_matches('、').trim();
                 let cand_chars = cand.chars().count();
                 let has_jp = cand.chars().any(|c| {
@@ -4294,7 +4031,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     out.push(cand.to_string());
                 }
             }
-            self.llama.keep_only_seq(0);
             Ok(out)
         })();
         self.llama.clear_deadline();

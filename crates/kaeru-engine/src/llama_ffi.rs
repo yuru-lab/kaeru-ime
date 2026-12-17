@@ -228,6 +228,7 @@ pub struct LlamaApi {
     batch_ext_add_token: FnBatchExtAddToken,
     batch_ext_set_pos: FnBatchExtSetPos,
     batch_ext_set_output_logits: FnBatchExtSetOutputLogits,
+    set_n_threads: unsafe extern "C" fn(*mut c_void, i32, i32),
     process: FnProcess,
     get_logits_ith: FnGetLogitsIth,
 }
@@ -381,6 +382,7 @@ impl LlamaApi {
                     handle,
                     b"llama_batch_ext_set_output_logits\0",
                 )?,
+                set_n_threads: load_sym(handle, b"llama_set_n_threads\0")?,
                 process: load_sym(handle, b"llama_process\0")?,
                 get_logits_ith: load_sym(handle, b"llama_get_logits_ith\0")?,
             })
@@ -438,6 +440,7 @@ pub struct LlamaRuntime {
     ctx: *mut c_void,
     vocab: *const c_void,
     batch: *mut c_void,
+    parallelism: crate::parallelism::Parallelism,
     abort_state: Box<AbortState>,
     n_vocab: usize,
     n_ctx: u32,
@@ -655,6 +658,11 @@ impl LlamaRuntime {
             ctx,
             vocab,
             batch,
+            parallelism: crate::parallelism::Parallelism::new(if cfg.n_gpu_layers == 0 {
+                cfg.n_threads.max(1)
+            } else {
+                1
+            }),
             abort_state,
             n_vocab,
             n_ctx: cfg.n_ctx,
@@ -723,6 +731,13 @@ impl LlamaRuntime {
     #[inline]
     pub fn n_vocab(&self) -> usize {
         self.n_vocab
+    }
+
+    #[inline]
+    pub(crate) fn branch_capacity(&self, source: i32) -> usize {
+        // Reserve sequence zero and the auxiliary source (always the last slot).
+        let slots = self.n_seq_max - 1 - u32::from(source != 0);
+        slots.min(self.n_batch).max(1) as usize
     }
 
     #[inline]
@@ -1022,7 +1037,7 @@ impl LlamaRuntime {
                 }
             }
             self.check_job()?;
-            let rc = self.process_decode_batch();
+            let rc = self.process_decode_batch(seq == 0 && offset == 0);
             if rc != 0 {
                 return Err(format!("llama_process prefix decode failed (rc={rc})"));
             }
@@ -1048,7 +1063,7 @@ impl LlamaRuntime {
             }
             indices.push(idx);
         }
-        let rc = self.process_decode_batch();
+        let rc = self.process_decode_batch(false);
         if rc != 0 {
             return Err(format!("llama_process multi-step failed (rc={rc})"));
         }
@@ -1057,13 +1072,19 @@ impl LlamaRuntime {
 
     // Some decoders deliberately recover from a failed step with partial candidates.
     // Observe the return code before the decoder makes that decision.
-    fn process_decode_batch(&mut self) -> i32 {
-        let rc = unsafe { (self.api.process)(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch) };
+    fn process_decode_batch(&mut self, primary_prefill: bool) -> i32 {
+        let threads = (self.config.n_gpu_layers == 0).then_some(self.parallelism.width());
+        let start = self.parallelism.start();
+        let rc = release_metrics::measure_decode(threads, || unsafe {
+            (self.api.process)(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch)
+        });
+        if let Some(n) = self.parallelism.finish(start, primary_prefill && rc == 0) {
+            unsafe { (self.api.set_n_threads)(self.ctx, n, n) };
+        }
         // Aborted llama.cpp batches can leave partially written KV entries.
         if rc != 0 {
             self.clear_kv();
         }
-        release_metrics::record_decode(rc);
         rc
     }
 

@@ -9,6 +9,9 @@ use std::time::Instant;
 #[derive(Clone, Copy, Default)]
 struct Inference {
     decode_calls: usize,
+    decode_ms: f64,
+    max_decode_ms: f64,
+    min_cpu_threads: Option<i32>,
     first_prefix_tokens: usize,
     reused_tokens: usize,
     failed: bool,
@@ -58,14 +61,25 @@ pub(crate) fn record_prefix(tokens: usize, reused: usize) {
     });
 }
 
-pub(crate) fn record_decode(rc: i32) {
+pub(crate) fn measure_decode(threads: Option<i32>, run: impl FnOnce() -> i32) -> i32 {
+    let start = enabled().then(Instant::now);
+    let rc = run();
     update(|inference| {
+        if let Some(start) = start {
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            inference.decode_ms += ms;
+            inference.max_decode_ms = inference.max_decode_ms.max(ms);
+            if let Some(n) = threads {
+                inference.min_cpu_threads = Some(inference.min_cpu_threads.unwrap_or(n).min(n));
+            }
+        }
         if rc == 0 {
             inference.decode_calls += 1;
         } else {
             inference.failed = true;
         }
     });
+    rc
 }
 
 pub(crate) fn record_failure() {
@@ -146,6 +160,9 @@ fn measure_into(
         "deadline_exceeded": inference.deadline_exceeded,
         "inference_failed": inference.failed || result.is_err(),
         "decode_calls": inference.decode_calls,
+        "decode_ms": inference.decode_ms,
+        "max_decode_ms": inference.max_decode_ms,
+        "min_cpu_threads": inference.min_cpu_threads,
         "first_prefix_tokens": inference.first_prefix_tokens,
         "reused_tokens": inference.reused_tokens,
         "has_neural_candidate": neural,
@@ -195,12 +212,12 @@ mod tests {
     fn partial_success_retains_earlier_failures_and_timeouts() {
         let mut output = Vec::new();
         let result = measure_into(Some(&mut output), false, 200, || {
-            record_decode(0);
+            measure_decode(Some(4), || 0);
             record_prefix(9, 4);
             record_prefix(12, 11);
-            record_decode(-1);
+            measure_decode(Some(2), || -1);
             record_deadline(Some(Instant::now()));
-            record_decode(0);
+            measure_decode(Some(4), || 0);
             record_deadline(Some(Instant::now() + Duration::from_secs(60)));
             Ok(conversion(&["lexicon_exact", "cursor_beam"]))
         })
@@ -223,7 +240,7 @@ mod tests {
     #[test]
     fn automatic_partial_result_is_rejected_even_without_logging() {
         let result = measure_into(None::<Vec<u8>>, true, 500, || {
-            record_decode(-1);
+            measure_decode(Some(2), || -1);
             Ok(conversion(&["literal"]))
         });
         assert!(
@@ -236,7 +253,7 @@ mod tests {
     fn failed_request_does_not_leak_into_next_conversion() {
         let mut output = Vec::new();
         let result = measure_into(Some(&mut output), false, 100, || {
-            record_decode(0);
+            measure_decode(Some(4), || 0);
             record_failure();
             record_deadline(Some(Instant::now()));
             Err("PRIVATE".into())
@@ -263,7 +280,7 @@ mod tests {
         for (source, neural) in [("cursor_beam", true), ("lexicon_lattice", false)] {
             let mut output = Vec::new();
             measure_into(Some(&mut output), false, 100, || {
-                record_decode(0);
+                measure_decode(Some(4), || 0);
                 record_chunks(&[
                     conversion(&["literal"]).candidates,
                     conversion(&[source]).candidates,

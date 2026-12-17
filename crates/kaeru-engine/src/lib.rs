@@ -5,6 +5,7 @@
 //! SudachiDict binary lexicons (`KRUKLX01` / `KRUVOC01`).
 pub mod candidate_fsm;
 pub mod candidate_pool;
+mod completion;
 pub mod conversion_fsm;
 pub mod decoder;
 pub mod english;
@@ -13,6 +14,7 @@ pub mod input_fsm;
 pub mod lattice;
 pub mod lexicon;
 pub mod llama_ffi;
+mod parallelism;
 pub mod personal;
 pub mod ranking;
 pub mod reading_cursor;
