@@ -44,7 +44,6 @@ impl CandidateLayer {
 pub struct CandidatePool {
     buckets: [Vec<CandidateItem>; NUM_CANDIDATE_LAYERS],
     confidence: f32,
-    pub(crate) search_logp: Option<f32>,
     evidence: HashMap<String, (f32, f32)>,
     repairs: Vec<(String, String, f32, bool)>,
 }
@@ -60,7 +59,6 @@ impl CandidatePool {
         Self {
             buckets: std::array::from_fn(|_| Vec::new()),
             confidence: 0.,
-            search_logp: None,
             evidence: HashMap::new(),
             repairs: Vec::new(),
         }
@@ -109,15 +107,12 @@ impl CandidatePool {
     pub(crate) fn confidence(&self) -> f32 {
         self.confidence
     }
-    pub(crate) fn typo_support(
-        &mut self,
-        reference: &str,
-        text: &str,
-        delta: f32,
-        confirmed: bool,
-    ) {
-        self.repairs
-            .push((reference.into(), text.into(), delta, confirmed));
+    pub(crate) fn add_repair(&mut self, item: CandidateItem, delta: Option<f32>, confirmed: bool) {
+        if let (Some(base), Some(delta)) = (self.primary_exact(), delta.filter(|d| d.is_finite())) {
+            self.repairs
+                .push((base.text.clone(), item.text.clone(), delta, confirmed));
+        }
+        self.push(CandidateLayer::VerifiedTypoRepair, item);
     }
     pub(crate) fn support(&mut self, text: &str, model: f32, context: f32) {
         let entry = self.evidence.entry(text.to_owned()).or_default();
@@ -276,8 +271,7 @@ impl CandidatePool {
             body.iter().map(|(item, e)| (item.text.as_str(), *e)),
             self.confidence,
         );
-        // Use a comparison only against the
-        // actual winner, never against an anchor superseded by context.
+        // Discard evidence against an anchor superseded by context.
         if !self.repairs.is_empty() {
             if let Some(&first) = order.first() {
                 let mut changed = false;
@@ -450,23 +444,18 @@ mod tests {
     fn repair_needs_confirmation_against_the_actual_winner() {
         let mut pool = CandidatePool::new();
         pool.push(CandidateLayer::PrimaryExact, mk("ああ", EditKind::Exact));
-        pool.push(
-            CandidateLayer::VerifiedTypoRepair,
-            mk("あ", EditKind::CommonSlip),
-        );
-        for (base, delta, confirmed, first) in [
-            ("ああ", 3., false, "ああ"),
-            ("別", 3., true, "ああ"),
-            ("ああ", 0.5, true, "ああ"),
-            ("ああ", 3., true, "あ"),
-        ] {
+        for (delta, confirmed, first) in
+            [(3., false, "ああ"), (0.5, true, "ああ"), (3., true, "あ")]
+        {
             let mut trial = pool.clone();
-            trial.typo_support(base, "あ", delta, confirmed);
+            trial.add_repair(mk("あ", EditKind::CommonSlip), Some(delta), confirmed);
             let (out, _) = trial.finalize(10);
-            assert_eq!(out[0].text, first, "{base}, {delta}, {confirmed}");
+            assert_eq!(out[0].text, first, "{delta}, {confirmed}");
             assert_eq!(out.len(), 2);
         }
-        pool.typo_support("ああ", "あ", 3., true);
+        pool.add_repair(mk("あ", EditKind::CommonSlip), Some(3.), true);
+        pool.promote_to_primary(vec![mk("別", EditKind::Exact)]);
+        assert_eq!(pool.clone().finalize(10).0[0].text, "別");
         pool.push(CandidateLayer::PersonalExact, mk("登録", EditKind::Exact));
         assert_eq!(pool.finalize(10).0[0].text, "登録");
     }

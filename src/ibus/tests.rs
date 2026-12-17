@@ -1370,6 +1370,20 @@ fn zero_query_cursor_move_dismissal_via_surrounding_text() {
 }
 
 #[test]
+fn transformed_segment_commits_the_displayed_literal_even_outside_the_session_list() {
+    let mut bridge = make_bridge(false);
+    type_ascii(&mut bridge, "literal", "kyouhahare");
+    for (key, mask) in [(IBUS_KEY_SPACE, 0), (IBUS_KEY_LEFT, IBUS_SHIFT_MASK)] {
+        bridge.process_key_event("literal", key, 0, mask).unwrap();
+    }
+    let transformed = bridge.process_key_event("literal", IBUS_KEY_F8, 0, 0).unwrap();
+    assert!(transformed.preedit.text.starts_with("ｷｮｳ"), "{:?}", transformed.preedit);
+    let committed = bridge.process_key_event("literal", IBUS_KEY_RETURN, 0, 0).unwrap();
+    assert_eq!(committed.commit_text, Some(transformed.preedit.text));
+    assert_eq!(committed.state.mode, InputModeKind::Idle);
+}
+
+#[test]
 fn partial_segment_commit_commits_prefix_and_continues_tail_conversion() {
     let mut bridge = make_bridge(false);
     // "きょうははれ" -> 2 segments: ["きょうは" ("今日は"), "はれ" ("晴れ")]

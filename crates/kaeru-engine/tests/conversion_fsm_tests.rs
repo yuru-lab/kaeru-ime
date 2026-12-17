@@ -6,7 +6,9 @@ use kaeru_engine::{
 };
 use std::path::Path;
 
-fn try_load_real_engine() -> Option<ConversionEngine<VocabTrie>> {
+const ZENZ: &str = ".experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf";
+
+fn try_load_real_engine(model: &str) -> Option<ConversionEngine<VocabTrie>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dylib_candidates: &[&str] = if cfg!(windows) {
         &[
@@ -22,8 +24,7 @@ fn try_load_real_engine() -> Option<ConversionEngine<VocabTrie>> {
         .iter()
         .map(|rel| root.join(rel))
         .find(|p| p.is_file())?;
-    let model =
-        root.join(".experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf");
+    let model = root.join(model);
     let lex_dir = root.join(".experiments/v2-assets/lexicon");
     if !model.is_file()
         || !lex_dir.join("kanji_readings.klex").is_file()
@@ -73,7 +74,7 @@ fn try_load_real_engine() -> Option<ConversionEngine<VocabTrie>> {
 
 #[test]
 fn conversion_fsm_traces_all_routes_and_layer_invariants() {
-    let Some(mut eng) = try_load_real_engine() else {
+    let Some(mut eng) = try_load_real_engine(ZENZ) else {
         eprintln!("skipping conversion_fsm_tests: local model/lexicon assets not present");
         return;
     };
@@ -178,7 +179,7 @@ fn conversion_fsm_traces_all_routes_and_layer_invariants() {
         full_res.trace.layer_counts
     );
 
-    // 5. Structural Typo Rank #2+ invariant via VerifiedTypoRepair layer
+    // 5. Without verified keystrokes a repair must remain a manual choice.
     let res_typo = eng
         .convert(&ConvertRequest {
             reading: "ふいんき".into(),
@@ -191,7 +192,7 @@ fn conversion_fsm_traces_all_routes_and_layer_invariants() {
     assert_eq!(
         res_typo.candidates[0].edit_kind,
         kaeru_engine::EditKind::Exact,
-        "Rank #1 must ALWAYS be EditKind::Exact, got {:?}",
+        "Reading-only Rank #1 must be EditKind::Exact, got {:?}",
         res_typo.candidates
     );
     assert!(
@@ -200,7 +201,7 @@ fn conversion_fsm_traces_all_routes_and_layer_invariants() {
             .iter()
             .skip(1)
             .take(3)
-            .any(|c| c.text == "雰囲気"),
+            .any(|c| c.text == "雰囲気" && c.source == "kaeru_neural_typo"),
         "`ふいんき` must offer `雰囲気` in Rank #2..#4 via VerifiedTypoRepair, got {:?}",
         res_typo.candidates
     );
@@ -262,7 +263,7 @@ fn automatic_cancellation_survives_new_stage_and_next_manual_conversion_recovers
     use std::sync::{atomic::AtomicBool, Arc};
     use std::time::{Duration, Instant};
 
-    let Some(mut engine) = try_load_real_engine() else {
+    let Some(mut engine) = try_load_real_engine(ZENZ) else {
         eprintln!("skipping cancellation test: local model/lexicon assets not present");
         return;
     };
@@ -305,7 +306,7 @@ fn automatic_cancellation_survives_new_stage_and_next_manual_conversion_recovers
 
 #[test]
 fn full_prediction_rescores_the_same_contextual_pool() {
-    let Some(mut engine) = try_load_real_engine() else {
+    let Some(mut engine) = try_load_real_engine(ZENZ) else {
         eprintln!("skipping prediction test: local model/lexicon assets not present");
         return;
     };
@@ -336,4 +337,52 @@ fn full_prediction_rescores_the_same_contextual_pool() {
             .any(|c| quick.iter().any(|q| q.text == c.text && q.score != c.score)),
         "the model did not change any lexical score: {scored:?}"
     );
+}
+
+#[test]
+fn typed_correction_uses_the_same_fsm_before_and_after_space() {
+    let Some(mut engine) = try_load_real_engine("models/kaeru-large-Q5_K_M.gguf") else {
+        eprintln!("skipping typed correction test: install Kaeru Large, lexicon and libllama");
+        return;
+    };
+    let mut req = ConvertRequest {
+        raw_ascii: "rennrakukudasasai".into(),
+        reading: "れんらくくだささい".into(),
+        budget_ms: 5000,
+        ..Default::default()
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let automatic = engine
+        .with_inference_limits(until, Default::default(), None, |e| e.convert(&req))
+        .unwrap();
+    let manual = engine.convert(&req).unwrap();
+    assert_eq!(manual.trace, automatic.trace);
+    assert!(manual
+        .trace
+        .stages
+        .contains(&PipelineStage::VerifyCorrection));
+    assert!(!manual.trace.stages.contains(&PipelineStage::ExpandReadings));
+    assert_eq!(manual.candidates[0].text, "連絡ください");
+    assert!(manual
+        .candidates
+        .iter()
+        .map(|c| &c.text)
+        .eq(automatic.candidates.iter().map(|c| &c.text)));
+    req.raw_ascii.clear();
+    let reading_only = engine.convert(&req).unwrap();
+    assert!(reading_only
+        .trace
+        .stages
+        .contains(&PipelineStage::ExpandReadings));
+    assert!(!reading_only
+        .trace
+        .stages
+        .contains(&PipelineStage::VerifyCorrection));
+    req.allow_typos = false;
+    assert!(!engine
+        .convert(&req)
+        .unwrap()
+        .trace
+        .stages
+        .contains(&PipelineStage::EvaluateTypo));
 }

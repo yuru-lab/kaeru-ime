@@ -11,7 +11,7 @@
 //!   └── PureJapanese / RomajiConsonantRescue
 //!         -> DecodeJapanese
 //!         -> RescoreContext (exact beams only)
-//!         -> [EvaluateTypo (allow_typos and eligible reading)]
+//!         -> [EvaluateTypo -> [VerifyCorrection] -> [ExpandReadings]]
 //!         -> EnrichCandidates (Rewriters / Acronym / Homophones / Kanji Tiers / Literals)
 //!         -> ApplyPersonal (private == false only)
 //!         -> FinalizePool (dedup + 2-slot literal reservation + trace)
@@ -21,7 +21,7 @@
 //! Set `KAERU_TRACE=1` in the environment to print compact 1-line transition traces to stderr.
 use crate::candidate_pool::{CandidateLayer, CandidatePool, NUM_CANDIDATE_LAYERS};
 use crate::decoder::{
-    CandidateItem, ConversionEngine, ConvertRequest, ConvertResult, DecoderMode,
+    CandidateItem, ConversionEngine, ConvertRequest, ConvertResult, DecoderMode, PromptFormat,
 };
 use crate::lexicon::LexiconProvider;
 use crate::romaji::tokenize_romaji;
@@ -41,6 +41,8 @@ pub enum PipelineStage {
     DecodeJapanese,
     RescoreContext,
     EvaluateTypo,
+    VerifyCorrection,
+    ExpandReadings,
     EnrichCandidates,
     ApplyPersonal,
     FinalizePool,
@@ -88,6 +90,7 @@ struct PipelineContext {
     personal_fallback_key: Option<String>,
     effective_req: ConvertRequest,
     exact_beams: Vec<CandidateItem>,
+    variants: Vec<(String, EditKind, f32)>,
     is_chunked: bool,
     blocked: usize,
     pool: CandidatePool,
@@ -122,6 +125,7 @@ impl ConversionPipelineFsm {
             personal_fallback_key: None,
             effective_req: req.clone(),
             exact_beams: Vec::new(),
+            variants: Vec::new(),
             is_chunked: false,
             blocked: 0,
             pool: CandidatePool::new(),
@@ -140,10 +144,48 @@ impl ConversionPipelineFsm {
                 PipelineStage::ComposeMixedSegments => {
                     Self::step_compose_mixed_segments(engine, req, &mut ctx)?
                 }
-                PipelineStage::DecodeJapanese => {
-                    Self::step_decode_japanese(engine, req, &mut ctx)?
+                PipelineStage::DecodeJapanese => Self::step_decode_japanese(engine, req, &mut ctx)?,
+                PipelineStage::EvaluateTypo => {
+                    let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
+                    engine.llama.set_deadline(budget);
+                    ctx.variants =
+                        crate::typo::expand_typo_variants(&ctx.norm, &engine.lexical.lexicon);
+                    Self::step_evaluate_typo(engine, &ctx)
                 }
-                PipelineStage::EvaluateTypo => Self::step_evaluate_typo(engine, &mut ctx),
+                PipelineStage::VerifyCorrection => {
+                    engine.verify_correction(
+                        &ctx.norm,
+                        &ctx.effective_req.left_context,
+                        &mut ctx.pool,
+                    );
+                    // Lexical edits compete with the tag. Grammar variants are independent.
+                    if ctx
+                        .pool
+                        .layer_items(CandidateLayer::VerifiedTypoRepair)
+                        .iter()
+                        .all(|c| c.reading_verified)
+                    {
+                        ctx.variants.retain(|(_, kind, _)| {
+                            matches!(kind, EditKind::ParticleSlip | EditKind::TrailingSlip)
+                        });
+                    }
+                    if !engine.llama.is_aborted() && !ctx.variants.is_empty() {
+                        PipelineStage::ExpandReadings
+                    } else {
+                        engine.llama.clear_deadline();
+                        PipelineStage::EnrichCandidates
+                    }
+                }
+                PipelineStage::ExpandReadings => {
+                    ctx.blocked += engine.expand_readings(
+                        &ctx.norm,
+                        &ctx.effective_req,
+                        &ctx.variants,
+                        &mut ctx.pool,
+                    );
+                    engine.llama.clear_deadline();
+                    PipelineStage::EnrichCandidates
+                }
                 PipelineStage::RescoreContext => Self::step_rescore_context(engine, &mut ctx),
                 PipelineStage::EnrichCandidates => Self::step_enrich_candidates(engine, &mut ctx),
                 PipelineStage::ApplyPersonal => Self::step_apply_personal(engine, req, &mut ctx),
@@ -505,9 +547,6 @@ impl ConversionPipelineFsm {
 
         engine.config.beam_width = saved_bw;
 
-        if beams.first().is_some_and(|b| b.text == ctx.norm) {
-            ctx.pool.search_logp = None;
-        }
         ctx.exact_beams = beams;
         ctx.blocked += blocked;
         ctx.is_chunked = is_chunked;
@@ -584,34 +623,18 @@ impl ConversionPipelineFsm {
     }
 
     fn step_evaluate_typo<L: LexiconProvider>(
-        engine: &mut ConversionEngine<L>,
-        ctx: &mut PipelineContext,
+        engine: &ConversionEngine<L>,
+        ctx: &PipelineContext,
     ) -> PipelineStage {
-        let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
-        engine.llama.set_deadline(budget);
-        let reference = ctx.pool.primary_exact().cloned();
-        let exact_top = reference.as_ref();
-        let (typo_items, blk) = engine.evaluate_typo_repairs(
-            &ctx.norm,
-            &ctx.effective_req,
-            exact_top,
-            ctx.pool.search_logp,
-        );
-        engine.llama.clear_deadline();
-        ctx.blocked += blk;
-
-        for (item, delta, confirmed) in typo_items {
-            if let Some(reference) = exact_top.filter(|_| delta.is_finite() && delta != 0.0) {
-                ctx.pool.typo_support(
-                    &reference.text,
-                    &item.text,
-                    delta,
-                    confirmed && ctx.verified_raw_ascii.is_some(),
-                );
-            }
-            ctx.pool.push(CandidateLayer::VerifiedTypoRepair, item);
+        if ctx.verified_raw_ascii.is_some()
+            && engine.config.prompt_format == PromptFormat::ZenzV3
+            && engine.llama.has_v2_pua_tags()
+            && crate::reading_cursor::ReadingAligner::correction_eligible(&ctx.norm)
+        {
+            PipelineStage::VerifyCorrection
+        } else {
+            PipelineStage::ExpandReadings
         }
-        PipelineStage::EnrichCandidates
     }
 
     fn step_rescore_context<L: LexiconProvider>(
@@ -692,7 +715,7 @@ impl ConversionPipelineFsm {
             }
         }
 
-        // 3. Emergency exact anchor if neural beam returned nothing (keeps typos strictly Rank #2+!)
+        // 3. Emergency exact anchor if neural beam returned nothing
         //    Runs BEFORE `enrich_pure_kana_ascii` so pure-kana short acronyms (`ai` -> `AI`/`ai`)
         //    are ALWAYS enriched even when neural beam returns empty or AI is disabled!
         let base_score = ctx.pool.last_body_score(-10.0) - 2.0;

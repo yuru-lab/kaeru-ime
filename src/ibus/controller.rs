@@ -544,7 +544,9 @@ impl IbusBridge {
             return;
         }
         let now = std::time::Instant::now();
-        let cur_valid = Self::is_noun_compound_part(reading, surface);
+        let cur_valid = Self::is_noun_compound_part(reading, surface)
+            && !self.session.is_repair(surface)
+            && self.session.prediction_reading(reading, surface).as_deref() == Some(reading);
         let mut compound: Option<(String, String)> = None;
         if let Some(ctx) = self.contexts.get_mut(context_id) {
             if ctx.purpose_sensitive || ctx.hint_private {
@@ -2070,6 +2072,19 @@ impl IbusBridge {
         Self::build_converting_action(context_id, comp_id, conv, None)
     }
 
+    fn commit_conversion(&mut self, context_id: &str, conv: &ConvertingState) -> (String, bool) {
+        let text = Self::converting_selected_full_text(conv, conv.selected);
+        let tracked = self.session.commit(conv.revision, &text).is_ok();
+        if tracked {
+            self.maybe_record_compound_suggestion(context_id, &conv.reading, &text);
+        } else {
+            // A transformed segment may only exist in the displayed snapshot.
+            self.session.cancel();
+            self.contexts.get_mut(context_id).unwrap().last_commit = None;
+        }
+        (text, tracked)
+    }
+
     fn converting_commit_and_start(
         &mut self,
         context_id: &str,
@@ -2079,14 +2094,7 @@ impl IbusBridge {
         else {
             return Ok(self.empty_action(context_id, false, None));
         };
-        let selected_text = Self::converting_selected_full_text(&conv, conv.selected);
-        let committed = match self.session.commit(conv.revision, &selected_text) {
-            Ok(val) => val["text"].as_str().unwrap_or(&selected_text).to_string(),
-            Err(_) => {
-                self.session.cancel();
-                selected_text.clone()
-            }
-        };
+        let (committed, _) = self.commit_conversion(context_id, &conv);
         let comp_id = {
             let ctx = self.contexts.get_mut(context_id).unwrap();
             ctx.clear_zero_query();
@@ -2095,7 +2103,6 @@ impl IbusBridge {
             ctx.composition_id
         };
         self.record_commit_side_effects(context_id, None, &committed, false);
-        self.maybe_record_compound_suggestion(context_id, &conv.reading, &committed);
         let cfg = self.config.snapshot();
         let mut comp = Self::new_composing_state_for_char(ch, cfg.auto_ascii_enabled);
         self.edit(context_id, &mut comp, false);
@@ -3526,33 +3533,27 @@ impl IbusBridge {
         context_id: &str,
         conv: ConvertingState,
     ) -> Result<IbusAction, String> {
-        let selected_text = Self::converting_selected_full_text(&conv, conv.selected);
-        let committed = match self.session.commit(conv.revision, &selected_text) {
-            Ok(val) => val["text"].as_str().unwrap_or(&selected_text).to_string(),
-            Err(_) => {
-                self.session.cancel();
-                selected_text.clone()
-            }
-        };
+        let (committed, tracked) = self.commit_conversion(context_id, &conv);
         let before_this = self
             .contexts
             .get(context_id)
             .map(|c| c.left_context.clone())
             .unwrap_or_default();
-        let alts: Vec<String> = conv.snapshot["candidates"]
+        // A repair and the mistyped reading are not homophones.
+        let alts = conv.snapshot["candidates"]
             .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|c| c["text"].as_str().map(str::to_owned))
-                    .take(10)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .filter(|_| tracked && !self.session.is_repair(&committed))
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["text"].as_str())
+            .filter(|t| !self.session.is_repair(t))
+            .take(10)
+            .map(str::to_owned)
+            .collect();
         let ctx = self.contexts.get_mut(context_id).unwrap();
         ctx.append_context(&committed);
         ctx.mode = ContextMode::Idle;
         self.record_commit_side_effects(context_id, None, &committed, false);
-        self.maybe_record_compound_suggestion(context_id, &conv.reading, &committed);
         self.update_retroactive_fix_state(
             context_id,
             &before_this,

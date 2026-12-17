@@ -113,7 +113,18 @@ stateDiagram-v2
 
 本変換は読み制約付き探索 → 文脈再採点 → 必要な場合だけ誤入力補正 → 辞書統合 → 順位決定の順で進む。入力中の同じ世代で完了した結果をライブ・Space で共有する。取り消し、期限切れ、終端のない補正出力は採用しない。補正のための別ジョブは起こさない。
 
-入力キーから元の読みを再現でき、隣接交換・連打・撥音の脱落のいずれか一つで補正先の読みを検証できる場合だけ、自動補正を検討する。補正タグの確信度と、その時点の通常首位に対する自然さの差がともに十分なときに限り首位を許す。辞書や文脈で比較対象が変われば証拠を破棄する。元の変換も候補に残す。辞書登録・明示的な操作は保護する。読みだけの再変換では補正を選択肢に留める。補正タグから得た首位は一文節として扱う。文節の長さを変えた後も、補正候補を含む部分確定・全体確定では誤入力を正しい読みとして履歴に加えない。
+補正の状態遷移は次の通り。Space、通常の事前推論、ライブで分岐条件は同じ。通常変換が高確率で誤字をそのまま返す場合も補正を照合する。
+
+| 状態 | 条件と遷移 |
+|---|---|
+| RescoreContext | 補正禁止・分割済み・読み制約付き探索以外なら EnrichCandidates。それ以外は EvaluateTypo |
+| EvaluateTypo | 専用タグに対応し、打鍵から再現した 5〜24 文字のかななら VerifyCorrection。短い語・読みだけの再変換・タグ非対応は辞書に基づく ExpandReadings |
+| VerifyCorrection | EE09 のプロンプトと通常首位の下書きを同じバッチで評価する。収まらない部分は逐次生成する。一致した部分の KV を保ち、最初の相違からモデルが選んだトークンで再開する。異なる場合だけ読みと自然さを検証する。原文と一致するか一編集で裏付けられたら、辞書からは助詞・語尾の候補だけ残す。裏付けのない別案があれば語の候補も残す。残った候補があれば同じ期限内で ExpandReadings、それ以外は EnrichCandidates |
+| ExpandReadings | 読みの候補を最大 2 件検証し、手動で選べる候補として EnrichCandidates に渡す。タグの候補と同じ表記は重ねない |
+
+補正の生成と短い自然さの比較には、容量があれば通常の入力と別の KV シーケンスを使う。下書きの不一致以降を破棄する。失敗・上限到達時は途中の文字列を使わず、世代の取り消しは既存の仕事全体に適用する。
+
+入力キーから元の読みを再現でき、隣接交換・連打・促音や撥音の脱落・後続の拍と同じ母音の先打ちや長音の脱落など、許可した一つの編集で補正先の読みを検証できる場合だけ、自動補正を検討する。補正タグの確信度と、その時点の通常首位に対する自然さの差がともに十分なときに限り首位を許す。辞書や文脈で比較対象が変われば証拠を破棄する。元の変換も候補に残す。辞書登録・明示的な操作は保護する。読みだけの再変換では補正を選択肢に留める。補正による首位は一文節として扱う。補正先は後続の文脈による同音異義語の再提案や元の読みでの複合語の登録候補からも外す。F8 などで表示にだけ加えた候補はそのまま確定し、セッションで照合できなければ再提案と学習は行わない。文節の長さを変えた後も、生成元を問わず補正候補を含む部分確定・全体確定では誤入力を正しい読みとして履歴に加えない。
 
 通常入力の処理順は次のとおり。打鍵に追い付けなかった世代は捨て、次の入力で最初から候補を探索する。変換の先頭トークンが一致するところまではモデルの KV を使える。
 
@@ -186,6 +197,6 @@ stateDiagram-v2
 | G8 | 無入力時はモデルを解放し辞書と再開に必要な情報を保持する | rule | [モデルの遷移](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/crates/kaeru-engine/src/decoder.rs#L178-L226)、[待機処理](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L436-L460) | 再読込時間やメモリ制約の変更 |
 | G9 | 通常入力で毎回候補生成まで進めると CPU 使用時間が増え、次の読みで再利用できる KV が減る | measurement | [打鍵間隔を設けた計測](../BENCHMARKS.md#inference-while-typing)、[生成開始と中断のテスト](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L752-L790) | 機種ごとの電力や速度が判明したとき |
 | G10 | 補完が首位に来ても、Space とライブは読み全体の変換を使う。補完を選ぶまでは確定も学習もしない | measurement | [文脈を変えた比較](../BENCHMARKS.md#left-context-and-completion)、[順位決定](../../crates/kaeru-engine/src/ranking.rs)、[表示候補](../../src/interaction/ranking.rs) | 未選択の補完を Enter や Space で採用する仕様に変えるとき |
-| G11 | 補正先の読みを検証できたときだけ、通常の首位に対する自然さの差を使う。確定時に誤った読みを記録しない | measurement | [段階別の比較](../BENCHMARKS.md#inference-audit)、[読み照合](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/crates/kaeru-engine/src/reading_cursor.rs#L418-L453)、[再採点後の比較](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/crates/kaeru-engine/src/conversion_fsm.rs#L589-L655) | 許可する編集や確定時の学習を変更するとき |
+| G11 | 補正先の読みを検証できたときだけ、通常の首位に対する自然さの差を使う。確定時に誤った読みを記録しない | measurement | [補正の比較](../BENCHMARKS.md#draft-verification)、[読み照合](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/crates/kaeru-engine/src/reading_cursor.rs#L418-L453)、[再採点後の比較](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/crates/kaeru-engine/src/conversion_fsm.rs#L589-L655) | 許可する編集や確定時の学習を変更するとき |
 
 **除外した設計**　独立した予約フラグの併用（G1）、Swift 側の応答破棄だけに頼る方式（G2、G4）、表示用の先頭を候補として共有する方式（G3）。

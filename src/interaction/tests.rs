@@ -407,6 +407,7 @@ fn selected_segment_repair_is_not_an_exact_history_pair() {
     assert!(!session.is_repaired_segment(1, "帰社先"));
     let text = session.active.as_ref().unwrap().candidates.iter()
         .find(|c| c.text.starts_with("帰社先")).unwrap().text.clone();
+    assert!(session.is_repair(&text));
     session.last_v2_commit_surface = Some("先日".into());
     session.commit(result["revision"].as_u64().unwrap(), &text).unwrap();
     assert_eq!(session.engine.history_len(), 0);

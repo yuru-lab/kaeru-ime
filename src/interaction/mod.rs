@@ -137,7 +137,6 @@ struct ActiveSession {
     committed: bool,
     candidates: Vec<CombinedChoice>,
     user_surfaces: HashSet<String>,
-    repair_surface: Option<String>,
 }
 
 #[cfg(test)]
@@ -986,12 +985,11 @@ impl Session {
                 .unwrap_or_else(|| request.reading.clone());
 
             // Keep the repair whole. The original reading has no verified segment boundaries for it.
-            let repair_surface = seg_cands
-                .iter()
-                .find(|c| c.source == "kaeru_neural_typo")
-                .map(|c| c.text.clone());
             let segments: Vec<SegmentState> = {
-                let segmented = if repair_surface.as_ref() == Some(&selected_text) {
+                let segmented = if seg_cands
+                    .first()
+                    .is_some_and(|c| c.source == "kaeru_neural_typo")
+                {
                     Vec::new()
                 } else {
                     v2.segment_and_candidates(&request.reading, &selected_text, request.private, 48)
@@ -1102,7 +1100,6 @@ impl Session {
                 committed: false,
                 candidates,
                 user_surfaces,
-                repair_surface,
             });
             return Ok(self.project(snapshot));
         }
@@ -1374,7 +1371,6 @@ impl Session {
                 committed: false,
                 candidates,
                 user_surfaces,
-                repair_surface: None,
             });
             Ok(self.project(snapshot))
         }
@@ -1813,21 +1809,25 @@ impl Session {
             })
     }
 
-    pub fn commit(&mut self, revision: u64, text: &str) -> Result<Value, String> {
-        let committed_text = self.engine.commit_text(revision, text)?;
-        let repaired = self.active.as_ref().is_some_and(|a| {
-            a.repair_surface.as_ref() == Some(&committed_text)
-                || (a.segment_editing
+    pub(crate) fn is_repair(&self, text: &str) -> bool {
+        self.engine.is_repair(text)
+            || self.active.as_ref().is_some_and(|a| {
+                a.segment_editing
                     && a.candidates
                         .iter()
-                        .find(|c| c.text == committed_text)
+                        .find(|c| c.text == text)
                         .is_some_and(|c| {
                             c.segment_texts
                                 .iter()
                                 .enumerate()
                                 .any(|(i, t)| self.is_repaired_segment(i, t))
-                        }))
-        });
+                        })
+            })
+    }
+
+    pub fn commit(&mut self, revision: u64, text: &str) -> Result<Value, String> {
+        let committed_text = self.engine.commit_text(revision, text)?;
+        let repaired = self.is_repair(&committed_text);
         if let Some(active) = self.active.as_mut().filter(|a| a.revision == revision) {
             if !active.committed {
                 active.committed = true;

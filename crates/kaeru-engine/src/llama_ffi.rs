@@ -735,6 +735,14 @@ impl LlamaRuntime {
     }
 
     #[inline]
+    pub(crate) fn is_eog(&self, token: i32) -> bool {
+        self.vocab_is_eog
+            .get(token as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
     pub fn is_stop_token(&self, token: i32) -> bool {
         let idx = token as usize;
         self.vocab_is_eog.get(idx).copied().unwrap_or(true)
@@ -866,7 +874,7 @@ impl LlamaRuntime {
             }
         }
 
-        let last_idx = self.decode_prefix(0, prefix, lcp)?;
+        let (last_idx, _) = self.decode_prefix(0, prefix, lcp, &[])?;
         self.cached_prefix.extend_from_slice(&prefix[lcp..]);
         release_metrics::record_prefix(prefix.len(), lcp);
         if let Some(gate) = self.generation_gate.take() {
@@ -878,38 +886,106 @@ impl LlamaRuntime {
     }
 
     /// Keep the conversion prompt on seq 0 for Space. Seeds use seqs 1 through 3.
-    pub(crate) fn prediction_prefix(&mut self, prefix: &[i32]) -> Result<(i32, i32), String> {
+    pub(crate) fn auxiliary_prefix(&mut self, prefix: &[i32]) -> Result<(i32, i32), String> {
+        self.prefill_auxiliary(prefix, &[])
+            .map(|(seq, idx, _)| (seq, idx))
+    }
+
+    fn prefill_auxiliary(
+        &mut self,
+        prefix: &[i32],
+        draft: &[i32],
+    ) -> Result<(i32, i32, Vec<i32>), String> {
         if self.n_seq_max < 5
             || prefix.is_empty()
             || self.cached_prefix.is_empty()
             || self.cached_prefix.len() + prefix.len() + 64 >= self.n_ctx as usize
         {
-            return self.eval_prefix_cached(prefix).map(|idx| (0, idx));
+            return self
+                .eval_prefix_cached(prefix)
+                .map(|idx| (0, idx, Vec::new()));
         }
         self.check_job()?;
         self.keep_only_seq(0);
         self.rm_seq(0, self.cached_prefix.len() as i32, -1);
         let seq = self.n_seq_max as i32 - 1;
-        let idx = self.decode_prefix(seq, prefix, 0)?;
-        Ok((seq, idx))
+        let (idx, batch) = self.decode_prefix(seq, prefix, 0, draft)?;
+        Ok((seq, idx, batch))
     }
 
-    fn decode_prefix(&mut self, seq: i32, prefix: &[i32], lcp: usize) -> Result<i32, String> {
+    /// Verify the proposed suffix in one causal batch. Only positions before
+    /// the first disagreement belong to the greedy path.
+    pub(crate) fn greedy_with_draft(
+        &mut self,
+        prefix: &[i32],
+        draft: &str,
+        limit: usize,
+    ) -> Result<(String, f32), String> {
+        let draft = self.tokenize(draft, false, false)?;
+        let (seq, mut idx, mut batch) =
+            self.prefill_auxiliary(prefix, &draft[..draft.len().min(limit).min(64)])?;
+        let mut text = String::new();
+        let mut logp = 0.;
+        for step in 0..limit {
+            if self.is_aborted() {
+                return Err("correction cancelled before EOS".into());
+            }
+            let logits = self.logits_slice(idx)?;
+            let tok = greedy_token(logits).ok_or("missing correction logits")?;
+            let best = logits[tok as usize];
+            logp += best - log_sum_exp_with_max(logits, best);
+            if !logp.is_finite() {
+                return Err("non-finite correction probability".into());
+            }
+            if self.is_eog(tok) {
+                return Ok((text, logp / (step + 1) as f32));
+            }
+            if self.is_stop_token(tok) {
+                return Err("unexpected control marker before correction EOS".into());
+            }
+            text.push_str(self.token_piece(tok));
+            let pos = (prefix.len() + step) as i32;
+            if step < batch.len() && draft[step] == tok {
+                idx = batch[step];
+            } else {
+                if step < batch.len() {
+                    self.rm_seq(seq, pos, -1);
+                    batch.clear();
+                }
+                idx = self.decode_step_multi(&[(seq, tok, pos)])?[0];
+            }
+        }
+        Err("correction reached the token limit before EOS".into())
+    }
+
+    fn decode_prefix(
+        &mut self,
+        seq: i32,
+        prefix: &[i32],
+        lcp: usize,
+        draft: &[i32],
+    ) -> Result<(i32, Vec<i32>), String> {
+        let mut batch = Vec::new();
         let delta = &prefix[lcp..];
         let mut last_idx = 0i32;
         let chunk_size = (self.n_batch as usize).clamp(1, 256);
         let mut offset = 0usize;
         while offset < delta.len() {
             let end = (offset + chunk_size).min(delta.len());
-            let is_final_chunk = end == delta.len();
+            let chunk = &delta[offset..end];
+            let tail = if end == delta.len() { draft } else { &[] };
             unsafe { (self.api.batch_ext_clear)(self.batch) };
-            for (i, &tok) in delta[offset..end].iter().enumerate() {
+            for (i, &tok) in chunk.iter().chain(tail).take(chunk_size).enumerate() {
                 let idx = unsafe { (self.api.batch_ext_add_token)(self.batch, seq, tok) };
                 let pos = (lcp + offset + i) as i32;
                 unsafe { (self.api.batch_ext_set_pos)(self.batch, idx, &pos) };
-                if is_final_chunk && i + 1 == end - offset {
+                if pos + 1 >= prefix.len() as i32 {
                     unsafe { (self.api.batch_ext_set_output_logits)(self.batch, idx, true) };
-                    last_idx = idx;
+                    if i < chunk.len() {
+                        last_idx = idx;
+                    } else {
+                        batch.push(idx);
+                    }
                 }
             }
             self.check_job()?;
@@ -919,7 +995,7 @@ impl LlamaRuntime {
             }
             offset = end;
         }
-        Ok(last_idx)
+        Ok((last_idx, batch))
     }
 
     /// Evaluates a batch of `(seq_id, token, pos)` entries in ONE `llama_process` call,
@@ -980,7 +1056,16 @@ impl LlamaRuntime {
         if suffixes.is_empty() {
             return Ok(Vec::new());
         }
-        let first_idx = self.eval_prefix_cached(prefix)?;
+        // A short comparison fits entirely on auxiliary sequences. Keep the
+        // typed prefix warm, including when a correction disagrees with it.
+        let (source, first_idx) = if prefix != self.cached_prefix
+            && suffixes.len() + 2 <= self.n_seq_max as usize
+            && suffixes.iter().map(Vec::len).sum::<usize>() <= 64
+        {
+            self.auxiliary_prefix(prefix)?
+        } else {
+            (0, self.eval_prefix_cached(prefix)?)
+        };
         let first_logits = self.logits_slice(first_idx)?;
         let first_lse = log_sum_exp(first_logits);
 
@@ -996,7 +1081,7 @@ impl LlamaRuntime {
             }
         }
 
-        // Batch remaining suffix tokens in groups of `(n_seq_max - 1)` sequences sharing `seq_id = 0`!
+        // Only a sequence-zero prefix can require multiple groups.
         let max_parallel = (self.n_seq_max as usize).saturating_sub(1).max(1);
         let mut chunk_start = 0usize;
         while chunk_start < suffixes.len() {
@@ -1007,13 +1092,14 @@ impl LlamaRuntime {
             let chunk_end = (chunk_start + max_parallel).min(suffixes.len());
             let chunk = &suffixes[chunk_start..chunk_end];
 
-            // Clean secondary seqs and copy prefix from seq 0
-            self.keep_only_seq(0);
+            if source == 0 {
+                self.keep_only_seq(0);
+            }
             let mut active: Vec<(usize, i32)> = Vec::new();
             for (local_i, suf) in chunk.iter().enumerate() {
                 if suf.len() > 1 || (include_stop_bonus && !suf.is_empty()) {
                     let seq_id = (local_i + 1) as i32;
-                    self.cp_seq(0, seq_id, 0, prefix_len);
+                    self.cp_seq(source, seq_id, 0, prefix_len);
                     active.push((chunk_start + local_i, seq_id));
                 }
             }
@@ -1194,4 +1280,64 @@ fn greedy_token_matches_first_rank_even_on_ties() {
     for logits in [&[][..], &[0.0], &[0.0, -1.0, 1.0, 1.0], &[-3.0, -3.0]] {
         assert_eq!(greedy_token(logits), top_k_log_probs(logits, 1).first().map(|p| p.0));
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn greedy_draft_preserves_output_and_conversion_cache() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model = root.join("models/kaeru-large-Q5_K_M.gguf");
+    let lib = root.join(".experiments/llama-build-v2/bin/libllama.so");
+    if !model.is_file() || !lib.is_file() {
+        eprintln!("skipping greedy draft check: install Kaeru Large and libllama.so");
+        return;
+    }
+    let mut rt = LlamaRuntime::load(
+        &lib,
+        &model,
+        LlamaConfig {
+            gpt2_pretokenizer_compat: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let normal = rt
+        .tokenize_prompt_str("\u{ee00}レンラククダササイ\u{ee01}")
+        .unwrap();
+    let repair = rt
+        .tokenize_prompt_str("\u{ee09}\u{ee00}レンラククダササイ\u{ee01}")
+        .unwrap();
+    rt.eval_prefix_cached(&normal).unwrap();
+    let (expected, lp) = rt.greedy_with_draft(&repair, "", 24).unwrap();
+    assert_eq!(expected, "連絡ください");
+    for draft in [
+        "連絡ください",
+        "会議",
+        "連絡くだささい",
+        "連絡",
+        "連絡ください明日",
+    ] {
+        let (text, score) = rt.greedy_with_draft(&repair, draft, 24).unwrap();
+        assert_eq!(text, expected, "draft {draft}");
+        assert!((score - lp).abs() < 0.01, "draft {draft}: {score} vs {lp}");
+        assert_eq!(rt.cached_prefix, normal);
+    }
+    let pair = [
+        rt.tokenize(&expected, false, false).unwrap(),
+        rt.tokenize("連絡くだささい", false, false).unwrap(),
+    ];
+    let scores = rt
+        .score_suffixes_against_prefix(&repair, &pair, false)
+        .unwrap();
+    assert!(scores[0] > scores[1]);
+    assert_eq!(rt.cached_prefix, normal);
+    assert!(rt.greedy_with_draft(&repair, &expected, 1).is_err());
+    rt.set_deadline(Duration::ZERO);
+    assert!(rt.greedy_with_draft(&repair, &expected, 24).is_err());
+    rt.clear_deadline();
+    let idx = rt.eval_prefix_cached(&normal).unwrap();
+    let warm = greedy_token(rt.logits_slice(idx).unwrap());
+    rt.clear_kv();
+    let idx = rt.eval_prefix_cached(&normal).unwrap();
+    assert_eq!(warm, greedy_token(rt.logits_slice(idx).unwrap()));
 }

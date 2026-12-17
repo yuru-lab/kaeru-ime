@@ -419,6 +419,16 @@ impl Engine {
         current.snapshot.detail = "candidate_committed".into();
         Ok(text)
     }
+    pub(crate) fn is_repair(&self, text: &str) -> bool {
+        self.current.as_ref().is_some_and(|current| {
+            current
+                .snapshot
+                .candidates
+                .iter()
+                .any(|c| c.text == text && c.source == "kaeru_neural_typo")
+        })
+    }
+
     pub fn commit_text(&mut self, revision: u64, text: &str) -> Result<String, String> {
         let current = self.current.as_ref().ok_or("no active conversion")?;
         if current.snapshot.revision != revision {
@@ -672,15 +682,22 @@ mod tests {
         let s = e
             .submit_external_candidates_with_segments(
                 r("おねががい"),
-                vec![Candidate {
-                    text: "お願い".into(),
-                    source: "kaeru_neural_typo".into(),
-                }],
+                vec![
+                    Candidate {
+                        text: "御願い".into(),
+                        source: "kaeru_neural_typo".into(),
+                    },
+                    Candidate {
+                        text: "お願い".into(),
+                        source: "kaeru_neural_typo".into(),
+                    },
+                ],
                 vec![],
                 vec![],
             )
             .unwrap();
         e.commit_text(s.revision, "お願い").unwrap();
+        assert!(e.is_repair("お願い") && e.is_repair("御願い"));
         assert_eq!(e.history_len(), 0);
     }
     #[test]

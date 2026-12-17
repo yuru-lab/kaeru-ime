@@ -415,15 +415,18 @@ impl<'a> ReadingAligner<'a> {
         Self { kanji, personal }
     }
 
+    pub(crate) fn correction_eligible(reading: &str) -> bool {
+        (5..=24).contains(&reading.chars().count())
+            && reading
+                .chars()
+                .all(|c| ('ぁ'..='ゖ').contains(&c) || c == 'ー')
+    }
+
     /// Require an exact alignment after one local edit. An unconstrained
     /// rewrite can otherwise delete a word or silently change a proper name.
     pub(crate) fn verifies_repair(&self, reading: &str, surface: &str) -> bool {
         let mut chars: Vec<_> = reading.chars().collect();
-        if !(5..=24).contains(&chars.len())
-            || !chars
-                .iter()
-                .all(|&c| ('ぁ'..='ゖ').contains(&c) || c == 'ー')
-            || self.verify_surface(reading, surface, 0).complete
+        if !Self::correction_eligible(reading) || self.verify_surface(reading, surface, 0).complete
         {
             return false;
         }
@@ -432,24 +435,29 @@ impl<'a> ReadingAligner<'a> {
             report.complete && report.penalty == 0.
         };
         for i in 1..chars.len() {
-            if chars[i - 1] == chars[i] {
+            let repeated_vowel = matches!(
+                (crate::typo::hiragana_to_cv(chars[i]), chars.get(i+1).copied().and_then(crate::typo::hiragana_to_cv)),
+                (Some((None, a)), Some((Some(_), b))) if a == b
+            );
+            if chars[i - 1] == chars[i] || chars[i] == 'っ' || repeated_vowel {
                 let c = chars.remove(i);
                 if matches(&chars) {
                     return true;
                 }
                 chars.insert(i, c);
-            } else {
-                chars.swap(i - 1, i);
-                if matches(&chars) {
-                    return true;
-                }
-                chars.swap(i - 1, i);
             }
-            chars.insert(i, 'ん');
+            chars.swap(i - 1, i);
             if matches(&chars) {
                 return true;
             }
-            chars.remove(i);
+            chars.swap(i - 1, i);
+            for c in ['ん', 'っ', 'う'] {
+                chars.insert(i, c);
+                if matches(&chars) {
+                    return true;
+                }
+                chars.remove(i);
+            }
         }
         false
     }
@@ -1289,6 +1297,12 @@ mod tests {
         assert!(a.verifies_repair("おねががいします", "おねがいします"));
         assert!(a.verifies_repair("おねがいしすま", "おねがいします"));
         assert!(a.verifies_repair("かたんです", "かんたんです"));
+        assert!(a.verifies_repair("おまちくださっい", "おまちください"));
+        assert!(a.verifies_repair("やぱりそうです", "やっぱりそうです"));
+        assert!(a.verifies_repair("きょはあめ", "きょうはあめ"));
+        assert!(a.verifies_repair("おくりあます", "おくります"));
+        assert!(!a.verifies_repair("おくりまおす", "おくります"));
+        assert!(!a.verifies_repair("やぱりそです", "やっぱりそうです"));
         assert!(!a.verifies_repair("１０００です", "100です"));
         assert!(!a.verifies_repair("かえるですす", "KZです"));
         assert!(!a.verifies_repair("そのままです", "そのままです"));
