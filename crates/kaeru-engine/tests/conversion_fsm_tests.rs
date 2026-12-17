@@ -146,10 +146,14 @@ fn conversion_fsm_traces_all_routes_and_layer_invariants() {
         allow_typos: true,
         ..Default::default()
     };
+    let (promote, demand) = std::sync::mpsc::channel();
+    promote.send(()).unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let prepared = eng
         .with_inference_limits(
-            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            end,
             Default::default(),
+            Some(kaeru_engine::llama_ffi::GenerationGate { until: end, demand }),
             |engine| engine.convert(&req_kou),
         )
         .unwrap();
@@ -261,7 +265,7 @@ fn automatic_cancellation_survives_new_stage_and_next_manual_conversion_recovers
     let budget = Duration::from_secs(2);
     for (cancelled, deadline) in [(true, Instant::now() + budget), (false, Instant::now())] {
         let cancel = Arc::new(AtomicBool::new(cancelled));
-        let result = engine.with_inference_limits(deadline, cancel, |eng| {
+        let result = engine.with_inference_limits(deadline, cancel, None, |eng| {
             eng.llama.set_deadline(budget);
             assert!(eng.llama.is_aborted(), "new stage ignored the job limit");
             eng.llama.clear_deadline();

@@ -281,6 +281,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         &mut self,
         deadline: Instant,
         cancel: Arc<AtomicBool>,
+        gate: Option<crate::llama_ffi::GenerationGate>,
         run: impl FnOnce(&mut Self) -> T,
     ) -> T {
         struct Job<'a, L: LexiconProvider>(&'a mut ConversionEngine<L>);
@@ -298,6 +299,10 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             model.set_job(Some(limits.clone()));
         }
         self.llama.set_job(Some(limits));
+        self.llama.generation_gate = gate.map(|mut gate| {
+            gate.until = gate.until.min(deadline);
+            gate
+        });
         let job = Job(self);
         run(job.0)
     }

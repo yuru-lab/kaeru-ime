@@ -9,6 +9,8 @@ use std::time::Instant;
 #[derive(Clone, Copy, Default)]
 struct Inference {
     decode_calls: usize,
+    first_prefix_tokens: usize,
+    reused_tokens: usize,
     failed: bool,
     deadline_exceeded: bool,
     neural_chunk: bool,
@@ -44,6 +46,16 @@ fn update(record: impl FnOnce(&mut Inference)) {
             let _ = writeln!(std::io::stderr(), "KAERU_METRIC {metric}");
         }
     }
+}
+
+// Count only the first prompt. Rescoring within a search is not cross-edit reuse.
+pub(crate) fn record_prefix(tokens: usize, reused: usize) {
+    update(|inference| {
+        if inference.first_prefix_tokens == 0 {
+            inference.first_prefix_tokens = tokens;
+            inference.reused_tokens = reused;
+        }
+    });
 }
 
 pub(crate) fn record_decode(rc: i32) {
@@ -134,6 +146,8 @@ fn measure_into(
         "deadline_exceeded": inference.deadline_exceeded,
         "inference_failed": inference.failed || result.is_err(),
         "decode_calls": inference.decode_calls,
+        "first_prefix_tokens": inference.first_prefix_tokens,
+        "reused_tokens": inference.reused_tokens,
         "has_neural_candidate": neural,
         "top_source": candidates.first().map(|c| c.source.as_str()),
         "ok": result.is_ok(),
@@ -181,6 +195,8 @@ mod tests {
         let mut output = Vec::new();
         let result = measure_into(Some(&mut output), false, 200, || {
             record_decode(0);
+            record_prefix(9, 4);
+            record_prefix(12, 11);
             record_decode(-1);
             record_deadline(Some(Instant::now()));
             record_decode(0);
@@ -194,6 +210,8 @@ mod tests {
         assert_eq!(metric["intent"], "full");
         assert_eq!(metric["budget_ms"], 200);
         assert_eq!(metric["decode_calls"], 2);
+        assert_eq!(metric["first_prefix_tokens"], 9);
+        assert_eq!(metric["reused_tokens"], 4);
         assert_eq!(metric["inference_failed"], true);
         assert_eq!(metric["deadline_exceeded"], true);
         assert_eq!(metric["has_neural_candidate"], true);

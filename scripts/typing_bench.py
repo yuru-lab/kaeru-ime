@@ -45,6 +45,7 @@ def settle(client, action):
         action = client.send("poll", poll_id=action["poll_id"])
         require(not action["commit_text"], "Poll committed a prediction without user input.")
     require(action["preedit"]["visible"], "Preedit disappeared after the last poll.")
+    return action
 
 
 def latency(command):
@@ -97,6 +98,52 @@ def latency(command):
         report("normal left resume", times)
 
 
+def paced_latency(command):
+    # Service the frontend timers between keys, then press Space with no final delay.
+    words = WORDS + "hashi taishou koushou kanji kaeru shiyou".split()
+    for live in (False, True):
+        metrics, times, previews = [], [], []
+        with engine(command, config=dict(live_conversion_enabled=live, learning_history_enabled=False),
+                    metrics=metrics) as client:
+            reset(client, LEFT)
+            client.type_text("ashitanokaigi")
+            client.key("space")
+            for word in words:
+                reset(client, LEFT)
+                for i, ch in enumerate(word):
+                    target = monotonic() + .060
+                    action = client.type_text(ch)
+                    if i + 1 == len(word):
+                        break
+                    while action.get("poll_after_ms") is not None:
+                        delay = action["poll_after_ms"] / 1000
+                        if monotonic() + delay >= target:
+                            break
+                        sleep(delay)
+                        action = client.send("poll", poll_id=action["poll_id"])
+                        require(not action["commit_text"], f"Automatic commit while typing {word}")
+                    sleep(max(0, target - monotonic()))
+                if live:
+                    start = monotonic()
+                    action = settle(client, action)
+                    previews.append((monotonic() - start) * 1000)
+                start = monotonic()
+                candidates = client.key("space")["lookup"]["candidates"]
+                times.append((monotonic() - start) * 1000)
+                require(candidates and (not live or candidates[0] == action["preedit"]["text"]),
+                        f"Expected the first Space candidate to match live text for {word}, got {candidates}")
+        if live:
+            report("live paced preview", previews)
+        else:
+            report("normal paced immediate Space", times)
+            final = [m for m in metrics if m["intent"] == "full"][1:]
+            reused = sum(m["reused_tokens"] for m in final)
+            tokens = sum(m["first_prefix_tokens"] for m in final)
+            require(len(final) == len(words) and 0 < reused <= tokens,
+                    f"Expected KV reuse across {len(words)} conversions, got {len(final)} with {reused}/{tokens}")
+            print("immediate Space reused prompt tokens", reused, "/", tokens)
+
+
 def verify_reuse(command):
     # Two kana avoid triggering speculative work on an earlier live boundary.
     for live in (False, True):
@@ -106,7 +153,7 @@ def verify_reuse(command):
             for stage in ("immediate", "running", "settled"):
                 reset(client, LEFT)
                 action = client.type_text("hashi")
-                if stage == "running":
+                if stage == "running" and not live:
                     sleep(action["poll_after_ms"] / 1000)
                     action = client.send("poll", poll_id=action["poll_id"])
                     require(action.get("poll_id"), f"Expected pending work before Space, got {action}")
@@ -122,7 +169,7 @@ def verify_reuse(command):
                     require(not stale["handled"] and not stale["commit_text"],
                             f"Obsolete prediction affected Space: {stale}")
         intents = [m["intent"] for m in metrics if m["intent"] != "auxiliary"]
-        require(intents == ["full", "prepared", "prepared"],
+        require(intents == (["prepared"] * 3 if live else ["full", "prepared", "prepared"]),
                 f"Expected one conversion per Space (live={live}), got {intents}. Check job reuse.")
     print("Space matched immediate conversion in both modes with one search per input.")
 
@@ -154,3 +201,4 @@ if __name__ == "__main__":
     latency(sys.argv[2:])
     early_tab(sys.argv[2:])
     verify_reuse(sys.argv[2:])
+    paced_latency(sys.argv[2:])

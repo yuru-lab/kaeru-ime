@@ -347,7 +347,12 @@ impl Session {
         context: String,
         cfg: Arc<crate::config::UserConfig>,
         mut prefix: Vec<String>,
-    ) -> impl FnOnce(Instant, Arc<AtomicBool>, std::sync::mpsc::Sender<Prepared>) -> Vec<String>
+    ) -> impl FnOnce(
+        Instant,
+        Arc<AtomicBool>,
+        Option<kaeru_engine::llama_ffi::GenerationGate>,
+        std::sync::mpsc::Sender<Prepared>,
+    ) -> Vec<String>
            + Send
            + 'static {
         let model = self.v2.as_ref().map(|v| Arc::clone(&v.model));
@@ -358,7 +363,7 @@ impl Session {
         let limit = cfg.prediction_limit;
         #[cfg(test)]
         let fake = self.test_convert;
-        move |deadline, cancel, full| {
+        move |deadline, cancel, gate, full| {
             let dict = &cfg.user_dictionary;
             let len = reading.chars().count();
             if !(1..=256).contains(&len) {
@@ -389,10 +394,13 @@ impl Session {
                 });
                 return Vec::new();
             };
-            engine.with_inference_limits(deadline, Arc::clone(&cancel), |v2| {
+            engine.with_inference_limits(deadline, Arc::clone(&cancel), gate, |v2| {
                 let req = full_request(reading.clone(), raw, context, false, max_candidates);
                 let personal = v2.lexical_predictor().personal();
                 let Ok(result) = v2.convert(&req) else {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Vec::new();
+                    }
                     log(LogEvent::RequestFailed {
                         op: Op::LiveConvert,
                         cause: Cause::ConversionFailed,

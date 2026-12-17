@@ -4,8 +4,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::interaction::Prepared;
+use kaeru_engine::llama_ffi::GenerationGate;
 
-const CONVERSION_PAUSE: Duration = Duration::from_millis(110);
+const AMBIGUOUS_PAUSE: Duration = Duration::from_millis(110);
 
 // Never restart the counter on focus, reset or a return to the same spelling.
 fn fresh() -> u64 {
@@ -17,7 +18,6 @@ fn fresh() -> u64 {
 pub(super) struct Prefix {
     pub reading: String,
     pub text: String,
-    accepted: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub(super) struct Job {
     id: u64,
     pub kind: Request,
     show_at: Instant,
+    generate_at: Instant,
     deadline: Instant,
 }
 
@@ -214,7 +215,11 @@ impl Prediction {
 
     fn run(choices: Choices, kind: Request, now: Instant, show_at: Instant) -> Phase {
         let deadline = now + Duration::from_millis(1600);
+        let lead = show_at
+            .saturating_duration_since(now)
+            .saturating_sub(Duration::from_millis(120));
         let job = Job {
+            generate_at: now + lead.min(Duration::from_millis(80)),
             id: fresh(),
             kind,
             show_at,
@@ -228,13 +233,7 @@ impl Prediction {
         Phase::Running(choices, Timer::new(first), job)
     }
 
-    fn settle(
-        &mut self,
-        kind: Request,
-        result: Vec<String>,
-        complete: bool,
-        now: Instant,
-    ) -> Phase {
+    fn settle(&mut self, kind: Request, result: Vec<String>, complete: bool) -> Phase {
         let result = if result.iter().any(|s| s.trim().is_empty()) {
             vec![]
         } else {
@@ -245,7 +244,6 @@ impl Prediction {
                 self.prefix = Some(Arc::new(Prefix {
                     reading: self.reading.clone(),
                     text: text.clone(),
-                    accepted: now,
                 }));
                 if complete {
                     return Phase::Editing(Choices::Live(result));
@@ -281,38 +279,38 @@ impl Prediction {
                 match request {
                     None => Phase::Editing(choices),
                     Some(Request::Live) => {
-                        let len = self.reading.chars().count();
-                        let previous = self
-                            .prefix
-                            .as_ref()
-                            .map_or(0, |p| p.reading.chars().count());
-                        let boundary = self.reading.ends_with([
-                            'は', 'が', 'を', 'に', 'で', 'と', 'の', 'も', 'へ', 'ね', 'よ', '、',
-                            '。', '！', '？',
-                        ]);
-                        let progress = len >= previous + 3
-                            && self.prefix.as_ref().is_none_or(|p| {
-                                now.saturating_duration_since(p.accepted)
-                                    >= Duration::from_millis(120)
-                            });
-                        // A final か may start the next word, e.g. あしたのか(いぎ).
-                        if complete
-                            && !self.reading.ends_with('か')
-                            && len > previous
-                            && (boundary || progress)
-                        {
-                            Self::run(choices, Request::Live, now, now)
+                        let pause = now + AMBIGUOUS_PAUSE;
+                        if complete {
+                            // A final か may start the next word, e.g. あしたのか(いぎ).
+                            let previous = self
+                                .prefix
+                                .as_ref()
+                                .map_or(0, |p| p.reading.chars().count());
+                            let short = self.reading.chars().count() < previous + 3;
+                            let show_at = if self.reading.ends_with('か') {
+                                pause
+                            } else if short
+                                && !self.reading.ends_with([
+                                    'は', 'が', 'を', 'に', 'で', 'と', 'の', 'も', 'へ', 'ね',
+                                    'よ', '、', '。', '！', '？',
+                                ])
+                            {
+                                now + Duration::from_millis(85)
+                            } else {
+                                now
+                            };
+                            Self::run(choices, Request::Live, now, show_at)
                         } else {
-                            let due = now + CONVERSION_PAUSE;
-                            Phase::Waiting(choices, Timer::new(due), Request::Live, due)
+                            Phase::Waiting(choices, Timer::new(pause), Request::Live, pause)
                         }
                     }
                     Some(kind) => {
                         let show_at = now + Duration::from_millis(delay_ms.into());
-                        let start = if kind == Request::Normal {
-                            show_at.min(now + CONVERSION_PAUSE)
-                        } else {
-                            show_at
+                        let start = match kind {
+                            // The next timer turn coalesces a burst of keys before dispatch.
+                            Request::Normal if complete => now,
+                            Request::Normal => show_at.min(now + AMBIGUOUS_PAUSE),
+                            _ => show_at,
                         };
                         Phase::Waiting(choices, Timer::new(start), kind, show_at)
                     }
@@ -371,7 +369,7 @@ impl Prediction {
                     }
                     Phase::Running(choices, _, job) => {
                         if now >= job.deadline {
-                            self.settle(job.kind, vec![], complete, now)
+                            self.settle(job.kind, vec![], complete)
                         } else if now < job.show_at {
                             Phase::Running(choices.clone(), Timer::new(job.show_at), *job)
                         } else if let Some(words) = result {
@@ -380,12 +378,13 @@ impl Prediction {
                                 && !words.is_empty()
                                 && job.kind != Request::Rerank
                                 && words.iter().all(|w| !w.trim().is_empty());
-                            match self.settle(job.kind, words, complete, now) {
+                            match self.settle(job.kind, words, complete) {
                                 Phase::Editing(list) if reusable => Phase::Ready(list, job),
                                 phase => phase,
                             }
                         } else {
-                            let next = (now + Duration::from_millis(15)).min(job.deadline);
+                            let interval = if job.kind == Request::Live { 5 } else { 15 };
+                            let next = (now + Duration::from_millis(interval)).min(job.deadline);
                             Phase::Running(choices.clone(), Timer::new(next), *job)
                         }
                     }
@@ -408,7 +407,7 @@ impl Prediction {
                 if kind == Request::Normal && now < show_at {
                     Phase::Editing(self.choices().clone())
                 } else {
-                    self.settle(kind, vec![], false, now)
+                    self.settle(kind, vec![], false)
                 }
             }
             Event::Keep => return,
@@ -462,6 +461,7 @@ struct Active {
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<Vec<String>>,
     prepared: mpsc::Receiver<Prepared>,
+    promote: Option<mpsc::Sender<()>>,
 }
 
 impl Predictions {
@@ -483,7 +483,12 @@ impl Predictions {
     pub fn start(
         &mut self,
         job: Job,
-        task: impl FnOnce(Instant, Arc<AtomicBool>, mpsc::Sender<Prepared>) -> Vec<String>
+        task: impl FnOnce(
+                Instant,
+                Arc<AtomicBool>,
+                Option<GenerationGate>,
+                mpsc::Sender<Prepared>,
+            ) -> Vec<String>
             + Send
             + 'static,
     ) {
@@ -495,7 +500,20 @@ impl Predictions {
         let (tx, result) = mpsc::channel();
         let (full, prepared) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let (promote, gate) = if job.generate_at > Instant::now() {
+            let (tx, demand) = mpsc::channel();
+            (
+                Some(tx),
+                Some(GenerationGate {
+                    until: job.generate_at,
+                    demand,
+                }),
+            )
+        } else {
+            (None, None)
+        };
         self.active = Some(Active {
+            promote,
             job,
             cancel: cancel.clone(),
             prepared,
@@ -503,7 +521,7 @@ impl Predictions {
         });
         *worker.slot.lock().unwrap() = Some(Box::new(move || {
             if Instant::now() < job.deadline && !cancel.load(Ordering::Relaxed) {
-                let words = task(job.deadline, cancel, full);
+                let words = task(job.deadline, cancel, gate, full);
                 let _ = tx.send(words);
             }
         }));
@@ -524,6 +542,9 @@ impl Predictions {
     // Only explicit conversion may wait. The producer sends before starting completions.
     pub fn take_full(&self, job: Job) -> Option<Prepared> {
         let active = self.active.as_ref().filter(|a| a.job == job)?;
+        if let Some(promote) = &active.promote {
+            let _ = promote.send(());
+        }
         active
             .prepared
             .recv_timeout(job.deadline.saturating_duration_since(Instant::now()))
@@ -672,7 +693,8 @@ mod tests {
             result: Some(vec!["壱".into()]),
             complete: true,
         };
-        for (delay, start) in [(60, 60), (150, 110), (500, 110), (1500, 110)] {
+        for delay in [60, 150, 500, 1500] {
+            let start = 1;
             let mut event = edit("いち", Some(Request::Normal), true);
             if let Event::Edit { delay_ms, .. } = &mut event {
                 *delay_ms = delay;
@@ -686,6 +708,15 @@ mod tests {
             );
             let job = p.job().unwrap();
             assert_eq!(job.show_at, due);
+            assert_eq!(
+                job.generate_at.duration_since(t).as_millis(),
+                match delay {
+                    60 => 1,
+                    150 => 30,
+                    _ => 81,
+                },
+                "prefill must leave room for generation before the {delay} ms popup"
+            );
             assert_eq!(p.conversion_job(due), Some(job));
             assert_eq!(p.conversion_job(job.deadline), None);
             if start < delay {
@@ -706,6 +737,46 @@ mod tests {
             assert_eq!(p.conversion_job(job.deadline), Some(job));
             assert!(p.popup());
             assert_eq!(p.words(), ["壱"]);
+        }
+    }
+
+    #[test]
+    fn space_promotes_the_current_prefill_and_edit_releases_it_without_generating() {
+        for promote in [true, false] {
+            let mut work = Predictions::default();
+            let now = Instant::now();
+            let mut p = Prediction::default();
+            p.step(edit("いち", Some(Request::Normal), true), now);
+            p.step(
+                Event::Poll {
+                    id: p.poll_id().unwrap(),
+                    result: None,
+                    complete: true,
+                },
+                now,
+            );
+            let mut job = p.conversion_job(now).unwrap();
+            job.generate_at = job.deadline;
+            let (tx, rx) = mpsc::channel();
+            work.start(job, move |_, cancel, gate, _| {
+                tx.send(None).unwrap();
+                let demanded = gate.unwrap().demand.recv_timeout(Duration::from_secs(2));
+                tx.send(Some((demanded, cancel.load(Ordering::Relaxed))))
+                    .unwrap();
+                vec![]
+            });
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), None);
+            let expected = if promote {
+                assert!(work.take_full(job).is_none());
+                (Ok(()), false)
+            } else {
+                work.cancel();
+                (Err(mpsc::RecvTimeoutError::Disconnected), true)
+            };
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Some(expected)
+            );
         }
     }
 
@@ -753,10 +824,13 @@ mod tests {
     }
 
     #[test]
-    fn prefix_age_and_boundary_are_measured_from_last_accepted_result() {
+    fn live_dispatches_immediately_and_only_delays_ambiguous_text() {
         let t = Instant::now();
         let mut p = Prediction::default();
         let live = |r: &str, complete| edit(r, Some(Request::Live), complete);
+        p.step(live("あし", true), t);
+        assert!(p.collectable_job(t).is_none());
+        assert!(p.job().is_some());
         p.step(live("あした", true), t);
         p.step(
             Event::Poll {
@@ -768,31 +842,31 @@ mod tests {
         );
         assert_eq!(p.full_live("あした"), Some("明日"));
         p.step(live("あした", false), t);
-        assert!(p.words().is_empty());
+        assert_eq!(state(&p), 'W');
+        assert_eq!(p.delay(t), Some(110));
         let stale = p.poll_id().unwrap();
-        let at = |ms| t + Duration::from_millis(ms);
-        for (reading, ms, expected) in [
-            ("あしたななな", 119, 'W'),
-            ("あしたななな", 120, 'R'),
-            ("あしたななか", 121, 'W'),
-            ("あしたのか", 122, 'W'),
-            ("あしたの", 123, 'R'),
-        ] {
-            p.step(live(reading, true), at(ms));
+        for reading in ["あしたな", "あしたの", "あしたのか", "あしたのかい"] {
+            p.step(live(reading, true), t);
             p.step(
                 Event::Poll {
                     id: stale,
                     result: Some(vec!["失効".into()]),
                     complete: true,
                 },
-                at(ms),
+                t,
             );
-            assert_eq!(state(&p), expected, "{reading} at {ms} ms");
-            assert_eq!(p.prefix().unwrap().accepted, t);
+            assert_eq!(state(&p), 'R');
+            assert!(p.conversion_job(t).is_some());
+            assert_eq!(
+                p.collectable_job(t).is_none(),
+                matches!(reading, "あしたな" | "あしたのか"),
+                "display hold for {reading} with accepted prefix あした"
+            );
+            assert_eq!(p.prefix().unwrap().text, "明日");
             assert!(p.words().is_empty());
         }
-        p.step(Event::TimerFailed(p.poll_id().unwrap()), at(124));
-        assert_eq!(p.prefix().unwrap().accepted, t);
+        p.step(Event::TimerFailed(p.poll_id().unwrap()), t);
+        assert_eq!(p.prefix().unwrap().text, "明日");
         assert!(p.poll_id().is_none() && p.words().is_empty());
     }
 }

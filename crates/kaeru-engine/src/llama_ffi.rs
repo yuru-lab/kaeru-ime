@@ -410,6 +410,12 @@ impl ModelSource {
     }
 }
 
+/// Delay token generation after the first prefill until demand or the specified instant.
+pub struct GenerationGate {
+    pub until: Instant,
+    pub demand: std::sync::mpsc::Receiver<()>,
+}
+
 /// Safe in-process `llama.cpp` runtime with persistent prefix KV caching and multi-sequence support.
 pub struct LlamaRuntime {
     api: LlamaApi,
@@ -429,6 +435,7 @@ pub struct LlamaRuntime {
     vocab_is_eog: Vec<bool>,
     vocab_is_zenz_marker: Vec<bool>,
     cached_prefix: Vec<i32>,
+    pub(crate) generation_gate: Option<GenerationGate>,
     kaeru_v2_model: bool,
     has_v2_pua_tags: bool,
     add_bos: bool,
@@ -645,6 +652,7 @@ impl LlamaRuntime {
             vocab_is_eog,
             vocab_is_zenz_marker,
             cached_prefix: Vec::new(),
+            generation_gate: None,
             kaeru_v2_model,
             has_v2_pua_tags,
             add_bos,
@@ -734,6 +742,7 @@ impl LlamaRuntime {
     }
 
     pub(crate) fn set_job(&mut self, job: Option<InferenceLimits>) {
+        self.generation_gate = None;
         self.abort_state.job = job;
         self.abort_state.deadline = None;
     }
@@ -848,7 +857,7 @@ impl LlamaRuntime {
         }
 
         // A cancelled prefill must never advertise an incomplete prefix as reusable.
-        self.cached_prefix.clear();
+        self.cached_prefix.truncate(lcp);
         if lcp == 0 {
             unsafe { (self.api.memory_clear)(mem, false) };
         } else {
@@ -858,7 +867,13 @@ impl LlamaRuntime {
         }
 
         let last_idx = self.decode_prefix(0, prefix, lcp)?;
-        self.cached_prefix.extend_from_slice(prefix);
+        self.cached_prefix.extend_from_slice(&prefix[lcp..]);
+        release_metrics::record_prefix(prefix.len(), lcp);
+        if let Some(gate) = self.generation_gate.take() {
+            let until = self.abort_state.deadline.map_or(gate.until, |end| end.min(gate.until));
+            let _ = gate.demand.recv_timeout(until.saturating_duration_since(Instant::now()));
+            self.check_job()?;
+        }
         Ok(last_idx)
     }
 
