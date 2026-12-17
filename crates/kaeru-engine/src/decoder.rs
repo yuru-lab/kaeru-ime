@@ -1,22 +1,23 @@
 //! Unified Kaeru v2 Conversion & Prediction Engine supporting all 3 experimental strategies
 //! (`ReadingCursorBeam`, `NeuralLattice`, `HybridAlignBeam`) + `RawGreedy` baseline.
-use crate::candidate_fsm::{
-    is_noisy_lexicon_surface as fsm_is_noisy_lexicon_surface, CandidateEvent, CandidateMenuFsm,
-};
+use crate::candidate_fsm::{is_noisy_lexicon_surface, CandidateEvent, CandidateMenuFsm};
 use crate::candidate_pool::{CandidateLayer, CandidatePool};
 use crate::conversion_fsm::{ConversionPipelineFsm, ConversionTrace, ConvertIntent};
 use crate::english::EnglishAssist;
 use crate::graph::KnowledgeGraph;
 use crate::lattice::LatticeBuilder;
 use crate::lexicon::{KanjiReadingsTable, LexiconProvider};
-use crate::llama_ffi::{top_k_log_probs, LlamaConfig, LlamaRuntime};
+use crate::llama_ffi::{top_k_log_probs, InferenceLimits, LlamaConfig, LlamaRuntime};
 use crate::personal::PersonalIndex;
 use crate::reading_cursor::{CursorState, ReadingAligner};
 use crate::tankanji::TankanjiIndex;
 use crate::typo::{expand_typo_variants, normalize_hiragana, to_katakana, EditKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -169,13 +170,34 @@ pub struct ConversionEngine<L: LexiconProvider> {
     pub rescorer: Option<LlamaRuntime>,
     rescorer_spec: Option<(PathBuf, PathBuf, LlamaConfig)>,
     last_rescore_used: Instant,
-    pub kanji: KanjiReadingsTable,
     pub tankanji: TankanjiIndex,
+    pub(crate) lexical: Arc<LexicalPredictor<L>>,
+    pub config: EngineConfig,
+}
+
+/// Shared with the input thread. Only the model owner can access the runtime and KV cache.
+pub struct LexicalPredictor<L: LexiconProvider> {
+    pub kanji: KanjiReadingsTable,
     pub lexicon: L,
     pub graph: Option<KnowledgeGraph>,
     pub english: Option<EnglishAssist>,
-    pub personal: PersonalIndex,
-    pub config: EngineConfig,
+    personal: Mutex<Arc<PersonalIndex>>,
+}
+
+struct PersonalUpdate<'a>(MutexGuard<'a, Arc<PersonalIndex>>);
+
+impl Deref for PersonalUpdate<'_> {
+    type Target = PersonalIndex;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for PersonalUpdate<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
 }
 
 impl<L: LexiconProvider> ConversionEngine<L> {
@@ -192,14 +214,47 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             rescorer: None,
             rescorer_spec: None,
             last_rescore_used: Instant::now(),
-            kanji,
             tankanji,
-            lexicon,
-            graph: None,
-            english: None,
-            personal,
+            lexical: Arc::new(LexicalPredictor {
+                kanji,
+                lexicon,
+                graph: None,
+                english: None,
+                personal: Mutex::new(Arc::new(personal)),
+            }),
             config,
         }
+    }
+
+    /// Take a handle after attaching the optional graph and English lexicon.
+    pub fn lexical_predictor(&self) -> Arc<LexicalPredictor<L>> {
+        self.lexical.clone()
+    }
+
+    /// Bound all stages of one automatic request, even if a stage resets its own budget.
+    pub fn with_inference_limits<T>(
+        &mut self,
+        deadline: Instant,
+        cancel: Arc<AtomicBool>,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        struct Job<'a, L: LexiconProvider>(&'a mut ConversionEngine<L>);
+        impl<L: LexiconProvider> Drop for Job<'_, L> {
+            fn drop(&mut self) {
+                self.0.llama.set_job(None);
+                if let Some(model) = &mut self.0.rescorer {
+                    model.set_job(None);
+                }
+            }
+        }
+
+        let limits = InferenceLimits { deadline, cancel };
+        if let Some(model) = &mut self.rescorer {
+            model.set_job(Some(limits.clone()));
+        }
+        self.llama.set_job(Some(limits));
+        let job = Job(self);
+        run(job.0)
     }
 
     /// Initializes a clean staged `CandidateMenuFsm` (`TopAi -> WithLexicon -> Exhaustive`)
@@ -215,7 +270,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 reading: reading.to_string(),
                 top_ai,
             },
-            &self.lexicon,
+            &self.lexical.lexicon,
             &self.tankanji,
         );
         fsm
@@ -230,19 +285,27 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         top_ai: Vec<CandidateItem>,
     ) -> Vec<CandidateItem> {
         let mut fsm = self.open_candidate_fsm(reading, top_ai);
-        fsm.apply(CandidateEvent::ExpandAll, &self.lexicon, &self.tankanji);
+        fsm.apply(
+            CandidateEvent::ExpandAll,
+            &self.lexical.lexicon,
+            &self.tankanji,
+        );
         fsm.candidates().to_vec()
     }
 
     /// Attaches a zero-copy mmap `KnowledgeGraph` (`KRUGPH01`) for sub-millisecond
     /// Micro-GraphRAG hint injection (`PromptFormat::KaeruCoreV3`, `RssAnon = 0 MiB`).
     pub fn with_graph(mut self, graph: KnowledgeGraph) -> Self {
-        self.graph = Some(graph);
+        Arc::get_mut(&mut self.lexical)
+            .expect("attach graph before sharing the lexical predictor")
+            .graph = Some(graph);
         self
     }
 
     pub fn with_english(mut self, english: EnglishAssist) -> Self {
-        self.english = Some(english);
+        Arc::get_mut(&mut self.lexical)
+            .expect("attach english before sharing the lexical predictor")
+            .english = Some(english);
         self
     }
 
@@ -280,7 +343,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             return false;
         };
         match LlamaRuntime::load(&dylib, &model, cfg) {
-            Ok(rt) => {
+            Ok(mut rt) => {
+                rt.set_job(self.llama.job().cloned());
                 self.rescorer = Some(rt);
                 self.last_rescore_used = Instant::now();
                 true
@@ -523,8 +587,13 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             PromptFormat::KaeruCoreV3 => {
                 // Micro-GraphRAG (<0.3ms, RssAnon 0 MiB): inject top-5 contextually voted entities
                 // into the `辞:` hint line when KnowledgeGraph is loaded and finds clean support.
-                let hint_line = if let Some(ref g) = self.graph {
-                    let hints = g.retrieve_hints_with_lexicon(&left_tail, reading_hira, &self.lexicon, 5);
+                let hint_line = if let Some(ref g) = self.lexical.graph {
+                    let hints = g.retrieve_hints_with_lexicon(
+                        &left_tail,
+                        reading_hira,
+                        &self.lexical.lexicon,
+                        5,
+                    );
                     if hints.is_empty() {
                         String::new()
                     } else {
@@ -640,7 +709,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             Self::format_zenz_v3_prompt(left_context, input, "en", 64, 32)
         };
         self.llama
-            .set_deadline(Duration::from_millis(budget_ms.max(20) as u64), None);
+            .set_deadline(Duration::from_millis(budget_ms.max(20) as u64));
         let res = (|| -> Result<String, String> {
             let prefix = self.tokenize_prompt(&prompt)?;
             let mut idx = self.llama.eval_prefix_cached(&prefix)?;
@@ -731,7 +800,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             return self.run_kaeru_en_greedy(left_context, trimmed, is_predict, max_tokens, budget_ms);
         }
 
-        if self.english.is_some() {
+        if self.lexical.english.is_some() {
             // 1. Contextual single-word prefix completion (`en_predict`)
             if is_predict {
                 if self.llama.has_v2_pua_tags() && !trimmed.is_empty() {
@@ -762,11 +831,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         }
                     }
                 }
-                let scored = self
-                    .english
-                    .as_ref()
-                    .unwrap()
-                    .predict_words_scored(left_context, trimmed, 12);
+                let scored = self.lexical.english.as_ref().unwrap().predict_words_scored(
+                    left_context,
+                    trimmed,
+                    12,
+                );
                 if is_kaeru_v2 && !self.llama.has_v2_pua_tags() && !trimmed.is_empty() {
                     if let Ok(nn_raw) = self.run_kaeru_en_greedy(left_context, trimmed, true, max_tokens.max(8), budget_ms) {
                         let nn_first = nn_raw
@@ -776,7 +845,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                             .trim_matches(|c: char| !c.is_ascii_alphabetic());
                         let low_pfx = trimmed.to_ascii_lowercase();
                         let low_nn = nn_first.to_ascii_lowercase();
-                        let eng = self.english.as_ref().unwrap();
+                        let eng = self.lexical.english.as_ref().unwrap();
                         if !low_nn.is_empty()
                             && low_nn.starts_with(&low_pfx)
                             && low_nn.len() > low_pfx.len()
@@ -822,7 +891,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             if self.llama.has_v2_pua_tags() {
                 let cap = max_tokens.max(trimmed.len() + 8).min(48);
                 if let Ok(nn_out) = self.run_kaeru_en_greedy(left_context, trimmed, false, cap, budget_ms) {
-                    let eng = self.english.as_ref().unwrap();
+                    let eng = self.lexical.english.as_ref().unwrap();
                     let same_words =
                         nn_out.split_whitespace().count() == trimmed.split_whitespace().count();
                     if !nn_out.is_empty() && same_words {
@@ -854,7 +923,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             }
 
             let (eng_fixed, has_oov) = {
-                let eng = self.english.as_ref().unwrap();
+                let eng = self.lexical.english.as_ref().unwrap();
                 let fixed = eng.correct_text(left_context, trimmed);
                 let oov = eng.has_unknown_alpha_word(&fixed);
                 (fixed, oov)
@@ -865,7 +934,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             if is_kaeru_v2 && (has_oov || needs_ctx_homophone) {
                 let cap = max_tokens.max(trimmed.len() + 8).min(48);
                 if let Ok(nn_out) = self.run_kaeru_en_greedy(left_context, trimmed, false, cap, budget_ms) {
-                    let eng = self.english.as_ref().unwrap();
+                    let eng = self.lexical.english.as_ref().unwrap();
                     let same_words =
                         nn_out.split_whitespace().count() == trimmed.split_whitespace().count();
                     if !nn_out.is_empty() && same_words && !eng.has_unknown_alpha_word(&nn_out) {
@@ -894,7 +963,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             format!("{left_tail}\n英:{trimmed}\n→")
         };
         self.llama
-            .set_deadline(Duration::from_millis(budget_ms.max(20) as u64), None);
+            .set_deadline(Duration::from_millis(budget_ms.max(20) as u64));
         let res = (|| -> Result<String, String> {
             let prefix = self.tokenize_prompt(&prompt)?;
             let mut idx = self.llama.eval_prefix_cached(&prefix)?;
@@ -1009,7 +1078,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             budget_ms: req.budget_ms.max(160),
             allow_typos: false,
         };
-        self.llama.set_deadline(budget, None);
+        self.llama.set_deadline(budget);
         let direct = self.decode_exact_beams(&norm, &direct_req);
         self.llama.clear_deadline();
         let (mut direct_beams, blk, _) = direct?;
@@ -1038,7 +1107,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         allow_typos: false,
                     };
                     let half_budget = Duration::from_millis(rest_req.budget_ms as u64);
-                    self.llama.set_deadline(half_budget, None);
+                    self.llama.set_deadline(half_budget);
                     let rest_decoded = self.decode_exact_beams(rest, &rest_req);
                     self.llama.clear_deadline();
                     if let Ok((rest_beams, rblk, _)) = rest_decoded {
@@ -1127,7 +1196,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
         let typo_t0 = Instant::now();
         let half_budget = Duration::from_millis((req.budget_ms / 2).max(80) as u64);
-        let variants = expand_typo_variants(norm, &self.lexicon);
+        let variants = expand_typo_variants(norm, &self.lexical.lexicon);
         let exact_is_kata_fallback = exact_top.is_some_and(|best_exact| {
             best_exact.text != norm
                 && best_exact
@@ -1341,11 +1410,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         max_candidates: usize,
         base_score: f32,
     ) -> Vec<CandidateItem> {
-        let builder = LatticeBuilder::new(&self.lexicon, Some(&self.personal));
+        let personal = self.lexical.personal();
+        let builder = LatticeBuilder::new(&self.lexical.lexicon, Some(&personal));
         let paths = builder.generate_nbest(norm, max_candidates + 4, allow_typos);
         paths
             .into_iter()
-            .filter(|p| !Self::is_noisy_lexicon_surface(&p.surface, norm))
+            .filter(|p| !is_noisy_lexicon_surface(&p.surface, norm))
             .take(max_candidates)
             .enumerate()
             .map(|(i, p)| CandidateItem {
@@ -1452,9 +1522,9 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             s.chars()
                 .any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'))
         };
-        for entry in self.lexicon.exact_lookup(reading, limit.max(64)) {
+        for entry in self.lexical.lexicon.exact_lookup(reading, limit.max(64)) {
             if entry.cost > max_cost
-                || Self::is_noisy_lexicon_surface(&entry.surface, reading)
+                || is_noisy_lexicon_surface(&entry.surface, reading)
                 || !seen.insert(entry.surface.clone())
             {
                 continue;
@@ -1493,8 +1563,13 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         private: bool,
         max_per_seg: usize,
     ) -> Vec<(String, String, Vec<CandidateItem>)> {
-        let personal = if private { None } else { Some(&self.personal) };
-        let segs = crate::segmenter::segment_surface(reading, surface, &self.kanji, personal);
+        let personal = (!private).then(|| self.lexical.personal());
+        let segs = crate::segmenter::segment_surface(
+            reading,
+            surface,
+            &self.lexical.kanji,
+            personal.as_deref(),
+        );
         let limit = max_per_seg.clamp(4, 64);
         const PARTICLES: &[&str] = &[
             "から", "まで", "ので", "けど", "より", "など", "では", "には", "とは", "ても", "でも",
@@ -1514,7 +1589,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     },
                 );
                 let norm_r = normalize_hiragana(&seg_r);
-                if let Some(p) = personal {
+                if let Some(p) = &personal {
                     for hit in p.exact_matches(&norm_r) {
                         pool.push(
                             CandidateLayer::PersonalExact,
@@ -1642,10 +1717,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             .collect()
     }
 
-    pub(crate) fn is_noisy_lexicon_surface(surface: &str, reading: &str) -> bool {
-        fsm_is_noisy_lexicon_surface(surface, reading)
-    }
-
     /// Detects unnatural tail beam corruption where hiragana is followed by 1-2 stray katakana
     /// characters (e.g. `きのうはあめだっタ`, `わたしはがくせいでス`, `おはよう → おはよウ`).
     pub(crate) fn has_tail_kata_corruption(text: &str) -> bool {
@@ -1709,7 +1780,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         let mut out = Vec::new();
         if !text.is_empty() {
-            let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+            let personal = self.lexical.personal();
+            let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
             let rep = aligner.verify_surface(norm, &text, if req.allow_typos { 1 } else { 0 });
             out.push(CandidateItem {
                 text,
@@ -1749,7 +1821,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             let chunks = crate::segmenter::split_reading_chunks_with_lexicon(
                 norm,
                 max_chunk,
-                &self.lexicon,
+                &self.lexical.lexicon,
             );
             if chunks.len() > 1 {
                 let (cands, blk) = self.decode_chunked_exact_beams(&chunks, req)?;
@@ -1939,7 +2011,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 .collect()
         };
         let conversion_profile = self.config.conversion_profile.clone();
-        rescorer.set_deadline(Duration::from_millis(budget_ms.max(50) as u64), None);
+        rescorer.set_deadline(Duration::from_millis(budget_ms.max(50) as u64));
         let res = (|| -> Result<Vec<f32>, String> {
             if is_zenz {
                 // Native zenz PUA Prefill-Only Reranking: scores exact P_rescorer(cand + EOS | \uee03profile\uee02left\uee07right\uee00reading\uee01)
@@ -2157,7 +2229,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             cursor: CursorState,
         }
 
-        let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+        let personal = self.lexical.personal();
+        let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
         let mut blocked = 0usize;
         let mut finished: Vec<CandidateItem> = Vec::new();
 
@@ -2261,7 +2334,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
             for (bi, beam) in active.iter().enumerate() {
                 let top = top_k_log_probs(self.llama.logits_slice(logit_idxs[bi])?, top_k);
-                let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
                 for (tok, lp) in top {
                     if self.llama.is_stop_token(tok) {
                         if let Some((edits, pen)) = beam.cursor.complete_penalty(rlen) {
@@ -2311,7 +2383,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             // Rescue beam starvation (e.g., 36k bilingual vocab where valid Japanese continuation token
             // fell just outside top_64 after a stutter was blocked): scan top_512 once before giving up!
             if proposals.is_empty() && finished.is_empty() && top_k < 512 {
-                let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
                 for (bi, beam) in active.iter().enumerate() {
                     let wide_top = top_k_log_probs(self.llama.logits_slice(logit_idxs[bi])?, 512);
                     for (tok, lp) in wide_top.into_iter().skip(top_k) {
@@ -2461,7 +2532,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         norm: &str,
         req: &ConvertRequest,
     ) -> Result<(Vec<CandidateItem>, usize), String> {
-        let builder = LatticeBuilder::new(&self.lexicon, Some(&self.personal));
+        let personal = self.lexical.personal();
+        let builder = LatticeBuilder::new(&self.lexical.lexicon, Some(&personal));
         let paths = builder.generate_nbest(norm, self.config.lattice_nbest, req.allow_typos);
         if paths.is_empty() {
             return Ok((Vec::new(), 0));
@@ -2531,7 +2603,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let (raw_exact, _) = self.convert_raw_greedy(norm, req)?;
         if let Some(first) = raw_exact.into_iter().next() {
             if first.source == "raw_greedy" {
-                let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+                let personal = self.lexical.personal();
+                let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
                 let rep =
                     aligner.verify_surface(norm, &first.text, if req.allow_typos { 1 } else { 0 });
                 if rep.complete {
@@ -2554,14 +2627,15 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         // 2. If controlled typo hypothesis exists, draft & score it too (comparing LM log-prob vs typo penalty)
         if req.allow_typos && !self.llama.is_aborted() {
-            let variants = expand_typo_variants(norm, &self.lexicon);
+            let variants = expand_typo_variants(norm, &self.lexical.lexicon);
             if let Some((vread, kind, pen)) = variants.into_iter().next() {
                 let mut vreq = req.clone();
                 vreq.reading = vread.clone();
                 if let Ok((vraw, _)) = self.convert_raw_greedy(&vread, &vreq) {
                     if let Some(first) = vraw.into_iter().next() {
                         if first.source == "raw_greedy" {
-                            let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+                            let personal = self.lexical.personal();
+                            let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
                             let rep = aligner.verify_surface(&vread, &first.text, 0);
                             if rep.complete {
                                 let mut bonus = if verified_drafts
@@ -2700,7 +2774,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let scores_opt: Option<Vec<f32>> = if use_rescorer {
             let lm = self.rescorer.as_mut()?;
             self.last_rescore_used = Instant::now();
-            lm.set_deadline(Duration::from_millis(120), None);
+            lm.set_deadline(Duration::from_millis(120));
             let r = (|| -> Option<Vec<f32>> {
                 let pref = lm.tokenize(&prompt, true, false).ok()?;
                 let mut sufs = Vec::with_capacity(cands.len());
@@ -2732,7 +2806,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             } else {
                 format!("\u{ee02}{before_tail}\u{ee07}{right_s}\u{ee00}{reading_kata}\u{ee01}")
             };
-            self.llama.set_deadline(Duration::from_millis(300), None);
+            self.llama.set_deadline(Duration::from_millis(300));
             let r = (|| -> Option<Vec<f32>> {
                 let pref = self.llama.tokenize_prompt_str(&z_prompt).ok()?;
                 let mut sufs = Vec::with_capacity(cands.len());
@@ -2756,7 +2830,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 | PromptFormat::KaeruCoreV3
                 | PromptFormat::PlainJapaneseLm => prompt.clone(),
             };
-            self.llama.set_deadline(Duration::from_millis(120), None);
+            self.llama.set_deadline(Duration::from_millis(120));
             let r = (|| -> Option<Vec<f32>> {
                 let pref = self.llama.tokenize_prompt_str(&z_prompt).ok()?;
                 let mut sufs = Vec::with_capacity(cands.len());
@@ -2888,10 +2962,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 }
             }
             if out.is_empty() {
-                let builder = LatticeBuilder::new(&self.lexicon, Some(&self.personal));
+                let personal = self.lexical.personal();
+                let builder = LatticeBuilder::new(&self.lexical.lexicon, Some(&personal));
                 let paths = builder.generate_nbest(norm, max_candidates + 4, allow_typos);
                 for (i, p) in paths.into_iter().enumerate() {
-                    if Self::is_noisy_lexicon_surface(&p.surface, norm) {
+                    if is_noisy_lexicon_surface(&p.surface, norm) {
                         continue;
                     }
                     if !out.iter().any(|c| c.text == p.surface) {
@@ -2950,6 +3025,41 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 });
             }
         }
+    }
+}
+
+fn promote_shared_word(words: &mut Vec<CandidateItem>, surface: String) -> bool {
+    let mut hits = words.iter().filter(|c| {
+        c.source == "graph_predict" && c.text.starts_with(&surface)
+    });
+    if surface.chars().count() < 2 || hits.nth(1).is_none() {
+        return false;
+    }
+    let len = words.len();
+    let mut top = words[0].clone();
+    top.text = surface;
+    words.retain(|c| c.text != top.text);
+    words.insert(0, top);
+    words.truncate(len);
+    true
+}
+
+impl<L: LexiconProvider> LexicalPredictor<L> {
+    /// Snapshot the index without holding its lock during lookup, alignment or inference.
+    pub fn personal(&self) -> Arc<PersonalIndex> {
+        self.personal
+            .lock()
+            .expect("personal update panicked; restart the engine before reading history")
+            .clone()
+    }
+
+    /// Copy only if a lookup is still using the previous snapshot.
+    pub fn personal_mut(&self) -> impl DerefMut<Target = PersonalIndex> + '_ {
+        PersonalUpdate(
+            self.personal
+                .lock()
+                .expect("personal update panicked; restart the engine before reading history"),
+        )
     }
 
     /// Extracts recent Japanese content words (Kanji / Katakana / Katakana+Kanji compounds)
@@ -3094,32 +3204,57 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         matches
     }
 
-    /// Context-aware Predictive Conversion (`PersonalIndex` + Context Vocab + Head/Tail Split +
-    /// `VocabTrie` prefix + KV-cached LM scoring).
-    pub fn predict(&mut self, req: &PredictRequest) -> Result<PredictResult, String> {
+    /// Collect and rank by prior, including local context and history, without model scoring.
+    pub fn predict(&self, req: &PredictRequest) -> PredictResult {
+        let start = Instant::now();
+        let mut result = self.collect(req);
+        let words = &mut result.candidates;
+        // If related compounds agree on a complete word, offer it before guessing the suffix.
+        if words.first().is_some_and(|c| c.source == "graph_predict")
+            && req.prefix_reading.chars().count() >= 3
+        {
+            let reading = normalize_hiragana(&req.prefix_reading);
+            for entry in self.lexicon.exact_lookup(&reading, 32) {
+                if promote_shared_word(words, entry.surface) {
+                    break;
+                }
+            }
+        }
+        result.elapsed_us = start.elapsed().as_micros() as u64;
+        result
+    }
+
+    fn collect(&self, req: &PredictRequest) -> PredictResult {
+        fn add(pool: &mut Vec<CandidateItem>, text: String, source: &str, score: f32) {
+            // Earlier sources own duplicates, in particular a context bigram before history.
+            if !pool.iter().any(|item| item.text == text) {
+                pool.push(CandidateItem {
+                    text,
+                    source: source.into(),
+                    score,
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                });
+            }
+        }
+
         let t0 = Instant::now();
+        let personal = self.personal();
         let prefix_hira = normalize_hiragana(&req.prefix_reading);
         let limit = req.limit.clamp(1, 16);
-        let mut pool: Vec<(String, String, String, f32)> = Vec::new(); // (surface, reading, source, prior_boost)
+        let mut pool = Vec::new();
 
         // 0. Instant <0.1ms Personal Bigram (2-word chain) predictions conditioned on left_context!
         if !req.private && !prefix_hira.is_empty() && !req.left_context.is_empty() {
-            for hit in self
-                .personal
-                .bigram_predictions(&req.left_context, &prefix_hira, limit)
-            {
-                if !pool.iter().any(|(s, _, _, _)| s == &hit.surface) {
-                    pool.push((hit.surface, hit.reading, hit.source.into(), hit.boost));
-                }
+            for hit in personal.bigram_predictions(&req.left_context, &prefix_hira, limit) {
+                add(&mut pool, hit.surface, hit.source, hit.boost);
             }
         }
 
         // 1. Instant <0.5ms PersonalIndex prefix predictions (user dict + persistent history.json)
         if !req.private && !prefix_hira.is_empty() {
-            for hit in self.personal.prefix_predictions(&prefix_hira, limit) {
-                if !pool.iter().any(|(s, _, _, _)| s == &hit.surface) {
-                    pool.push((hit.surface, hit.reading, hit.source.into(), hit.boost));
-                }
+            for hit in personal.prefix_predictions(&prefix_hira, limit) {
+                add(&mut pool, hit.surface, hit.source, hit.boost);
             }
         }
 
@@ -3127,15 +3262,13 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         //     (e.g. `ホロライブの` + `ほ` -> `宝鐘マリン`/`星街すいせい`, `ドジャースの` + `お` -> `大谷翔平`)
         if let Some(ref g) = self.graph {
             if !req.left_context.is_empty() && !prefix_hira.is_empty() {
-                for (i, (surf, rd, gscore)) in g
+                for (i, (surf, _, gscore)) in g
                     .predict_context_entities(&req.left_context, &prefix_hira, &self.lexicon, 4)
                     .into_iter()
                     .enumerate()
                 {
-                    if !pool.iter().any(|(s, _, _, _)| s == &surf) {
-                        let boost = (1.50 + gscore * 0.04 - (i as f32) * 0.08).clamp(1.2, 2.0);
-                        pool.push((surf, rd, "graph_predict".into(), boost));
-                    }
+                    let boost = (1.50 + gscore * 0.04 - (i as f32) * 0.08).clamp(1.2, 2.0);
+                    add(&mut pool, surf, "graph_predict", boost);
                 }
             }
         }
@@ -3147,17 +3280,22 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 .into_iter()
                 .enumerate()
             {
-                if !pool.iter().any(|(s, _, _, _)| s == &w) {
-                    pool.push((
-                        w,
-                        prefix_hira.clone(),
-                        "context_vocab".into(),
-                        1.45 - (i as f32) * 0.1,
-                    ));
-                }
+                add(&mut pool, w, "context_vocab", 1.45 - (i as f32) * 0.1);
             }
         }
 
+        let is_mixed_kata_hira_artifact = |s: &str| {
+            let mut has_kata = false;
+            let mut has_hira = false;
+            for c in s.chars() {
+                if ('\u{30A1}'..='\u{30F6}').contains(&c) {
+                    has_kata = true;
+                } else if ('\u{3041}'..='\u{3096}').contains(&c) {
+                    has_hira = true;
+                }
+            }
+            has_kata && has_hira && !s.chars().any(crate::reading_cursor::is_kanji)
+        };
         // 1c. Natural Head + Tail-Prefix Completion (e.g. `このへ` -> `この` + `へ` -> `この変換` / `この変換機能`,
         // `あしたのか` -> `明日の` + `か` -> `明日の会議`!) using left_context + PersonalIndex + VocabTrie!
         if prefix_hira.chars().count() >= 3 && prefix_hira.chars().count() <= 16 {
@@ -3184,11 +3322,10 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         let stem: String = pchars[..cut - 1].iter().collect();
                         let tail: String = pchars[cut..].iter().collect();
                         if !stem.is_empty() && !tail.is_empty() {
-                            if let Some(entry) = self
-                                .lexicon
-                                .exact_lookup(&stem, 1)
-                                .into_iter()
-                                .find(|e| e.cost <= 9000 && !Self::is_noisy_lexicon_surface(&e.surface, &stem))
+                            if let Some(entry) =
+                                self.lexicon.exact_lookup(&stem, 1).into_iter().find(|e| {
+                                    e.cost <= 9000 && !is_noisy_lexicon_surface(&e.surface, &stem)
+                                })
                             {
                                 splits.push((format!("{}{prev}", entry.surface), tail));
                                 break;
@@ -3208,47 +3345,44 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                         .enumerate()
                     {
                         let combined = format!("{head_surf}{w}");
-                        if !pool.iter().any(|(s, _, _, _)| s == &combined) {
-                            pool.push((
-                                combined,
-                                prefix_hira.clone(),
-                                "context_compound".into(),
-                                1.65 - (i as f32) * 0.1,
-                            ));
-                        }
+                        add(
+                            &mut pool,
+                            combined,
+                            "context_compound",
+                            1.65 - (i as f32) * 0.1,
+                        );
                     }
                 }
                 // (b) PersonalIndex (user_dictionary + persistent history.json) matching tail (e.g. `この変換機能`)
                 if !req.private {
-                    for hit in self.personal.prefix_predictions(&tail_hira, 4) {
+                    for hit in personal.prefix_predictions(&tail_hira, 4) {
                         let combined = format!("{head_surf}{}", hit.surface);
-                        if !pool.iter().any(|(s, _, _, _)| s == &combined) {
-                            pool.push((
-                                combined,
-                                format!("{head_surf}{}", hit.reading),
-                                "personal_compound".into(),
-                                (hit.boost * 0.7).clamp(0.8, 1.55),
-                            ));
-                        }
+                        add(
+                            &mut pool,
+                            combined,
+                            "personal_compound",
+                            (hit.boost * 0.7).clamp(0.8, 1.55),
+                        );
                     }
                 }
                 // (c) Clean top VocabTrie prefix completions for tail (when tail >= 2 chars or pool still small)
                 if tail_hira.chars().count() >= 2 || pool.len() < 3 {
                     for entry in self.lexicon.prefix_lookup(&tail_hira, 4) {
                         if entry.cost > 9000
-                            || Self::is_noisy_lexicon_surface(&entry.surface, &entry.reading)
+                            || is_noisy_lexicon_surface(&entry.surface, &entry.reading)
                         {
                             continue;
                         }
                         let combined = format!("{head_surf}{}", entry.surface);
-                        if !pool.iter().any(|(s, _, _, _)| s == &combined) {
-                            pool.push((
-                                combined,
-                                prefix_hira.clone(),
-                                "lexicon_compound".into(),
-                                0.35 - (entry.cost as f32) * 0.00025,
-                            ));
+                        if is_mixed_kata_hira_artifact(&combined) {
+                            continue;
                         }
+                        add(
+                            &mut pool,
+                            combined,
+                            "lexicon_compound",
+                            0.35 - (entry.cost as f32) * 0.00025,
+                        );
                     }
                 }
             }
@@ -3336,11 +3470,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         ];
         if !prefix_hira.is_empty() {
             for &(r, s) in COMMON_PHRASES {
-                if r.starts_with(&prefix_hira) && !pool.iter().any(|(x, _, _, _)| x == s) {
+                if r.starts_with(&prefix_hira) {
                     // Slightly prioritize exact/near-length phrases while still keeping full greetings high
                     let extra_chars = r.chars().count().saturating_sub(prefix_hira.chars().count());
                     let boost = 1.15 - (extra_chars as f32) * 0.025;
-                    pool.push((s.into(), r.into(), "phrase_prefix".into(), boost));
+                    add(&mut pool, s.into(), "phrase_prefix", boost);
                 }
             }
         }
@@ -3350,18 +3484,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             !s.is_empty()
                 && s.chars()
                     .all(|c| ('\u{30A1}'..='\u{30F6}').contains(&c) || c == 'ー')
-        };
-        let is_mixed_kata_hira_artifact = |s: &str| {
-            let mut has_kata = false;
-            let mut has_hira = false;
-            for c in s.chars() {
-                if ('\u{30A1}'..='\u{30F6}').contains(&c) {
-                    has_kata = true;
-                } else if ('\u{3041}'..='\u{3096}').contains(&c) {
-                    has_hira = true;
-                }
-            }
-            has_kata && has_hira && !s.chars().any(crate::reading_cursor::is_kanji)
         };
         let ends_with_clause_particle = prefix_hira.chars().count() >= 3
             && prefix_hira
@@ -3376,17 +3498,14 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             if let Some(part) = chars.next_back() {
                 let stem: String = chars.collect();
                 for (i, entry) in self.lexicon.exact_lookup(&stem, 2).into_iter().enumerate() {
-                    if entry.cost <= 10000 && !Self::is_noisy_lexicon_surface(&entry.surface, &stem)
-                    {
+                    if entry.cost <= 10000 && !is_noisy_lexicon_surface(&entry.surface, &stem) {
                         let surf = format!("{}{part}", entry.surface);
-                        if !pool.iter().any(|(s, _, _, _)| s == &surf) {
-                            pool.push((
-                                surf,
-                                prefix_hira.clone(),
-                                "lexicon_bunsetsu".into(),
-                                0.45 - (i as f32) * 0.35,
-                            ));
-                        }
+                        add(
+                            &mut pool,
+                            surf,
+                            "lexicon_bunsetsu",
+                            0.45 - (i as f32) * 0.35,
+                        );
                     }
                 }
             }
@@ -3403,42 +3522,57 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             }
             for entry in raw_entries {
                 if is_mixed_kata_hira_artifact(&entry.surface)
-                    || Self::is_noisy_lexicon_surface(&entry.surface, &entry.reading)
+                    || is_noisy_lexicon_surface(&entry.surface, &entry.reading)
                 {
                     continue;
                 }
-                if !pool.iter().any(|(s, _, _, _)| s == &entry.surface) {
-                    let mut prior = -(entry.cost as f32) * 0.00025;
-                    if is_pure_katakana(&entry.surface)
-                        && (readings_with_native.contains(&entry.reading)
-                            || entry.surface.chars().count() <= 4)
+                let mut prior = -(entry.cost as f32) * 0.00025;
+                if is_pure_katakana(&entry.surface)
+                    && (readings_with_native.contains(&entry.reading)
+                        || entry.surface.chars().count() <= 4)
+                {
+                    // Demote katakana duplicates like `ニホン` / `ヨロシク` below Kanji/Hiragana (`日本` / `よろしく`)
+                    // while keeping genuine katakana loanwords (`プログラム`, `プログラミング`) high!
+                    if !entry.reading.contains('ー')
+                        && !entry
+                            .reading
+                            .chars()
+                            .any(|c| matches!(c, 'ぱ' | 'ぴ' | 'ぷ' | 'ぺ' | 'ぽ' | 'ゔ'))
                     {
-                        // Demote katakana duplicates like `ニホン` / `ヨロシク` below Kanji/Hiragana (`日本` / `よろしく`)
-                        // while keeping genuine katakana loanwords (`プログラム`, `プログラミング`) high!
-                        if !entry.reading.contains('ー')
-                            && !entry.reading.chars().any(|c| matches!(c, 'ぱ' | 'ぴ' | 'ぷ' | 'ぺ' | 'ぽ' | 'ゔ'))
-                        {
-                            prior -= 1.35;
-                        }
+                        prior -= 1.35;
                     }
-                    if ends_with_clause_particle && entry.reading.chars().count() > prefix_hira.chars().count() {
-                        // Unrelated longer word crossing a particle boundary (e.g. `きょうは` -> `強迫`)
-                        prior -= 0.9;
-                    }
-                    pool.push((entry.surface, entry.reading, "lexicon_prefix".into(), prior));
                 }
+                if ends_with_clause_particle
+                    && entry.reading.chars().count() > prefix_hira.chars().count()
+                {
+                    // Unrelated longer word crossing a particle boundary (e.g. `きょうは` -> `強迫`)
+                    prior -= 0.9;
+                }
+                add(&mut pool, entry.surface, "lexicon_prefix", prior);
             }
         }
 
-        // Sort by prior and cap pool to <= 8 before KV-cached LM scoring so keystroke prediction stays ~8-12ms!
-        pool.sort_by(|a, b| b.3.total_cmp(&a.3));
+        // Both paths use the same bounded pool and stable order for ties.
+        pool.sort_by(|a, b| b.score.total_cmp(&a.score));
         pool.truncate(limit.min(8));
 
-        // 4. Context-aware Neural LM reranking of prefix completions using shared KV cache!
-        let budget = Duration::from_millis(req.budget_ms.max(10) as u64);
-        self.llama.set_deadline(budget, None);
+        PredictResult {
+            candidates: pool,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+        }
+    }
+}
 
-        let mut scored: Vec<CandidateItem> = Vec::with_capacity(pool.len());
+impl<L: LexiconProvider> ConversionEngine<L> {
+    /// Rank the lexical pool with the shared model after typing pauses.
+    pub fn predict(&mut self, req: &PredictRequest) -> Result<PredictResult, String> {
+        let t0 = Instant::now();
+        self.llama.check_job()?;
+        let mut result = self.lexical.collect(req);
+        let pool = &mut result.candidates;
+        let budget = Duration::from_millis(req.budget_ms.max(10) as u64);
+        self.llama.set_deadline(budget);
+
         if !pool.is_empty() && !req.left_context.is_empty() && !self.llama.is_aborted() {
             let lm_prompt = match self.config.prompt_format {
                 PromptFormat::ZenzV3 => {
@@ -3476,48 +3610,30 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             };
             if let Ok(pref_toks) = self.llama.tokenize_prompt_str(&lm_prompt) {
                 let mut sufs: Vec<Vec<i32>> = Vec::with_capacity(pool.len());
-                for (surf, _, _, _) in &pool {
-                    sufs.push(self.llama.tokenize(surf, false, false).unwrap_or_default());
+                for candidate in pool.iter() {
+                    sufs.push(
+                        self.llama
+                            .tokenize(&candidate.text, false, false)
+                            .unwrap_or_default(),
+                    );
                 }
                 if let Ok(lm_scores) = self
                     .llama
                     .score_suffixes_against_prefix(&pref_toks, &sufs, false)
                 {
-                    for (i, (surf, _, src, prior)) in pool.iter().enumerate() {
-                        // Length-normalized LM log-prob so longer natural phrases aren't unfairly penalized!
+                    for (i, candidate) in pool.iter_mut().enumerate() {
                         let tlen = sufs[i].len().max(1) as f32;
-                        let norm_lm = lm_scores[i] / tlen.powf(0.75);
-                        scored.push(CandidateItem {
-                            text: surf.clone(),
-                            source: src.clone(),
-                            score: norm_lm + prior,
-                            edit_kind: EditKind::Exact,
-                            reading_verified: true,
-                        });
+                        candidate.score += lm_scores[i] / tlen.powf(0.75);
                     }
+                    pool.sort_by(|a, b| b.score.total_cmp(&a.score));
                 }
             }
         }
 
-        if scored.is_empty() {
-            for (surf, _, src, prior) in pool {
-                scored.push(CandidateItem {
-                    text: surf,
-                    source: src,
-                    score: prior,
-                    edit_kind: EditKind::Exact,
-                    reading_verified: true,
-                });
-            }
-        }
-
         self.llama.clear_deadline();
-        scored.sort_by(|a, b| b.score.total_cmp(&a.score));
-        scored.truncate(limit);
-        Ok(PredictResult {
-            candidates: scored,
-            elapsed_us: t0.elapsed().as_micros() as u64,
-        })
+        self.llama.check_job()?;
+        result.elapsed_us = t0.elapsed().as_micros() as u64;
+        Ok(result)
     }
 
     /// True Neural Forward Continuation Prediction (先の文字・文節予測) using the loaded
@@ -3559,7 +3675,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         } else {
             format!("{left_tail}\n{converted_prefix}")
         };
-        lm.set_deadline(Duration::from_millis(budget_ms.clamp(15, 250) as u64), None);
+        lm.set_deadline(Duration::from_millis(budget_ms.clamp(15, 250) as u64));
         let result = (|| -> Result<Vec<String>, String> {
             let pref = lm.tokenize(&prompt, true, false)?;
             if pref.is_empty() || pref.len() + 12 >= lm.n_ctx() as usize {
@@ -3689,7 +3805,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         let prompt = Self::format_v2_pua_prompt(left_context, trimmed, Some('\u{ee0a}'), false, 64, 32);
         self.llama
-            .set_deadline(Duration::from_millis(budget_ms.clamp(20, 150) as u64), None);
+            .set_deadline(Duration::from_millis(budget_ms.clamp(20, 150) as u64));
         let raw_opt = (|| -> Option<(String, f32)> {
             let pref = self.tokenize_prompt(&prompt).ok()?;
             let mut idx = self.llama.eval_prefix_cached(&pref).ok()?;
@@ -3748,6 +3864,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             return None;
         }
         let in_lexicon = self
+            .lexical
             .english
             .as_ref()
             .is_some_and(|e| e.contains_exact(&low_cand));
@@ -3782,7 +3899,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         let prompt = Self::format_v2_pua_prompt(left_context, &norm, Some('\u{ee0a}'), true, 64, 32);
         self.llama
-            .set_deadline(Duration::from_millis(budget_ms.clamp(20, 180) as u64), None);
+            .set_deadline(Duration::from_millis(budget_ms.clamp(20, 180) as u64));
         let result = (|| -> Result<Vec<String>, String> {
             let pref = self.tokenize_prompt(&prompt)?;
             if pref.is_empty() || pref.len() + 10 >= self.llama.n_ctx() as usize {
@@ -3929,7 +4046,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
 
         self.llama
-            .set_deadline(Duration::from_millis(budget_ms.clamp(20, 180) as u64), None);
+            .set_deadline(Duration::from_millis(budget_ms.clamp(20, 180) as u64));
         let result = (|| -> Result<Vec<String>, String> {
             let pref = self.llama.tokenize_prompt_str(&left_tail)?;
             if pref.is_empty() || pref.len() + 10 >= self.llama.n_ctx() as usize {
@@ -4083,14 +4200,15 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
 
         self.llama
-            .set_deadline(Duration::from_millis(budget_ms.max(20) as u64), None);
+            .set_deadline(Duration::from_millis(budget_ms.max(20) as u64));
 
         let result = (|| -> Result<(String, usize, usize, usize), String> {
             let prompt = self.format_prompt(left_context, &norm);
             let prefix = self.llama.tokenize_prompt_str(&prompt)?;
             let first_idx = self.llama.eval_prefix_cached(&prefix)?;
             let prefix_len = prefix.len() as i32;
-            let aligner = ReadingAligner::new(&self.kanji, Some(&self.personal));
+            let personal = self.lexical.personal();
+            let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
             let top_k = 24usize;
             let win = draft_window.clamp(1, 24);
 
@@ -4259,7 +4377,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         prefix: &str,
         limit: usize,
     ) -> Vec<String> {
-        self.english
+        self.lexical
+            .english
             .as_ref()
             .map(|e| e.predict_words(left_context, prefix, limit))
             .unwrap_or_default()
@@ -4273,10 +4392,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         left_context: &str,
         private: bool,
     ) -> Vec<String> {
-        let Some(segments) = crate::route_fsm::ConversionRouteFsm::decompose_uppercase_mixed_segments(
-            raw,
-            self.english.as_ref(),
-        ) else {
+        let Some(segments) =
+            crate::route_fsm::ConversionRouteFsm::decompose_uppercase_mixed_segments(
+                raw,
+                self.lexical.english.as_ref(),
+            )
+        else {
             return Vec::new();
         };
         let req = ConvertRequest {
@@ -4366,5 +4487,64 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VocabTrie;
+
+    #[test]
+    fn quick_prediction_only_promotes_a_shared_word_with_graph_evidence() {
+        let mut words: Vec<_> = ["構成案", "構成員", "構成"].into_iter().map(|s| CandidateItem {
+            text: s.into(), source: "graph_predict".into(), score: 1.0,
+            edit_kind: EditKind::Exact, reading_verified: true,
+        }).collect();
+        assert!(!promote_shared_word(&mut words, "構".into()));
+        assert!(!promote_shared_word(&mut words, "構成案".into()));
+        assert!(promote_shared_word(&mut words, "構成".into()));
+        assert_eq!(words.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["構成", "構成案", "構成員"]);
+    }
+
+    #[test]
+    fn lexical_prediction_keeps_context_and_observes_personal_updates_without_a_model() {
+        let mut kanji = b"KRUKLX01".to_vec();
+        kanji.resize(24, 0);
+        let mut vocab = b"KRUVOC01".to_vec();
+        vocab.extend(1u32.to_le_bytes()); // Empty root node.
+        vocab.resize(40, 0);
+        let lexical = LexicalPredictor {
+            kanji: KanjiReadingsTable::from_bytes(kanji).unwrap(),
+            lexicon: VocabTrie::from_bytes(vocab).unwrap(),
+            english: None,
+            graph: None,
+            personal: Mutex::new(Arc::new(PersonalIndex::new(100))),
+        };
+        let mut req = PredictRequest {
+            prefix_reading: "よろ".into(),
+            left_context: "ご確認".into(),
+            private: false,
+            limit: 8,
+            budget_ms: 0,
+        };
+        let snapshot = lexical.personal();
+        assert!(lexical.personal_mut().record_commit_with_prev(
+            Some("ご確認"),
+            "よろしく",
+            "宜しく",
+            false
+        ));
+        assert!(snapshot.prefix_predictions("よろ", 1).is_empty());
+        let top = |req: &PredictRequest| lexical.predict(req).candidates.remove(0).source;
+        assert_eq!(top(&req), "personal_bigram");
+        req.left_context.clear();
+        assert_eq!(top(&req), "personal_history");
+        req.private = true;
+        assert_eq!(top(&req), "phrase_prefix");
+        req.private = false;
+        lexical.personal_mut().clear_history();
+        assert_eq!(top(&req), "phrase_prefix");
     }
 }

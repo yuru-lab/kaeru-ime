@@ -27,7 +27,7 @@ final class KaeruCandidateWindow {
         static let numColWidth: CGFloat = 20.0
 
         var pageItems: [String] = []
-        var pageOffset: Int = 0
+        var paintedAt: TimeInterval?
         var selectedRowInPage: Int? = nil
         var hoveredRowInPage: Int? = nil
         var footerText: String? = nil
@@ -78,9 +78,10 @@ final class KaeruCandidateWindow {
         }
 
         override func mouseDown(with event: NSEvent) {
+            guard let paintedAt = paintedAt, event.timestamp >= paintedAt else { return }
             let pt = convert(event.locationInWindow, from: nil)
             if let row = rowIndex(at: pt) {
-                onRowClick?(pageOffset + row)
+                onRowClick?(row) // The controller resolves a page-relative row.
             }
         }
 
@@ -112,6 +113,7 @@ final class KaeruCandidateWindow {
         }
 
         override func draw(_ dirtyRect: NSRect) {
+            if paintedAt == nil { paintedAt = ProcessInfo.processInfo.systemUptime }
             NSColor.clear.set()
             dirtyRect.fill()
 
@@ -295,7 +297,7 @@ final class KaeruCandidateWindow {
         let end = min(start + pageSize, total)
 
         listView.pageItems = Array(lookup.candidates[start..<end])
-        listView.pageOffset = start
+        listView.paintedAt = nil
         listView.selectedRowInPage = cursorVisible ? (cursorPos - start) : nil
         listView.hoveredRowInPage = nil
         listView.footerText = totalPages > 1 ? "\(pageIdx + 1)/\(totalPages) (\(total)件)" : nil
@@ -344,6 +346,8 @@ final class KaeruCandidateWindow {
     }
 
     func hide() {
+        onSelect = nil
+        onPage = nil
         if isVisible {
             panel.orderOut(nil)
             isVisible = false

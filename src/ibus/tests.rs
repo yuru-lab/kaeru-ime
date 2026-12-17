@@ -19,6 +19,15 @@ fn make_bridge(with_demo_ai: bool) -> IbusBridge {
     IbusBridge::new(session)
 }
 
+fn settle(bridge: &mut IbusBridge, mut action: IbusAction) -> IbusAction {
+    for _ in 0..120 {
+        let Some(id) = action.poll_id else { return action };
+        std::thread::sleep(Duration::from_millis(action.poll_after_ms.unwrap().into()));
+        action = bridge.poll(&action.context_id, Some(id)).unwrap();
+    }
+    panic!("automatic prediction did not stop polling after its deadline");
+}
+
 fn type_ascii(bridge: &mut IbusBridge, ctx: &str, s: &str) -> IbusAction {
     let mut last = None;
     for b in s.bytes() {
@@ -488,7 +497,7 @@ fn multi_context_isolation_and_password_gate() {
 
     // Switch focus to "win-2": cancels win-1's pending conversion so poll cannot leak
     let _ = bridge.focus_in("win-2");
-    let stale_poll = bridge.poll("win-1").unwrap();
+    let stale_poll = bridge.poll("win-1", None).unwrap();
     assert!(!stale_poll.handled);
 
     // Mark "win-2" as PASSWORD input purpose (8) and PIN (9); DIGITS (2) remains normal
@@ -538,7 +547,7 @@ fn live_prediction_tab_select_and_user_dictionary() {
     assert_eq!(typed.poll_after_ms, Some(500));
 
     // 2. Once typing pauses (poll fires), prediction popup appears cleanly with no parenthetical annotations
-    let settled = bridge.poll("win-1").unwrap();
+    let settled = settle(&mut bridge, typed);
     assert!(settled.lookup.visible);
     assert!(!settled.lookup.cursor_visible);
     assert!(settled.lookup.annotations.is_empty());
@@ -704,7 +713,7 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
         .unwrap();
     bridge.contexts.get_mut("win-zq").unwrap().zero_query_expires_at =
         Some(std::time::Instant::now() - std::time::Duration::from_millis(10));
-    let expired_poll = bridge.poll("win-zq").unwrap();
+    let expired_poll = bridge.poll("win-zq", None).unwrap();
     assert!(expired_poll.handled);
     assert!(expired_poll.dismiss_ui);
     assert!(!expired_poll.lookup.visible);
@@ -1567,7 +1576,7 @@ fn live_conversion_enter_via_tsf_wire_json_commits_with_combined_context() {
         ..crate::config::UserConfig::default()
     });
     // Context-sensitive live converter stub: picks "橋を渡る" only when right_context ("を渡る")
-    // is present in combined_context (`left ||| right`), matching refresh_predictions and poll.
+    // is present in combined_context (`left ||| right`), matching the background prediction.
     bridge.session.set_test_live_convert(|reading, _raw, ctx| {
         if reading == "はし" {
             if ctx.contains("|||") && ctx.contains("を渡る") {
@@ -1656,7 +1665,7 @@ fn live_conversion_enter_via_tsf_wire_json_commits_with_combined_context() {
     assert_eq!(
         enter_resp["commit_text"],
         json!("橋"),
-        "ComposingEnter must pass combined_context (including right_context) to live_convert_v2_with_raw_ascii, matching refresh_predictions and poll"
+        "ComposingEnter must pass combined_context (including right_context) to live_convert_v2_with_raw_ascii, matching the background prediction"
     );
 }
 
@@ -1686,8 +1695,9 @@ fn live_conversion_poll_then_enter_via_tsf_wire_json_commits_converted_text() {
     )
     .unwrap();
 
+    let mut poll_resp = json!(null);
     for ch in "kyouhahare".chars() {
-        let resp = handle_stdio_command_json(
+        poll_resp = handle_stdio_command_json(
             &mut bridge,
             &json!({
                 "type": "ime_key_event",
@@ -1699,16 +1709,17 @@ fn live_conversion_poll_then_enter_via_tsf_wire_json_commits_converted_text() {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(resp["handled"], json!(true));
+        assert_eq!(poll_resp["handled"], json!(true));
     }
 
-    // Simulated WM_TIMER poll converts the trailing clause ("はれ") -> "今日は晴れ".
-    let poll_resp = handle_stdio_command_json(
-        &mut bridge,
-        &json!({"type": "poll", "context_id": ctx_id}).to_string(),
-    )
-    .unwrap()
-    .unwrap();
+    while let Some(delay) = poll_resp["poll_after_ms"].as_u64() {
+        let id = poll_resp["poll_id"].as_u64().expect("Japanese timer needs a poll_id");
+        std::thread::sleep(Duration::from_millis(delay));
+        poll_resp = handle_stdio_command_json(
+            &mut bridge,
+            &json!({"type": "poll", "context_id": ctx_id, "poll_id": id}).to_string(),
+        ).unwrap().unwrap();
+    }
     assert_eq!(poll_resp["handled"], json!(true));
     assert_eq!(poll_resp["preedit"]["text"], json!("今日は晴れ"));
 
@@ -1754,13 +1765,188 @@ fn short_reading_keeps_a_distinct_completion_before_neural_continuations() {
         vec!["今に".into(), "こんに".into(), "コンニ".into(), "こんにちは".into()]
     });
     bridge.focus_in("prefix");
-    type_ascii(&mut bridge, "prefix", "konnni");
-    let mut candidates = bridge.poll("prefix").unwrap().lookup.candidates;
+    let typed = type_ascii(&mut bridge, "prefix", "konnni");
+    let mut candidates = settle(&mut bridge, typed).lookup.candidates;
     assert_eq!(candidates.iter().filter(|c| *c == "こんにちは").count(), 1);
     let neural = ["今日は", "こ", "今になって", "今における"].map(String::from);
-    IbusBridge::insert_neural_predictions(&mut candidates, neural.into(), 3, 6);
+    candidates = crate::interaction::merge_predictions(candidates, vec![], neural.into(), 3, 6);
     assert_eq!(
         candidates,
         ["今に", "こんにちは", "今日は", "こ", "今になって", "今における"]
     );
+}
+
+#[test]
+fn extending_live_reading_never_selects_or_learns_the_old_prefix() {
+    for key in [kaeru_engine::ImeKey::Down, kaeru_engine::ImeKey::BackTab] {
+        let mut bridge = make_bridge(false);
+        bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+            live_conversion_enabled: true,
+            zero_query_prediction_enabled: false,
+            ..Default::default()
+        });
+        bridge.session.set_test_live_convert(|reading, _, _| match reading {
+            "あした" => vec!["明日".into()],
+            "あしたな" => vec!["明日な".into()],
+            _ => vec![],
+        });
+        let prefix = type_ascii(&mut bridge, "live", "ashita");
+        let prefix = settle(&mut bridge, prefix);
+        assert_eq!(prefix.preedit.text, "明日");
+        let extended = type_ascii(&mut bridge, "live", "na");
+        assert_eq!(extended.preedit.text, "明日な");
+        bridge.process_ime_key("live", key, Default::default()).unwrap();
+        let enter = bridge.process_key_event("live", IBUS_KEY_RETURN, 0, 0).unwrap();
+        assert!(enter.commit_text.as_deref().is_some_and(|s| s.ends_with('な')),
+            "{key:?} selected a stale prefix and dropped な from 明日な: {:?}", enter.commit_text);
+        assert!(!bridge.session.engine.history_entries_snapshot().iter()
+            .any(|(r, s, _, _)| r == "あしたな" && s == "明日"));
+    }
+}
+#[test]
+fn blocked_worker_does_not_block_editing_or_publish_an_obsolete_result() {
+    use std::sync::{mpsc, Mutex, OnceLock};
+    static START: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+    static RELEASE: OnceLock<Mutex<mpsc::Receiver<()>>> = OnceLock::new();
+    let (start, started) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    START.set(start).unwrap();
+    RELEASE.set(Mutex::new(wait)).unwrap();
+    let mut bridge = make_bridge(false);
+    bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+        live_conversion_enabled: true,
+        ..Default::default()
+    });
+    bridge.session.set_test_live_convert(|reading, _, _| {
+        if reading == "あした" {
+            START.get().unwrap().send(()).unwrap();
+            RELEASE
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .expect("the next edit and backspace must return before releasing inference");
+            return vec!["旧結果".into()];
+        }
+        vec![reading.to_owned()]
+    });
+    let first = type_ascii(&mut bridge, "a", "ashita");
+    started
+        .recv_timeout(Duration::from_secs(2))
+        .expect("live conversion should dispatch at three kana");
+    let pending = bridge.poll("a", first.poll_id).unwrap();
+    assert!(!pending.handled && pending.poll_id.is_some() && !pending.preedit.visible);
+    let next = type_ascii(&mut bridge, "a", "naka");
+    assert_eq!(next.preedit.text, "あしたなか");
+    let back = bridge
+        .process_key_event("a", IBUS_KEY_BACKSPACE, 0, 0)
+        .unwrap();
+    assert_eq!(back.preedit.text, "あしたな");
+    assert!(!bridge.poll("a", pending.poll_id).unwrap().handled);
+    release.send(()).unwrap();
+    let latest = settle(&mut bridge, back);
+    assert_eq!(latest.preedit.text, "あしたな");
+    assert!(latest.commit_text.is_none());
+}
+
+#[test]
+fn keep_and_permission_changes_respect_the_current_reservation() {
+    use kaeru_engine::ImeKey;
+    for raw in ["ashi", "ashita"] {
+        let mut bridge = make_bridge(false);
+        bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+            live_conversion_enabled: true,
+            ..Default::default()
+        });
+        bridge
+            .session
+            .set_test_live_convert(|_, _, _| vec!["明日".into()]);
+        let first = type_ascii(&mut bridge, "a", raw);
+        let id = first.poll_id.unwrap();
+        for key in [ImeKey::Up, ImeKey::Other, ImeKey::PageUp] {
+            let keep = bridge
+                .process_ime_key("a", key, Default::default())
+                .unwrap();
+            assert_eq!(keep.poll_id, Some(id));
+            assert_eq!(keep.preedit.text, first.preedit.text);
+        }
+        assert_eq!(bridge.set_content_type("a", 0, 0).poll_id, Some(id));
+        bridge.focus_in("b");
+        assert!(!bridge.poll("a", Some(id)).unwrap().handled);
+        let back = bridge.focus_in("a");
+        assert_eq!(back.preedit.text, first.preedit.text);
+        assert!(back.poll_id.is_none());
+        for purpose in [0, IBUS_INPUT_PURPOSE_PASSWORD, IBUS_INPUT_PURPOSE_PIN] {
+            bridge.reset("a");
+            bridge.set_content_type("a", 0, 0);
+            let typed = type_ascii(&mut bridge, "a", raw);
+            let private = bridge.set_content_type("a", purpose, IBUS_INPUT_HINT_PRIVATE);
+            assert_eq!(private.preedit.visible, purpose == 0);
+            assert!(private.poll_id.is_none());
+            assert!(!bridge.poll("a", typed.poll_id).unwrap().handled);
+            assert!(
+                !bridge
+                    .timer_failed("a", typed.poll_id.unwrap())
+                    .unwrap()
+                    .handled
+            );
+            assert!(type_ascii(&mut bridge, "a", "na").poll_id.is_none());
+        }
+    }
+}
+
+#[test]
+fn candidate_clicks_must_match_the_displayed_view_after_history_or_mode_change() {
+    let mut bridge = make_bridge(false);
+    bridge.set_history(true);
+    type_ascii(&mut bridge, "a", "a");
+    let transform = |b: &mut IbusBridge| {
+        b.process_key_event("a", 'i' as u32, 0, IBUS_CONTROL_MASK)
+            .unwrap()
+    };
+    let old = transform(&mut bridge).lookup.candidate_id.unwrap();
+    handle_stdio_command_json(&mut bridge, r#"{"type":"history","enabled":false}"#).unwrap();
+    assert!(!bridge.candidate_clicked("a", 0, Some(old)).unwrap().handled);
+    let current = transform(&mut bridge).lookup.candidate_id.unwrap();
+    for (index, id) in [(0, None), (0, Some(old)), (usize::MAX, Some(current))] {
+        assert!(!bridge.candidate_clicked("a", index, id).unwrap().handled);
+    }
+    let click = bridge.candidate_clicked("a", 0, Some(current)).unwrap();
+    assert_eq!(click.commit_text.as_deref(), Some("ア"));
+    assert!(
+        !bridge
+            .candidate_clicked("a", 0, Some(current))
+            .unwrap()
+            .handled
+    );
+    type_ascii(&mut bridge, "a", "a");
+    transform(&mut bridge);
+    assert_eq!(
+        bridge.toggle_direct_mode("a").commit_text.as_deref(),
+        Some("ア")
+    );
+    assert_eq!(bridge.session.engine.history_len(), 0);
+}
+
+#[test]
+fn reconnecting_pipe_cannot_steal_or_cancel_a_composition_with_the_same_name() {
+    let mut bridge = make_bridge(false);
+    let a = PipeSession::new(1);
+    let b = PipeSession::new(10);
+    let key = r#"{"type":"key_event","keyval":97,"context_id":"same"}"#;
+    assert_eq!(
+        a.dispatch(&mut bridge, key).unwrap().unwrap()["preedit"]["text"],
+        "あ"
+    );
+    let first = b.dispatch(&mut bridge, key).unwrap().unwrap();
+    assert_eq!(first["context_id"], "same");
+    assert_eq!(first["preedit"]["text"], "あ");
+    a.disconnect(&mut bridge);
+    assert_eq!(
+        b.dispatch(&mut bridge, key).unwrap().unwrap()["preedit"]["text"],
+        "ああ"
+    );
+    b.disconnect(&mut bridge);
+    assert!(bridge.contexts.is_empty());
 }

@@ -19,7 +19,7 @@ fn ipc_failed(op: IpcOp, cause: Cause) -> Cause {
 #[cfg(windows)]
 pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
     use crate::diag_log::Op;
-    use crate::ibus::{handle_stdio_command_json, request_failed};
+    use crate::ibus::{request_failed, PipeSession};
     use std::ffi::c_void;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
@@ -125,6 +125,7 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
     let sddl = to_wide_nul("D:(A;;GA;;;WD)(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)");
 
     let mut ready = false;
+    let mut connection = 0;
     loop {
         let mut sd: *mut c_void = std::ptr::null_mut();
         let sd_ok = unsafe {
@@ -191,6 +192,8 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
         });
 
         let bridge_clone = Arc::clone(&bridge);
+        connection += 1;
+        let session = PipeSession::new(connection);
         std::thread::spawn(move || {
             let mut acc: Vec<u8> = Vec::with_capacity(1024);
             let mut buf = [0u8; 4096];
@@ -230,7 +233,7 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
                             request_failed(Op::Read, Cause::BridgePoisoned);
                             break 'client;
                         };
-                        match handle_stdio_command_json(&mut guard, text) {
+                        match session.dispatch(&mut guard, text) {
                             Ok(Some(val)) => format!("{val}\n"),
                             Ok(None) => {
                                 let _ = write_all_pipe(handle, b"{\"type\":\"shutdown\"}\n");
@@ -249,6 +252,9 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
                     request_failed(Op::Read, Cause::LineTooLong);
                     acc.clear();
                 }
+            }
+            if let Ok(mut guard) = bridge_clone.lock() {
+                session.disconnect(&mut guard);
             }
             let disconnected = unsafe { DisconnectNamedPipe(handle) };
             let cause = (disconnected == 0).then(|| Cause::from_io(&io::Error::last_os_error()));

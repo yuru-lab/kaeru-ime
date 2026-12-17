@@ -240,3 +240,84 @@ fn conversion_fsm_traces_all_routes_intents_and_layer_invariants() {
         );
     }
 }
+
+#[test]
+fn automatic_cancellation_survives_new_stage_and_next_manual_conversion_recovers() {
+    use std::sync::{atomic::AtomicBool, Arc};
+    use std::time::{Duration, Instant};
+
+    let Some(mut engine) = try_load_real_engine() else {
+        eprintln!("skipping cancellation test: local model/lexicon assets not present");
+        return;
+    };
+    let req = ConvertRequest {
+        reading: "あしたのかいぎ".into(),
+        budget_ms: 2000,
+        ..Default::default()
+    };
+    let expected = engine.convert(&req).unwrap().candidates[0].text.clone();
+    let budget = Duration::from_secs(2);
+    for (cancelled, deadline) in [(true, Instant::now() + budget), (false, Instant::now())] {
+        let cancel = Arc::new(AtomicBool::new(cancelled));
+        let result = engine.with_inference_limits(deadline, cancel, |eng| {
+            eng.llama.set_deadline(budget);
+            assert!(eng.llama.is_aborted(), "new stage ignored the job limit");
+            eng.llama.clear_deadline();
+            eng.convert_live(&req)
+        });
+        assert!(
+            result.is_err(),
+            "stopped preview resumed at the next decode stage: {result:?}"
+        );
+        assert!(
+            !engine.llama.is_aborted(),
+            "job limit leaked into manual conversion"
+        );
+    }
+
+    // Interrupt a CPU decode inside llama.cpp, leaving a potentially partial KV prefix.
+    let tokens = engine.llama.tokenize_prompt_str("あしたのかいぎ").unwrap();
+    engine.llama.set_deadline(Duration::ZERO);
+    let interrupted = engine.llama.eval_prefix_cached(&tokens);
+    engine.llama.clear_deadline();
+    assert!(
+        interrupted.is_err(),
+        "expired CPU decode should abort in llama.cpp: {interrupted:?}"
+    );
+    assert_eq!(engine.convert(&req).unwrap().candidates[0].text, expected);
+}
+
+#[test]
+fn full_prediction_rescores_the_same_contextual_pool() {
+    let Some(mut engine) = try_load_real_engine() else {
+        eprintln!("skipping prediction test: local model/lexicon assets not present");
+        return;
+    };
+    let lexical = engine.lexical_predictor();
+    let req = kaeru_engine::PredictRequest {
+        prefix_reading: "へ".into(),
+        left_context: "ライブ変換".into(),
+        private: false,
+        limit: 12,
+        budget_ms: 2000,
+    };
+    let quick = lexical.predict(&req).candidates;
+    assert!(
+        quick
+            .iter()
+            .any(|c| c.source == "context_vocab" && c.text == "変換"),
+        "quick prediction lost the context match for 変換: {quick:?}"
+    );
+    let scored = engine.predict(&req).unwrap().candidates;
+    let mut quick_texts: Vec<_> = quick.iter().map(|c| &c.text).collect();
+    let mut scored_texts: Vec<_> = scored.iter().map(|c| &c.text).collect();
+    quick_texts.sort();
+    scored_texts.sort();
+    assert_eq!(quick_texts, scored_texts);
+    assert!(
+        scored
+            .iter()
+            .any(|c| quick.iter().any(|q| q.text == c.text && q.score != c.score)),
+        "the model did not change any lexical score: {scored:?}"
+    );
+}

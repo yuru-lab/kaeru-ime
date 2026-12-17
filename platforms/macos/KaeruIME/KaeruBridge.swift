@@ -18,6 +18,7 @@ struct KaeruPreeditView: Decodable {
 }
 
 struct KaeruLookupView: Decodable {
+    let candidate_id: UInt64?
     let visible: Bool
     let page_size: UInt32
     let cursor_pos: UInt32
@@ -52,6 +53,8 @@ struct KaeruAction: Decodable {
     let preedit: KaeruPreeditView
     let lookup: KaeruLookupView
     let poll_after_ms: UInt32?
+    let poll_id: UInt64?
+    var session: UUID? // Local process identity, assigned under the bridge lock.
     let state: KaeruStateSync?
 }
 
@@ -66,20 +69,22 @@ final class KaeruBridge {
     private var stdinHandle: FileHandle?
     private var stdoutHandle: FileHandle?
     private var readBuffer = Data()
-    private var _ready = false
+    private var session: UUID?
     private let readyLock = NSLock()
     private let launcherPathOverride: String?
     private let launcherArgsOverride: [String]?
 
-    var isReady: Bool {
+    var isReady: Bool { currentSession != nil }
+
+    private var currentSession: UUID? {
         readyLock.lock()
         defer { readyLock.unlock() }
-        return _ready
+        return session
     }
 
     private func setReady(_ val: Bool) {
         readyLock.lock()
-        _ready = val
+        session = val ? UUID() : nil
         readyLock.unlock()
     }
 
@@ -136,25 +141,32 @@ final class KaeruBridge {
     }
 
     /// Off-main-thread async action (used for debounced typing-pause AI candidate lookup).
-    func sendActionAsync(_ payload: [String: Any], completion: @escaping (KaeruAction?) -> Void) {
+    func sendActionAsync(_ payload: [String: Any], session: UUID, timer: DispatchWorkItem,
+                         completion: @escaping (KaeruAction?) -> Void) {
         bgQueue.async { [weak self] in
             guard let self = self else {
                 completion(nil)
                 return
             }
-            let act = self.sendAction(payload)
+            let act = self.sendAction(payload, session: session, timer: timer)
             DispatchQueue.main.async {
-                completion(act)
+                completion(self.currentSession == session ? act : nil)
             }
         }
     }
 
     /// Sends a JSON command dictionary synchronously and returns the decoded `KaeruAction`.
-    func sendAction(_ payload: [String: Any]) -> KaeruAction? {
+    func sendAction(_ payload: [String: Any], session expected: UUID? = nil,
+                    timer: DispatchWorkItem? = nil) -> KaeruAction? {
         lock.lock()
         defer { lock.unlock() }
-        guard let line = sendRawLocked(payload) else { return nil }
-        return try? JSONDecoder().decode(KaeruAction.self, from: line)
+        // A key can cancel an already queued poll before the poll acquires the lock.
+        if timer?.isCancelled == true { return nil }
+        if let expected = expected, expected != session { return nil }
+        guard let line = sendRawLocked(payload, reconnect: expected == nil),
+              var action = try? JSONDecoder().decode(KaeruAction.self, from: line) else { return nil }
+        action.session = session
+        return action
     }
 
     /// Sends a JSON command whose response is a simple ack (e.g. `set_surrounding_text`).
@@ -262,9 +274,12 @@ final class KaeruBridge {
         readBuffer.removeAll(keepingCapacity: true)
     }
 
-    private func sendRawLocked(_ payload: [String: Any]) -> Data? {
-        for attempt in 0..<2 {
-            if !ensureStartedLocked() {
+    private func sendRawLocked(_ payload: [String: Any], reconnect: Bool = true) -> Data? {
+        for attempt in 0..<(reconnect ? 2 : 1) {
+            if reconnect {
+                guard ensureStartedLocked() else { return nil }
+            } else if process?.isRunning != true {
+                stopLocked()
                 return nil
             }
             guard let stdin = stdinHandle,
@@ -282,7 +297,7 @@ final class KaeruBridge {
             if let line = readLineLocked() {
                 return line
             }
-            NSLog("[KaeruIME] EOF reading engine response (attempt %d); restarting", attempt)
+            NSLog("[KaeruIME] EOF reading engine response (attempt %d); closing connection", attempt)
             stopLocked()
         }
         return nil

@@ -33,6 +33,12 @@ enum StdioCommand {
     Poll {
         #[serde(default = "default_context_id")]
         context_id: String,
+        poll_id: Option<u64>,
+    },
+    TimerFailed {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        poll_id: u64,
     },
     FocusIn {
         #[serde(default = "default_context_id")]
@@ -65,6 +71,7 @@ enum StdioCommand {
         #[serde(default = "default_context_id")]
         context_id: String,
         index: usize,
+        candidate_id: Option<u64>,
     },
     PageUp {
         #[serde(default = "default_context_id")]
@@ -105,13 +112,43 @@ pub fn handle_stdio_command_json(
     bridge: &mut IbusBridge,
     text: &str,
 ) -> Result<Option<Value>, (Cause, String)> {
-    let cmd: StdioCommand = serde_json::from_str(text).map_err(|e| {
+    dispatch(bridge, text, "")
+}
+
+// The resident TSF server multiplexes many connections onto the same controller.
+pub(super) fn dispatch(
+    bridge: &mut IbusBridge,
+    text: &str,
+    namespace: &str,
+) -> Result<Option<Value>, (Cause, String)> {
+    let mut cmd: StdioCommand = serde_json::from_str(text).map_err(|e| {
         (
             request_failed(Op::Parse, Cause::InvalidCommand),
             format!("invalid ibus-stdio command: {e}"),
         )
     })?;
-    let response = match cmd {
+    use StdioCommand::*;
+    if !namespace.is_empty() {
+        match &mut cmd {
+            ImeKeyEvent { context_id, .. }
+            | KeyEvent { context_id, .. }
+            | Poll { context_id, .. }
+            | TimerFailed { context_id, .. }
+            | FocusIn { context_id, .. }
+            | FocusOut { context_id }
+            | Reset { context_id }
+            | SetContentType { context_id, .. }
+            | SetSurroundingText { context_id, .. }
+            | CandidateClicked { context_id, .. }
+            | PageUp { context_id }
+            | PageDown { context_id }
+            | CursorUp { context_id }
+            | CursorDown { context_id }
+            | Reconvert { context_id, .. } => context_id.insert_str(0, namespace),
+            History { .. } | Status | Shutdown => {}
+        }
+    }
+    let mut response = match cmd {
         StdioCommand::ImeKeyEvent {
             context_id,
             key,
@@ -133,10 +170,24 @@ pub fn handle_stdio_command_json(
                 .map_err(bridge_failure(Op::KeyEvent))?,
         )
         .unwrap(),
-        StdioCommand::Poll { context_id } => {
-            serde_json::to_value(bridge.poll(&context_id).map_err(bridge_failure(Op::Poll))?)
-                .unwrap()
-        }
+        StdioCommand::Poll {
+            context_id,
+            poll_id,
+        } => serde_json::to_value(
+            bridge
+                .poll(&context_id, poll_id)
+                .map_err(bridge_failure(Op::Poll))?,
+        )
+        .unwrap(),
+        StdioCommand::TimerFailed {
+            context_id,
+            poll_id,
+        } => serde_json::to_value(
+            bridge
+                .timer_failed(&context_id, poll_id)
+                .map_err(bridge_failure(Op::Poll))?,
+        )
+        .unwrap(),
         StdioCommand::FocusIn { context_id, app_id } => {
             if let Some(app) = app_id.as_deref() {
                 bridge.set_client_app(&context_id, app);
@@ -162,9 +213,13 @@ pub fn handle_stdio_command_json(
             bridge.set_surrounding_text(&context_id, &text, cursor_pos);
             json!({"type": "surrounding_ok"})
         }
-        StdioCommand::CandidateClicked { context_id, index } => serde_json::to_value(
+        StdioCommand::CandidateClicked {
+            context_id,
+            index,
+            candidate_id,
+        } => serde_json::to_value(
             bridge
-                .candidate_clicked(&context_id, index)
+                .candidate_clicked(&context_id, index, candidate_id)
                 .map_err(bridge_failure(Op::CandidateClicked))?,
         )
         .unwrap(),
@@ -187,7 +242,7 @@ pub fn handle_stdio_command_json(
         )
         .unwrap(),
         StdioCommand::History { enabled } => {
-            bridge.session.engine.set_history(enabled);
+            bridge.set_history(enabled);
             json!({
                 "type": "history",
                 "enabled": bridge.session.engine.history_enabled(),
@@ -197,6 +252,11 @@ pub fn handle_stdio_command_json(
         StdioCommand::Status => bridge.session.status(),
         StdioCommand::Shutdown => return Ok(None),
     };
+    if !namespace.is_empty() {
+        if let Some(Value::String(id)) = response.get_mut("context_id") {
+            id.drain(..namespace.len());
+        }
+    }
     Ok(Some(response))
 }
 

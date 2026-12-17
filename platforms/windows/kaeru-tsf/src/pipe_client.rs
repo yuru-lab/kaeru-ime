@@ -467,11 +467,11 @@ impl PipeClient {
     }
 
     pub fn send_request(&mut self, json_line: &str) -> Option<IbusAction> {
-        self.send_request_with_timeout(json_line, DEFAULT_IO_TIMEOUT_MS)
+        self.send_request_with_timeout(json_line, DEFAULT_IO_TIMEOUT_MS, true)
     }
 
     pub fn send_request_fast(&mut self, json_line: &str) -> Option<IbusAction> {
-        self.send_request_with_timeout(json_line, FAST_IO_TIMEOUT_MS)
+        self.send_request_with_timeout(json_line, FAST_IO_TIMEOUT_MS, true)
     }
 
     /// Sends a lightweight request expecting a non-action ack envelope (e.g. `set_surrounding_text`
@@ -537,6 +537,7 @@ impl PipeClient {
         &mut self,
         json_line: &str,
         timeout_ms: u32,
+        connect_if_needed: bool,
     ) -> Option<IbusAction> {
         if !self.can_attempt_io() {
             return None;
@@ -547,7 +548,7 @@ impl PipeClient {
             .try_send(WorkerCmd::Request {
                 json_line: json_line.to_string(),
                 timeout_ms,
-                connect_if_needed: true,
+                connect_if_needed,
                 reply: Some(rep_tx),
             })
             .is_err()

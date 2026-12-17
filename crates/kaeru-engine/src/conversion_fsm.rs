@@ -148,6 +148,7 @@ impl ConversionPipelineFsm {
 
         let mut stage = PipelineStage::ClassifyRoute;
         loop {
+            engine.llama.check_job()?;
             ctx.stages.push(stage);
             stage = match stage {
                 PipelineStage::ClassifyRoute => Self::step_classify_route(engine, req, &mut ctx),
@@ -206,8 +207,8 @@ impl ConversionPipelineFsm {
             &req.reading,
             &req.raw_ascii,
             req.allow_typos,
-            engine.english.as_ref(),
-            &engine.lexicon,
+            engine.lexical.english.as_ref(),
+            &engine.lexical.lexicon,
         );
         let next = match &route {
             ConversionRoute::Empty => PipelineStage::Done,
@@ -449,7 +450,8 @@ impl ConversionPipelineFsm {
         if !req.private {
             let raw_left_only = req.left_context.split(" ||| ").next().unwrap_or("");
             let hint = engine
-                .personal
+                .lexical
+                .personal()
                 .build_context_hint_prefix(&ctx.norm, raw_left_only);
             if !hint.is_empty() {
                 ctx.effective_req.left_context = if req.left_context.is_empty() {
@@ -474,7 +476,7 @@ impl ConversionPipelineFsm {
         }
 
         let budget = Duration::from_millis(req.budget_ms.max(10) as u64);
-        engine.llama.set_deadline(budget, None);
+        engine.llama.set_deadline(budget);
         let decoded = engine.decode_exact_beams(&ctx.norm, &ctx.effective_req);
         engine.llama.clear_deadline();
 
@@ -503,7 +505,7 @@ impl ConversionPipelineFsm {
             let mut no_ctx_req = ctx.effective_req.clone();
             no_ctx_req.left_context.clear();
             let rescue_budget = Duration::from_millis((req.budget_ms / 2).max(120) as u64);
-            engine.llama.set_deadline(rescue_budget, None);
+            engine.llama.set_deadline(rescue_budget);
             let rescue_res = engine.decode_exact_beams(&ctx.norm, &no_ctx_req);
             engine.llama.clear_deadline();
             if let Ok((no_ctx_beams, rblk, _)) = rescue_res {
@@ -568,6 +570,7 @@ impl ConversionPipelineFsm {
         // Case 1: Unrecognized Katakana fallback (`ニカイ`, `ニカイハ`, `ニカイメ`) not present as a common lexicon word
         if top_text == norm_kata && top_text != norm {
             let is_known_kata = engine
+                .lexical
                 .lexicon
                 .exact_lookup(norm, 8)
                 .iter()
@@ -604,6 +607,7 @@ impl ConversionPipelineFsm {
                 || (chars.len() == 3 && is_kanji(chars[1]) && chars[2] == 'い');
             if looks_truncated_stem || is_counter_expr {
                 let is_whole_lexicon_word = engine
+                    .lexical
                     .lexicon
                     .exact_lookup(norm, 8)
                     .iter()
@@ -622,7 +626,7 @@ impl ConversionPipelineFsm {
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
         let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
-        engine.llama.set_deadline(budget, None);
+        engine.llama.set_deadline(budget);
         let exact_top = ctx.exact_beams.first().cloned();
         let (typo_items, blk) =
             engine.evaluate_typo_repairs(&ctx.norm, &ctx.effective_req, exact_top.as_ref());
@@ -647,7 +651,7 @@ impl ConversionPipelineFsm {
                 engine.config.rescore_alpha = 0.0;
             }
             let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
-            engine.llama.set_deadline(budget, None);
+            engine.llama.set_deadline(budget);
             engine.rescore_and_disambiguate_exact(
                 &ctx.norm,
                 &ctx.effective_req,
@@ -721,11 +725,13 @@ impl ConversionPipelineFsm {
             && !ctx.pool.has_layer(CandidateLayer::ExplicitDelegate)
         {
             if let Some(exact_entry) = engine
+                .lexical
                 .lexicon
                 .exact_lookup(&norm, 4)
                 .into_iter()
                 .find(|e| {
-                    e.cost <= 12500 && !ConversionEngine::<L>::is_noisy_lexicon_surface(&e.surface, &norm)
+                    e.cost <= 12500
+                        && !crate::candidate_fsm::is_noisy_lexicon_surface(&e.surface, &norm)
                 })
             {
                 ctx.pool.push(
@@ -855,11 +861,12 @@ impl ConversionPipelineFsm {
             // Lightweight exact Kanji homophones (<0.05ms):
             //   - With left_context + GraphRAG: top-12 homophones (`はし` -> `箸`/`橋`/`端`)
             //   - Without left_context: top-4 common Kanji matches (`たんかんじ` -> `単漢字`)
-            let limit = if engine.graph.is_some() && !ctx.effective_req.left_context.is_empty() {
-                12
-            } else {
-                4
-            };
+            let limit =
+                if engine.lexical.graph.is_some() && !ctx.effective_req.left_context.is_empty() {
+                    12
+                } else {
+                    4
+                };
             let cutoff = if limit == 12 { 12500 } else { 6000 };
             let (t1_kanji, _, _) = engine.ordered_lexicon_homophones(&norm, limit, cutoff);
             for (i, surf) in t1_kanji.into_iter().take(limit).enumerate() {
@@ -887,7 +894,7 @@ impl ConversionPipelineFsm {
                 let has_kanji_after =
                     leading_hira >= 2 && primary.text.chars().skip(leading_hira).any(is_kanji);
                 if has_kanji_after || is_live {
-                    let exact_hits = engine.lexicon.exact_lookup(&norm, 8);
+                    let exact_hits = engine.lexical.lexicon.exact_lookup(&norm, 8);
                     let top_in_lex = exact_hits.iter().any(|e| e.surface == primary.text);
                     if !top_in_lex {
                         if let Some(kanji_word) = exact_hits.into_iter().find(|e| {
@@ -937,7 +944,7 @@ impl ConversionPipelineFsm {
         engine: &ConversionEngine<L>,
         ctx: &mut PipelineContext,
     ) {
-        let Some(ref g) = engine.graph else {
+        let Some(ref g) = engine.lexical.graph else {
             return;
         };
         let raw_left_only = ctx
@@ -1007,10 +1014,10 @@ impl ConversionPipelineFsm {
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
         if !req.private {
-            let mut p_hits = engine.personal.exact_matches(&ctx.norm);
+            let mut p_hits = engine.lexical.personal().exact_matches(&ctx.norm);
             if p_hits.is_empty() {
                 if let Some(ref fb_key) = ctx.personal_fallback_key {
-                    p_hits = engine.personal.exact_matches(fb_key);
+                    p_hits = engine.lexical.personal().exact_matches(fb_key);
                 }
             }
             for hit in p_hits {
@@ -1132,6 +1139,7 @@ impl ConversionPipelineFsm {
             .chars()
             .any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'));
         let lex_common = engine
+            .lexical
             .lexicon
             .exact_lookup(norm, 4)
             .iter()
@@ -1144,6 +1152,7 @@ impl ConversionPipelineFsm {
             && top_cand.text == norm_kata
             && top_cand.text != norm;
         let eng_freq = engine
+            .lexical
             .english
             .as_ref()
             .and_then(|e| e.word_log_freq(raw_trimmed));
@@ -1295,6 +1304,7 @@ impl ConversionPipelineFsm {
                     if !(2..=4).contains(&span_chars)
                         || !followed_by_boundary
                         || engine
+                            .lexical
                             .lexicon
                             .exact_lookup(&hira_span, 4)
                             .iter()
@@ -1328,6 +1338,7 @@ impl ConversionPipelineFsm {
                     }
                     if let Some(acc_raw) = matched_raw {
                         let pref_freq = engine
+                            .lexical
                             .english
                             .as_ref()
                             .and_then(|e| e.word_log_freq(&acc_raw));
@@ -1403,9 +1414,14 @@ impl ConversionPipelineFsm {
         let personal = if ctx.effective_req.private {
             None
         } else {
-            Some(&engine.personal)
+            Some(engine.lexical.personal())
         };
-        let mut segs = crate::segmenter::segment_surface(norm, &top_text, &engine.kanji, personal);
+        let mut segs = crate::segmenter::segment_surface(
+            norm,
+            &top_text,
+            &engine.lexical.kanji,
+            personal.as_deref(),
+        );
         if segs.is_empty() {
             segs.push((norm.to_string(), top_text.clone()));
         }

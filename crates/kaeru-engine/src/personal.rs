@@ -345,7 +345,7 @@ struct SessionTerm {
     last_seq: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PersonalIndex {
     /// Explicit user dictionary: normalized reading -> surfaces
     user_dict: HashMap<String, Vec<String>>,

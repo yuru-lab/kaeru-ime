@@ -15,7 +15,21 @@ use segments::{
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+type NeuralEngine = kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>;
+
+struct Neural {
+    model: Arc<Mutex<NeuralEngine>>,
+    lexical: Arc<kaeru_engine::LexicalPredictor<kaeru_engine::VocabTrie>>,
+}
+
+impl Neural {
+    fn lock(&self) -> std::sync::MutexGuard<'_, NeuralEngine> {
+        self.model.lock().expect("neural inference worker panicked")
+    }
+}
 
 fn log_neural_conversion(result: &kaeru_engine::ConvertResult, reading_len: usize, private: bool) {
     if private {
@@ -37,6 +51,62 @@ fn log_neural_conversion(result: &kaeru_engine::ConvertResult, reading_len: usiz
     });
 }
 
+fn append_unique(out: &mut Vec<String>, items: impl IntoIterator<Item = String>, limit: usize) {
+    for word in items {
+        if out.len() >= limit {
+            break;
+        }
+        if !out.contains(&word) {
+            out.push(word);
+        }
+    }
+}
+
+fn user_prefix(reading: &str, dict: &[crate::config::UserDictEntry], limit: usize) -> Vec<String> {
+    let norm = normalize(reading);
+    let mut out = Vec::new();
+    append_unique(
+        &mut out,
+        dict.iter()
+            .filter(|e| normalize(&e.reading).starts_with(&norm))
+            .map(|e| e.surface.clone()),
+        limit,
+    );
+    out
+}
+
+pub(crate) fn merge_predictions(
+    mut converted: Vec<String>,
+    prefix: Vec<String>,
+    extra: Vec<String>,
+    len: usize,
+    limit: usize,
+) -> Vec<String> {
+    if converted.is_empty() {
+        converted = prefix;
+    } else {
+        if len < 5 {
+            if let Some(word) = prefix.iter().find(|w| **w != converted[0]) {
+                converted.retain(|w| w != word);
+                converted.insert(1, word.clone());
+            }
+        }
+        append_unique(&mut converted, prefix, limit.max(4));
+        converted.truncate(limit.max(4));
+    }
+    if !extra.is_empty() {
+        let mut pos = converted.len().min(if len >= 5 { 1 } else { 2 });
+        for word in extra {
+            if !converted.contains(&word) {
+                converted.insert(pos, word);
+                pos += 1;
+            }
+        }
+        converted.truncate(limit.max(6));
+    }
+    converted
+}
+
 struct ActiveSession {
     revision: u64,
     request: Request,
@@ -53,7 +123,7 @@ pub(crate) type TestLiveConvertFn = fn(&str, &str, &str) -> Vec<String>;
 
 pub struct Session {
     pub engine: Engine,
-    v2: Option<kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>>,
+    v2: Option<Neural>,
     active: Option<ActiveSession>,
     pub enable_legacy_rules: bool,
     pub candidate_cost_cutoff: i32,
@@ -103,7 +173,7 @@ impl Session {
         surface: &str,
         private: bool,
     ) {
-        if private {
+        if private || !self.engine.history_enabled() {
             self.last_v2_commit_surface = None;
             return;
         }
@@ -111,8 +181,12 @@ impl Session {
             self.engine.record_history_bigram(prev, reading, surface);
         }
         if let Some(v2) = self.v2.as_mut() {
-            v2.personal
-                .record_commit_with_prev(prev_surface, reading, surface, false);
+            v2.lexical.personal_mut().record_commit_with_prev(
+                prev_surface,
+                reading,
+                surface,
+                false,
+            );
         }
         self.last_v2_commit_surface = if kaeru_engine::should_break_chain(surface) {
             None
@@ -130,7 +204,7 @@ impl Session {
         right_context: &str,
     ) -> Option<kaeru_engine::RetroactiveFix> {
         let v2 = self.v2.as_mut()?;
-        v2.check_retroactive_fix(
+        v2.lock().check_retroactive_fix(
             before_prev,
             prev_reading,
             prev_committed,
@@ -141,8 +215,13 @@ impl Session {
     }
     /// Records the user-accepted retroactive fix into both v2 PersonalIndex and persistent history.
     pub fn learn_retroactive_fix(&mut self, reading: &str, new_surface: &str) {
+        if !self.engine.history_enabled() {
+            return;
+        }
         if let Some(v2) = self.v2.as_mut() {
-            v2.personal.record_commit(reading, new_surface, false);
+            v2.lexical
+                .personal_mut()
+                .record_commit(reading, new_surface, false);
         }
         self.engine.record_segment_history(
             &Request {
@@ -153,16 +232,6 @@ impl Session {
             },
             new_surface,
         );
-    }
-    /// Fast live-conversion helper for Kaeru v2 while composing (bounded beam width 2, no Stage-2 rescore).
-    pub fn live_convert_v2(
-        &mut self,
-        reading: &str,
-        left_context: &str,
-        private: bool,
-        user_dict: &[crate::config::UserDictEntry],
-    ) -> Vec<String> {
-        self.live_convert_v2_with_raw_ascii(reading, "", left_context, private, user_dict)
     }
     /// Fast live-conversion helper for Kaeru v2 with raw ASCII keystrokes for bilingual English/acronym recovery.
     pub fn live_convert_v2_with_raw_ascii(
@@ -186,6 +255,27 @@ impl Session {
         let Some(v2) = self.v2.as_mut() else {
             return Vec::new();
         };
+        Self::convert_live(
+            &mut v2.lock(),
+            reading,
+            raw_ascii,
+            left_context,
+            private,
+            user_dict,
+            &self.style_rules,
+        )
+    }
+
+    fn convert_live(
+        v2: &mut NeuralEngine,
+        reading: &str,
+        raw_ascii: &str,
+        left_context: &str,
+        private: bool,
+        user_dict: &[crate::config::UserDictEntry],
+        style_rules: &[crate::config::StyleRule],
+    ) -> Vec<String> {
+        let rchars = reading.chars().count();
         let budget_ms = (350 + (rchars * 10) as u32).min(1600);
         let Ok(res) = v2.convert_live(&kaeru_engine::ConvertRequest {
             reading: reading.to_string(),
@@ -215,7 +305,7 @@ impl Session {
         }
         for cand in res.candidates {
             let mut t = cand.text;
-            for rule in &self.style_rules {
+            for rule in style_rules {
                 if t.contains(&rule.from) {
                     t = t.replace(&rule.from, &rule.to);
                 }
@@ -226,70 +316,93 @@ impl Session {
         }
         out
     }
-    /// Neural next-word / next-phrase continuation prediction (先の文字予測) for Kaeru v2.
-    pub fn predict_v2_continuations(
-        &mut self,
-        reading: &str,
-        left_context: &str,
-        converted_prefix: Option<&str>,
-        private: bool,
-        max_items: usize,
-    ) -> Vec<String> {
-        let Some(v2) = self.v2.as_mut() else {
-            return Vec::new();
-        };
-        if private || reading.chars().count() < 2 || reading.chars().count() > 64 {
-            return Vec::new();
-        }
-        let owned_prefix: String;
-        let prefix_surface = if let Some(s) = converted_prefix.filter(|s| !s.is_empty()) {
-            s
-        } else {
-            let Ok(res) = v2.convert_live(&kaeru_engine::ConvertRequest {
-                reading: reading.to_string(),
-                left_context: left_context.to_string(),
-                raw_ascii: String::new(),
-                private,
-                max_candidates: 1,
-                budget_ms: 140,
-                allow_typos: false,
-            }) else {
-                log(LogEvent::RequestFailed {
-                    op: Op::LiveConvert,
-                    cause: Cause::ConversionFailed,
-                });
-                return Vec::new();
-            };
-            log_neural_conversion(&res, reading.chars().count(), private);
-            owned_prefix = res
-                .candidates
-                .into_iter()
-                .next()
-                .map(|c| c.text)
-                .unwrap_or_default();
-            if owned_prefix.is_empty() {
+    /// Capture only the immutable inputs. The worker cannot access the resident controller.
+    pub(crate) fn prediction_task(
+        &self,
+        reading: String,
+        raw: String,
+        context: String,
+        cfg: Arc<crate::config::UserConfig>,
+        mut prefix: Vec<String>,
+    ) -> impl FnOnce(Instant, Arc<AtomicBool>) -> Vec<String> + Send + 'static {
+        let model = self.v2.as_ref().map(|v| Arc::clone(&v.model));
+        let rules = self.style_rules.clone();
+        let live = cfg.live_conversion_enabled;
+        let neural = cfg.prediction_ai_rerank;
+        let limit = cfg.prediction_limit;
+        #[cfg(test)]
+        let fake = self.test_live_convert;
+        move |deadline, cancel| {
+            let dict = &cfg.user_dictionary;
+            let len = reading.chars().count();
+            if !(1..=256).contains(&len) {
                 return Vec::new();
             }
-            &owned_prefix
-        };
-        v2.predict_continuations(left_context, prefix_surface, max_items, 120)
-    }
-
-    /// Context-aware Kaeru v2 neural Japanese prefix prediction (`\u{ee0a}`, ~12–20 ms).
-    pub fn predict_v2_japanese_neural(
-        &mut self,
-        prefix_reading: &str,
-        left_context: &str,
-        private: bool,
-        max_items: usize,
-    ) -> Vec<String> {
-        let Some(v2) = self.v2.as_mut() else {
-            return Vec::new();
-        };
-        if private || max_items == 0 {
-            return Vec::new();
+            #[cfg(test)]
+            if let Some(test) = fake {
+                let converted = test(&reading, &raw, &context);
+                return if live {
+                    converted
+                } else {
+                    merge_predictions(converted, prefix, Vec::new(), len, limit)
+                };
+            }
+            let Some(model) = model else {
+                return Vec::new();
+            };
+            let Ok(mut engine) = model.lock() else {
+                return Vec::new();
+            };
+            if Instant::now() >= deadline || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Vec::new();
+            }
+            engine.with_inference_limits(deadline, Arc::clone(&cancel), |v2| {
+                let left = context.split(" ||| ").next().unwrap_or_default();
+                if !live && !left.is_empty() && !prefix.is_empty() {
+                    let mut user = user_prefix(&reading, dict, limit);
+                    if user.len() < limit {
+                        if let Ok(pred) = v2.predict(&kaeru_engine::PredictRequest {
+                            prefix_reading: reading.clone(),
+                            left_context: left.to_owned(),
+                            private: false,
+                            limit,
+                            budget_ms: 150,
+                        }) {
+                            append_unique(
+                                &mut user,
+                                pred.candidates.into_iter().map(|c| c.text),
+                                limit,
+                            );
+                            if !user.is_empty() {
+                                prefix = user;
+                            }
+                        }
+                    }
+                }
+                if len < 2 {
+                    return prefix;
+                }
+                let converted =
+                    Self::convert_live(v2, &reading, &raw, &context, false, dict, &rules);
+                if live {
+                    return converted;
+                }
+                let mut extra = Vec::new();
+                if neural && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    extra = v2.predict_japanese_neural(left, &reading, 2, 90);
+                    if (3..=64).contains(&len) {
+                        if let Some(top) = converted.first() {
+                            append_unique(
+                                &mut extra,
+                                v2.predict_continuations(left, top, 2, 120),
+                                4,
+                            );
+                        }
+                    }
+                }
+                merge_predictions(converted, prefix, extra, len, limit)
+            })
         }
-        v2.predict_japanese_neural(left_context, prefix_reading, max_items, 90)
     }
 
     /// Context-aware Kaeru v2 neural English prefix completion (`\u{ee0a}`, ~10–15 ms).
@@ -309,7 +422,8 @@ impl Session {
             .filter(|e| e.surface.is_ascii() && e.surface.bytes().all(|b| b.is_ascii_alphabetic()))
             .map(|e| e.surface.as_str())
             .collect();
-        v2.predict_english_neural(left_context, prefix, &user_words, 80)
+        v2.lock()
+            .predict_english_neural(left_context, prefix, &user_words, 80)
     }
     pub fn with_v2_engine(
         mut self,
@@ -320,13 +434,18 @@ impl Session {
         } else {
             "kaeru_v2_cursor_beam".into()
         };
-        self.v2 = Some(v2);
+        self.v2 = Some(Neural {
+            lexical: v2.lexical_predictor(),
+            model: Arc::new(Mutex::new(v2)),
+        });
         self
     }
     pub fn maybe_unload_idle_v2(&mut self, idle_secs: u64) -> bool {
-        self.v2
-            .as_mut()
-            .is_some_and(|v2| v2.maybe_unload_idle_rescorer(idle_secs))
+        self.v2.as_mut().is_some_and(|v2| {
+            v2.model
+                .try_lock()
+                .is_ok_and(|mut m| m.maybe_unload_idle_rescorer(idle_secs))
+        })
     }
     pub fn apply_user_config(&mut self, cfg: &crate::config::UserConfig) {
         self.engine.set_ai_enabled(cfg.ai_rerank_enabled);
@@ -351,7 +470,8 @@ impl Session {
                 .iter()
                 .map(|e| (e.reading.clone(), e.surface.clone()))
                 .collect();
-            v2.personal.replace_user_entries(&pairs);
+            v2.lexical.personal_mut().replace_user_entries(&pairs);
+            let mut v2 = v2.lock();
             v2.config.conversion_profile = cfg.conversion_profile.clone();
             v2.config.rewriters = cfg.rewriters.clone();
         }
@@ -361,17 +481,20 @@ impl Session {
         self.style_rules = cfg.effective_style_rules();
     }
     pub fn sync_v2_history(&mut self, enabled: bool, limit: usize) {
+        self.clear_v2_commit_chain();
         let Some(v2) = self.v2.as_mut() else {
             return;
         };
         if !enabled {
-            v2.personal.clear_history();
+            v2.lexical.personal_mut().clear_history();
             return;
         }
         let snap = self.engine.history_entries_snapshot();
-        v2.personal.replace_history_entries(&snap, limit);
+        v2.lexical
+            .personal_mut()
+            .replace_history_entries(&snap, limit);
         let bg_snap = self.engine.history_bigrams_snapshot();
-        v2.personal.replace_bigram_entries(&bg_snap);
+        v2.lexical.personal_mut().replace_bigram_entries(&bg_snap);
     }
 
     /// Zero-query next-phrase predictions immediately after committing a word/clause.
@@ -388,7 +511,11 @@ impl Session {
         }
         if let Some(v2) = self.v2.as_ref() {
             let mut out = Vec::new();
-            for hit in v2.personal.zero_query_predictions(left_context, limit) {
+            for hit in v2
+                .lexical
+                .personal()
+                .zero_query_predictions(left_context, limit)
+            {
                 if !out.contains(&hit.surface) {
                     out.push(hit.surface);
                 }
@@ -423,12 +550,12 @@ impl Session {
         let Some(v2) = self.v2.as_mut() else {
             return Vec::new();
         };
-        v2.predict_zero_query_neural(left_context, limit, 90)
+        v2.lock().predict_zero_query_neural(left_context, limit, 90)
     }
 
     /// Exposes the loaded `EnglishAssist` spell-correction and bigram completion engine (if available).
     pub fn english_assist(&self) -> Option<&kaeru_engine::EnglishAssist> {
-        let loaded = self.v2.as_ref().and_then(|v2| v2.english.as_ref());
+        let loaded = self.v2.as_ref().and_then(|v2| v2.lexical.english.as_ref());
         #[cfg(test)]
         {
             loaded.or(self.test_english.as_ref())
@@ -472,9 +599,7 @@ impl Session {
             let surf_low = entry.surface.to_ascii_lowercase();
             let read_low = entry.reading.to_ascii_lowercase();
             if surf_low.starts_with(&p_low)
-                || (!read_low.is_empty()
-                    && read_low.is_ascii()
-                    && read_low.starts_with(&p_low))
+                || (!read_low.is_empty() && read_low.is_ascii() && read_low.starts_with(&p_low))
             {
                 let cased = kaeru_engine::apply_word_case(prefix, &entry.surface);
                 if cased != prefix && !out.contains(&cased) {
@@ -486,7 +611,7 @@ impl Session {
             }
         }
         if let Some(v2) = self.v2.as_ref() {
-            for w in v2.predict_english_word(left_context, prefix, limit) {
+            for w in v2.lock().predict_english_word(left_context, prefix, limit) {
                 let cased = kaeru_engine::apply_word_case(prefix, &w);
                 if cased != prefix && !out.contains(&cased) {
                     out.push(cased);
@@ -509,7 +634,9 @@ impl Session {
         user_dict: &[crate::config::UserDictEntry],
     ) -> Vec<String> {
         if let Some(v2) = self.v2.as_mut() {
-            return v2.convert_uppercase_mixed(raw, left_context, private);
+            return v2
+                .lock()
+                .convert_uppercase_mixed(raw, left_context, private);
         }
         let Some(segments) =
             kaeru_engine::ConversionRouteFsm::decompose_uppercase_mixed_segments(raw, None)
@@ -565,43 +692,23 @@ impl Session {
         if trimmed.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let norm_reading = normalize(trimmed);
-        // 1. User dictionary prefix matches first
-        for entry in user_dict {
-            let norm_entry = normalize(&entry.reading);
-            if !norm_entry.is_empty()
-                && norm_entry.starts_with(&norm_reading)
-                && seen.insert(entry.surface.clone())
-            {
-                out.push(entry.surface.clone());
-                if out.len() >= limit {
-                    return out;
-                }
-            }
-        }
-        // 2a. Kaeru v2 Mozc-free neural + SudachiDict prefix prediction
-        if let Some(v2) = self.v2.as_mut() {
-            let left_ctx = context.split(" ||| ").next().unwrap_or("");
-            if let Ok(pred) = v2.predict(&kaeru_engine::PredictRequest {
-                prefix_reading: trimmed.to_string(),
-                left_context: left_ctx.to_string(),
-                private,
-                limit,
-                budget_ms: 150,
-            }) {
-                for cand in pred.candidates {
-                    if seen.insert(cand.text.clone()) {
-                        out.push(cand.text);
-                        if out.len() >= limit {
-                            break;
-                        }
-                    }
-                }
-            }
+        let mut out = user_prefix(trimmed, user_dict, limit);
+        if out.len() == limit {
             return out;
         }
+        if let Some(v2) = &self.v2 {
+            let pred = v2.lexical.predict(&kaeru_engine::PredictRequest {
+                prefix_reading: trimmed.to_owned(),
+                left_context: context.split(" ||| ").next().unwrap_or_default().to_owned(),
+                private,
+                limit,
+                budget_ms: 0,
+            });
+            append_unique(&mut out, pred.candidates.into_iter().map(|c| c.text), limit);
+            return out;
+        }
+        let norm_reading = normalize(trimmed);
+        let mut seen: HashSet<_> = out.iter().cloned().collect();
         // 3. Fallback history + sample dictionary lookup (for tests / demo / no-AI mode)
         if !private && self.engine.history_enabled() {
             let now = std::time::SystemTime::now()
@@ -670,12 +777,6 @@ impl Session {
             .ok()?;
         (snap.detail == "reranking_pending").then_some(snap.revision)
     }
-    pub fn poll_prediction_rerank(&mut self, revision: u64) -> Option<(Vec<String>, bool)> {
-        let snap = self.engine.poll(revision)?;
-        let pending = snap.detail == "reranking_pending";
-        let texts = snap.candidates.into_iter().map(|c| c.text).collect();
-        Some((texts, pending))
-    }
     pub fn set_legacy_rules(&mut self, enabled: bool) {
         self.enable_legacy_rules = enabled;
     }
@@ -737,20 +838,10 @@ impl Session {
         }
         // Fast path: 100% Mozc-free Kaeru v2 Neural Reading-Cursor Engine
         if let Some(v2) = self.v2.as_mut() {
-            let is_live_prediction = include_prefix && !start_ai;
+            let mut v2 = v2.lock();
             let reading_chars = request.reading.chars().count();
             let v2_budget_ms = (800 + (reading_chars * 14) as u32).min(2800);
-            let v2_cands: Vec<kaeru_engine::CandidateItem> = if is_live_prediction {
-                // Ultra-fast (<1ms) live prefix prediction while typing (no blocking beam search on every keystroke)
-                v2.predict(&kaeru_engine::PredictRequest {
-                    prefix_reading: request.reading.clone(),
-                    left_context: String::new(), // skip slow LM per-keystroke; instant trie+history+phrases!
-                    private: request.private,
-                    limit: self.max_candidates.clamp(8, 16),
-                    budget_ms: 40,
-                })?
-                .candidates
-            } else {
+            let v2_cands = {
                 // For short/single-word Space conversion (<= 6 chars), always offer rich Kanji
                 // variety (48..=64 candidates across pages) so single-kanji & homophone lists
                 // never feel truncated!
@@ -814,7 +905,7 @@ impl Session {
                             SegmentCandidate {
                                 text: entry.surface.clone(),
                                 source: "user_dictionary".into(),
-                                        cost: None,
+                                cost: None,
                             },
                         );
                         insert_at += 1;
@@ -842,9 +933,13 @@ impl Session {
                 .unwrap_or_else(|| request.reading.clone());
 
             // Pure-Rust Bunsetsu Segmentation for multi-clause Space conversion!
-            let segments: Vec<SegmentState> = if !is_live_prediction {
-                let segmented =
-                    v2.segment_and_candidates(&request.reading, &selected_text, request.private, 48);
+            let segments: Vec<SegmentState> = {
+                let segmented = v2.segment_and_candidates(
+                    &request.reading,
+                    &selected_text,
+                    request.private,
+                    48,
+                );
                 if segmented.len() > 1 {
                     segmented
                         .into_iter()
@@ -857,7 +952,7 @@ impl Session {
                                 sc_list.push(SegmentCandidate {
                                     text: styled_sel.clone(),
                                     source: "cursor_beam".into(),
-                                                cost: None,
+                                    cost: None,
                                 });
                             }
                             for item in items {
@@ -866,7 +961,7 @@ impl Session {
                                     sc_list.push(SegmentCandidate {
                                         text: t,
                                         source: item.source,
-                                                        cost: None,
+                                        cost: None,
                                     });
                                 }
                             }
@@ -890,16 +985,8 @@ impl Session {
                         candidates: seg_cands.clone(),
                     }]
                 }
-            } else {
-                vec![SegmentState {
-                    index: 0,
-                    reading: request.reading.clone(),
-                    selected_index: 0,
-                    selected_text: selected_text.clone(),
-                    total_candidates: seg_cands.len(),
-                    candidates: seg_cands.clone(),
-                }]
             };
+            drop(v2);
 
             let meta: Vec<CandidateMetadata> = texts
                 .iter()
@@ -922,7 +1009,8 @@ impl Session {
                 }
             }
             let n_segs = segments.len();
-            let seg0_texts: Vec<String> = segments.iter().map(|s| s.selected_text.clone()).collect();
+            let seg0_texts: Vec<String> =
+                segments.iter().map(|s| s.selected_text.clone()).collect();
             let seg0_concat: String = seg0_texts.iter().map(|s| s.as_str()).collect();
             let candidates: Vec<CombinedChoice> = snapshot
                 .candidates
@@ -1054,7 +1142,7 @@ impl Session {
                                         SegmentCandidate {
                                             text: corr.text,
                                             source: "typo_correction".into(),
-                                                                cost: None,
+                                            cost: None,
                                         },
                                     );
                                     segments[0].total_candidates = segments[0].candidates.len();
@@ -1162,7 +1250,7 @@ impl Session {
                         .map(|c| SegmentCandidate {
                             text: c.text.clone(),
                             source: c.source.clone(),
-                                cost: None,
+                            cost: None,
                         })
                         .collect();
                     seg.total_candidates = seg.candidates.len();
@@ -1185,7 +1273,7 @@ impl Session {
                             .map(|c| SegmentCandidate {
                                 text: c.text.clone(),
                                 source: c.source.clone(),
-                                        cost: None,
+                                cost: None,
                             })
                             .collect();
                         seg.total_candidates = seg.candidates.len();
@@ -1312,13 +1400,8 @@ impl Session {
             active.segments[segment].selected_text = chosen;
         }
         let mut user_surfaces = active.user_surfaces.clone();
-        let choices = build_combined_choices(
-            &active.segments,
-            segment,
-            false,
-            &[],
-            &mut user_surfaces,
-        )?;
+        let choices =
+            build_combined_choices(&active.segments, segment, false, &[], &mut user_surfaces)?;
         let mut edit_req = active.request.clone();
         edit_req.private = true;
         let mut snapshot = self
@@ -1394,6 +1477,7 @@ impl Session {
             .unwrap_or_default();
 
         if let Some(v2) = self.v2.as_mut() {
+            let mut v2 = v2.lock();
             let base_left = self
                 .active
                 .as_ref()
@@ -1475,8 +1559,7 @@ impl Session {
                     .first()
                     .map(|c| c.text.clone())
                     .unwrap_or_else(|| rest_reading.clone());
-                let segmented =
-                    v2.segment_and_candidates(&rest_reading, &rest_top, private, 16);
+                let segmented = v2.segment_and_candidates(&rest_reading, &rest_top, private, 16);
                 for (seg_r, seg_s, items) in segmented {
                     let idx = new_segments.len();
                     let mut rc_list = Vec::new();
@@ -1492,14 +1575,11 @@ impl Session {
                             rc_list.push(SegmentCandidate {
                                 text: t,
                                 source: item.source,
-                                        cost: None,
+                                cost: None,
                             });
                         }
                     }
-                    let sel = rc_list
-                        .first()
-                        .map(|c| c.text.clone())
-                        .unwrap_or(seg_s);
+                    let sel = rc_list.first().map(|c| c.text.clone()).unwrap_or(seg_s);
                     new_segments.push(SegmentState {
                         index: idx,
                         reading: seg_r,
@@ -1676,13 +1756,13 @@ impl Session {
                 let reading = active.request.reading.clone();
                 let is_normal_public =
                     !active.request.private && active.request.kind == InputKind::Normal;
-                if is_normal_public {
+                if is_normal_public && self.engine.history_enabled() {
                     if let Some(prev) = prev_surface.as_deref() {
                         self.engine
                             .record_history_bigram(prev, &reading, &committed_text);
                     }
                     if let Some(v2) = self.v2.as_mut() {
-                        v2.personal.record_commit_with_prev(
+                        v2.lexical.personal_mut().record_commit_with_prev(
                             prev_surface.as_deref(),
                             &reading,
                             &committed_text,
@@ -1701,7 +1781,7 @@ impl Session {
                                     .collect();
                             if !seg_pairs.is_empty() {
                                 if let Some(v2) = self.v2.as_mut() {
-                                    v2.personal.record_segment_chain(
+                                    v2.lexical.personal_mut().record_segment_chain(
                                         prev_surface.as_deref(),
                                         &seg_pairs,
                                         false,
@@ -1733,7 +1813,11 @@ impl Session {
     pub fn delete_learning_entry(&mut self, reading: &str, surface: &str) -> bool {
         let mut removed = self.engine.delete_history_entry(reading, surface);
         if let Some(v2) = self.v2.as_mut() {
-            if v2.personal.remove_history_entry(reading, surface) {
+            if v2
+                .lexical
+                .personal_mut()
+                .remove_history_entry(reading, surface)
+            {
                 removed = true;
             }
         }
@@ -1762,7 +1846,8 @@ impl Session {
                 let max_len = (n - i).min(8);
                 for len in (2..=max_len).rev() {
                     let sub: String = chars[i..i + len].iter().collect();
-                    if let Some(first_r) = v2.kanji.multi_readings(&sub).into_iter().next() {
+                    if let Some(first_r) = v2.lexical.kanji.multi_readings(&sub).into_iter().next()
+                    {
                         out.push_str(first_r);
                         i += len;
                         matched = true;
@@ -1777,7 +1862,9 @@ impl Session {
                     out.push(ch);
                 } else if ('\u{30A1}'..='\u{30F6}').contains(&ch) {
                     out.push(char::from_u32(ch as u32 - 0x60).unwrap_or(ch));
-                } else if let Some(first_r) = v2.kanji.single_readings(ch).into_iter().next() {
+                } else if let Some(first_r) =
+                    v2.lexical.kanji.single_readings(ch).into_iter().next()
+                {
                     out.push_str(first_r);
                 } else {
                     out.push(ch);
@@ -1789,4 +1876,3 @@ impl Session {
         normalize(trimmed)
     }
 }
-

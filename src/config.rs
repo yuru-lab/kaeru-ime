@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -712,7 +713,7 @@ pub struct UserConfigHandle {
     path: Option<PathBuf>,
     last_sig: Option<(SystemTime, u64)>,
     last_reload_error: Option<Cause>,
-    config: UserConfig,
+    config: Arc<UserConfig>,
 }
 
 impl UserConfigHandle {
@@ -721,7 +722,7 @@ impl UserConfigHandle {
             path: None,
             last_sig: None,
             last_reload_error: None,
-            config: config.sanitized(),
+            config: Arc::new(config.sanitized()),
         }
     }
 
@@ -738,7 +739,7 @@ impl UserConfigHandle {
             path: default_config_path(),
             last_sig: None,
             last_reload_error: None,
-            config: UserConfig::default(),
+            config: Arc::new(UserConfig::default()),
         };
         let Some(path) = handle.path() else {
             return Self::in_memory(UserConfig::default());
@@ -763,6 +764,10 @@ impl UserConfigHandle {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    pub(crate) fn snapshot(&self) -> Arc<UserConfig> {
+        Arc::clone(&self.config)
     }
 
     pub fn get(&self) -> &UserConfig {
@@ -794,7 +799,7 @@ impl UserConfigHandle {
         }
         let raw = fs::read_to_string(path).map_err(|e| Cause::from_io(&e))?;
         let parsed = serde_json::from_str::<UserConfig>(&raw).map_err(|_| Cause::InvalidConfig)?;
-        self.config = parsed.sanitized();
+        self.config = Arc::new(parsed.sanitized());
         self.last_sig = sig;
         Ok(true)
     }

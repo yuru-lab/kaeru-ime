@@ -29,7 +29,7 @@ pub use candidate_pool::{CandidateLayer, CandidatePool, NUM_CANDIDATE_LAYERS};
 pub use conversion_fsm::{ConversionPipelineFsm, ConversionTrace, ConvertIntent, PipelineStage};
 pub use decoder::{
     CandidateItem, ConversionEngine, ConvertRequest, ConvertResult, DecoderMode, EngineConfig,
-    PredictRequest, PredictResult, PromptFormat, RetroactiveFix,
+    LexicalPredictor, PredictRequest, PredictResult, PromptFormat, RetroactiveFix,
 };
 pub use english::EnglishAssist;
 pub use graph::{GraphHint, KnowledgeGraph};

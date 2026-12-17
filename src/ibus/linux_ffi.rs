@@ -103,6 +103,8 @@ mod native_ibus {
         ) -> c_ulong,
         g_signal_stop_emission_by_name: unsafe extern "C" fn(*mut c_void, *const c_char),
         g_timeout_add: unsafe extern "C" fn(c_uint, *mut c_void, *mut c_void) -> c_uint,
+        g_main_current_source: unsafe extern "C" fn() -> *mut c_void,
+        g_source_get_id: unsafe extern "C" fn(*mut c_void) -> c_uint,
         g_source_remove: unsafe extern "C" fn(c_uint) -> c_int,
     }
 
@@ -179,6 +181,8 @@ mod native_ibus {
             g_signal_connect_data: load_sym(gobj, "g_signal_connect_data")?,
             g_signal_stop_emission_by_name: load_sym(gobj, "g_signal_stop_emission_by_name")?,
             g_timeout_add: load_sym(glib, "g_timeout_add")?,
+            g_main_current_source: load_sym(glib, "g_main_current_source")?,
+            g_source_get_id: load_sym(glib, "g_source_get_id")?,
             g_source_remove: load_sym(glib, "g_source_remove")?,
         })
     }
@@ -188,7 +192,8 @@ mod native_ibus {
         connection: usize,
         engine_seq: u64,
         bridge: IbusBridge,
-        pending_timers: HashMap<usize, c_uint>,
+        pending_timers: HashMap<usize, (c_uint, Option<u64>)>,
+        displayed_lookups: HashMap<usize, Option<u64>>,
         pending_ghosts: HashMap<usize, (c_uint, IbusAction)>,
     }
 
@@ -199,16 +204,12 @@ mod native_ibus {
     }
 
     unsafe fn apply_action_to_engine(
-        ffi: &IbusFfi,
-        pending_timers: &mut HashMap<usize, c_uint>,
+        st: &mut NativeDaemonState,
         engine: *mut c_void,
         action: &IbusAction,
     ) {
-        if let Some(old_id) = pending_timers.remove(&(engine as usize)) {
-            if old_id != 0 {
-                (ffi.g_source_remove)(old_id);
-            }
-        }
+        let ffi = &st.ffi;
+        st.displayed_lookups.remove(&(engine as usize));
         // Hide stale preedit & lookup BEFORE committing when returning to Idle (canonical ibus-mozc order
         // for GTK4 / Wayland / Chromium / Electron compatibility).
         let hide_preedit_first =
@@ -329,6 +330,8 @@ mod native_ibus {
                 }
             }
             (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
+            st.displayed_lookups
+                .insert(engine as usize, action.lookup.candidate_id);
         } else if let Some(pill) = english_pill {
             let tbl = (ffi.ibus_lookup_table_new)(1, 0, 0, 1);
             let display = format!("{pill}  [Tab]");
@@ -337,32 +340,88 @@ mod native_ibus {
                 (ffi.ibus_lookup_table_append_candidate)(tbl, txt);
             }
             (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
+            st.displayed_lookups.insert(engine as usize, None);
         } else if !hide_preedit_first {
             (ffi.ibus_engine_hide_lookup_table)(engine);
         }
 
-        if let Some(ms) = action.poll_after_ms {
-            let tid = (ffi.g_timeout_add)(ms, on_poll_timeout as *mut c_void, engine);
-            if tid != 0 {
-                pending_timers.insert(engine as usize, tid);
+        update_poll_timer(st, engine, action);
+    }
+
+    unsafe fn cancel_poll(st: &mut NativeDaemonState, engine: *mut c_void) {
+        if let Some((source, _)) = st.pending_timers.remove(&(engine as usize)) {
+            (st.ffi.g_source_remove)(source);
+        }
+    }
+
+    unsafe fn update_poll_timer(
+        st: &mut NativeDaemonState,
+        engine: *mut c_void,
+        action: &IbusAction,
+    ) {
+        if let Some(id) = action.poll_id {
+            if matches!(st.pending_timers.get(&(engine as usize)), Some((_, Some(old))) if *old == id)
+            {
+                return; // Keep the original deadline on pass-through keys.
+            }
+        }
+        cancel_poll(st, engine);
+        let Some(ms) = action.poll_after_ms else {
+            return;
+        };
+        let source = (st.ffi.g_timeout_add)(ms, on_poll_timeout as *mut c_void, engine);
+        if source != 0 {
+            st.pending_timers
+                .insert(engine as usize, (source, action.poll_id));
+        } else if let Some(id) = action.poll_id {
+            if let Ok(reply) = st
+                .bridge
+                .timer_failed(&context_id_for_engine(engine), id)
+                .map_err(bridge_failure(Op::Poll))
+            {
+                if reply.handled || reply.dismiss_ui {
+                    apply_action_to_engine(st, engine, &reply);
+                }
             }
         }
     }
 
-    unsafe extern "C" fn on_poll_timeout(user_data: *mut c_void) -> c_int {
-        let engine = user_data;
-        let ctx_id = context_id_for_engine(engine);
+    fn take_poll(
+        timers: &mut HashMap<usize, (c_uint, Option<u64>)>,
+        engine: usize,
+        source: c_uint,
+    ) -> Option<Option<u64>> {
+        let std::collections::hash_map::Entry::Occupied(entry) = timers.entry(engine) else {
+            return None;
+        };
+        (entry.get().0 == source).then(|| entry.remove().1)
+    }
+
+    #[test]
+    fn stale_glib_source_cannot_consume_replacement_timer() {
+        let mut timers = HashMap::from([(1, (12, Some(42))), (2, (13, None))]);
+        assert_eq!(take_poll(&mut timers, 1, 11), None);
+        assert_eq!(take_poll(&mut timers, 1, 12), Some(Some(42)));
+        assert_eq!(take_poll(&mut timers, 1, 12), None);
+        assert_eq!(take_poll(&mut timers, 2, 13), Some(None));
+    }
+
+    unsafe extern "C" fn on_poll_timeout(engine: *mut c_void) -> c_int {
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
-                st.pending_timers.remove(&(engine as usize));
-                if let Ok(action) = st.bridge.poll(&ctx_id).map_err(bridge_failure(Op::Poll)) {
+                let source = (st.ffi.g_source_get_id)((st.ffi.g_main_current_source)());
+                let Some(id) = take_poll(&mut st.pending_timers, engine as usize, source) else {
+                    return 0;
+                };
+                if let Ok(action) = st
+                    .bridge
+                    .poll(&context_id_for_engine(engine), id)
+                    .map_err(bridge_failure(Op::Poll))
+                {
                     if action.handled || action.dismiss_ui {
-                        let NativeDaemonState {
-                            ffi,
-                            pending_timers,
-                            ..
-                        } = &mut *st;
-                        apply_action_to_engine(ffi, pending_timers, engine, &action);
+                        apply_action_to_engine(&mut st, engine, &action);
+                    } else if action.poll_after_ms.is_some() {
+                        update_poll_timer(&mut st, engine, &action);
                     }
                 }
             }
@@ -375,12 +434,7 @@ mod native_ibus {
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
                 if let Some((_, action)) = st.pending_ghosts.remove(&(engine as usize)) {
-                    let NativeDaemonState {
-                        ffi,
-                        pending_timers,
-                        ..
-                    } = &mut *st;
-                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    apply_action_to_engine(&mut st, engine, &action);
                 }
             }
         }
@@ -451,13 +505,8 @@ mod native_ibus {
                 if let Ok(mut st) = lock.lock() {
                     let action = st.bridge.toggle_direct_mode(&ctx_id);
                     let direct = st.bridge.is_direct_mode(&ctx_id);
-                    let NativeDaemonState {
-                        ffi,
-                        pending_timers,
-                        ..
-                    } = &mut *st;
-                    apply_action_to_engine(ffi, pending_timers, engine, &action);
-                    register_mode_properties(ffi, engine, direct);
+                    apply_action_to_engine(&mut st, engine, &action);
+                    register_mode_properties(&st.ffi, engine, direct);
                 }
             }
         }
@@ -490,55 +539,32 @@ mod native_ibus {
         {
             Ok(action) => {
                 let now_direct = st.bridge.is_direct_mode(&ctx_id);
-                let NativeDaemonState {
-                    ffi,
-                    pending_timers,
-                    pending_ghosts,
-                    ..
-                } = &mut *st;
                 if now_direct != was_direct {
-                    register_mode_properties(ffi, engine, now_direct);
+                    register_mode_properties(&st.ffi, engine, now_direct);
                 }
-                (ffi.g_signal_stop_emission_by_name)(engine, c"process-key-event".as_ptr());
-                if action.handled {
-                    apply_action_to_engine(ffi, pending_timers, engine, &action);
-                    1
-                } else if action.commit_text.is_some() {
-                    // Marked-word English commit + pass-through (e.g. Enter / Left / Right / Ctrl+A):
-                    // commit the active English word first, then let the app handle the key!
-                    apply_action_to_engine(ffi, pending_timers, engine, &action);
-                    0
+                (st.ffi.g_signal_stop_emission_by_name)(engine, c"process-key-event".as_ptr());
+                if action.handled || action.commit_text.is_some() {
+                    apply_action_to_engine(&mut st, engine, &action);
+                    c_int::from(action.handled)
                 } else {
-                    if action.preedit.visible && !action.preedit.text.is_empty() {
-                        // Defer pure-ghost rendering by 16ms so GTK/Qt/Chromium inserts the
-                        // passed-through English character before the muted-gray ghost appears!
-                        let gid = (ffi.g_timeout_add)(
+                    if action.preedit.visible && action.preedit.ghost_display.is_some() {
+                        // Defer pure-ghost rendering until the client inserts the English character.
+                        let gid = (st.ffi.g_timeout_add)(
                             16,
                             on_deferred_ghost_timeout as *mut c_void,
                             engine,
                         );
                         if gid != 0 {
-                            pending_ghosts.insert(engine as usize, (gid, action));
+                            st.pending_ghosts.insert(engine as usize, (gid, action));
                         }
                     } else {
-                        if let Some(old_id) = pending_timers.remove(&(engine as usize)) {
-                            if old_id != 0 {
-                                (ffi.g_source_remove)(old_id);
-                            }
-                        }
                         if action.dismiss_ui {
-                            (ffi.ibus_engine_hide_lookup_table)(engine);
-                            (ffi.ibus_engine_hide_preedit_text)(engine);
+                            st.displayed_lookups.remove(&(engine as usize));
+                            (st.ffi.ibus_engine_hide_lookup_table)(engine);
+                            (st.ffi.ibus_engine_hide_preedit_text)(engine);
                         }
-                        if let Some(ms) = action.poll_after_ms {
-                            let tid = (ffi.g_timeout_add)(
-                                ms,
-                                on_poll_timeout as *mut c_void,
-                                engine,
-                            );
-                            if tid != 0 {
-                                pending_timers.insert(engine as usize, tid);
-                            }
+                        if action.dismiss_ui || action.poll_after_ms.is_some() {
+                            update_poll_timer(&mut st, engine, &action);
                         }
                     }
                     0
@@ -592,13 +618,21 @@ mod native_ibus {
                         }
                     }
                 }
-                let NativeDaemonState {
-                    ffi,
-                    pending_timers,
-                    ..
-                } = &mut *st;
-                apply_action_to_engine(ffi, pending_timers, engine, &action);
-                register_mode_properties(ffi, engine, direct);
+                apply_action_to_engine(&mut st, engine, &action);
+                register_mode_properties(&st.ffi, engine, direct);
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_destroy(engine: *mut c_void, _user_data: *mut c_void) {
+        if let Some(lock) = NATIVE_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                cancel_poll(&mut st, engine);
+                st.displayed_lookups.remove(&(engine as usize));
+                if let Some((id, _)) = st.pending_ghosts.remove(&(engine as usize)) {
+                    (st.ffi.g_source_remove)(id);
+                }
+                st.bridge.focus_out(&context_id_for_engine(engine));
             }
         }
     }
@@ -613,12 +647,7 @@ mod native_ibus {
                     }
                 }
                 let action = st.bridge.focus_out(&ctx_id);
-                let NativeDaemonState {
-                    ffi,
-                    pending_timers,
-                    ..
-                } = &mut *st;
-                apply_action_to_engine(ffi, pending_timers, engine, &action);
+                apply_action_to_engine(&mut st, engine, &action);
             }
         }
     }
@@ -633,12 +662,7 @@ mod native_ibus {
                     }
                 }
                 let action = st.bridge.reset(&ctx_id);
-                let NativeDaemonState {
-                    ffi,
-                    pending_timers,
-                    ..
-                } = &mut *st;
-                apply_action_to_engine(ffi, pending_timers, engine, &action);
+                apply_action_to_engine(&mut st, engine, &action);
             }
         }
     }
@@ -660,11 +684,8 @@ mod native_ibus {
                 if !c_ptr.is_null() {
                     if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
                         if st.bridge.set_surrounding_text(&ctx_id, s, cursor_pos) {
-                            if let Some(old_id) = st.pending_timers.remove(&(engine as usize)) {
-                                if old_id != 0 {
-                                    (st.ffi.g_source_remove)(old_id);
-                                }
-                            }
+                            cancel_poll(&mut st, engine);
+                            st.displayed_lookups.remove(&(engine as usize));
                             (st.ffi.ibus_engine_hide_lookup_table)(engine);
                             (st.ffi.ibus_engine_hide_preedit_text)(engine);
                         }
@@ -683,13 +704,11 @@ mod native_ibus {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
+                if let Some((id, _)) = st.pending_ghosts.remove(&(engine as usize)) {
+                    (st.ffi.g_source_remove)(id);
+                }
                 let action = st.bridge.set_content_type(&ctx_id, purpose, hints);
-                let NativeDaemonState {
-                    ffi,
-                    pending_timers,
-                    ..
-                } = &mut *st;
-                apply_action_to_engine(ffi, pending_timers, engine, &action);
+                apply_action_to_engine(&mut st, engine, &action);
             }
         }
     }
@@ -704,18 +723,17 @@ mod native_ibus {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
+                // IBus supplies only the row. Never infer its list from controller state.
+                let Some(&id) = st.displayed_lookups.get(&(engine as usize)) else {
+                    return;
+                };
                 if let Ok(action) = st
                     .bridge
-                    .candidate_clicked(&ctx_id, index as usize)
+                    .candidate_clicked(&ctx_id, index as usize, id)
                     .map_err(bridge_failure(Op::CandidateClicked))
                 {
                     if action.handled {
-                        let NativeDaemonState {
-                            ffi,
-                            pending_timers,
-                            ..
-                        } = &mut *st;
-                        apply_action_to_engine(ffi, pending_timers, engine, &action);
+                        apply_action_to_engine(&mut st, engine, &action);
                     }
                 }
             }
@@ -728,12 +746,7 @@ mod native_ibus {
             if let Ok(mut st) = lock.lock() {
                 let action = st.bridge.page_step(&ctx_id, -1);
                 if action.handled {
-                    let NativeDaemonState {
-                        ffi,
-                        pending_timers,
-                        ..
-                    } = &mut *st;
-                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    apply_action_to_engine(&mut st, engine, &action);
                 }
             }
         }
@@ -745,12 +758,7 @@ mod native_ibus {
             if let Ok(mut st) = lock.lock() {
                 let action = st.bridge.page_step(&ctx_id, 1);
                 if action.handled {
-                    let NativeDaemonState {
-                        ffi,
-                        pending_timers,
-                        ..
-                    } = &mut *st;
-                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    apply_action_to_engine(&mut st, engine, &action);
                 }
             }
         }
@@ -762,12 +770,7 @@ mod native_ibus {
             if let Ok(mut st) = lock.lock() {
                 let action = st.bridge.cursor_step(&ctx_id, -1);
                 if action.handled {
-                    let NativeDaemonState {
-                        ffi,
-                        pending_timers,
-                        ..
-                    } = &mut *st;
-                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    apply_action_to_engine(&mut st, engine, &action);
                 }
             }
         }
@@ -779,12 +782,7 @@ mod native_ibus {
             if let Ok(mut st) = lock.lock() {
                 let action = st.bridge.cursor_step(&ctx_id, 1);
                 if action.handled {
-                    let NativeDaemonState {
-                        ffi,
-                        pending_timers,
-                        ..
-                    } = &mut *st;
-                    apply_action_to_engine(ffi, pending_timers, engine, &action);
+                    apply_action_to_engine(&mut st, engine, &action);
                 }
             }
         }
@@ -847,6 +845,14 @@ mod native_ibus {
             eng,
             c"focus-in".as_ptr(),
             on_focus_in as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        connect(
+            eng,
+            c"destroy".as_ptr(),
+            on_destroy as *mut c_void,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0,
@@ -974,6 +980,7 @@ mod native_ibus {
                 engine_seq: 0,
                 bridge,
                 pending_timers: HashMap::new(),
+                displayed_lookups: HashMap::new(),
                 pending_ghosts: HashMap::new(),
             }));
             // Lightweight 30s idle check: unloads Stage-2 rescorer after 60s idle (~150+ MiB saved)

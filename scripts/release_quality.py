@@ -69,8 +69,11 @@ def prediction(client, keys):
         if delay is None:
             return action["lookup"]["candidates"] if action["lookup"]["visible"] else []
         require(0 <= delay <= 1500, f"Invalid prediction delay {delay} for {keys}")
+        poll_id = action.get("poll_id")
+        require(type(poll_id) is int,
+                f"{keys}: expected Japanese prediction poll_id, got {poll_id!r}. Check timer registration.")
         time.sleep(delay / 1000)
-        action = client.send("poll")
+        action = client.send("poll", poll_id=poll_id)
     raise RuntimeError(f"Prediction for {keys} did not settle after 12 polls")
 
 

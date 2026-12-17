@@ -239,7 +239,7 @@ fn chaos_fuzz_600_random_keystrokes_and_context_switches_never_panic_or_corrupt_
             }
             1 => {
                 // Random async poll
-                let act = bridge.poll(cur_ctx).unwrap();
+                let act = bridge.poll(cur_ctx, None).unwrap();
                 assert_action_invariants(&act, "chaos_poll");
             }
             2 => {
@@ -272,7 +272,7 @@ fn chaos_fuzz_600_random_keystrokes_and_context_switches_never_panic_or_corrupt_
             5 => {
                 // Random mouse click on candidate index (including out-of-range!)
                 let idx = (next_u64() as usize) % 20;
-                if let Ok(act) = bridge.candidate_clicked(cur_ctx, idx) {
+                if let Ok(act) = bridge.candidate_clicked(cur_ctx, idx, None) {
                     assert_action_invariants(&act, "chaos_click");
                 }
             }

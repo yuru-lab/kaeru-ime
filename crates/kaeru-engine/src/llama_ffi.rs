@@ -156,9 +156,22 @@ const LLAMA_PROCESS_TYPE_DECODE: i32 = 1;
 
 extern "C" fn silent_log(_level: i32, _text: *const c_char, _user_data: *mut c_void) {}
 
+#[derive(Clone)]
+pub(crate) struct InferenceLimits {
+    pub deadline: Instant,
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl InferenceLimits {
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+}
+
+#[derive(Default)]
 struct AbortState {
     deadline: Option<Instant>,
-    cancelled: Option<Arc<AtomicBool>>,
+    job: Option<InferenceLimits>,
 }
 
 extern "C" fn abort_cb(user_data: *mut c_void) -> bool {
@@ -166,17 +179,8 @@ extern "C" fn abort_cb(user_data: *mut c_void) -> bool {
         return false;
     }
     let state = unsafe { &*(user_data as *const AbortState) };
-    if let Some(flag) = &state.cancelled {
-        if flag.load(Ordering::Relaxed) {
-            return true;
-        }
-    }
-    if let Some(dl) = state.deadline {
-        if Instant::now() >= dl {
-            return true;
-        }
-    }
-    false
+    state.job.as_ref().is_some_and(InferenceLimits::stopped)
+        || state.deadline.is_some_and(|dl| Instant::now() >= dl)
 }
 
 /// Resolved library symbols, before model loading and context allocation.
@@ -479,10 +483,7 @@ impl LlamaRuntime {
             ));
         }
 
-        let mut abort_state = Box::new(AbortState {
-            deadline: None,
-            cancelled: None,
-        });
+        let mut abort_state = Box::<AbortState>::default();
 
         let mut cp = unsafe { (api.context_default_params)() };
         cp.n_ctx = cfg.n_ctx;
@@ -712,15 +713,29 @@ impl LlamaRuntime {
             || self.vocab_is_zenz_marker.get(idx).copied().unwrap_or(false)
     }
 
-    pub fn set_deadline(&mut self, budget: Duration, cancel: Option<Arc<AtomicBool>>) {
-        self.abort_state.deadline = Some(Instant::now() + budget);
-        self.abort_state.cancelled = cancel;
+    pub(crate) fn set_job(&mut self, job: Option<InferenceLimits>) {
+        self.abort_state.job = job;
+        self.abort_state.deadline = None;
+    }
+
+    pub(crate) fn job(&self) -> Option<&InferenceLimits> {
+        self.abort_state.job.as_ref()
+    }
+
+    pub(crate) fn check_job(&self) -> Result<(), String> {
+        if self.job().is_some_and(InferenceLimits::stopped) {
+            return Err("automatic inference cancelled or expired; discard this preview".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_deadline(&mut self, budget: Duration) {
+        let end = Instant::now() + budget;
+        self.abort_state.deadline = Some(self.job().map_or(end, |job| job.deadline.min(end)));
     }
 
     pub fn clear_deadline(&mut self) {
-        release_metrics::record_deadline(self.abort_state.deadline);
-        self.abort_state.deadline = None;
-        self.abort_state.cancelled = None;
+        release_metrics::record_deadline(self.abort_state.deadline.take());
     }
 
     pub fn is_aborted(&self) -> bool {
@@ -792,6 +807,7 @@ impl LlamaRuntime {
     /// After this returns `Ok(last_idx)`, `logits_slice(last_idx)` holds the next-token logits
     /// right after `prefix` (if at least 1 token was decoded; if 100% cached, re-evaluates last token).
     pub fn eval_prefix_cached(&mut self, prefix: &[i32]) -> Result<i32, String> {
+        self.check_job()?;
         if prefix.is_empty() {
             release_metrics::record_failure();
             return Err("empty prefix".into());
@@ -811,6 +827,8 @@ impl LlamaRuntime {
             lcp += 1;
         }
 
+        // A cancelled prefill must never advertise an incomplete prefix as reusable.
+        self.cached_prefix.clear();
         if lcp == 0 {
             unsafe { (self.api.memory_clear)(mem, false) };
         } else {
@@ -836,14 +854,13 @@ impl LlamaRuntime {
                     last_idx = idx;
                 }
             }
+            self.check_job()?;
             let rc = self.process_decode_batch();
             if rc != 0 {
-                self.cached_prefix.clear();
                 return Err(format!("llama_process prefix decode failed (rc={rc})"));
             }
             offset = end;
         }
-        self.cached_prefix.clear();
         self.cached_prefix.extend_from_slice(prefix);
         Ok(last_idx)
     }
@@ -851,6 +868,7 @@ impl LlamaRuntime {
     /// Evaluates a batch of `(seq_id, token, pos)` entries in ONE `llama_process` call,
     /// requesting output logits for every item. Returns the batch indices in the same order.
     pub fn decode_step_multi(&mut self, items: &[(i32, i32, i32)]) -> Result<Vec<i32>, String> {
+        self.check_job()?;
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -875,6 +893,10 @@ impl LlamaRuntime {
     // Observe the return code before the decoder makes that decision.
     fn process_decode_batch(&mut self) -> i32 {
         let rc = unsafe { (self.api.process)(self.ctx, LLAMA_PROCESS_TYPE_DECODE, self.batch) };
+        // Aborted llama.cpp batches can leave partially written KV entries.
+        if rc != 0 {
+            self.clear_kv();
+        }
         release_metrics::record_decode(rc);
         rc
     }

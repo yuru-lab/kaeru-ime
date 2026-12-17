@@ -12,6 +12,7 @@ fn sample_action(handled: bool, mode: InputModeKind, commit: Option<&str>) -> Ib
         preedit: PreeditView::default(),
         lookup: LookupView::default(),
         poll_after_ms: None,
+        poll_id: None,
         state: InputStateSync {
             mode,
             direct_mode: false,
@@ -630,5 +631,88 @@ fn direct_typing_stays_native_while_tab_can_accept_consecutive_predictions() {
         assert!(decide_test_key_down(mode, direct, false, false, true, ImeKey::Tab, mods).eat_key);
         assert!(!observe_direct_key(ImeKey::Tab, mods));
         assert!(!commit_requires_existing_composition(false, true, false, false));
+    }
+}
+
+#[test]
+fn poll_and_lookup_ids_survive_wire_decode_without_truncation() {
+    let line = r#"{"handled":false,"poll_after_ms":10,"poll_id":18446744073709551615,"lookup":{"visible":true,"page_size":8,"cursor_pos":0,"candidate_id":4294967297}}"#;
+    let action = parse_action_response(line).unwrap();
+    let wire = serde_json::to_value(action).unwrap();
+    assert_eq!(wire["poll_id"], u64::MAX);
+    assert_eq!(wire["lookup"]["candidate_id"], 4_294_967_297_u64);
+}
+
+#[test]
+fn stale_timer_does_not_take_the_current_poll() {
+    let mut timer = Some((23, Some(4_294_967_297)));
+    assert_eq!(take_poll(&mut timer, 22), None);
+    assert_eq!(take_poll(&mut timer, 23), Some(Some(4_294_967_297)));
+    assert_eq!(take_poll(&mut timer, 23), None);
+    assert_eq!(take_poll(&mut Some((24, None)), 24), Some(None));
+}
+
+#[test]
+fn popup_click_requires_a_painted_page_and_a_real_row() {
+    let page = LookupView {
+        visible: true,
+        page_size: 2,
+        cursor_pos: 2,
+        candidates: vec!["a".into(), "b".into(), "c".into()],
+        ..LookupView::default()
+    };
+    assert!(!page.accepts_click(0, None, 21), "page is awaiting paint");
+    assert!(
+        !page.accepts_click(0, Some(20), 19),
+        "queued for the previous page"
+    );
+    assert!(
+        !page.accepts_click(0, Some(20), 20),
+        "same tick is ambiguous"
+    );
+    assert!(
+        !page.accepts_click(1, Some(20), 21),
+        "footer on the last page"
+    );
+    assert!(
+        page.accepts_click(0, Some(20), 21),
+        "first row on the last page"
+    );
+    assert!(page.accepts_click(0, Some(i32::MAX), i32::MIN), "tick wrap");
+}
+
+#[test]
+fn deferred_poll_cannot_overwrite_newer_text_but_a_queued_commit_survives() {
+    let mut current = EditGeneration::default();
+    let poll = current.next_render();
+    assert!(poll.allows(current, true, false));
+    current.next_render();
+    assert!(
+        !poll.allows(current, true, false),
+        "a new render supersedes the poll"
+    );
+    assert!(
+        poll.allows(current, true, true),
+        "same-field commits must run in order"
+    );
+}
+
+#[test]
+fn blocked_fields_and_context_round_trips_reject_every_deferred_edit() {
+    let mut current = EditGeneration::default();
+    let queued = current.next_render();
+    for commit in [false, true] {
+        assert!(
+            !queued.allows(current, false, commit),
+            "disabled or sensitive target"
+        );
+    }
+    current.change_context();
+    current.change_context();
+    for commit in [false, true] {
+        assert!(
+            !queued.allows(current, true, commit),
+            "A to B to A must invalidate old work"
+        );
     }
 }

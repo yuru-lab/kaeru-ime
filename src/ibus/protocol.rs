@@ -90,6 +90,8 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LookupView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_id: Option<u64>,
     pub visible: bool,
     pub page_size: u32,
     pub cursor_pos: u32,
@@ -121,6 +123,8 @@ pub struct IbusAction {
     pub preedit: PreeditView,
     pub lookup: LookupView,
     pub poll_after_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_id: Option<u64>,
     #[serde(default)]
     pub state: InputStateSync,
 }

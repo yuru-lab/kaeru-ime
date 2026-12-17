@@ -1,0 +1,656 @@
+//! The Japanese composition submachine. Only step() changes a live prediction.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::protocol::LIVE_CONV_DEBOUNCE_MS;
+
+// Never restart the counter on focus, reset or a return to the same spelling.
+fn fresh() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Prefix {
+    pub reading: String,
+    pub text: String,
+    accepted: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Request {
+    Local,
+    Rerank,
+    Normal,
+    Live,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Job {
+    id: u64,
+    pub kind: Request,
+    pub deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Timer {
+    id: u64,
+    due: Instant,
+}
+
+impl Timer {
+    fn new(due: Instant) -> Self {
+        Self { id: fresh(), due }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum Choices {
+    #[default]
+    None,
+    Light(Vec<String>),
+    Popup(Vec<String>),
+    Live(Vec<String>),
+    Transform(String),
+}
+
+impl Choices {
+    fn words(&self) -> &[String] {
+        match self {
+            Self::None => &[],
+            Self::Light(items) | Self::Popup(items) | Self::Live(items) => items,
+            Self::Transform(word) => std::slice::from_ref(word),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Phase {
+    Editing(Choices),
+    Waiting(Choices, Timer, Request),
+    Running(Choices, Timer, Job),
+    Selecting(Choices, usize),
+    Closed,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Prediction {
+    phase: Phase,
+    view_id: u64,
+    reading: String,
+    prefix: Option<Prefix>,
+}
+
+impl Default for Prediction {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Editing(Choices::None),
+            view_id: fresh(),
+            reading: String::new(),
+            prefix: None,
+        }
+    }
+}
+
+pub(super) enum Event {
+    Edit {
+        reading: String,
+        words: Vec<String>,
+        request: Option<Request>,
+        delay_ms: u32,
+        append: bool,
+        complete: bool,
+    },
+    Clear,
+    Select {
+        reverse: bool,
+    },
+    Transform(String),
+    Release,
+    Commit,
+    Convert,
+    Poll {
+        id: u64,
+        result: Option<Vec<String>>,
+        complete: bool,
+    },
+    TimerFailed(u64),
+    Keep,
+    End,
+}
+
+impl Prediction {
+    fn choices(&self) -> &Choices {
+        match &self.phase {
+            Phase::Selecting(list, _)
+            | Phase::Waiting(list, ..)
+            | Phase::Running(list, ..)
+            | Phase::Editing(list) => list,
+            Phase::Closed => &Choices::None,
+        }
+    }
+
+    pub fn words(&self) -> &[String] {
+        self.choices().words()
+    }
+    pub fn reading(&self) -> &str {
+        &self.reading
+    }
+    pub fn prefix(&self) -> Option<&Prefix> {
+        self.prefix.as_ref()
+    }
+    pub fn selected(&self) -> Option<usize> {
+        if let Phase::Selecting(_, idx) = self.phase {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+    pub fn view_id(&self) -> u64 {
+        self.view_id
+    }
+    pub fn popup(&self) -> bool {
+        matches!(self.choices(), Choices::Popup(_)) || self.selected().is_some()
+    }
+
+    pub fn full_live(&self, reading: &str) -> Option<&str> {
+        if self.reading == reading && matches!(self.choices(), Choices::Live(_)) {
+            self.words().first().map(String::as_str)
+        } else {
+            None
+        }
+    }
+
+    pub fn job(&self) -> Option<Job> {
+        if let Phase::Running(_, _, job) = self.phase {
+            Some(job)
+        } else {
+            None
+        }
+    }
+
+    fn timer(&self) -> Option<Timer> {
+        match self.phase {
+            Phase::Waiting(_, timer, _) | Phase::Running(_, timer, _) => Some(timer),
+            Phase::Editing(_) | Phase::Selecting(..) | Phase::Closed => None,
+        }
+    }
+
+    pub fn poll_id(&self) -> Option<u64> {
+        self.timer().map(|t| t.id)
+    }
+    pub fn delay(&self, now: Instant) -> Option<u32> {
+        self.timer().map(|t| {
+            t.due
+                .saturating_duration_since(now)
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .max(1) as u32
+        })
+    }
+
+    fn run(choices: Choices, kind: Request, now: Instant) -> Phase {
+        let deadline = now + Duration::from_millis(1600);
+        let job = Job {
+            id: fresh(),
+            kind,
+            deadline,
+        };
+        Phase::Running(choices, Timer::new(now + Duration::from_millis(10)), job)
+    }
+
+    fn settle(
+        &mut self,
+        kind: Request,
+        result: Vec<String>,
+        complete: bool,
+        now: Instant,
+    ) -> Phase {
+        let result = if result.iter().any(|s| s.trim().is_empty()) {
+            vec![]
+        } else {
+            result
+        };
+        if kind == Request::Live {
+            if let Some(text) = result.first() {
+                self.prefix = Some(Prefix {
+                    reading: self.reading.clone(),
+                    text: text.clone(),
+                    accepted: now,
+                });
+                if complete {
+                    return Phase::Editing(Choices::Live(result));
+                }
+            }
+            return Phase::Editing(Choices::None);
+        }
+        Phase::Editing(Choices::Popup(if result.is_empty() {
+            self.words().to_vec()
+        } else {
+            result
+        }))
+    }
+
+    pub fn step(&mut self, event: Event, now: Instant) {
+        if matches!(self.phase, Phase::Closed) {
+            return;
+        }
+        self.phase = match event {
+            Event::Edit {
+                reading,
+                words,
+                request,
+                delay_ms,
+                append,
+                complete,
+            } => {
+                self.reading = reading;
+                self.prefix = self.prefix.take().filter(|p| {
+                    append && request == Some(Request::Live) && self.reading.starts_with(&p.reading)
+                });
+                let choices = Choices::Light(words);
+                match request {
+                    None => Phase::Editing(choices),
+                    Some(Request::Live) => {
+                        let len = self.reading.chars().count();
+                        let previous = self
+                            .prefix
+                            .as_ref()
+                            .map_or(0, |p| p.reading.chars().count());
+                        let boundary = self.reading.ends_with([
+                            'は', 'が', 'を', 'に', 'で', 'と', 'の', 'も', 'へ', 'ね', 'よ', '、',
+                            '。', '！', '？',
+                        ]);
+                        let progress = len >= previous + 3
+                            && self.prefix.as_ref().is_none_or(|p| {
+                                now.saturating_duration_since(p.accepted)
+                                    >= Duration::from_millis(120)
+                            });
+                        // A final か may start the next word, e.g. あしたのか(いぎ).
+                        if complete
+                            && !self.reading.ends_with('か')
+                            && len > previous
+                            && (boundary || progress)
+                        {
+                            Self::run(choices, Request::Live, now)
+                        } else {
+                            let due = now + Duration::from_millis(LIVE_CONV_DEBOUNCE_MS.into());
+                            Phase::Waiting(choices, Timer::new(due), Request::Live)
+                        }
+                    }
+                    Some(kind) => Phase::Waiting(
+                        choices,
+                        Timer::new(now + Duration::from_millis(delay_ms.into())),
+                        kind,
+                    ),
+                }
+            }
+            Event::Clear => {
+                self.prefix = None;
+                self.reading.clear();
+                Phase::Editing(Choices::None)
+            }
+            Event::Transform(text) => {
+                self.prefix = None;
+                Phase::Selecting(Choices::Transform(text), 0)
+            }
+            Event::Select { reverse } => {
+                let n = self.words().len();
+                if n == 0 {
+                    return;
+                }
+                let idx = match (self.selected(), reverse) {
+                    (None, false) => 0,
+                    (None, true) => n - 1,
+                    (Some(i), false) => (i + 1) % n,
+                    (Some(i), true) => (i + n - 1) % n,
+                };
+                Phase::Selecting(self.choices().clone(), idx)
+            }
+            Event::Release => {
+                let Phase::Selecting(choices, _) = &self.phase else {
+                    return;
+                };
+                Phase::Editing(choices.clone())
+            }
+            Event::Commit | Event::Convert | Event::End => {
+                self.reading.clear();
+                self.prefix = None;
+                Phase::Closed
+            }
+            Event::Poll {
+                id,
+                result,
+                complete,
+            } => {
+                if self.poll_id() != Some(id) {
+                    return;
+                }
+                match &self.phase {
+                    Phase::Waiting(choices, timer, kind) => {
+                        if now < timer.due {
+                            Phase::Waiting(choices.clone(), Timer::new(timer.due), *kind)
+                        } else if *kind == Request::Local {
+                            Phase::Editing(Choices::Popup(choices.words().to_vec()))
+                        } else {
+                            Self::run(choices.clone(), *kind, now)
+                        }
+                    }
+                    Phase::Running(choices, _, job) => {
+                        if now >= job.deadline {
+                            self.settle(job.kind, vec![], complete, now)
+                        } else if let Some(words) = result {
+                            self.settle(job.kind, words, complete, now)
+                        } else {
+                            let next = (now + Duration::from_millis(15)).min(job.deadline);
+                            Phase::Running(choices.clone(), Timer::new(next), *job)
+                        }
+                    }
+                    Phase::Editing(_) | Phase::Selecting(..) | Phase::Closed => return,
+                }
+            }
+            Event::TimerFailed(id) => {
+                if self.poll_id() != Some(id) {
+                    return;
+                }
+                let kind = match self.phase {
+                    Phase::Waiting(_, _, kind) => kind,
+                    Phase::Running(_, _, job) => job.kind,
+                    Phase::Editing(_) | Phase::Selecting(..) | Phase::Closed => return,
+                };
+                self.settle(kind, vec![], false, now)
+            }
+            Event::Keep => return,
+        };
+        self.view_id = fresh();
+    }
+}
+
+// A wakeup is coalesced, never the work itself. Replacing the slot drops obsolete input.
+type Task = Box<dyn FnOnce() + Send>;
+
+struct Worker {
+    slot: Arc<Mutex<Option<Task>>>,
+    wake: mpsc::SyncSender<()>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl Worker {
+    fn start() -> std::io::Result<Self> {
+        let slot = Arc::new(Mutex::new(None::<Task>));
+        let (wake, rx) = mpsc::sync_channel(1);
+        let work = slot.clone();
+        let handle = std::thread::Builder::new()
+            .name("kaeru-prediction".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    let next = work.lock().unwrap().take();
+                    if let Some(task) = next {
+                        task();
+                    }
+                }
+            })?;
+        Ok(Self { slot, wake, handle })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Predictions {
+    worker: Option<Worker>,
+    active: Option<Active>,
+}
+
+struct Active {
+    job: Job,
+    cancel: Arc<AtomicBool>,
+    result: mpsc::Receiver<Vec<String>>,
+}
+
+impl Predictions {
+    pub fn start(
+        &mut self,
+        job: Job,
+        task: impl FnOnce(Instant, Arc<AtomicBool>) -> Vec<String> + Send + 'static,
+    ) {
+        self.cancel();
+        if self.worker.is_none() {
+            self.worker = Worker::start().ok();
+        }
+        let Some(worker) = &self.worker else { return };
+        let (tx, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active = Some(Active {
+            job,
+            cancel: cancel.clone(),
+            result,
+        });
+        *worker.slot.lock().unwrap() = Some(Box::new(move || {
+            if Instant::now() < job.deadline && !cancel.load(Ordering::Relaxed) {
+                let words = task(job.deadline, cancel);
+                let _ = tx.send(words);
+            }
+        }));
+        if let Err(mpsc::TrySendError::Disconnected(_)) = worker.wake.try_send(()) {
+            self.cancel();
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.cancel.store(true, Ordering::Relaxed);
+            if let Some(worker) = &self.worker {
+                worker.slot.lock().unwrap().take();
+            }
+        }
+    }
+
+    pub fn result(&self, job: Job) -> Option<Vec<String>> {
+        let Some(active) = self.active.as_ref().filter(|a| a.job == job) else {
+            return Some(vec![]);
+        };
+        match active.result.try_recv() {
+            Ok(items) => Some(items),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(vec![]),
+        }
+    }
+}
+
+impl Drop for Predictions {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(worker) = self.worker.take() {
+            drop(worker.wake);
+            let _ = worker.handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edit(reading: &str, request: Option<Request>, complete: bool) -> Event {
+        Event::Edit {
+            reading: reading.into(),
+            words: if request == Some(Request::Live) {
+                vec![]
+            } else {
+                vec!["一".into(), "二".into()]
+            },
+            request,
+            delay_ms: 500,
+            append: true,
+            complete,
+        }
+    }
+
+    fn state(p: &Prediction) -> char {
+        match p.phase {
+            Phase::Editing(_) => 'E',
+            Phase::Waiting(..) => 'W',
+            Phase::Running(..) => 'R',
+            Phase::Selecting(..) => 'S',
+            Phase::Closed => 'C',
+        }
+    }
+
+    #[test]
+    fn transition_table_and_effects() {
+        let now = Instant::now();
+        let mut editing = Prediction::default();
+        editing.step(edit("いち", None, true), now);
+        let mut waiting = editing.clone();
+        waiting.step(edit("いち", Some(Request::Normal), true), now);
+        let due = now + Duration::from_millis(500);
+        let mut running = waiting.clone();
+        running.step(
+            Event::Poll {
+                id: waiting.poll_id().unwrap(),
+                result: None,
+                complete: true,
+            },
+            due,
+        );
+        let mut selecting = editing.clone();
+        selecting.step(Event::Select { reverse: false }, now);
+        let mut closed = editing.clone();
+        closed.step(Event::End, now);
+        for (column, from) in [editing, waiting, running, selecting, closed]
+            .iter()
+            .enumerate()
+        {
+            let id = from.poll_id().unwrap_or(0);
+            for (row, (event, expected)) in [
+                (edit("いち", Some(Request::Normal), true), "WWWWC"),
+                (Event::Clear, "EEEEC"),
+                (Event::Select { reverse: true }, "SSSSC"),
+                (Event::Transform("イチ".into()), "SSSSC"),
+                (Event::Release, "EWREC"),
+                (Event::Commit, "CCCCC"),
+                (Event::Convert, "CCCCC"),
+                (
+                    Event::Poll {
+                        id,
+                        result: Some(vec!["壱".into()]),
+                        complete: true,
+                    },
+                    "ERESC",
+                ),
+                (Event::TimerFailed(id), "EEESC"),
+                (Event::Keep, "EWRSC"),
+                (Event::End, "CCCCC"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut p = from.clone();
+                p.step(event, due);
+                let want = expected.as_bytes()[column] as char;
+                assert_eq!(state(&p), want, "event {row} from {}", state(from));
+                assert_eq!(p.poll_id().is_some(), matches!(want, 'W' | 'R'));
+                assert_eq!(p.job().is_some(), want == 'R');
+                assert_eq!(p.selected().is_some(), want == 'S');
+                if let Some(i) = p.selected() {
+                    assert!(i < p.words().len());
+                }
+                if want == 'C' {
+                    assert!(p.words().is_empty() && p.reading().is_empty() && p.prefix().is_none());
+                }
+                if row == 9 || column == 4 {
+                    assert_eq!(p.view_id(), from.view_id());
+                    assert_eq!(p.job(), from.job());
+                    assert_eq!(p.poll_id(), from.poll_id());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn timers_are_one_shot_and_deadline_beats_result() {
+        let t = Instant::now();
+        let mut p = Prediction::default();
+        p.step(edit("いち", Some(Request::Normal), true), t);
+        let old = p.poll_id().unwrap();
+        let poll = |id| Event::Poll {
+            id,
+            result: None,
+            complete: true,
+        };
+        p.step(poll(old), t + Duration::from_millis(499));
+        let current = p.poll_id().unwrap();
+        assert_ne!(old, current);
+        assert_eq!(p.delay(t), Some(500));
+        let due = t + Duration::from_millis(500);
+        p.step(poll(old), due);
+        p.step(Event::TimerFailed(old), due);
+        assert_eq!(p.poll_id(), Some(current));
+        p.step(poll(current), due);
+        let job = p.job().unwrap();
+        p.step(
+            poll(p.poll_id().unwrap()),
+            job.deadline - Duration::from_millis(1),
+        );
+        assert_eq!(p.job(), Some(job));
+        assert_eq!(p.delay(job.deadline - Duration::from_millis(1)), Some(1));
+        p.step(
+            Event::Poll {
+                id: p.poll_id().unwrap(),
+                result: Some(vec!["遅着".into()]),
+                complete: true,
+            },
+            job.deadline,
+        );
+        assert!(p.poll_id().is_none() && p.popup());
+        assert_eq!(p.words(), ["一", "二"]);
+        for (reverse, index) in [(true, 1), (false, 0), (false, 1), (false, 0), (true, 1)] {
+            p.step(Event::Select { reverse }, job.deadline);
+            assert_eq!(p.selected(), Some(index));
+        }
+    }
+
+    #[test]
+    fn prefix_age_and_boundary_are_measured_from_last_accepted_result() {
+        let t = Instant::now();
+        let mut p = Prediction::default();
+        let live = |r: &str, complete| edit(r, Some(Request::Live), complete);
+        p.step(live("あした", true), t);
+        p.step(
+            Event::Poll {
+                id: p.poll_id().unwrap(),
+                result: Some(vec!["明日".into()]),
+                complete: true,
+            },
+            t,
+        );
+        assert_eq!(p.full_live("あした"), Some("明日"));
+        p.step(live("あした", false), t);
+        assert!(p.words().is_empty());
+        let stale = p.poll_id().unwrap();
+        let at = |ms| t + Duration::from_millis(ms);
+        for (reading, ms, expected) in [
+            ("あしたななな", 119, 'W'),
+            ("あしたななな", 120, 'R'),
+            ("あしたななか", 121, 'W'),
+            ("あしたのか", 122, 'W'),
+            ("あしたの", 123, 'R'),
+        ] {
+            p.step(live(reading, true), at(ms));
+            p.step(
+                Event::Poll {
+                    id: stale,
+                    result: Some(vec!["失効".into()]),
+                    complete: true,
+                },
+                at(ms),
+            );
+            assert_eq!(state(&p), expected, "{reading} at {ms} ms");
+            assert_eq!(p.prefix().unwrap().accepted, t);
+            assert!(p.words().is_empty());
+        }
+        p.step(Event::TimerFailed(p.poll_id().unwrap()), at(124));
+        assert_eq!(p.prefix().unwrap().accepted, t);
+        assert!(p.poll_id().is_none() && p.words().is_empty());
+    }
+}

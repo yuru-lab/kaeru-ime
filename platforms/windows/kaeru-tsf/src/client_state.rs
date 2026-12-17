@@ -44,6 +44,7 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupView {
+    pub candidate_id: Option<u64>,
     pub visible: bool,
     pub page_size: u32,
     pub cursor_pos: u32,
@@ -81,6 +82,7 @@ pub struct IbusAction {
     #[serde(default)]
     pub lookup: LookupView,
     pub poll_after_ms: Option<u32>,
+    pub poll_id: Option<u64>,
     #[serde(default)]
     pub state: InputStateSync,
 }
@@ -360,6 +362,7 @@ fn synthesize_local_recovery(
             preedit: PreeditView::default(),
             lookup: LookupView::default(),
             poll_after_ms: None,
+            poll_id: None,
             state: InputStateSync {
                 mode: InputModeKind::Idle,
                 direct_mode,
@@ -367,6 +370,61 @@ fn synthesize_local_recovery(
         },
         send_reset: true,
     })
+}
+
+#[cfg(any(windows, test))]
+impl LookupView {
+    pub(crate) fn accepts_click(
+        &self,
+        row: usize,
+        painted_at: Option<i32>,
+        clicked_at: i32,
+    ) -> bool {
+        let size = (self.page_size as usize).clamp(1, 8);
+        let start = self.cursor_pos as usize / size * size;
+        self.visible
+            && painted_at.is_some_and(|tick| clicked_at.wrapping_sub(tick) > 0)
+            && row < size
+            && start + row < self.candidates.len()
+    }
+}
+
+/// A context can be pushed back onto the stack while its old edit session is queued.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EditGeneration {
+    context: u64,
+    render: u64,
+}
+
+#[cfg(any(windows, test))]
+impl EditGeneration {
+    pub fn change_context(&mut self) {
+        self.context = self.context.wrapping_add(1);
+    }
+
+    pub fn next_render(&mut self) -> Self {
+        self.render = self.render.wrapping_add(1);
+        *self
+    }
+
+    pub fn allows(self, current: Self, target_allowed: bool, commit: bool) -> bool {
+        target_allowed
+            && self.context == current.context
+            && (commit || self.render == current.render)
+    }
+}
+
+/// Queued WM_TIMER messages can outlive KillTimer. Only consume the matching registration.
+#[cfg(any(windows, test))]
+pub(crate) fn take_poll(
+    timer: &mut Option<(usize, Option<u64>)>,
+    message_id: usize,
+) -> Option<Option<u64>> {
+    if timer.as_ref()?.0 != message_id {
+        return None;
+    }
+    Some(timer.take()?.1)
 }
 
 /// Reconciles cached `mode_kind` after a pipe command (`poll`, langbar, popup) or unhandled reply.

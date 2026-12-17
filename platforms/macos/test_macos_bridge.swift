@@ -75,7 +75,22 @@ struct TestMacOSBridge {
             runCase(id: "m6", before: "", after: "", romaji: "apiwoyobu", expectedSub: "API"),
         ]
 
+        let probe = #"{"handled":false,"poll_id":18446744073709551615,"poll_after_ms":10,"preedit":{"visible":false,"text":"","cursor_chars":0,"spans":[]},"lookup":{"visible":false,"candidate_id":4294967297,"page_size":8,"cursor_pos":0,"candidates":[],"phase":"","detail":""}}"#
+        guard let decoded = try? JSONDecoder().decode(KaeruAction.self, from: Data(probe.utf8)),
+              decoded.poll_id == UInt64.max, decoded.lookup.candidate_id == 4_294_967_297 else {
+            fputs("FAIL: missing or truncated 64-bit IDs, check KaeruAction and KaeruLookupView decoding\n", stderr)
+            exit(1)
+        }
+        guard let session = bridge.sendAction(["type": "reset", "context_id": "m6"])?.session else {
+            fputs("FAIL: reset reply lacks local session, check KaeruBridge.sendAction\n", stderr)
+            exit(1)
+        }
         bridge.shutdown()
+        let stale = bridge.sendAction(["type": "poll", "context_id": "m6", "poll_id": 1], session: session)
+        guard stale == nil, !bridge.isReady else {
+            fputs("FAIL: stale poll restarted the engine, check the session guard before reconnect\n", stderr)
+            exit(1)
+        }
         print("[PASS] macOS Swift KaeruBridge E2E -> \(results)")
     }
 }

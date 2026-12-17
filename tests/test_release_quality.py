@@ -7,11 +7,12 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, call
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from engine_probe import EXPECTED, engine
 from release_assets import packages, verify_assets, verify_reports
-from release_quality import DATA, evaluate, grade, load_cases, p95
+from release_quality import DATA, evaluate, grade, load_cases, p95, prediction
 
 
 BASELINE = json.loads((DATA / "quality-baseline.json").read_text(encoding="utf-8"))
@@ -44,6 +45,24 @@ class QualityTests(unittest.TestCase):
             self.assertEqual(grade(candidates, ["お早う", "おはよう"]), (pos if score else None, score))
         self.assertEqual(grade(["おは"], ["おはよう"]), (None, 0))
         self.assertEqual(p95([1000] + [50] * 19), 50)
+
+    def test_prediction_echoes_each_reservation_even_on_unhandled_polls(self):
+        client = Mock()
+        client.type_text.return_value = dict(poll_after_ms=0, poll_id=7)
+        client.send.side_effect = [
+            dict(handled=False, poll_after_ms=0, poll_id=9),
+            dict(handled=True, lookup=dict(visible=True, candidates=["ありがとう"])),
+        ]
+        self.assertEqual(prediction(client, "ariga"), ["ありがとう"])
+        self.assertEqual(client.send.call_args_list, [call("poll", poll_id=7), call("poll", poll_id=9)])
+
+    def test_japanese_prediction_rejects_an_untagged_reservation(self):
+        client = Mock()
+        client.type_text.return_value = dict(poll_after_ms=0)
+        client.send.return_value = dict(handled=False, lookup=dict(visible=False))
+        with self.assertRaisesRegex(RuntimeError, "poll_id"):
+            prediction(client, "ariga")
+        client.send.assert_not_called()
 
     def test_total_boundary_and_improvement_goals(self):
         for row in self.report["results"]:
