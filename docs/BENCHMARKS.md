@@ -453,3 +453,42 @@ Use the same `args` as above. The comparison fails if a previously correct clean
 python3 scripts/repair_bench.py "$OLD" "$NEW" "${args[@]}" > target/controls.json
 python3 scripts/repair_bench.py --fixture scripts/repair_blind.tsv "$OLD" "$NEW" "${args[@]}" > target/extra.json
 ```
+
+## Repair promotion
+
+We compared `d86bc2b` and `2cd8092` with the [same model and paired Space protocol](#draft-verification). Both builds used Kaeru Large Q5_K_M on Linux CPU with four threads. No model weights changed. The [shared FSM](models/japanese-preedit.md) now establishes the ordinary winner before verifying a correction. It checks the first differing token as well as the whole proposal. The thresholds in the [ranking design](architecture/overview.md#candidate-ranking) are empirical. A weak proposal leaves competing dictionary repairs available.
+
+| Input set | Count | Previous Top 1 / 3 / 10 | New Top 1 / 3 / 10 | Median ms, previous → new | p95 ms, previous → new |
+|---|---:|---:|---:|---:|---:|
+| Release, clean | 80 | 72 / 75 / 76 | 72 / 75 / 76 | 104.1 → 100.1 | 293.4 → 295.1 |
+| Release, typo | 10 | 4 / 4 / 4 | 4 / 4 / 4 | 112.2 → 139.9 | 378.9 → 346.0 |
+| Original, clean | 70 | 67 / 68 / 69 | 67 / 68 / 69 | 99.4 → 96.3 | 187.0 → 159.9 |
+| Original, typo | 30 | 7 / 17 / 17 | 15 / 17 / 17 | 132.5 → 142.1 | 285.4 → 394.9 |
+| Additional, clean | 70 | 66 / 68 / 69 | 66 / 68 / 69 | 117.7 → 115.4 | 256.6 → 244.5 |
+| Additional, typo | 30 | 3 / 13 / 13 | 9 / 13 / 13 | 151.2 → 167.6 | 368.9 → 267.0 |
+| New, clean | 70 | 66 / 67 / 67 | 66 / 67 / 67 | 105.8 → 101.6 | 203.8 → 231.1 |
+| New, typo | 30 | 7 / 13 / 13 | 10 / 14 / 14 | 129.9 → 137.1 | 273.0 → 327.2 |
+| All clean | 290 | 271 / 278 / 281 | 271 / 278 / 281 | 105.6 → 102.9 | 254.6 → 241.6 |
+| All typos | 100 | 21 / 47 / 47 | 38 / 48 / 48 | 133.4 → 144.1 | 319.1 → 327.2 |
+| All conversions | 390 | 292 / 325 / 328 | 309 / 326 / 329 | 111.9 → 111.6 | 273.0 → 274.0 |
+
+All 17 changed leaders moved a correct second choice to first. None of the 290 clean leaders changed. The 35 top-ranked repairs all matched an accepted answer. This measures automatic correction on the fixture. The other 19 clean errors remain. No accepted answer left the top ten. Of the 62 remaining typo misses at first place, 10 are available in the top three and 52 are missing from the top ten.
+
+The 30 original typos include 16 accepted answers from the [forced EE09 audit](inference-audit.tsv). The IME now shows 15 of these first, up from seven. For example, the aligner can verify the missing っ in 検索結果を表示する even though the dictionary also allows the mistyped reading. On かぎをわすれれました the naturalness gain was insufficient and the answer remains second.
+
+The first 290 cases informed development. The [new fixture](../scripts/promotion_holdout.tsv) was written separately and frozen before running either build on it. Its 30 synthetic typos cover repeats, missed consonants, neighboring keys, transpositions and omitted っ or う. It added three first choices including 授業が始まる, and 今日の日記を書く became available in second place. Review fixes for edit position and dictionary scores left those results unchanged. The small sample cannot establish the error rate in real typing.
+
+The median paired difference across all inputs was −0.5 ms. Mean Space latency was 132.6 → 134.0 ms. Decode calls were 5,921 → 5,928. Among typos, eight inputs needed fewer calls (median paired change −91.7 ms), ten needed more (+64.3 ms) and 82 had the same count (−0.6 ms). Checking token confidence reuses existing logits. Establishing an ordinary winner permits a comparison that was previously skipped, and keeping lexical alternatives for manual proposals can add decoding work. One clean input, そろそろいこっか, needed 13 extra calls. Load varied on the shared CPU. These results show a higher median for typos and do not establish a general speedup.
+
+The 100-case release check with predictions passed with the previous score of 86.6 and Top 1 / 3 / 10 of 80 / 89 / 90. Key p95 was 0.294 ms and short Space p95 was 246.4 ms.
+
+On the ten release typos the immediate, running and settled Space lists agreed and live matched the first choice. Normal mode recorded ten direct and twenty prepared searches. With 60 ms between keys on twelve inputs, median immediate Space was 74.8 ms and median live preview was 132.6 ms. Immediate Space reused 157 of 223 prompt tokens. These Linux protocol timings do not measure native macOS display latency.
+
+The separate contextual ranking check **failed its inference gate** under load on both builds. The original emitted ten auxiliary failure or deadline records, and the new build emitted six on each of two runs. These counts are events, not distinct inputs. All runs recorded 240 prepared and 90 direct searches. All 90 Space lists and graded ranks agreed, with 84/90 correct leaders each for the completed popup and Space, and zero takeovers. Four popup lists differed between the original and the first new run, and three differed between runs of the new build. The short prediction deadlines were unchanged. Lower candidate stability under load remains an open issue.
+
+Use the [previous commands](#draft-verification) with the two builds above and run the new fixture with the same arguments.
+
+```bash
+python3 scripts/repair_bench.py --fixture scripts/promotion_holdout.tsv "$OLD" "$NEW" "${args[@]}" > target/promotion.json
+python3 scripts/ranking_bench.py --fixture scripts/ranking_blind.tsv -- "$NEW" "${args[@]}" > target/ranking.json
+```
