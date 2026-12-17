@@ -27,6 +27,12 @@ fn is_hiragana(c: char) -> bool {
 }
 
 #[inline]
+fn dropped_consonant(typed: char, intended: char) -> bool {
+    matches!((hiragana_to_cv(typed), hiragana_to_cv(intended)),
+        (Some((None, a)), Some((Some(_), b))) if a == b)
+}
+
+#[inline]
 fn is_katakana(c: char) -> bool {
     let o = c as u32;
     (0x30A1..=0x30F6).contains(&o)
@@ -422,6 +428,61 @@ impl<'a> ReadingAligner<'a> {
                 .all(|c| ('ぁ'..='ゖ').contains(&c) || c == 'ー')
     }
 
+    /// A runner-up is evidence for a local edit only. Its suffix was not decoded
+    /// on that branch, so this can never certify an automatic correction.
+    pub(crate) fn local_alternative(
+        &self,
+        reading: &str,
+        surface: &str,
+        at: usize,
+        alternative: &str,
+    ) -> Option<String> {
+        let (prefix, tail) = surface.split_at_checked(at)?;
+        let current = tail.chars().next()?;
+        let rest = &tail[current.len_utf8()..];
+        let candidate = if alternative.is_empty() {
+            if !rest.is_empty() {
+                return None;
+            }
+            // An actual end token can close a complete reading early.
+            prefix.to_owned()
+        } else if (current == 'っ' || prefix.ends_with(current))
+            && is_hiragana(current)
+            && rest.starts_with(alternative)
+        {
+            format!("{prefix}{rest}")
+        } else if (alternative == "っ"
+            && !prefix.ends_with('っ')
+            && matches!(
+                hiragana_to_cv(current),
+                Some((Some('k' | 's' | 't' | 'p'), _))
+            ))
+            || (alternative == "ー"
+                && is_katakana(current)
+                && prefix.ends_with(is_katakana)
+                && !rest.starts_with('ー'))
+        {
+            format!("{prefix}{alternative}{tail}")
+        } else {
+            let c = alternative.chars().next()?;
+            if c.len_utf8() != alternative.len()
+                || rest.starts_with(c)
+                || prefix.ends_with(c)
+                || prefix.ends_with(|prev| is_dakuten_pair(prev, c))
+                || !dropped_consonant(current, c)
+            {
+                return None;
+            }
+            format!("{prefix}{c}{rest}")
+        };
+        // A substitution or insertion cannot fix an independent error elsewhere.
+        if !alternative.is_empty() && self.verify_surface(reading, surface, 0).penalty != 0. {
+            return None;
+        }
+        self.verifies_repair(reading, &candidate)
+            .then_some(candidate)
+    }
+
     /// Require an exact alignment after one local edit. An unconstrained
     /// rewrite can otherwise delete a word or silently change a proper name.
     pub(crate) fn verifies_repair(&self, reading: &str, surface: &str) -> bool {
@@ -468,9 +529,7 @@ impl<'a> ReadingAligner<'a> {
                 let skip = if c == 'ー' {
                     0
                 } else if is_hiragana(c) && c != typed {
-                    let dropped = matches!((hiragana_to_cv(typed), hiragana_to_cv(c)),
-                        (Some((None, a)), Some((Some(_), b))) if a == b);
-                    if !dropped
+                    if !dropped_consonant(typed, c)
                         && !is_dakuten_pair(typed, c)
                         && qwerty_kana_distance(typed, c).is_none()
                     {
@@ -1322,6 +1381,26 @@ mod tests {
         bytes.resize(24, 0);
         let table = KanjiReadingsTable::from_bytes(bytes).unwrap();
         let a = ReadingAligner::new(&table, None);
+        assert_eq!(
+            a.local_alternative("すぐかえっった", "すぐかえっった", "すぐかえ".len(), "っ")
+                .as_deref(),
+            Some("すぐかえった")
+        );
+        for (text, prefix, next) in [
+            ("もうすぐかえるよ", "も", "す"),
+            ("かたたたきをする", "かた", "だ"),
+            ("いってらっしゃい", "いって", "っ"),
+            ("いってらっしゃい", "いっ", "っ"),
+            ("きょうはいかない", "きょうはいか", ""),
+            ("すぐかえっった", "すぐかえ", ""),
+            ("なにかあったの", "なにか", "が"),
+        ] {
+            assert_eq!(
+                a.local_alternative(text, text, prefix.len(), next),
+                None,
+                "unrelated branch in {text}"
+            );
+        }
         assert!(a.verifies_repair("おねががいします", "おねがいします"));
         assert!(a.verifies_repair("おねがいしすま", "おねがいします"));
         assert!(a.verifies_repair("かたんです", "かんたんです"));

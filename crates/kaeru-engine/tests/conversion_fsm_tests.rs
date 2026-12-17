@@ -415,4 +415,35 @@ fn typed_correction_uses_the_same_fsm_before_and_after_space() {
         "a weak tagged proposal hid the dictionary repair: {:?}",
         manual.candidates
     );
+    req.raw_ascii = "fukuwokiru".into();
+    req.reading = roman_to_kana(&req.raw_ascii, true);
+    let agreed = engine.convert(&req).unwrap();
+    assert_eq!(agreed.candidates[0].text, "服を着る");
+    assert!(
+        !agreed.trace.stages.contains(&PipelineStage::ExpandReadings),
+        "strong ordinary agreement should avoid lexical search: {:?}",
+        agreed.trace.stages
+    );
+    for (keys, expected) in [
+        ("jissoushimashitta", "実装しました"),
+        ("osewaninateorimasu", "お世話になっております"),
+        ("gakouniiku", "学校に行く"),
+        ("gakouniokureru", "学校に遅れる"),
+    ] {
+        req.raw_ascii = keys.into();
+        req.reading = roman_to_kana(keys, true);
+        let result = engine.convert(&req).unwrap();
+        assert!(
+            result
+                .candidates
+                .iter()
+                .skip(1)
+                .take(9)
+                .any(|c| c.text == expected
+                    && c.reading_verified
+                    && c.edit_kind != kaeru_engine::EditKind::Exact),
+            "expected a verified manual choice {expected} for {keys}, got {:?}",
+            result.candidates
+        );
+    }
 }

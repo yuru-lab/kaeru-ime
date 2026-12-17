@@ -1,8 +1,8 @@
 //! Unified Kaeru v2 Conversion & Prediction Engine supporting all 3 experimental strategies
 //! (`ReadingCursorBeam`, `NeuralLattice`, `HybridAlignBeam`) + `RawGreedy` baseline.
 use crate::candidate_fsm::{is_noisy_lexicon_surface, CandidateEvent, CandidateMenuFsm};
-use crate::candidate_pool::{CandidateLayer, CandidatePool};
-use crate::conversion_fsm::{ConversionPipelineFsm, ConversionTrace};
+use crate::candidate_pool::{CandidateLayer, CandidatePool, RepairEvidence};
+use crate::conversion_fsm::{ConversionPipelineFsm, ConversionTrace, ReadingSearch};
 use crate::english::EnglishAssist;
 use crate::graph::KnowledgeGraph;
 use crate::lattice::LatticeBuilder;
@@ -1237,47 +1237,142 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         norm: &str,
         context: &str,
         pool: &mut CandidatePool,
-    ) {
+    ) -> ReadingSearch {
         let prompt = Self::format_v2_pua_prompt(context, norm, Some('\u{ee09}'), true, 64, 32);
         let Ok(prefix) = self.tokenize_prompt(&prompt) else {
-            return;
+            return ReadingSearch::Grammar;
         };
         let base = pool.primary_exact().map(|c| c.text.as_str());
         let limit = norm.chars().count() * 2 + 6;
-        let Ok((mut text, confidence)) =
-            self.llama
-                .greedy_with_draft(&prefix, base.unwrap_or_default(), limit)
+        let Ok(mut draft) = self
+            .llama
+            .greedy_with_draft(&prefix, base.unwrap_or_default(), limit)
         else {
-            return;
+            return ReadingSearch::Grammar;
         };
-        if text.ends_with('。') {
-            text.pop();
+        let text = draft.text.strip_suffix('。').unwrap_or(&draft.text);
+        if text.is_empty() || text.chars().count() > limit - 2 || self.llama.is_aborted() {
+            return ReadingSearch::Grammar;
         }
-        if text.is_empty()
-            || Some(text.as_str()) == base
-            || text.chars().count() > limit - 2
-            || Self::has_tail_kata_corruption(&text)
-            || self.llama.is_aborted()
-        {
-            return;
+        let mut search = ReadingSearch::Grammar;
+        let weak = !draft.confidence.reliable_mean();
+        if base == Some(text) {
+            if weak
+                && pool
+                    .primary_exact()
+                    .is_some_and(|c| c.score < -std::f32::consts::LN_2)
+            {
+                search = ReadingSearch::Lexical;
+            }
+        } else if let Some(exact) = base.filter(|_| !Self::has_tail_kata_corruption(text)) {
+            let delta = self.compare_naturalness_delta(context, exact, text);
+            if self.llama.is_aborted() {
+                return ReadingSearch::Grammar;
+            }
+            if delta.is_none_or(|d| d >= -0.75) {
+                let aligner = ReadingAligner::new(&self.lexical.kanji, None);
+                let verified = aligner.verifies_repair(norm, text);
+                let unchanged = aligner.verify_surface(norm, text, 0).penalty == 0.;
+                let japanese = |s: &str| {
+                    s.chars().any(crate::reading_cursor::is_kanji)
+                        && !s.chars().any(|c| c.is_ascii_alphanumeric())
+                };
+                let evidence = if unchanged
+                    && japanese(exact)
+                    && japanese(text)
+                    && aligner.verify_surface(norm, exact, 0).penalty == 0.
+                {
+                    RepairEvidence::SameReading(draft.confidence)
+                } else {
+                    RepairEvidence::Tagged(draft.confidence)
+                };
+                if self.llama.is_aborted() {
+                    return ReadingSearch::Grammar;
+                }
+                if pool.add_repair(
+                    CandidateItem {
+                        text: text.into(),
+                        source: "kaeru_neural_typo".into(),
+                        score: 0.,
+                        edit_kind: EditKind::CommonSlip,
+                        reading_verified: verified,
+                    },
+                    delta,
+                    evidence,
+                ) {
+                    return ReadingSearch::Grammar;
+                }
+                if !unchanged || weak {
+                    search = ReadingSearch::Lexical;
+                }
+            }
         }
+        if let Some(alt) = self.local_repair(norm, text, &mut draft.alternatives) {
+            if pool.primary_exact().is_none_or(|c| c.text != alt) && !self.llama.is_aborted() {
+                pool.push(
+                    CandidateLayer::VerifiedTypoRepair,
+                    CandidateItem {
+                        text: alt,
+                        source: "kaeru_neural_typo".into(),
+                        score: 0.,
+                        edit_kind: EditKind::CommonSlip,
+                        reading_verified: true,
+                    },
+                );
+            }
+        }
+        search
+    }
+
+    fn local_repair(
+        &self,
+        norm: &str,
+        text: &str,
+        alternatives: &mut [(usize, i32, f32)],
+    ) -> Option<String> {
         let aligner = ReadingAligner::new(&self.lexical.kanji, None);
-        let verified = aligner.verifies_repair(norm, &text);
-        let delta = base.and_then(|exact| self.compare_naturalness_delta(context, exact, &text));
-        if self.llama.is_aborted() || delta.is_some_and(|d| d < -0.75) {
-            return;
+        alternatives.sort_by(|a, b| a.2.total_cmp(&b.2));
+        for &(at, token, _) in alternatives.iter() {
+            if self.llama.is_aborted() {
+                return None;
+            }
+            let other = if self.llama.is_eog(token) {
+                ""
+            } else {
+                let piece = self.llama.token_piece(token);
+                if piece.is_empty() {
+                    continue;
+                }
+                piece
+            };
+            if other == "ー" {
+                // A competing long vowel alone is weak evidence in borrowed words.
+                let Some((left, right)) = text.split_at_checked(at) else {
+                    continue;
+                };
+                let boundary = |c: char| !('ァ'..='ヺ').contains(&c) && c != 'ー';
+                let word = format!(
+                    "{}ー{}",
+                    left.rsplit(boundary).next()?,
+                    right.split(boundary).next()?
+                );
+                if !self
+                    .lexical
+                    .lexicon
+                    .exact_lookup(&normalize_hiragana(&word), 4)
+                    .iter()
+                    .any(|e| e.surface == word)
+                {
+                    continue;
+                }
+            }
+            if let Some(alt) = aligner.local_alternative(norm, text, at, other) {
+                if alt != text && !Self::has_tail_kata_corruption(&alt) {
+                    return Some(alt);
+                }
+            }
         }
-        pool.add_repair(
-            CandidateItem {
-                text,
-                source: "kaeru_neural_typo".into(),
-                score: 0.,
-                edit_kind: EditKind::CommonSlip,
-                reading_verified: verified,
-            },
-            delta,
-            Some(confidence),
-        );
+        None
     }
 
     pub(crate) fn expand_readings(
@@ -1300,7 +1395,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 continue;
             };
             blocked += count;
-            let Some(mut item) = items.into_iter().next() else {
+            let Some(mut item) = items.into_iter().max_by(|a, b| a.score.total_cmp(&b.score))
+            else {
                 continue;
             };
             let base = pool.primary_exact().map(|c| c.text.as_str());
@@ -1320,6 +1416,9 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 text != norm && text.chars().all(|c| ('\u{30a0}'..='\u{30ff}').contains(&c))
             });
             let minimum = match (kind, katakana) {
+                (EditKind::TrailingSlip, _) if item.reading_verified && item.score >= -0.5 => {
+                    f32::NEG_INFINITY
+                }
                 (EditKind::AdjacentKey, true) => -1.5,
                 (EditKind::AdjacentKey, false) => 1.5,
                 (_, true) => f32::NEG_INFINITY,
@@ -1328,7 +1427,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             if !self.llama.is_aborted() && delta.is_none_or(|d| d >= minimum) {
                 item.score = 0.;
                 item.source = "kaeru_neural_typo".into();
-                pool.add_repair(item, delta, None);
+                pool.add_repair(item, delta, RepairEvidence::Manual);
             }
         }
         blocked
@@ -2334,7 +2433,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         // Track free/reusable sequence pool: we use seq IDs 1..=beam_w (and copy via temp slots if needed)
         // Since we have up to `n_seq_max` slots, for clean parent->child KV branching we alternate
         // between two banks if `n_seq_max >= 2*beam_w + 1`, otherwise copy in topological order.
-        let use_two_banks = (self.llama.n_seq_max() as usize) > 2 * beam_w;
+        let use_two_banks = beam_w > 1 && (self.llama.n_seq_max() as usize) > 2 * beam_w;
         let mut cur_bank = 0usize;
 
         for _step in 1..max_steps {
@@ -2359,6 +2458,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
             for (bi, beam) in active.iter().enumerate() {
                 let top = top_k_log_probs(self.llama.logits_slice(logit_idxs[bi])?, top_k);
+                let mut best_continuation = f32::NEG_INFINITY;
                 for (tok, lp) in top {
                     if self.llama.is_stop_token(tok) {
                         if let Some(item) = finish(beam, lp, self.llama.is_eog(tok)) {
@@ -2367,6 +2467,10 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                             // Premature EOS (e.g. `やきかき -> 下記`) blocked mid-decoding!
                             blocked += 1;
                         }
+                        continue;
+                    }
+                    // Alignment only subtracts penalties. Stop tokens still finish independently.
+                    if beam_w == 1 && beam.log_prob + lp <= best_continuation {
                         continue;
                     }
                     let piece = self.llama.token_piece(tok);
@@ -2381,6 +2485,10 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     let mut next_text = beam.text.clone();
                     next_text.push_str(piece);
                     if seen_texts.insert(next_text.clone()) {
+                        if beam_w == 1 {
+                            best_continuation =
+                                best_continuation.max(beam.log_prob + lp - next_cur.min_penalty());
+                        }
                         proposals.push(Proposal {
                             parent_idx: bi,
                             tok,

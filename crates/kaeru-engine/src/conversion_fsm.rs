@@ -83,6 +83,12 @@ fn trace_stderr_enabled() -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadingSearch {
+    Grammar,
+    Lexical,
+}
+
 /// Internal FSM state carrier transitioning linearly from `ClassifyRoute` to `Done`.
 struct PipelineContext {
     route: ConversionRoute,
@@ -158,12 +164,12 @@ impl ConversionPipelineFsm {
                     Self::step_evaluate_typo(engine, &ctx)
                 }
                 PipelineStage::VerifyCorrection => {
-                    engine.verify_correction(
+                    let search = engine.verify_correction(
                         &ctx.norm,
                         &ctx.effective_req.left_context,
                         &mut ctx.pool,
                     );
-                    if !ctx.pool.needs_lexical_alternatives() {
+                    if search == ReadingSearch::Grammar {
                         ctx.variants.retain(|(_, kind, _)| {
                             matches!(kind, EditKind::ParticleSlip | EditKind::TrailingSlip)
                         });

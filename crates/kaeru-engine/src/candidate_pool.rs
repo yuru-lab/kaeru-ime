@@ -48,18 +48,43 @@ struct RepairSupport {
     can_lead: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RepairEvidence {
+    Manual,
+    Tagged(DraftConfidence),
+    SameReading(DraftConfidence),
+}
+
 impl DraftConfidence {
+    pub(crate) fn reliable_mean(self) -> bool {
+        self.mean_logp >= -0.15
+    }
+}
+
+impl RepairEvidence {
     fn supports_repair(self, delta: f32) -> bool {
-        let Some(change) = self.change_logp else {
+        let (confidence, same_reading) = match self {
+            Self::Manual => return false,
+            Self::Tagged(c) => (c, false),
+            Self::SameReading(c) => (c, true),
+        };
+        let Some(change) = confidence.change_logp else {
             return false;
         };
         // The changed token must beat all alternatives combined. An easy
         // prefix or suffix can otherwise mask an uncertain rewrite.
-        if !(change >= -std::f32::consts::LN_2 && self.mean_logp >= -0.15) {
+        if !(change >= -std::f32::consts::LN_2 && confidence.reliable_mean()) {
             return false;
         }
-        let decisive = change >= 0.8_f32.ln() && self.mean_logp >= 0.95_f32.ln();
-        delta >= if decisive { 0.75 } else { 1.5 }
+        let decisive = change >= 0.8_f32.ln() && confidence.mean_logp >= 0.95_f32.ln();
+        delta
+            >= if decisive {
+                0.75
+            } else if same_reading {
+                1.0
+            } else {
+                1.5
+            }
     }
 }
 
@@ -135,23 +160,20 @@ impl CandidatePool {
         &mut self,
         item: CandidateItem,
         delta: Option<f32>,
-        confidence: Option<DraftConfidence>,
-    ) {
+        evidence: RepairEvidence,
+    ) -> bool {
+        let mut can_lead = false;
         if let (Some(base), Some(delta)) = (self.primary_exact(), delta.filter(|d| d.is_finite())) {
+            can_lead = item.reading_verified && evidence.supports_repair(delta);
             self.repairs.push(RepairSupport {
                 base: base.text.clone(),
                 text: item.text.clone(),
                 delta,
-                can_lead: item.reading_verified
-                    && confidence.is_some_and(|c| c.supports_repair(delta)),
+                can_lead,
             });
         }
         self.push(CandidateLayer::VerifiedTypoRepair, item);
-    }
-    // A manual proposal must not crowd out other plausible spelling repairs.
-    pub(crate) fn needs_lexical_alternatives(&self) -> bool {
-        self.has_layer(CandidateLayer::VerifiedTypoRepair)
-            && !self.repairs.iter().any(|s| s.can_lead)
+        can_lead
     }
 
     pub(crate) fn support(&mut self, text: &str, model: f32, context: f32) {
@@ -484,19 +506,27 @@ mod tests {
     fn repair_needs_confirmation_against_the_actual_winner() {
         let mut pool = CandidatePool::new();
         pool.push(CandidateLayer::PrimaryExact, mk("ああ", EditKind::Exact));
-        assert!(!pool.needs_lexical_alternatives());
+        use RepairEvidence::{Manual, SameReading, Tagged};
         let strong = DraftConfidence {
             mean_logp: -0.01,
             change_logp: Some(-0.01),
         };
         for (delta, confirmed, first) in [
-            (3., None, "ああ"),
-            (0.5, Some(strong), "ああ"),
-            (3., Some(strong), "あ"),
-            (1., Some(strong), "あ"),
+            (
+                1.,
+                SameReading(DraftConfidence {
+                    mean_logp: -0.12,
+                    ..strong
+                }),
+                "あ",
+            ),
+            (3., Manual, "ああ"),
+            (0.5, Tagged(strong), "ああ"),
+            (3., Tagged(strong), "あ"),
+            (1., Tagged(strong), "あ"),
             (
                 3.,
-                Some(DraftConfidence {
+                Tagged(DraftConfidence {
                     change_logp: Some(-1.),
                     ..strong
                 }),
@@ -504,7 +534,7 @@ mod tests {
             ),
             (
                 3.,
-                Some(DraftConfidence {
+                Tagged(DraftConfidence {
                     change_logp: None,
                     ..strong
                 }),
@@ -512,7 +542,7 @@ mod tests {
             ),
             (
                 1.,
-                Some(DraftConfidence {
+                Tagged(DraftConfidence {
                     mean_logp: -0.12,
                     ..strong
                 }),
@@ -520,13 +550,13 @@ mod tests {
             ),
         ] {
             let mut trial = pool.clone();
-            trial.add_repair(mk("あ", EditKind::CommonSlip), Some(delta), confirmed);
-            assert_eq!(trial.needs_lexical_alternatives(), first == "ああ");
+            let can_lead = trial.add_repair(mk("あ", EditKind::CommonSlip), Some(delta), confirmed);
+            assert_eq!(can_lead, first == "あ");
             let (out, _) = trial.finalize(10);
             assert_eq!(out[0].text, first, "{delta}, {confirmed:?}");
             assert_eq!(out.len(), 2);
         }
-        pool.add_repair(mk("あ", EditKind::CommonSlip), Some(3.), Some(strong));
+        pool.add_repair(mk("あ", EditKind::CommonSlip), Some(3.), Tagged(strong));
         pool.promote_to_primary(vec![mk("別", EditKind::Exact)]);
         assert_eq!(pool.clone().finalize(10).0[0].text, "別");
         pool.push(CandidateLayer::PersonalExact, mk("登録", EditKind::Exact));
