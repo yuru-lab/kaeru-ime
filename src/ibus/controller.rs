@@ -283,13 +283,14 @@ impl IbusBridge {
         }
     }
 
-    pub fn new_with_user_config(mut session: Session) -> Self {
-        let config = crate::config::UserConfigHandle::load_default_or_create();
+    pub fn new_with_user_config(
+        mut session: Session,
+        config: crate::config::UserConfigHandle,
+    ) -> Self {
         let stats = if let Some(p) = config.path() {
             session
                 .engine
                 .configure_history_storage(crate::history::history_path_for(p));
-            eprintln!("Kaeru IME config loaded: {}", p.display());
             crate::stats::StatsTracker::with_path(crate::stats::stats_path_for(p))
         } else {
             crate::stats::StatsTracker::in_memory()

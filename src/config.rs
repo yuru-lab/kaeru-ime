@@ -1,3 +1,4 @@
+use crate::diag_log::{self, log, Cause, LogEvent, LogInit, Mode, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -592,11 +593,20 @@ pub fn load_pruned_suggestions(config_path: &Path, config: &UserConfig) -> Vec<C
         }
     }
     if pruned.len() != orig.len() {
-        if let Ok(body) = serde_json::to_string_pretty(&pruned) {
-            let _ = fs::write(&path, format!("{body}\n"));
-        }
+        save_suggestions(&path, &pruned);
     }
     pruned
+}
+
+fn save_suggestions(path: &Path, items: &[CompoundSuggestion]) {
+    match serde_json::to_string_pretty(items) {
+        Ok(body) => {
+            if let Err(e) = fs::write(path, format!("{body}\n")) {
+                Store::Suggestions.io_failed(&e);
+            }
+        }
+        Err(_) => Store::Suggestions.write_failed(Cause::Serialization),
+    }
 }
 
 pub fn record_compound_suggestion_with_limit(
@@ -639,9 +649,7 @@ pub fn record_compound_suggestion_with_limit(
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(body) = serde_json::to_string_pretty(&items) {
-        let _ = fs::write(&path, format!("{body}\n"));
-    }
+    save_suggestions(&path, &items);
     if notify && is_new {
         let msg = format!("「{reading} → {surface}」\nクリックして読みを微調整・登録");
         std::thread::spawn(move || {
@@ -703,6 +711,7 @@ fn resolve_settings_app_binary() -> Option<PathBuf> {
 pub struct UserConfigHandle {
     path: Option<PathBuf>,
     last_sig: Option<(SystemTime, u64)>,
+    last_reload_error: Option<Cause>,
     config: UserConfig,
 }
 
@@ -711,22 +720,43 @@ impl UserConfigHandle {
         Self {
             path: None,
             last_sig: None,
+            last_reload_error: None,
             config: config.sanitized(),
         }
     }
 
     pub fn load_default_or_create() -> Self {
-        let Some(path) = default_config_path() else {
-            return Self::in_memory(UserConfig::default());
-        };
-        if !path.exists() {
-            let _ = write_config(&path, &UserConfig::default());
-        }
+        Self::load(None)
+    }
+
+    pub fn for_resident(mode: Mode) -> Self {
+        Self::load(Some(mode))
+    }
+
+    fn load(mode: Option<Mode>) -> Self {
         let mut handle = Self {
-            path: Some(path),
+            path: default_config_path(),
             last_sig: None,
+            last_reload_error: None,
             config: UserConfig::default(),
         };
+        let Some(path) = handle.path() else {
+            return Self::in_memory(UserConfig::default());
+        };
+        // A custom config named "logs" must not be replaced by the log directory.
+        let can_log = path
+            .file_name()
+            .is_some_and(|name| !name.eq_ignore_ascii_case(std::ffi::OsStr::new("logs")));
+        if let Some(mode) = mode.filter(|_| can_log) {
+            diag_log::init(LogInit {
+                dir: path.with_file_name("logs"),
+                slow_conversion_ms: 100,
+            });
+            log(LogEvent::ProcessStart { mode });
+        }
+        if !path.exists() {
+            let _ = write_config(path, &handle.config);
+        }
         handle.reload_if_changed();
         handle
     }
@@ -740,33 +770,44 @@ impl UserConfigHandle {
     }
 
     pub fn reload_if_changed(&mut self) -> bool {
+        let result = self.try_reload();
+        if result == Ok(false) {
+            return false;
+        }
+        // Idle keystrokes retry an unreadable config. Do not log their timing.
+        let cause = result.err();
+        if cause.is_none() || self.last_reload_error != cause {
+            log(LogEvent::ConfigReload { cause });
+            self.last_reload_error = cause;
+        }
+        result.is_ok()
+    }
+
+    fn try_reload(&mut self) -> Result<bool, Cause> {
         let Some(path) = &self.path else {
-            return false;
+            return Ok(false);
         };
-        let Ok(meta) = fs::metadata(path) else {
-            return false;
-        };
+        let meta = fs::metadata(path).map_err(|e| Cause::from_io(&e))?;
         let sig = meta.modified().ok().map(|m| (m, meta.len()));
         if sig.is_some() && sig == self.last_sig {
-            return false;
+            return Ok(false);
         }
-        let Ok(raw) = fs::read_to_string(path) else {
-            return false;
-        };
-        if let Ok(parsed) = serde_json::from_str::<UserConfig>(&raw) {
-            self.config = parsed.sanitized();
-            self.last_sig = sig;
-            return true;
-        }
-        false
+        let raw = fs::read_to_string(path).map_err(|e| Cause::from_io(&e))?;
+        let parsed = serde_json::from_str::<UserConfig>(&raw).map_err(|_| Cause::InvalidConfig)?;
+        self.config = parsed.sanitized();
+        self.last_sig = sig;
+        Ok(true)
     }
 }
 
 pub fn write_config(path: &Path, config: &UserConfig) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create config dir: {e}"))?;
+        fs::create_dir_all(parent)
+            .inspect_err(|e| Store::Config.io_failed(e))
+            .map_err(|e| format!("failed to create config dir: {e}"))?;
     }
     let body = serde_json::to_string_pretty(config)
+        .inspect_err(|_| Store::Config.write_failed(Cause::Serialization))
         .map_err(|e| format!("failed to serialize config: {e}"))?;
     let payload = format!("{body}\n");
     // Atomic write-then-rename so a running IME daemon never reads a half-written config.json.
@@ -775,7 +816,9 @@ pub fn write_config(path: &Path, config: &UserConfig) -> Result<(), String> {
         return Ok(());
     }
     let _ = fs::remove_file(&tmp_path);
-    fs::write(path, payload).map_err(|e| format!("failed to write config: {e}"))
+    fs::write(path, payload)
+        .inspect_err(|e| Store::Config.io_failed(e))
+        .map_err(|e| format!("failed to write config: {e}"))
 }
 
 #[cfg(test)]

@@ -1,21 +1,22 @@
 //! Linux IBus C-FFI adapter (dynamically loads `libibus-1.0` and `libglib-2.0`).
-#[cfg(unix)]
 use super::controller::IbusBridge;
 #[cfg(unix)]
 use super::protocol::*;
 #[cfg(unix)]
 use super::stdio::detect_system_xkb_layout;
-use crate::interaction::Session;
-#[cfg(unix)]
-use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
+use crate::diag_log::{log, Cause, LogEvent, Outcome, Step};
 #[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 #[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(unix)]
 mod native_ibus {
     use super::*;
+    use crate::diag_log::Op;
+    use crate::ibus::bridge_failure;
 
     extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -108,27 +109,27 @@ mod native_ibus {
     unsafe impl Send for IbusFfi {}
     unsafe impl Sync for IbusFfi {}
 
-    unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
+    unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, Cause> {
         let c_name = CString::new(name).unwrap();
         let ptr = dlsym(handle, c_name.as_ptr());
         if ptr.is_null() {
-            return Err(format!("missing symbol {name}"));
+            return Err(Cause::IncompatibleLibrary);
         }
         Ok(std::mem::transmute_copy(&ptr))
     }
 
-    unsafe fn load_ibus_ffi() -> Result<IbusFfi, String> {
+    unsafe fn load_ibus_ffi() -> Result<IbusFfi, Cause> {
         let ibus = dlopen(c"libibus-1.0.so.5".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
         if ibus.is_null() {
-            return Err("libibus-1.0.so.5 is not available on this system".into());
+            return Err(Cause::LibraryRefused);
         }
         let gobj = dlopen(c"libgobject-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
         if gobj.is_null() {
-            return Err("libgobject-2.0.so.0 is not available on this system".into());
+            return Err(Cause::LibraryRefused);
         }
         let glib = dlopen(c"libglib-2.0.so.0".as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
         if glib.is_null() {
-            return Err("libglib-2.0.so.0 is not available on this system".into());
+            return Err(Cause::LibraryRefused);
         }
         Ok(IbusFfi {
             ibus_init: load_sym(ibus, "ibus_init")?,
@@ -354,7 +355,7 @@ mod native_ibus {
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
                 st.pending_timers.remove(&(engine as usize));
-                if let Ok(action) = st.bridge.poll(&ctx_id) {
+                if let Ok(action) = st.bridge.poll(&ctx_id).map_err(bridge_failure(Op::Poll)) {
                     if action.handled || action.dismiss_ui {
                         let NativeDaemonState {
                             ffi,
@@ -482,7 +483,11 @@ mod native_ibus {
                 (st.ffi.g_source_remove)(old_gid);
             }
         }
-        match st.bridge.process_key_event(&ctx_id, keyval, keycode, state) {
+        match st
+            .bridge
+            .process_key_event(&ctx_id, keyval, keycode, state)
+            .map_err(bridge_failure(Op::KeyEvent))
+        {
             Ok(action) => {
                 let now_direct = st.bridge.is_direct_mode(&ctx_id);
                 let NativeDaemonState {
@@ -539,10 +544,7 @@ mod native_ibus {
                     0
                 }
             }
-            Err(err) => {
-                eprintln!("Kaeru IME key event error: {err}");
-                0
-            }
+            Err(_) => 0,
         }
     }
 
@@ -702,7 +704,11 @@ mod native_ibus {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
-                if let Ok(action) = st.bridge.candidate_clicked(&ctx_id, index as usize) {
+                if let Ok(action) = st
+                    .bridge
+                    .candidate_clicked(&ctx_id, index as usize)
+                    .map_err(bridge_failure(Op::CandidateClicked))
+                {
                     if action.handled {
                         let NativeDaemonState {
                             ffi,
@@ -938,23 +944,21 @@ mod native_ibus {
         1 // G_SOURCE_CONTINUE
     }
 
-    pub fn run_ibus_daemon_component(session: Session) -> Result<(), String> {
+    pub(super) fn start(bridge: IbusBridge) -> Result<unsafe extern "C" fn(), Cause> {
         unsafe {
             let ffi = load_ibus_ffi()?;
             (ffi.ibus_init)();
             let bus = (ffi.ibus_bus_new)();
             if bus.is_null() || (ffi.ibus_bus_is_connected)(bus) == 0 {
-                return Err(
-                    "cannot connect to ibus-daemon (check IBUS_ADDRESS or running session)".into(),
-                );
+                return Err(Cause::IbusUnavailable);
             }
             let conn = (ffi.ibus_bus_get_connection)(bus);
             if conn.is_null() {
-                return Err("ibus-daemon D-Bus connection unavailable".into());
+                return Err(Cause::IbusUnavailable);
             }
             let factory = (ffi.ibus_factory_new)(conn);
             if factory.is_null() {
-                return Err("failed to create IBusFactory".into());
+                return Err(Cause::IbusRegistration);
             }
             let connect = ffi.g_signal_connect_data;
             let register_comp = ffi.ibus_bus_register_component;
@@ -968,7 +972,7 @@ mod native_ibus {
                 ffi,
                 connection: conn as usize,
                 engine_seq: 0,
-                bridge: IbusBridge::new_with_user_config(session),
+                bridge,
                 pending_timers: HashMap::new(),
                 pending_ghosts: HashMap::new(),
             }));
@@ -1019,23 +1023,37 @@ mod native_ibus {
             );
             comp_add_engine(comp, desc);
             if register_comp(bus, comp) == 0 {
-                return Err("ibus_bus_register_component failed".into());
+                return Err(Cause::IbusRegistration);
             }
             request_name(bus, c"org.freedesktop.IBus.KaeruIme".as_ptr(), 0);
-            eprintln!("IBus component ready: org.freedesktop.IBus.KaeruIme (engine: kaeru-ime)");
-            main_loop();
-            Ok(())
+            Ok(main_loop)
         }
     }
 }
 
-#[cfg(unix)]
-pub fn run_ibus_daemon_component(session: Session) -> Result<(), String> {
-    native_ibus::run_ibus_daemon_component(session)
+pub fn run_ibus_daemon_component(bridge: IbusBridge) -> Result<(), Cause> {
+    let start = std::time::Instant::now();
+    #[cfg(unix)]
+    let result = native_ibus::start(bridge);
+    #[cfg(not(unix))]
+    let result: Result<unsafe extern "C" fn(), Cause> = {
+        drop(bridge);
+        Err(Cause::UnsupportedPlatform)
+    };
+    let elapsed = start.elapsed();
+    let main_loop = result.inspect_err(|&cause| {
+        log(LogEvent::StartupFailed {
+            step: Step::Ibus,
+            elapsed,
+            cause,
+        });
+    })?;
+    log(LogEvent::StartupStep {
+        step: Step::Ibus,
+        elapsed,
+        outcome: Outcome::Ok,
+    });
+    log(LogEvent::Ready);
+    unsafe { main_loop() };
+    Ok(())
 }
-
-#[cfg(not(unix))]
-pub fn run_ibus_daemon_component(_session: Session) -> Result<(), String> {
-    Err("IBus daemon component is only supported on Linux/Unix".into())
-}
-

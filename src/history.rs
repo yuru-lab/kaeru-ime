@@ -1,5 +1,6 @@
 //! Opt-in local input learning history with optional JSON persistence (`history.json`).
 //! Strictly excludes password, PIN, private fields, and secret/symbol-mixed strings.
+use crate::diag_log::{Cause, Store};
 use crate::{Candidate, InputKind, Request};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -257,12 +258,17 @@ pub fn load_history_file_with_limit(path: &Path, max_entries: usize) -> HistoryF
 
 pub fn save_history_file(path: &Path, file: &HistoryFile) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create history dir: {e}"))?;
+        fs::create_dir_all(parent)
+            .inspect_err(|e| Store::History.io_failed(e))
+            .map_err(|e| format!("failed to create history dir: {e}"))?;
     }
     let body = serde_json::to_string_pretty(file)
+        .inspect_err(|_| Store::History.write_failed(Cause::Serialization))
         .map_err(|e| format!("failed to serialize history: {e}"))?;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, format!("{body}\n")).map_err(|e| format!("failed to write history: {e}"))?;
+    fs::write(&tmp, format!("{body}\n"))
+        .inspect_err(|e| Store::History.io_failed(e))
+        .map_err(|e| format!("failed to write history: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -272,10 +278,12 @@ pub fn save_history_file(path: &Path, file: &HistoryFile) -> Result<(), String> 
     {
         let _ = fs::remove_file(path);
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed to replace history file: {e}")
-    })
+    fs::rename(&tmp, path)
+        .inspect_err(|e| Store::History.io_failed(e))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("failed to replace history file: {e}")
+        })
 }
 
 pub fn load_history_entries(path: &Path) -> Vec<HistoryEntry> {

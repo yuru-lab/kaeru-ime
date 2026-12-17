@@ -5,12 +5,23 @@
 //! - This single resident server holds the 210 MiB neural model (`zenz-v3.2-small`, SudachiDict `.klex`,
 //!   and Micro-GraphRAG `.kgraph`) and shares one `IbusBridge` (with per-window `context_id` isolation!)
 //!   across all connected applications via a Low-Integrity / AppContainer-accessible Named Pipe.
-use crate::interaction::Session;
+use crate::diag_log::{log, Cause, IpcOp, LogEvent};
+use crate::ibus::IbusBridge;
+
+fn ipc_failed(op: IpcOp, cause: Cause) -> Cause {
+    log(LogEvent::Ipc {
+        op,
+        cause: Some(cause),
+    });
+    cause
+}
 
 #[cfg(windows)]
-pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
-    use crate::ibus::{handle_stdio_command_json, IbusBridge};
+pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
+    use crate::diag_log::Op;
+    use crate::ibus::{handle_stdio_command_json, request_failed};
     use std::ffi::c_void;
+    use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::{Arc, Mutex};
 
@@ -21,7 +32,7 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
-    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const ERROR_PIPE_CONNECTED: i32 = 535;
     const SDDL_REVISION_1: u32 = 1;
 
     #[repr(C)]
@@ -60,7 +71,6 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
             lp_overlapped: *mut c_void,
         ) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
-        fn GetLastError() -> u32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
@@ -81,7 +91,7 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
             .collect()
     }
 
-    fn write_all_pipe(handle: Handle, mut data: &[u8]) -> Result<(), String> {
+    fn write_all_pipe(handle: Handle, mut data: &[u8]) -> Result<(), Cause> {
         while !data.is_empty() {
             let mut written: u32 = 0;
             let ok = unsafe {
@@ -93,23 +103,28 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
                     std::ptr::null_mut(),
                 )
             };
-            if ok == 0 || written == 0 {
-                return Err("WriteFile failed".into());
+            if ok == 0 {
+                return Err(ipc_failed(
+                    IpcOp::Write,
+                    Cause::from_io(&io::Error::last_os_error()),
+                ));
+            }
+            if written == 0 {
+                return Err(ipc_failed(IpcOp::Write, Cause::WriteZero));
             }
             data = &data[written as usize..];
         }
         Ok(())
     }
 
-    let bridge = Arc::new(Mutex::new(IbusBridge::new_with_user_config(session)));
+    let bridge = Arc::new(Mutex::new(bridge));
     let pipe_name = to_wide_nul(r"\\.\pipe\kaeru-ime-v2");
     // Allow Everyone (WD) + ALL APPLICATION PACKAGES (AC, Notepad/UWP/Edge)
     // + ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2, LPAC: SearchHost / StartMenuExperienceHost / TextInputHost)
     // + Low Integrity (LW)
     let sddl = to_wide_nul("D:(A;;GA;;;WD)(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)");
 
-    eprintln!("[kaeru-tsf-server] listening on \\\\.\\pipe\\kaeru-ime-v2");
-
+    let mut ready = false;
     loop {
         let mut sd: *mut c_void = std::ptr::null_mut();
         let sd_ok = unsafe {
@@ -120,6 +135,9 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
                 std::ptr::null_mut(),
             )
         };
+        if sd_ok == 0 {
+            ipc_failed(IpcOp::Security, Cause::from_io(&io::Error::last_os_error()));
+        }
         let mut sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
             lp_security_descriptor: if sd_ok != 0 { sd } else { std::ptr::null_mut() },
@@ -141,29 +159,42 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
                 },
             )
         };
+        // LocalFree can overwrite the pipe creation error.
+        let create_error = (handle == INVALID_HANDLE_VALUE).then(io::Error::last_os_error);
         if !sd.is_null() {
             unsafe {
                 LocalFree(sd);
             }
         }
-        if handle == INVALID_HANDLE_VALUE {
-            let err = unsafe { GetLastError() };
-            return Err(format!("CreateNamedPipeW failed with Win32 error {err}"));
+        if let Some(e) = create_error {
+            return Err(ipc_failed(IpcOp::Create, Cause::from_io(&e)));
+        }
+        if !ready {
+            log(LogEvent::Ready);
+            ready = true;
         }
 
         let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
-        if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-            unsafe {
-                CloseHandle(handle);
+        if connected == 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() != Some(ERROR_PIPE_CONNECTED) {
+                ipc_failed(IpcOp::Connect, Cause::from_io(&e));
+                unsafe {
+                    CloseHandle(handle);
+                }
+                continue;
             }
-            continue;
         }
+        log(LogEvent::Ipc {
+            op: IpcOp::Connect,
+            cause: None,
+        });
 
         let bridge_clone = Arc::clone(&bridge);
         std::thread::spawn(move || {
             let mut acc: Vec<u8> = Vec::with_capacity(1024);
             let mut buf = [0u8; 4096];
-            loop {
+            'client: loop {
                 let mut read_bytes: u32 = 0;
                 let ok = unsafe {
                     ReadFile(
@@ -174,7 +205,11 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
                         std::ptr::null_mut(),
                     )
                 };
-                if ok == 0 || read_bytes == 0 {
+                if ok == 0 {
+                    ipc_failed(IpcOp::Read, Cause::from_io(&io::Error::last_os_error()));
+                    break;
+                }
+                if read_bytes == 0 {
                     break;
                 }
                 acc.extend_from_slice(&buf[..read_bytes as usize]);
@@ -182,51 +217,51 @@ pub fn run_tsf_pipe_server(session: Session) -> Result<(), String> {
                     let raw_line: Vec<u8> = acc.drain(..=nl).collect();
                     let text = match std::str::from_utf8(&raw_line) {
                         Ok(s) => s.trim(),
-                        Err(_) => continue,
+                        Err(_) => {
+                            request_failed(Op::Parse, Cause::InvalidCommand);
+                            continue;
+                        }
                     };
                     if text.is_empty() {
                         continue;
                     }
                     let resp_line = {
                         let Ok(mut guard) = bridge_clone.lock() else {
-                            break;
+                            request_failed(Op::Read, Cause::BridgePoisoned);
+                            break 'client;
                         };
                         match handle_stdio_command_json(&mut guard, text) {
                             Ok(Some(val)) => format!("{val}\n"),
                             Ok(None) => {
                                 let _ = write_all_pipe(handle, b"{\"type\":\"shutdown\"}\n");
-                                unsafe {
-                                    DisconnectNamedPipe(handle);
-                                    CloseHandle(handle);
-                                }
-                                return;
+                                break 'client;
                             }
-                            Err(e) => {
+                            Err((_, e)) => {
                                 format!("{}\n", serde_json::json!({"type": "error", "error": e}))
                             }
                         }
                     };
                     if write_all_pipe(handle, resp_line.as_bytes()).is_err() {
-                        unsafe {
-                            DisconnectNamedPipe(handle);
-                            CloseHandle(handle);
-                        }
-                        return;
+                        break 'client;
                     }
                 }
                 if acc.len() > 32 * 1024 {
+                    request_failed(Op::Read, Cause::LineTooLong);
                     acc.clear();
                 }
             }
-            unsafe {
-                DisconnectNamedPipe(handle);
-                CloseHandle(handle);
-            }
+            let disconnected = unsafe { DisconnectNamedPipe(handle) };
+            let cause = (disconnected == 0).then(|| Cause::from_io(&io::Error::last_os_error()));
+            unsafe { CloseHandle(handle) };
+            log(LogEvent::Ipc {
+                op: IpcOp::Disconnect,
+                cause,
+            });
         });
     }
 }
 
 #[cfg(not(windows))]
-pub fn run_tsf_pipe_server(_session: Session) -> Result<(), String> {
-    Err("tsf-server is only supported on Windows".into())
+pub fn run_tsf_pipe_server(_bridge: IbusBridge) -> Result<(), Cause> {
+    Err(ipc_failed(IpcOp::Create, Cause::UnsupportedPlatform))
 }

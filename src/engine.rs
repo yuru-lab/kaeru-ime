@@ -1,3 +1,4 @@
+use crate::diag_log::{log, Ai, LogEvent, Route};
 use crate::dictionary::Dictionary;
 use crate::history::History;
 use crate::model::{CancellationToken, Reranker};
@@ -339,6 +340,7 @@ impl Engine {
         if current.snapshot.revision != revision {
             return None;
         }
+        let was_waiting = current.waiting;
         if let Some(rx) = &self.rx {
             if let Some(message) = rx.lock().unwrap().take() {
                 if message.revision == revision && current.waiting {
@@ -371,6 +373,19 @@ impl Engine {
             current.waiting = false;
             current.snapshot.detail = "deadline_fallback".into();
             current.snapshot.total_us = current.start.elapsed().as_micros() as u64;
+        }
+        if was_waiting && !current.waiting {
+            log(LogEvent::SlowConversion {
+                route: Route::Dictionary,
+                reading_len: current.request.reading.chars().count(),
+                candidates: current.snapshot.candidates.len(),
+                elapsed: Duration::from_micros(current.snapshot.total_us),
+                ai: match current.snapshot.detail.as_str() {
+                    "deadline_fallback" => Ai::Deadline,
+                    "model_error_fallback" => Ai::Failed,
+                    _ => Ai::Used,
+                },
+            });
         }
         Some(current.snapshot.clone())
     }

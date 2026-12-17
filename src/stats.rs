@@ -1,4 +1,5 @@
 //! Privacy-preserving local usage counters (numeric metrics only; zero typed text stored).
+use crate::diag_log::{Cause, Store};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -81,12 +82,17 @@ pub fn load_stats(path: &Path) -> LocalStats {
 
 pub fn save_stats(path: &Path, stats: &LocalStats) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create stats dir: {e}"))?;
+        fs::create_dir_all(parent)
+            .inspect_err(|e| Store::Stats.io_failed(e))
+            .map_err(|e| format!("failed to create stats dir: {e}"))?;
     }
     let body = serde_json::to_string_pretty(stats)
+        .inspect_err(|_| Store::Stats.write_failed(Cause::Serialization))
         .map_err(|e| format!("failed to serialize stats: {e}"))?;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, format!("{body}\n")).map_err(|e| format!("failed to write stats: {e}"))?;
+    fs::write(&tmp, format!("{body}\n"))
+        .inspect_err(|e| Store::Stats.io_failed(e))
+        .map_err(|e| format!("failed to write stats: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -96,10 +102,12 @@ pub fn save_stats(path: &Path, stats: &LocalStats) -> Result<(), String> {
     {
         let _ = fs::remove_file(path);
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed to replace stats file: {e}")
-    })
+    fs::rename(&tmp, path)
+        .inspect_err(|e| Store::Stats.io_failed(e))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("failed to replace stats file: {e}")
+        })
 }
 
 pub fn reset_stats_file(path: &Path) -> Result<LocalStats, String> {

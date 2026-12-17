@@ -1,7 +1,8 @@
 //! JSONL stdio protocol server (used by macOS InputMethodKit, CLI, and protocol tests)
 //! and IBus component XML generator.
 use super::controller::IbusBridge;
-use crate::interaction::Session;
+use super::{bridge_failure, request_failed};
+use crate::diag_log::{log, Cause, LogEvent, Op};
 use kaeru_engine::{ImeKey, ImeModifiers};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -103,29 +104,38 @@ fn default_context_id() -> String {
 pub fn handle_stdio_command_json(
     bridge: &mut IbusBridge,
     text: &str,
-) -> Result<Option<Value>, String> {
-    let cmd: StdioCommand =
-        serde_json::from_str(text).map_err(|e| format!("invalid ibus-stdio command: {e}"))?;
+) -> Result<Option<Value>, (Cause, String)> {
+    let cmd: StdioCommand = serde_json::from_str(text).map_err(|e| {
+        (
+            request_failed(Op::Parse, Cause::InvalidCommand),
+            format!("invalid ibus-stdio command: {e}"),
+        )
+    })?;
     let response = match cmd {
         StdioCommand::ImeKeyEvent {
             context_id,
             key,
             mods,
-        } => serde_json::to_value(bridge.process_ime_key(&context_id, key, mods)?).unwrap(),
+        } => serde_json::to_value(
+            bridge
+                .process_ime_key(&context_id, key, mods)
+                .map_err(bridge_failure(Op::KeyEvent))?,
+        )
+        .unwrap(),
         StdioCommand::KeyEvent {
             context_id,
             keyval,
             keycode,
             state,
-        } => serde_json::to_value(bridge.process_key_event(
-            &context_id,
-            keyval,
-            keycode,
-            state,
-        )?)
+        } => serde_json::to_value(
+            bridge
+                .process_key_event(&context_id, keyval, keycode, state)
+                .map_err(bridge_failure(Op::KeyEvent))?,
+        )
         .unwrap(),
         StdioCommand::Poll { context_id } => {
-            serde_json::to_value(bridge.poll(&context_id)?).unwrap()
+            serde_json::to_value(bridge.poll(&context_id).map_err(bridge_failure(Op::Poll))?)
+                .unwrap()
         }
         StdioCommand::FocusIn { context_id, app_id } => {
             if let Some(app) = app_id.as_deref() {
@@ -152,9 +162,12 @@ pub fn handle_stdio_command_json(
             bridge.set_surrounding_text(&context_id, &text, cursor_pos);
             json!({"type": "surrounding_ok"})
         }
-        StdioCommand::CandidateClicked { context_id, index } => {
-            serde_json::to_value(bridge.candidate_clicked(&context_id, index)?).unwrap()
-        }
+        StdioCommand::CandidateClicked { context_id, index } => serde_json::to_value(
+            bridge
+                .candidate_clicked(&context_id, index)
+                .map_err(bridge_failure(Op::CandidateClicked))?,
+        )
+        .unwrap(),
         StdioCommand::PageUp { context_id } => {
             serde_json::to_value(bridge.page_step(&context_id, -1)).unwrap()
         }
@@ -167,9 +180,12 @@ pub fn handle_stdio_command_json(
         StdioCommand::CursorDown { context_id } => {
             serde_json::to_value(bridge.cursor_step(&context_id, 1)).unwrap()
         }
-        StdioCommand::Reconvert { context_id, text } => {
-            serde_json::to_value(bridge.reconvert(&context_id, &text)?).unwrap()
-        }
+        StdioCommand::Reconvert { context_id, text } => serde_json::to_value(
+            bridge
+                .reconvert(&context_id, &text)
+                .map_err(bridge_failure(Op::Reconvert))?,
+        )
+        .unwrap(),
         StdioCommand::History { enabled } => {
             bridge.session.engine.set_history(enabled);
             json!({
@@ -184,31 +200,29 @@ pub fn handle_stdio_command_json(
     Ok(Some(response))
 }
 
-pub fn run_stdio(session: Session) -> Result<(), String> {
-    run_stdio_inner(IbusBridge::new(session))
-}
-
-pub fn run_stdio_with_user_config(session: Session) -> Result<(), String> {
-    run_stdio_inner(IbusBridge::new_with_user_config(session))
-}
-
-fn run_stdio_inner(mut bridge: IbusBridge) -> Result<(), String> {
+pub fn run_stdio(mut bridge: IbusBridge) -> Result<(), (Cause, String)> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
-    let ready = json!({
+    let mut send = |response: Value| {
+        writeln!(stdout, "{response}")
+            .and_then(|_| stdout.flush())
+            .map_err(|e| (request_failed(Op::Write, Cause::from_io(&e)), e.to_string()))
+    };
+    send(json!({
         "type": "ready",
         "protocol": "kaeru-ibus-stdio-v1",
         "status": bridge.session.status(),
-    });
-    writeln!(stdout, "{ready}").map_err(|e| e.to_string())?;
-    stdout.flush().map_err(|e| e.to_string())?;
+    }))?;
+    log(LogEvent::Ready);
 
     let mut reader = BufReader::new(stdin.lock());
     loop {
         let mut line = Vec::new();
         let mut chunk = [0u8; 1024];
         loop {
-            let available = reader.fill_buf().map_err(|e| e.to_string())?;
+            let available = reader
+                .fill_buf()
+                .map_err(|e| (request_failed(Op::Read, Cause::from_io(&e)), e.to_string()))?;
             if available.is_empty() {
                 return Ok(());
             }
@@ -222,22 +236,27 @@ fn run_stdio_inner(mut bridge: IbusBridge) -> Result<(), String> {
             reader.consume(n);
             line.extend_from_slice(&chunk[..n]);
             if line.len() > 16 * 1024 {
-                return Err("ibus-stdio line exceeds 16 KiB".into());
+                return Err((
+                    request_failed(Op::Read, Cause::LineTooLong),
+                    "ibus-stdio line exceeds 16 KiB".into(),
+                ));
             }
         }
         let text = std::str::from_utf8(&line)
-            .map_err(|_| "ibus-stdio input must be UTF-8")?
+            .map_err(|_| {
+                (
+                    request_failed(Op::Parse, Cause::InvalidCommand),
+                    "ibus-stdio input must be UTF-8".into(),
+                )
+            })?
             .trim();
         if text.is_empty() {
             continue;
         }
         let Some(response) = handle_stdio_command_json(&mut bridge, text)? else {
-            writeln!(stdout, "{}", json!({"type": "shutdown"})).map_err(|e| e.to_string())?;
-            stdout.flush().map_err(|e| e.to_string())?;
-            return Ok(());
+            return send(json!({"type": "shutdown"}));
         };
-        writeln!(stdout, "{response}").map_err(|e| e.to_string())?;
-        stdout.flush().map_err(|e| e.to_string())?;
+        send(response)?;
     }
 }
 
@@ -307,4 +326,3 @@ pub fn component_xml_with_layout(exec_command: &str, layout: &str) -> String {
 "#
     )
 }
-

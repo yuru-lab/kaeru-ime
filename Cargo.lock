@@ -1772,6 +1772,7 @@ dependencies = [
 name = "kaeru-ime"
 version = "0.1.2"
 dependencies = [
+ "chrono",
  "kaeru-engine",
  "libc",
  "serde",
