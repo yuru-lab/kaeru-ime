@@ -829,7 +829,7 @@ impl IbusBridge {
         let event = if failed {
             Event::TimerFailed(id)
         } else {
-            let result = previous.filter(|j| now < j.deadline).and_then(|job| {
+            let result = comp.prediction.collectable_job(now).and_then(|job| {
                 if job.kind != Kind::Rerank {
                     return self.predictions.result(job);
                 }

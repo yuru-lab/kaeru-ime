@@ -837,6 +837,29 @@ impl LlamaRuntime {
             }
         }
 
+        let last_idx = self.decode_prefix(0, prefix, lcp)?;
+        self.cached_prefix.extend_from_slice(prefix);
+        Ok(last_idx)
+    }
+
+    /// Keep the conversion prompt on seq 0 for Space. Seeds use seqs 1 through 3.
+    pub(crate) fn prediction_prefix(&mut self, prefix: &[i32]) -> Result<(i32, i32), String> {
+        if self.n_seq_max < 5
+            || prefix.is_empty()
+            || self.cached_prefix.is_empty()
+            || self.cached_prefix.len() + prefix.len() + 64 >= self.n_ctx as usize
+        {
+            return self.eval_prefix_cached(prefix).map(|idx| (0, idx));
+        }
+        self.check_job()?;
+        self.keep_only_seq(0);
+        self.rm_seq(0, self.cached_prefix.len() as i32, -1);
+        let seq = self.n_seq_max as i32 - 1;
+        let idx = self.decode_prefix(seq, prefix, 0)?;
+        Ok((seq, idx))
+    }
+
+    fn decode_prefix(&mut self, seq: i32, prefix: &[i32], lcp: usize) -> Result<i32, String> {
         let delta = &prefix[lcp..];
         let mut last_idx = 0i32;
         let chunk_size = (self.n_batch as usize).clamp(1, 256);
@@ -846,7 +869,7 @@ impl LlamaRuntime {
             let is_final_chunk = end == delta.len();
             unsafe { (self.api.batch_ext_clear)(self.batch) };
             for (i, &tok) in delta[offset..end].iter().enumerate() {
-                let idx = unsafe { (self.api.batch_ext_add_token)(self.batch, 0, tok) };
+                let idx = unsafe { (self.api.batch_ext_add_token)(self.batch, seq, tok) };
                 let pos = (lcp + offset + i) as i32;
                 unsafe { (self.api.batch_ext_set_pos)(self.batch, idx, &pos) };
                 if is_final_chunk && i + 1 == end - offset {
@@ -861,7 +884,6 @@ impl LlamaRuntime {
             }
             offset = end;
         }
-        self.cached_prefix.extend_from_slice(prefix);
         Ok(last_idx)
     }
 
@@ -924,8 +946,8 @@ impl LlamaRuntime {
             return Ok(Vec::new());
         }
         let first_idx = self.eval_prefix_cached(prefix)?;
-        let first_logits = self.logits_slice(first_idx)?.to_vec();
-        let first_lse = log_sum_exp(&first_logits);
+        let first_logits = self.logits_slice(first_idx)?;
+        let first_lse = log_sum_exp(first_logits);
 
         let prefix_len = prefix.len() as i32;
         let mut scores = vec![0.0f32; suffixes.len()];
@@ -1058,6 +1080,10 @@ pub fn log_sum_exp(logits: &[f32]) -> f32 {
             max_v = v;
         }
     }
+    log_sum_exp_with_max(logits, max_v)
+}
+
+fn log_sum_exp_with_max(logits: &[f32], max_v: f32) -> f32 {
     if !max_v.is_finite() {
         return 0.0;
     }
@@ -1068,13 +1094,23 @@ pub fn log_sum_exp(logits: &[f32]) -> f32 {
     max_v + (sum.ln() as f32)
 }
 
+/// Greedy decoding needs only the first maximum, without probability normalization.
+pub(crate) fn greedy_token(logits: &[f32]) -> Option<i32> {
+    let mut best = 0;
+    for (i, &v) in logits.iter().enumerate().skip(1) {
+        if v > logits[best] {
+            best = i;
+        }
+    }
+    (!logits.is_empty()).then_some(best as i32)
+}
+
 /// Extracts top-K `(token_id, log_prob)` pairs from `logits` without full sorting.
 pub fn top_k_log_probs(logits: &[f32], k: usize) -> Vec<(i32, f32)> {
     let k = k.min(logits.len());
     if k == 0 {
         return Vec::new();
     }
-    let lse = log_sum_exp(logits);
     let mut best: Vec<(i32, f32)> = Vec::with_capacity(k + 1);
     let mut min_in_best = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -1094,9 +1130,11 @@ pub fn top_k_log_probs(logits: &[f32], k: usize) -> Vec<(i32, f32)> {
             min_in_best = best[k - 1].1;
         }
     }
-    if best.len() < k {
-        best.sort_by(|a, b| b.1.total_cmp(&a.1));
-    }
+    let lse = if best[0].1.is_finite() {
+        log_sum_exp_with_max(logits, best[0].1)
+    } else {
+        log_sum_exp(logits)
+    };
     for item in &mut best {
         item.1 -= lse;
     }
@@ -1115,3 +1153,10 @@ pub fn trim_process_heap() {
 
 #[cfg(not(target_os = "linux"))]
 pub fn trim_process_heap() {}
+
+#[test]
+fn greedy_token_matches_first_rank_even_on_ties() {
+    for logits in [&[][..], &[0.0], &[0.0, -1.0, 1.0, 1.0], &[-3.0, -3.0]] {
+        assert_eq!(greedy_token(logits), top_k_log_probs(logits, 1).first().map(|p| p.0));
+    }
+}

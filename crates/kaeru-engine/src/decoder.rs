@@ -7,7 +7,7 @@ use crate::english::EnglishAssist;
 use crate::graph::KnowledgeGraph;
 use crate::lattice::LatticeBuilder;
 use crate::lexicon::{KanjiReadingsTable, LexiconProvider};
-use crate::llama_ffi::{top_k_log_probs, InferenceLimits, LlamaConfig, LlamaRuntime};
+use crate::llama_ffi::{greedy_token, top_k_log_probs, InferenceLimits, LlamaConfig, LlamaRuntime};
 use crate::personal::PersonalIndex;
 use crate::reading_cursor::{CursorState, ReadingAligner};
 use crate::tankanji::TankanjiIndex;
@@ -718,8 +718,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 if self.llama.is_aborted() {
                     break;
                 }
-                let top = top_k_log_probs(self.llama.logits_slice(idx)?, 1);
-                let Some(&(tok, _)) = top.first() else {
+                let Some(tok) = greedy_token(self.llama.logits_slice(idx)?) else {
                     break;
                 };
                 if self.llama.is_stop_token(tok) {
@@ -972,8 +971,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 if self.llama.is_aborted() {
                     break;
                 }
-                let top = top_k_log_probs(self.llama.logits_slice(idx)?, 1);
-                let Some(&(tok, _)) = top.first() else {
+                let Some(tok) = greedy_token(self.llama.logits_slice(idx)?) else {
                     break;
                 };
                 if self.llama.is_stop_token(tok) {
@@ -1346,8 +1344,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 break;
             }
             let logits = self.llama.logits_slice(cur_logits_idx)?;
-            let top = top_k_log_probs(logits, 1);
-            let Some(&(tok, _lp)) = top.first() else {
+            let Some(tok) = greedy_token(logits) else {
                 break;
             };
             if self.llama.is_stop_token(tok) {
@@ -3681,7 +3678,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             if pref.is_empty() || pref.len() + 12 >= lm.n_ctx() as usize {
                 return Ok(Vec::new());
             }
-            let first_idx = lm.eval_prefix_cached(&pref)?;
+            let (source, first_idx) = lm.prediction_prefix(&pref)?;
             let pref_len = pref.len() as i32;
             let top = top_k_log_probs(lm.logits_slice(first_idx)?, 12);
 
@@ -3723,7 +3720,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 }
                 let seq_id = (bi + 1) as i32;
                 lm.rm_seq(seq_id, -1, -1);
-                lm.cp_seq(0, seq_id, 0, pref_len);
+                lm.cp_seq(source, seq_id, 0, pref_len);
                 let mut cont = first_piece;
                 let mut cur_tok = first_tok;
 
@@ -3905,7 +3902,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             if pref.is_empty() || pref.len() + 10 >= self.llama.n_ctx() as usize {
                 return Ok(Vec::new());
             }
-            let first_idx = self.llama.eval_prefix_cached(&pref)?;
+            let (source, first_idx) = self.llama.prediction_prefix(&pref)?;
             let pref_len = pref.len() as i32;
             let top = top_k_log_probs(self.llama.logits_slice(first_idx)?, 6);
 
@@ -3956,7 +3953,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 }
                 let seq_id = (bi + 1) as i32;
                 self.llama.rm_seq(seq_id, -1, -1);
-                self.llama.cp_seq(0, seq_id, 0, pref_len);
+                self.llama.cp_seq(source, seq_id, 0, pref_len);
                 let mut text = first_piece;
                 let mut cur_tok = first_tok;
                 let mut sum_lp = first_lp;

@@ -248,11 +248,30 @@ fn kaeru_v2_neural_japanese_english_and_zero_query_predictions_probe() {
     let en_pred = eng_builder.predict_english_neural("I am not ", "huma", &[], 120);
     assert_eq!(en_pred.as_deref(), Some("human"));
 
+    let req = kaeru_engine::ConvertRequest {
+        left_context: "明日の".into(),
+        reading: "よてい".into(),
+        budget_ms: 2000,
+        ..Default::default()
+    };
+    let surfaces = |res: kaeru_engine::ConvertResult| {
+        res.candidates.into_iter().map(|c| c.text).collect::<Vec<_>>()
+    };
+    let expected = surfaces(eng_builder.convert(&req).unwrap());
+    eng_builder.convert_live(&req).unwrap();
+
     // 2. Contextual Japanese neural prefix prediction (`明日の` + `よて` -> `予定`)
     let jp_preds = eng_builder.predict_japanese_neural("明日の", "よて", 2, 120);
     assert!(
         jp_preds.iter().any(|p| p.starts_with("予定")),
         "expected neural Japanese prefix prediction starting with 予定, got {jp_preds:?}"
+    );
+
+    eng_builder.predict_continuations("明日の", "予定", 2, 120);
+    assert_eq!(
+        surfaces(eng_builder.convert(&req).unwrap()),
+        expected,
+        "prediction changed the Space candidate order for 明日の + よてい"
     );
 
     // 3. Confidence-gated Zero-Query neural next-phrase prediction (`ご確認よろしく` -> `お願いします。`)

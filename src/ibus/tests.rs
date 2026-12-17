@@ -821,6 +821,9 @@ fn surrounding_text_sanitizes_windows_control_chars_and_allows_conversion() {
             .process_key_event("win-ctrl", *b as u32, 0, 0)
             .unwrap();
     }
+    // A host read on Space may include marked text. Only the idle context is authoritative.
+    bridge.set_surrounding_text("win-ctrl", "はし", 2);
+    assert_eq!(bridge.contexts["win-ctrl"].left_context, "前の行\n テスト");
     // Must NOT fail with `control characters are not accepted`!
     let conv = bridge
         .process_key_event("win-ctrl", IBUS_KEY_SPACE, 0, 0)

@@ -30,6 +30,7 @@ pub(super) enum Request {
 pub(super) struct Job {
     id: u64,
     pub kind: Request,
+    show_at: Instant,
     pub deadline: Instant,
 }
 
@@ -68,7 +69,7 @@ impl Choices {
 #[derive(Clone, Debug)]
 enum Phase {
     Editing(Choices),
-    Waiting(Choices, Timer, Request),
+    Waiting(Choices, Timer, Request, Instant),
     Running(Choices, Timer, Job),
     Selecting(Choices, usize),
     Closed,
@@ -79,7 +80,7 @@ pub(super) struct Prediction {
     phase: Phase,
     view_id: u64,
     reading: String,
-    prefix: Option<Prefix>,
+    prefix: Option<Arc<Prefix>>,
 }
 
 impl Default for Prediction {
@@ -138,7 +139,7 @@ impl Prediction {
         &self.reading
     }
     pub fn prefix(&self) -> Option<&Prefix> {
-        self.prefix.as_ref()
+        self.prefix.as_deref()
     }
     pub fn selected(&self) -> Option<usize> {
         if let Phase::Selecting(_, idx) = self.phase {
@@ -170,9 +171,13 @@ impl Prediction {
         }
     }
 
+    pub fn collectable_job(&self, now: Instant) -> Option<Job> {
+        self.job().filter(|j| j.show_at <= now && now < j.deadline)
+    }
+
     fn timer(&self) -> Option<Timer> {
         match self.phase {
-            Phase::Waiting(_, timer, _) | Phase::Running(_, timer, _) => Some(timer),
+            Phase::Waiting(_, timer, ..) | Phase::Running(_, timer, _) => Some(timer),
             Phase::Editing(_) | Phase::Selecting(..) | Phase::Closed => None,
         }
     }
@@ -190,14 +195,20 @@ impl Prediction {
         })
     }
 
-    fn run(choices: Choices, kind: Request, now: Instant) -> Phase {
+    fn run(choices: Choices, kind: Request, now: Instant, show_at: Instant) -> Phase {
         let deadline = now + Duration::from_millis(1600);
         let job = Job {
             id: fresh(),
             kind,
+            show_at,
             deadline,
         };
-        Phase::Running(choices, Timer::new(now + Duration::from_millis(10)), job)
+        let first = if show_at > now {
+            show_at
+        } else {
+            now + Duration::from_millis(10)
+        };
+        Phase::Running(choices, Timer::new(first), job)
     }
 
     fn settle(
@@ -214,11 +225,11 @@ impl Prediction {
         };
         if kind == Request::Live {
             if let Some(text) = result.first() {
-                self.prefix = Some(Prefix {
+                self.prefix = Some(Arc::new(Prefix {
                     reading: self.reading.clone(),
                     text: text.clone(),
                     accepted: now,
-                });
+                }));
                 if complete {
                     return Phase::Editing(Choices::Live(result));
                 }
@@ -273,17 +284,23 @@ impl Prediction {
                             && len > previous
                             && (boundary || progress)
                         {
-                            Self::run(choices, Request::Live, now)
+                            Self::run(choices, Request::Live, now, now)
                         } else {
                             let due = now + Duration::from_millis(LIVE_CONV_DEBOUNCE_MS.into());
-                            Phase::Waiting(choices, Timer::new(due), Request::Live)
+                            Phase::Waiting(choices, Timer::new(due), Request::Live, due)
                         }
                     }
-                    Some(kind) => Phase::Waiting(
-                        choices,
-                        Timer::new(now + Duration::from_millis(delay_ms.into())),
-                        kind,
-                    ),
+                    Some(kind) => {
+                        let show_at = now + Duration::from_millis(delay_ms.into());
+                        // Overlap scoring with the pause without dispatching on every keystroke.
+                        let lead_ms = if kind == Request::Normal {
+                            delay_ms.saturating_sub(LIVE_CONV_DEBOUNCE_MS).min(120)
+                        } else {
+                            0
+                        };
+                        let start = show_at - Duration::from_millis(lead_ms.into());
+                        Phase::Waiting(choices, Timer::new(start), kind, show_at)
+                    }
                 }
             }
             Event::Clear => {
@@ -328,18 +345,20 @@ impl Prediction {
                     return;
                 }
                 match &self.phase {
-                    Phase::Waiting(choices, timer, kind) => {
+                    Phase::Waiting(choices, timer, kind, show_at) => {
                         if now < timer.due {
-                            Phase::Waiting(choices.clone(), Timer::new(timer.due), *kind)
+                            Phase::Waiting(choices.clone(), Timer::new(timer.due), *kind, *show_at)
                         } else if *kind == Request::Local {
                             Phase::Editing(Choices::Popup(choices.words().to_vec()))
                         } else {
-                            Self::run(choices.clone(), *kind, now)
+                            Self::run(choices.clone(), *kind, now, *show_at)
                         }
                     }
                     Phase::Running(choices, _, job) => {
                         if now >= job.deadline {
                             self.settle(job.kind, vec![], complete, now)
+                        } else if now < job.show_at {
+                            Phase::Running(choices.clone(), Timer::new(job.show_at), *job)
                         } else if let Some(words) = result {
                             self.settle(job.kind, words, complete, now)
                         } else {
@@ -354,12 +373,16 @@ impl Prediction {
                 if self.poll_id() != Some(id) {
                     return;
                 }
-                let kind = match self.phase {
-                    Phase::Waiting(_, _, kind) => kind,
-                    Phase::Running(_, _, job) => job.kind,
+                let (kind, show_at) = match self.phase {
+                    Phase::Waiting(_, _, kind, show_at) => (kind, show_at),
+                    Phase::Running(_, _, job) => (job.kind, job.show_at),
                     Phase::Editing(_) | Phase::Selecting(..) | Phase::Closed => return,
                 };
-                self.settle(kind, vec![], false, now)
+                if kind == Request::Normal && now < show_at {
+                    Phase::Editing(self.choices().clone())
+                } else {
+                    self.settle(kind, vec![], false, now)
+                }
             }
             Event::Keep => return,
         };
@@ -564,6 +587,48 @@ mod tests {
                     assert_eq!(p.poll_id(), from.poll_id());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn normal_scoring_overlaps_only_the_end_of_the_pause() {
+        let t = Instant::now();
+        let mut p = Prediction::default();
+        let poll = |id| Event::Poll {
+            id,
+            result: Some(vec!["壱".into()]),
+            complete: true,
+        };
+        for (delay, start) in [(60, 60), (150, 110), (500, 380), (1500, 1380)] {
+            let mut event = edit("いち", Some(Request::Normal), true);
+            if let Event::Edit { delay_ms, .. } = &mut event {
+                *delay_ms = delay;
+            }
+            p.step(event, t);
+            assert_eq!(p.delay(t), Some(start));
+            let due = t + Duration::from_millis(delay.into());
+            p.step(
+                poll(p.poll_id().unwrap()),
+                t + Duration::from_millis(start.into()),
+            );
+            let job = p.job().unwrap();
+            assert_eq!(job.show_at, due);
+            if start < delay {
+                let early = due - Duration::from_millis(1);
+                p.step(poll(p.poll_id().unwrap()), early);
+                assert_eq!(p.job(), Some(job));
+                assert_eq!(p.delay(early), Some(1));
+                assert!(p.collectable_job(early).is_none());
+                assert!(!p.popup());
+                assert_eq!(p.words(), ["一", "二"]);
+                let mut failed = p.clone();
+                failed.step(Event::TimerFailed(p.poll_id().unwrap()), early);
+                assert!(!failed.popup() && failed.job().is_none());
+            }
+            assert_eq!(p.collectable_job(due), Some(job));
+            p.step(poll(p.poll_id().unwrap()), due);
+            assert!(p.popup());
+            assert_eq!(p.words(), ["壱"]);
         }
     }
 

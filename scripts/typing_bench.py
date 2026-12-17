@@ -52,7 +52,7 @@ def latency(command):
     for mode, cfg in [("normal", {}), ("live", {"live_conversion_enabled": True})]:
         with engine(command, config=cfg) as client:
             for text in ("", LEFT):
-                times, stops = [], []
+                times, stops, spaces = [], [], []
                 for run in range(4):  # One warm-up pass.
                     for word in WORDS:
                         reset(client, text)
@@ -68,9 +68,16 @@ def latency(command):
                         settle(client, action)
                         if run:
                             stops.append((monotonic() - start) * 1000)
+                        start = monotonic()
+                        space = client.key("space")
+                        if run:
+                            spaces.append((monotonic() - start) * 1000)
+                        require(space["handled"] and space["lookup"]["candidates"] and not space["commit_text"],
+                                f"Space after prediction failed for {word}, got {space}")
                 label = mode + (" left" if text else " empty")
                 report(label + " key", times)
                 report(label + " settled", stops)
+                report(label + " space", spaces)
     with engine(command, config={}) as client:
         times = []
         for run in range(19):

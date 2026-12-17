@@ -327,13 +327,10 @@ final class KaeruInputController: IMKInputController {
         }
 
         let keyKind = keyObj["kind"] as? String ?? ""
-        // Sync bidirectional surrounding text when starting a new Japanese composition / conversion,
-        // OR when starting a new English word after focus/paste/space/navigation so Kaeru model
-        // always sees pre-existing committed text before the caret!
+        // Rust accepts surrounding text only while idle. Avoid synchronous host reads during conversion.
         if !isRomanMode {
-            if ((!hasMarkedText || isGhostAnchor) && (keyKind == "char" || keyKind == "digit_select"))
-                || keyKind == "space"
-                || keyKind == "convert"
+            if (!hasMarkedText || isGhostAnchor)
+                && ["char", "digit_select", "space", "convert"].contains(keyKind)
             {
                 clearGhostAnchor(on: sender)
                 syncSurroundingText(client: sender)
