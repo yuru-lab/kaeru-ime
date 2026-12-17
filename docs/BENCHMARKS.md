@@ -219,6 +219,34 @@ Space immediately after typing cannot reuse a preview that has yet to run. We ra
 
 The release suite matched every top-ten list and rank on all 100 cases. Top-1/3/10 remained 71/81/86 and the score remained 79.5. Each build recorded 100 full and ten preview conversions with 2,723 decode calls and no reported inference failures. Mac input-to-screen timing, the Swift build and GPU cancellation remain unverified.
 
+### Shared conversion
+
+We compared `35dc10f` with `c408b4f` using the Linux JSONL probe below, Kaeru Large Q5_K_M, the same lexicon, four CPU threads and no GPU. Each group uses six phrases, one warm-up and three measured passes. Times are in milliseconds. The settled interval starts at the last character reply. The Space interval starts when the client sends Space. It excludes all prior waiting.
+
+| Mode and operation with left context | Samples | Median before → after | p95 before → after |
+|---|---:|---:|---:|
+| Normal character | 237 | 0.080 → 0.063 | 2.822 → 2.671 |
+| Normal candidate list | 18 | 500.509 → 500.439 | 500.682 → 500.632 |
+| Normal Space after settlement | 18 | 56.870 → 0.281 | 82.030 → 0.377 |
+| Resuming normal input during inference | 18 | 0.209 → 0.182 | 0.573 → 0.275 |
+| Live character | 237 | 0.032 → 0.029 | 0.057 → 0.053 |
+| Live preview | 18 | 55.825 → 86.261 | 151.221 → 165.814 |
+| Live Space after settlement | 18 | 59.069 → 0.238 | 86.323 → 0.408 |
+
+Normal mode starts the search at 110 ms by default and still displays its list after 500 ms. Live mode now pays for the full search before displaying its result. Without left context, live preview rose from 40.704 to 78.632 ms median. Space after settlement fell from 46.637 to 0.276 ms in normal mode and from 47.023 to 0.253 ms in live mode. Earlier dispatch and the wider search can increase work on abandoned edits. Energy use and native macOS input-to-screen latency remain unverified.
+
+A separate check pressed Space before the normal popup. It used the six phrases with left context and a fresh process per phrase and offset. All 24 candidate lists matched and all superseded polls were ignored. At approximately 115, 155, 230 and 310 ms after typing, median Space times went from 74.513 to 59.667, 75.659 to 22.554, 65.031 to 0.477 and 70.765 to 0.321 ms, respectively. These small samples show how much of the conversion can finish before the key arrives. The typing probe also checks search counts for `hashi` at immediate, running and settled Space. Both modes used one search per input and returned identical lists.
+
+For immediate normal Space, four alternating passes over 37 inputs of up to 24 keys gave 59.798 → 60.017 ms median and 154.115 → 144.987 ms p95. All 148 pairs matched and both runs made 2,576 decode calls. This comparison used `8098daf`, before the final popup ordering adjustment. An immediate Space still has to run the full search.
+
+We also alternated build order with one process per input for 22 readings, with and without left context, in both modes. The normal pause was 60 ms. Space after settlement fell from 26.710 to 0.282 ms median and 74.605 to 0.547 ms p95 overall. Normal median fell from 27.474 to 0.286 ms, live from 25.469 to 0.276 ms. All 88 Space lists and subsequent Enter commits matched the previous build. All 88 new settled leaders matched the first Space candidate, including all 44 live previews. Six live previews changed.
+
+The 100-case release score rose from 79.5 to 80.2. Top-1/3/10 went from 71/81/86 to 71/82/87. The top ten lists matched in order for all 90 explicit conversion cases. Five prediction ranks improved, five were unchanged. The prediction category rose from 47 to 54. The 85 overall and 70 per-category targets remain unmet. Model and case file hashes matched. The 100 explicit and ten automatic searches recorded 2,819 successful decode calls, up from 2,723, with no inference failures. The early Tab results stayed at 12/14/16 for 24 development cases and 175/220/241 for 361 remaining cases.
+
+On the 24 development contexts, normal settled Top-1/3/10 went from 19/19/22 to 20/20/23, live Top-1 from 19 to 20 and Space remained at 20/23/23. The normal popup retained 更生 and 対照 and gained 緩衝. These examples informed the ordering rule. The ten settled completions with left context improved from 0/5/9 to 0/6/10. All four dictionary targets remained in the first three.
+
+The idle probe on `8098daf` used the same GGUF as both primary model and rescorer. After reset and 62 seconds without input, both mappings disappeared from Linux `/proc/PID/maps`. RSS fell from 223 to 64 MiB and returned to 224 MiB after the next conversion. The earlier run reached 44 MiB idle. Both runs preserved the live text and the entire Space list for `ashitanokaigi`. Typing through live settlement and Space took 118 ms before and 118 ms after idle in one run, 315 and 406 ms in the other. Two observations cannot establish a reliable cold-start cost.
+
 ### Reproducing the typing and early Tab checks
 
 Set `LLAMA_LIB`, `MODEL` and `LEXICON` to the local shared library, GGUF file and lexicon directory. Use a release build. The probe isolates settings and history in temporary directories.

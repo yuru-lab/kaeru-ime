@@ -33,7 +33,8 @@ Pass on all three platforms → Verify release files → Publish
   successful decode calls, neural candidate presence, top source and completion status.
   Outside the conversion pipeline, inference errors and expired deadlines (including
   prediction and continuation decoding) emit an additional failure record. These
-  records contain no typed text. Ordinary sessions do not enable these records.
+  records contain no typed text. Ordinary sessions keep the failure counters for
+  automatic searches to prevent reuse of incomplete results, and emit no records.
 - The client measures key response independently of the engine deadline. It never retries a
   failed conversion to improve the result. A rerun starts a new job.
 - Protocol checks cannot establish that a desktop application accepts the committed text.
@@ -57,7 +58,9 @@ Pass on all three platforms → Verify release files → Publish
   the score. All use the IBus private hint to exclude in-memory session hints
   and learned answers. Ten more examples test predictions in normal input contexts
   because private input suppresses predictions. Each case has its own context.
-- Every conversion and live preview must have a successful decode, no inference
+- The main process must report 100 explicit searches (`full`) and ten background
+  searches (`prepared`). Both run the same conversion pipeline. Reusing a search
+  on Space emits no second search record. Each search must have a successful decode, no inference
   errors and no exceeded deadline. Missing records, an unexpected commit or a
   nonzero exit block publication. The 95th percentile of character response must
   be at most 50 ms. For Space on scored inputs of up to 24 keys it is 500 ms.
