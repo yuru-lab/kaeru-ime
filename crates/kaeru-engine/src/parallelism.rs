@@ -52,6 +52,10 @@ impl Parallelism {
         let previous = self.width;
         let settle = Duration::from_millis(250);
         if wall >= Duration::from_millis(16) && cpu * 3 < wall * self.width as u32 * 2 {
+            // A short dip can still leave more than one core available for completion.
+            if previous == 2 && cpu > wall && wall < Duration::from_millis(32) {
+                return None;
+            }
             let failed = self
                 .raised
                 .take()
@@ -182,4 +186,16 @@ fn cold_prefill_uses_two_workers_and_a_cascade_preserves_backoff() {
     assert_eq!(step(320, 20, true), None);
     assert_eq!(step(2049, 20, true), None);
     assert_eq!(step(2050, 20, true), Some(2));
+}
+
+#[test]
+fn partial_capacity_neither_serializes_nor_expands_two_workers() {
+    let mut p = Parallelism::new(4);
+    let now = Instant::now();
+    let ms = Duration::from_millis;
+    assert_eq!(p.observe(now, ms(20), ms(24), true), None);
+    assert_eq!(p.width(), 2);
+    assert_eq!(p.observe(now, ms(20), ms(20), false), Some(1));
+    let mut p = Parallelism::new(2);
+    assert_eq!(p.observe(now, ms(32), ms(38), false), Some(1));
 }
