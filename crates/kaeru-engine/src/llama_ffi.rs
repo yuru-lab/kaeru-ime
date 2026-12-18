@@ -979,8 +979,10 @@ impl LlamaRuntime {
         limit: usize,
     ) -> Result<DraftOutput, String> {
         let draft = self.tokenize(draft, false, false)?;
-        let (seq, mut idx, mut batch) =
+        let (seq, mut idx, batch) =
             self.prefill_auxiliary(prefix, &draft[..draft.len().min(limit).min(64)])?;
+        let mut pending = draft.iter().copied().zip(batch);
+        let mut can_retry = true;
         let mut text = String::new();
         let mut logp = 0.;
         let mut change_logp = None;
@@ -1022,13 +1024,31 @@ impl LlamaRuntime {
             }
             text.push_str(self.token_piece(tok));
             let pos = (prefix.len() + step) as i32;
-            if step < batch.len() && draft[step] == tok {
-                idx = batch[step];
-            } else {
-                if step < batch.len() {
-                    self.rm_seq(seq, pos, -1);
-                    batch.clear();
+            if let Some((guess, row)) = pending.next() {
+                if guess == tok {
+                    idx = row;
+                    continue;
                 }
+                self.rm_seq(seq, pos, -1);
+                // Recompute only within the freed KV range. Keep confidence relative
+                // to the original draft even if the correction skipped a token.
+                let mut tail = &draft[step + 1..][..pending.len().min(4)];
+                if tail.first() == Some(&tok) {
+                    tail = &tail[1..];
+                }
+                if !can_retry {
+                    tail = &[];
+                }
+                can_retry = false;
+                let items: Vec<_> = std::iter::once(tok)
+                    .chain(tail.iter().copied())
+                    .enumerate()
+                    .map(|(i, t)| (seq, t, pos + i as i32))
+                    .collect();
+                let mut rows = self.decode_step_multi(&items)?.into_iter();
+                idx = rows.next().unwrap();
+                pending = tail.iter().copied().zip(rows);
+            } else {
                 idx = self.decode_step_multi(&[(seq, tok, pos)])?[0];
             }
         }
@@ -1516,12 +1536,15 @@ fn greedy_draft_preserves_output_and_conversion_cache() {
     let DraftOutput {
         text: expected,
         confidence: lp,
-        ..
+        alternatives: expected_alternatives,
     } = rt.greedy_with_draft(&repair, "", 24).unwrap();
     assert_eq!(expected, "連絡ください");
     for draft in [
         "連絡ください",
         "会議",
+        "会議ください",
+        "ご連絡ください",
+        "会議くるまです",
         "連絡くだささい",
         "連絡",
         "連絡ください明日",
@@ -1529,7 +1552,7 @@ fn greedy_draft_preserves_output_and_conversion_cache() {
         let DraftOutput {
             text,
             confidence: score,
-            ..
+            alternatives,
         } = rt.greedy_with_draft(&repair, draft, 24).unwrap();
         assert_eq!(text, expected, "draft {draft}");
         assert!(
@@ -1537,6 +1560,11 @@ fn greedy_draft_preserves_output_and_conversion_cache() {
             "draft {draft}: {score:?} vs {lp:?}"
         );
         assert_eq!(score.change_logp.is_none(), draft == expected);
+        assert_eq!(alternatives.len(), expected_alternatives.len(), "draft {draft}");
+        for (&(offset, token, gap), &(o, t, g)) in alternatives.iter().zip(&expected_alternatives) {
+            assert_eq!((offset, token), (o, t), "draft {draft} changed a ranking alternative");
+            assert!((gap - g).abs() < 0.01, "draft {draft} changed gap from {g} to {gap}");
+        }
         assert_eq!(rt.cached_prefix, normal);
     }
     let pair = [
