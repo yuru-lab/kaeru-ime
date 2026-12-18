@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kaeru IME · Private と履歴の画面案</title>
+<link rel="stylesheet" href="../../apps/kaeru-settings/src/styles.css">
+<style>
+[hidden]{display:none!important}
+nav button[aria-current="page"] img{content:normal!important}
+aside p{margin:22px 10%;line-height:1.7;text-wrap:pretty}
+main{line-height:1.5}
+.setting small{max-width:36em}
+.setting button{flex:none}
+dialog{padding:24px;max-width:min(380px,78vw);color:var(--text);background:var(--bg);border:0;border-radius:18px}
+dialog::backdrop{background:#1115}
+dialog h2{margin:0}
+dialog p{line-height:1.7}
+dialog form{justify-content:flex-end}
+#apply{background:var(--danger);color:#fff;border:0}
+@media(max-width:670px){
+ #app{display:block;height:auto}aside{padding:10px 0}.brand,.pond,nav button:disabled{display:none}
+ nav{display:flex}aside p{margin:8px 5%}main{overflow:visible}
+ .setting:has(button){flex-wrap:wrap}td,th{padding:9px 2px}
+}
+</style>
+<div id="app">
+  <aside>
+    <div class="brand"><img src="../../apps/kaeru-settings/public/icon.png" width="46" height="46" alt="">Kaeru IME</div>
+    <nav aria-label="設定">
+      <button aria-current="page" value="home"><img src="../../apps/kaeru-settings/public/icons/keyboard.png" alt="">入力と変換</button>
+      <button disabled><img src="../../apps/kaeru-settings/public/icons/book.png" alt="">ユーザー辞書</button>
+      <button disabled><img src="../../apps/kaeru-settings/public/icons/letter-case.png" alt="">表記統一</button>
+      <button value="history"><img src="../../apps/kaeru-settings/public/icons/clock.png" alt="">履歴</button>
+      <button disabled><img src="../../apps/kaeru-settings/public/icons/adjustments-horizontal.png" alt="">詳細設定</button>
+    </nav>
+    <p>画面案<br>サンプル専用です。<br>実データには影響しません。</p>
+    <img src="../../apps/kaeru-settings/public/pond.webp" class="pond" alt="">
+  </aside>
+  <main id="home">
+    <h1>入力と変換</h1>
+    <div class="group">
+      <label class="setting"><span>Private<small>オンにすると、履歴を使わず、新しい入力も記録・学習しません。</small></span>
+        <input type="checkbox" role="switch" id="private" aria-label="Private">
+      </label>
+    </div>
+    <fieldset><legend>変換方式</legend>
+      <div class="group">
+        <label class="setting"><span>通常変換<small>スペースキーで変換</small></span><input type="radio" name="mode" checked></label>
+        <label class="setting"><span>ライブ変換<small>入力中に自動で変換</small></span><input type="radio" name="mode"></label>
+      </div>
+    </fieldset>
+  </main>
+  <main id="history" hidden>
+    <h1>履歴</h1>
+    <section class="group list">
+      <table>
+        <thead><tr><th>よみ</th><th>表記</th><th>学習回数</th></tr></thead>
+        <tbody><tr><td>きせつ</td><td>季節</td><td>12</td></tr>
+        <tr><td>かえる</td><td>蛙</td><td>7</td></tr>
+        <tr><td>みずうみ</td><td>湖</td><td>3</td></tr></tbody>
+      </table>
+      <p class="empty" hidden>履歴はまだありません</p>
+    </section>
+    <section>
+      <h2>データの管理</h2>
+      <div class="group">
+        <div class="setting"><span>学習<small>候補の優先順位と単語のつながりをリセットします。<br> 履歴の一覧は残ります。</small></span>
+          <button class="danger" id="reset">学習をリセット</button></div>
+        <div class="setting"><span>履歴<small>履歴と、そこから学習したデータをすべて削除します。</small></span>
+          <button class="danger" id="clear">履歴をクリア</button></div>
+      </div>
+      <p>どちらを選んでも、ユーザー辞書と Private の設定は変わりません。</p>
+    </section>
+  </main>
+</div>
+<dialog aria-labelledby="question" aria-describedby="impact">
+  <h2 id="question"></h2><p id="impact"></p>
+  <form method="dialog"><button value="cancel" autofocus>キャンセル</button><button id="apply" value="yes"></button></form>
+</dialog>
+<script>
+const dialog = document.querySelector("dialog");
+for (const tab of document.querySelectorAll("nav button:enabled")) {
+  tab.onclick = () => {
+    document.querySelector("nav [aria-current]").removeAttribute("aria-current");
+    tab.setAttribute("aria-current", "page");
+    for (const page of document.querySelectorAll("main")) page.hidden = page.id !== tab.value;
+  };
+}
+for (const button of document.querySelectorAll(".danger")) {
+  button.onclick = () => {
+    const clear = button.id === "clear";
+    document.getElementById("question").textContent = button.textContent + "しますか？";
+    document.getElementById("impact").textContent =
+      button.parentElement.querySelector("small").textContent + "未登録の学習由来の提案も消えます。この操作は取り消せません。";
+    document.getElementById("apply").textContent = button.textContent;
+    dialog.returnValue = "";
+    dialog.onclose = () => {
+      if (dialog.returnValue !== "yes") return;
+      if (clear) {
+        document.querySelector("tbody").replaceChildren();
+        document.querySelector("table").hidden = true;
+        document.querySelector(".empty").hidden = false;
+        button.disabled = true;
+      } else {
+        for (const count of document.querySelectorAll("tbody td:last-child")) count.textContent = "0";
+      }
+      document.getElementById("reset").disabled = true;
+    };
+    dialog.showModal();
+  };
+}
+</script>
+</html>
