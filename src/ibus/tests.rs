@@ -1626,6 +1626,30 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
 }
 
 #[test]
+fn live_conversion_changes_on_the_next_input_without_restarting_the_host() {
+    use crate::config::{update_config, UserConfigHandle};
+    use kaeru_engine::ImeKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let mut bridge = IbusBridge::new_with_user_config(
+        make_bridge(false).session,
+        UserConfigHandle::load(Some(path.clone()), None),
+    );
+    bridge.session.set_test_convert(|_, _, _| vec!["橋".into()]);
+    bridge.focus_in("win");
+    for (live, expected) in [(false, "はし"), (true, "橋"), (false, "はし")] {
+        let current = UserConfigHandle::load(Some(path.clone()), None);
+        let mut next = current.get().clone();
+        next.live_conversion_enabled = live;
+        update_config(&path, current.get(), &next).unwrap();
+        type_ascii(&mut bridge, "win", "hashi");
+        let action = bridge.process_ime_key("win", ImeKey::Enter, Default::default()).unwrap();
+        assert_eq!(action.commit_text.as_deref(), Some(expected), "live={live}");
+    }
+}
+
+#[test]
 fn live_conversion_enter_via_tsf_wire_json_commits_with_combined_context() {
     use crate::ibus::handle_stdio_command_json;
     use kaeru_engine::{ImeKey, ImeModifiers};

@@ -38,6 +38,12 @@ if (-not (Test-Path $DllSrc)) {
     throw "kaeru_tsf.dll not found at $DllSrc"
 }
 
+foreach ($exe in @("kaeru-ime.exe", "kaeru-settings.exe")) {
+    if (-not (Test-Path -LiteralPath (Join-Path $BinDir $exe) -PathType Leaf)) {
+        throw "Missing $exe in $BinDir. Rebuild with .\kaeru.ps1 build or extract the complete Windows ZIP before installing."
+    }
+}
+
 Write-Host "[1/6] Stopping any running Kaeru IME processes..."
 Get-Process -Name "kaeru-ime" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process -Name "kaeru-settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -58,8 +64,7 @@ if (Test-Path $DllDst) {
 Copy-Item -Force $DllSrc $DllDst
 
 foreach ($exe in @("kaeru-ime.exe", "kaeru-settings.exe")) {
-    $src = Join-Path $BinDir $exe
-    if (Test-Path $src) { Copy-Item -Force $src $InstallDir }
+    Copy-Item -Force (Join-Path $BinDir $exe) $InstallDir
 }
 
 # Copy llama.dll + ggml*.dll
