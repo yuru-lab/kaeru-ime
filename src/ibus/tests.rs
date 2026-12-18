@@ -6,7 +6,7 @@ use crate::engine::Engine;
 use crate::model::DemoReranker;
 use std::time::Duration;
 
-fn make_bridge(with_demo_ai: bool) -> IbusBridge {
+pub(super) fn make_bridge(with_demo_ai: bool) -> IbusBridge {
     let model = if with_demo_ai {
         Some(Box::new(DemoReranker {
             delay: Duration::from_millis(5),
@@ -2762,18 +2762,76 @@ fn delayed_delivery_keeps_the_next_reading_but_cannot_teach_a_superseded_commit(
 }
 
 #[test]
-fn reset_and_focus_replacement_revoke_queued_learning() {
-    for event in ["reset", "focus", "blur"] {
+fn confirmed_learning_survives_blur_but_still_obeys_field_privacy() {
+    for event in [
+        "reset",
+        "focus",
+        "blur",
+        "other_private",
+        "private",
+        "blur_private",
+        "pin",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        let path = crate::learning::learning_path_for(&config);
         let mut b = make_bridge(false);
-        b.focus_in("a");
-        let old = b.contexts["a"].learning_revoked.clone();
-        match event {
-            "reset" => b.reset("a"),
-            "focus" => b.focus_in("b"),
-            _ => b.focus_out("a"),
-        };
-        assert!(old.load(std::sync::atomic::Ordering::Acquire), "{event}");
-        assert!(!b.contexts["a"].learning_revoked.load(std::sync::atomic::Ordering::Acquire));
+        b.confirm_delivery = true;
+        b.session.engine.configure_learning_storage(path.clone());
+        b.set_learning(true);
+        type_ascii(&mut b, "a", "hashi");
+        b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
+        let action = b
+            .input_action("a", |b| b.process_key_event("a", IBUS_KEY_RETURN, 0, 0))
+            .unwrap();
+        let id = action.commit_id.unwrap();
+        let generation = b.contexts["a"].privacy_generation;
+
+        // Keep the writer behind the settings lock until the field has changed.
+        crate::vault::with_snapshot(&path.with_file_name("settings"), |_, _| {
+            assert!(b.applied("a", id, true, false));
+            let surface = action.commit_text.as_deref().unwrap();
+            assert_eq!(b.session.reading_for_surface(surface), "はし");
+            match event {
+                "reset" => b.reset("a"),
+                "focus" => b.focus_in("b"),
+                "blur" => b.focus_out("a"),
+                "other_private" => {
+                    b.focus_in("b");
+                    b.set_content_type("b", 0, IBUS_INPUT_HINT_PRIVATE)
+                }
+                "private" | "blur_private" => {
+                    if event == "blur_private" {
+                        b.focus_out("a");
+                    }
+                    b.set_content_type("a", 0, IBUS_INPUT_HINT_PRIVATE)
+                }
+                _ => b.set_content_type("a", IBUS_INPUT_PURPOSE_PIN, 0),
+            };
+            assert_ne!(b.contexts["a"].privacy_generation, generation);
+            if matches!(event, "private" | "blur_private" | "pin") {
+                b.set_content_type("a", 0, 0);
+                b.focus_in("a");
+                assert_ne!(b.session.reading_for_surface(surface), "はし",
+                    "revoked word still available while writer blocked after {event}");
+                assert!(b.session.engine.learning_entries_snapshot().is_empty());
+            }
+            assert!(!b.applied("a", id, true, false));
+            Ok(())
+        })
+        .unwrap();
+        drop(b);
+        let words = crate::learning::load_learning(&config).unwrap().words;
+        if matches!(event, "private" | "blur_private" | "pin") {
+            assert!(
+                words.is_empty(),
+                "a protected field was learned after {event}"
+            );
+        } else {
+            assert_eq!(words.len(), 1, "lost a confirmed word after {event}");
+            assert_eq!(words[0].surface, action.commit_text.unwrap());
+            assert_eq!(words[0].count, 1);
+        }
     }
 }
 

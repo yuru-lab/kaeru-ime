@@ -113,7 +113,7 @@ pub(super) enum PrivacyMode {
 }
 
 impl PrivacyMode {
-    fn from_content(purpose: u32, hints: u32) -> Self {
+    pub(super) fn from_content(purpose: u32, hints: u32) -> Self {
         if matches!(
             purpose,
             IBUS_INPUT_PURPOSE_PASSWORD | IBUS_INPUT_PURPOSE_PIN
@@ -218,7 +218,12 @@ impl ContextState {
         if !typed || self.privacy != PrivacyMode::Normal || next != PrivacyMode::Private {
             self.mode = ContextMode::Idle;
         }
-        self.revoke();
+        // Only a policy change revokes already delivered words. Ordinary focus
+        // changes still invalidate all outstanding host edits and break the chain.
+        self.learning_revoked
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.learning_revoked = Default::default();
+        self.privacy_generation = fresh();
         self.privacy = next;
         self.block_host_text = true;
         self.composition_id = fresh();
@@ -226,13 +231,6 @@ impl ContextState {
         self.left_context.clear();
         self.right_context.clear();
         true
-    }
-
-    fn revoke(&mut self) {
-        self.learning_revoked
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.learning_revoked = Default::default();
-        self.privacy_generation = fresh();
     }
 
     fn clear_transient(&mut self) {
@@ -1145,7 +1143,7 @@ impl IbusBridge {
                 self.session.cancel();
                 self.session.clear_context();
                 if let Some(prev) = self.contexts.get_mut(&prev_id) {
-                    prev.revoke();
+                    prev.privacy_generation = fresh();
                     prev.discard_candidates();
                     prev.left_context.clear();
                     prev.right_context.clear();
@@ -1162,7 +1160,20 @@ impl IbusBridge {
         if ctx.privacy_generation == 0 {
             ctx.privacy_generation = fresh();
         }
-        ctx.refresh_privacy(self.config.get().private_enabled);
+        if ctx.refresh_privacy(self.config.get().private_enabled) {
+            self.field_privacy_changed(context_id);
+        }
+    }
+
+    fn field_privacy_changed(&mut self, id: &str) {
+        if self.session.engine.learning.suppress_revoked() {
+            self.discard_candidates();
+            self.session.sync_v2_learning();
+        } else if self.active_context.as_deref() == Some(id) {
+            self.cancel_prediction();
+            self.session.cancel();
+            self.session.clear_context();
+        }
     }
 
     // The frontend may have removed its timer before asking whether we consume the key.
@@ -1813,9 +1824,7 @@ impl IbusBridge {
         let ctx = self.contexts.get_mut(context_id).unwrap();
         ctx.client_app_id = app_id.trim().to_string();
         if ctx.refresh_privacy(self.config.get().private_enabled) {
-            self.cancel_prediction();
-            self.session.cancel();
-            self.session.clear_context();
+            self.field_privacy_changed(context_id);
         }
     }
 
@@ -1900,7 +1909,7 @@ impl IbusBridge {
             self.session.clear_context();
         }
         if let Some(ctx) = self.contexts.get_mut(context_id) {
-            ctx.revoke();
+            ctx.privacy_generation = fresh();
             ctx.composition_id = ctx.composition_id.wrapping_add(1);
             ctx.mode = ContextMode::Idle;
             ctx.clear_transient();
@@ -1983,16 +1992,17 @@ impl IbusBridge {
     }
 
     pub fn set_content_type(&mut self, context_id: &str, purpose: u32, hints: u32) -> IbusAction {
+        self.set_os_scope(context_id, PrivacyMode::from_content(purpose, hints))
+    }
+
+    pub(super) fn set_os_scope(&mut self, context_id: &str, scope: PrivacyMode) -> IbusAction {
         let ctx = self.contexts.entry(context_id.to_owned()).or_default();
-        ctx.os_scope = PrivacyMode::from_content(purpose, hints);
-        let changed = ctx.refresh_privacy(self.config.get().private_enabled);
+        ctx.os_scope = scope;
+        if ctx.refresh_privacy(self.config.get().private_enabled) {
+            self.field_privacy_changed(context_id);
+        }
         if self.active_context.as_deref() != Some(context_id) {
             return self.empty_action(context_id, false, None);
-        }
-        if changed {
-            self.cancel_prediction();
-            self.session.cancel();
-            self.session.clear_context();
         }
         if !self.sensitive(context_id) {
             self.reload_config_if_changed();

@@ -486,10 +486,16 @@ struct Job {
     epoch: u64,
     change: Change,
 }
+#[derive(Default)]
+struct Publications {
+    // One token per queued or in-flight change, in channel order.
+    pending: std::collections::VecDeque<Revocation>,
+    refresh: bool,
+    update: Option<Result<Data, String>>,
+}
 struct Writer {
     tx: Option<mpsc::SyncSender<Job>>,
-    // Only external revisions or failures invalidate the active input.
-    updates: Arc<Mutex<Option<Result<Data, String>>>>,
+    updates: Arc<Mutex<Publications>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl Drop for Writer {
@@ -564,7 +570,7 @@ fn publish_batch(path: &Path, jobs: &mut Vec<Job>) -> Result<(Data, bool), Strin
 impl Writer {
     fn start(path: PathBuf, generation: u64, initial: Option<(SystemTime, u64)>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
-        let updates = Arc::new(Mutex::new(None));
+        let updates = Arc::new(Mutex::new(Publications::default()));
         let out = updates.clone();
         let worker = thread::spawn(move || {
             let mut sig = initial;
@@ -575,17 +581,21 @@ impl Writer {
                     Ok(job) => {
                         let mut jobs = vec![job];
                         jobs.extend(rx.try_iter().take(63));
+                        let count = jobs.len();
                         match publish(&path, generation, &mut jobs) {
                             Ok((d, invalidated)) => {
                                 own = Some(d.version);
-                                if invalidated {
-                                    *out.lock().unwrap() = Some(Ok(d))
+                                let mut state = out.lock().unwrap();
+                                state.pending.drain(..count);
+                                if invalidated || state.refresh || state.update.is_some() {
+                                    state.refresh = false;
+                                    state.update = Some(Ok(d));
                                 }
                             }
                             Err(e) => {
                                 crate::diag_log::Store::Learning
                                     .write_failed(crate::diag_log::Cause::Vault);
-                                *out.lock().unwrap() = Some(Err(e));
+                                out.lock().unwrap().update = Some(Err(e));
                                 break;
                             }
                         }
@@ -607,7 +617,11 @@ impl Writer {
                     {
                         continue;
                     }
-                    *out.lock().unwrap() = Some(read);
+                    let failed = read.is_err();
+                    out.lock().unwrap().update = Some(read);
+                    if failed {
+                        break;
+                    }
                 }
             }
         });
@@ -767,6 +781,24 @@ impl Learning {
             }
         }
     }
+    /// A blocked writer must not leave a revoked, optimistic word available for lookup.
+    pub(crate) fn suppress_revoked(&mut self) -> bool {
+        let Some(w) = &self.writer else { return false };
+        let mut state = w.updates.lock().unwrap();
+        if state
+            .pending
+            .iter()
+            .any(|r| r.load(std::sync::atomic::Ordering::Acquire))
+        {
+            state.refresh = true;
+        } else if state.update.is_none() {
+            return false;
+        }
+        drop(state);
+        self.data.words.clear();
+        self.data.links.clear();
+        true
+    }
     pub fn reload_if_changed(&mut self) -> bool {
         if self
             .retry
@@ -775,10 +807,13 @@ impl Learning {
             self.set_enabled(true);
             return self.enabled;
         }
-        let update = self
-            .writer
-            .as_ref()
-            .and_then(|w| w.updates.lock().unwrap().take());
+        let update = self.writer.as_ref().and_then(|w| {
+            let mut state = w.updates.lock().unwrap();
+            let update = state.update.take()?;
+            // Pending optimistic changes are lost when we replace the projection.
+            state.refresh = !state.pending.is_empty();
+            Some(update)
+        });
         match update {
             None => false,
             Some(Ok(mut d)) => {
@@ -802,6 +837,8 @@ impl Learning {
             return false;
         }
         if let Some(w) = &self.writer {
+            let mut state = w.updates.lock().unwrap();
+            state.pending.push_back(revoked.clone());
             if w.tx
                 .as_ref()
                 .unwrap()
@@ -812,6 +849,7 @@ impl Learning {
                 })
                 .is_err()
             {
+                drop(state);
                 self.set_enabled(false);
                 self.retry = Some(std::time::Instant::now());
                 crate::diag_log::Store::Learning.write_failed(crate::diag_log::Cause::Vault);
@@ -971,6 +1009,36 @@ mod tests {
         assert!(after.words.is_empty());
         assert!(reset_learning(&config, d.version).is_err());
         assert!(load_learning(&config).unwrap().words.is_empty());
+    }
+
+    #[test]
+    fn revoked_projection_recovers_only_published_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = learning_path_for(&dir.path().join("config.json"));
+        publish(&path, 0, &mut vec![job("えき", "駅")]).unwrap();
+        let mut learning = Learning::default();
+        learning.configure_storage(path.clone());
+        learning.set_enabled(true);
+        let token = Revocation::default();
+        vault::with_snapshot(&path.with_file_name("settings"), |_, _| {
+            assert!(learning.learn(vec![pair("はし", "箸")], None, token.clone()));
+            assert_eq!(learning.len(), 2);
+            token.store(true, std::sync::atomic::Ordering::Release);
+            assert!(learning.suppress_revoked());
+            assert!(learning.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        let start = std::time::Instant::now();
+        while !learning.reload_if_changed() {
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "writer failed to restore the authenticated learning view after revocation"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(learning.len(), 1);
+        assert_eq!(learning.entries_snapshot()[0].1, "駅");
     }
 
     #[test]
