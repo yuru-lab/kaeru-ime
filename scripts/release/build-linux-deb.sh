@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build standard Ubuntu/Debian `.deb` package (`dist/kaeru-ime_0.1.2_amd64.deb`).
-# Installable via double-click (Ubuntu App Center) or `sudo apt install ./kaeru-ime_0.1.2_amd64.deb`.
+# Build standard Ubuntu/Debian `.deb` package (`dist/kaeru-ime_0.2.0_amd64.deb`).
+# Installable via double-click (Ubuntu App Center) or `sudo apt install ./kaeru-ime_0.2.0_amd64.deb`.
 # Bundles ONLY permissive-licensed binaries, lexicon, graph, and full upstream copyright/licenses.
 set -euo pipefail
 
-VERSION="${1:-0.1.2}"
+VERSION="${1:-0.2.0}"
 ARCH="amd64"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LLAMA_DIR="${2:-${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}}"

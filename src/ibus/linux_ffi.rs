@@ -1297,7 +1297,7 @@ mod native_ibus {
             let comp = comp_new(
                 c"org.freedesktop.IBus.KaeruIme".as_ptr(),
                 c"Kaeru IME".as_ptr(),
-                c"0.1.2".as_ptr(),
+                c"0.2.0".as_ptr(),
                 c"BSD-3-Clause".as_ptr(),
                 c"Kaeru IME".as_ptr(),
                 c"https://github.com/yuru-lab/kaeru-ime".as_ptr(),
