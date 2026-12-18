@@ -80,9 +80,13 @@ class Probe:
         self.writer.write((json.dumps(payload) + "\n").encode())
         self.writer.flush()
         reply = self.read(step)
-        if command != "shutdown":
+        if command == "applied":
+            require(reply.get("accepted") is True, f"Host commit rejected in {self.context}. Check generation and delivery.")
+        elif command != "shutdown":
             require(reply.get("context_id") == self.context and type(reply.get("handled")) is bool,
                     f"{step}: expected action for {self.context}, got {reply!r}")
+        if reply.get("commit_id") is not None:
+            self.send("applied", commit_id=reply["commit_id"], applied=True)
         if step == "char":
             self.key_ms.append((time.monotonic() - start) * 1000)
         return reply

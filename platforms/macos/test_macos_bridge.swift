@@ -19,7 +19,6 @@ struct TestMacOSBridge {
             fputs("FAIL: bridge failed to start\n", stderr)
             exit(1)
         }
-        _ = bridge.sendSimple(["type": "history", "enabled": false])
 
         let defaultMods: [String: Any] = [
             "shift": false,
@@ -57,6 +56,9 @@ struct TestMacOSBridge {
                 "key": ["kind": "enter"],
                 "mods": defaultMods,
             ])
+            if let commit = commitAct?.commit_id {
+                _ = bridge.sendSimple(["type":"applied", "context_id":id, "commit_id":commit, "applied":false])
+            }
             let committed = commitAct?.commit_text ?? ""
             if !committed.contains(expectedSub) {
                 fputs("FAIL [\(id)]: expected *\(expectedSub)*, got \(committed)\n", stderr)

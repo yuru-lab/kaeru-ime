@@ -1,8 +1,8 @@
 # 入力と個人データの保護要件
 
-**Critical 設計案・未実装**。利用者が機密欄で IME に入力を渡さず、個人化を使わない入力を選べ、保存する情報と期間を管理できるようにする。[実装設計](../architecture/input-security.md)と[許可表](../models/input-privacy.md#許可表)を全 OS・通常変換・ライブ変換に適用する。
+**Critical 受入基準。実装状況は[検証記録](../plans/security-hardening.md#実装結果)を参照**。利用者が機密欄で IME に入力を渡さず、個人化を使わない入力を選べ、保存する情報と期間を管理できるようにする。[実装設計](../architecture/input-security.md)と[許可表](../models/input-privacy.md#許可表)を全 OS・通常変換・ライブ変換に適用する。
 
-## 画面案
+## 画面
 
 [Private と学習の画面案を試す](../plans/privacy-settings.html)。ローカルで開くと合成データの確認・個別削除・全リセットを試せる。再読み込みで初期状態に戻る。
 

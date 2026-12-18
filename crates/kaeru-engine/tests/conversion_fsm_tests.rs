@@ -472,6 +472,16 @@ fn registrations_are_ordered_and_private_conversion_excludes_personal_lattice_ed
     assert!(public.iter().take(2).map(|c| c.text.as_str()).eq(entries));
     req.private = true;
     let private = engine.convert(&req).unwrap().candidates;
+    req.left_context = "極秘黒猫 ||| 追加黒猫".into();
+    let injected = engine.convert(&req).unwrap().candidates;
+    assert!(
+        private.iter().map(|c| &c.text).eq(injected.iter().map(|c| &c.text)),
+        "Private results changed with surrounding text. Check prompt and KV isolation."
+    );
+    req.private = false;
+    req.left_context.clear();
+    let restored = engine.convert(&req).unwrap().candidates;
+    assert!(restored.iter().take(2).map(|c| c.text.as_str()).eq(entries));
     assert!(
         !private.iter().any(|c| entries.contains(&c.text.as_str())),
         "a private candidate used a personal lattice edge: {:?}",

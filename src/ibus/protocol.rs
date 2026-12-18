@@ -49,6 +49,7 @@ pub const IBUS_KEY_DELETE: u32 = 0xffff;
 
 pub const IBUS_INPUT_PURPOSE_PASSWORD: u32 = 8;
 pub const IBUS_INPUT_PURPOSE_PIN: u32 = 9;
+pub const IBUS_INPUT_HINT_HIDDEN_TEXT: u32 = 1 << 12;
 pub const IBUS_INPUT_HINT_PRIVATE: u32 = 1 << 11;
 
 pub(crate) const PAGE_SIZE: usize = 8;
@@ -117,6 +118,8 @@ pub struct IbusAction {
     /// Frontends verify this matches before deleting so mismatched offsets can NEVER wipe text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_expected_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<u64>,
     pub commit_text: Option<String>,
     pub preedit: PreeditView,
     pub lookup: LookupView,

@@ -59,7 +59,7 @@ def probe(client, case, stage):
 
 def measure(command, inputs, normal_only, errors):
     rows, metrics = {}, []
-    with engine(command, config={"learning_history_enabled": False, "prediction_debounce_ms": 60}, metrics=metrics) as client:
+    with engine(command, config={"private_enabled": False, "prediction_debounce_ms": 60}, metrics=metrics) as client:
         for key, case in inputs.items():
             action, space = probe(client, case, "settled")
             lookup = action["lookup"]
@@ -85,7 +85,7 @@ def measure(command, inputs, normal_only, errors):
     if intents != expected:
         errors.append(f"Expected one search per input {expected}, got {intents}. Check prepared conversion reuse.")
     if not normal_only:
-        with engine(command, config=dict(learning_history_enabled=False, live_conversion_enabled=True)) as client:
+        with engine(command, config=dict(private_enabled=False, live_conversion_enabled=True)) as client:
             for key, case in inputs.items():
                 if case["complete"]:
                     action, space = probe(client, case, "live")

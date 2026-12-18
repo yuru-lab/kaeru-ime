@@ -293,6 +293,7 @@ impl Prediction {
         if matches!(self.phase, Phase::Closed) {
             return;
         }
+        let mut keep_view = false;
         self.phase = match event {
             Event::Edit {
                 reading,
@@ -417,7 +418,16 @@ impl Prediction {
                         } else {
                             let interval = if job.kind == Request::Live { 5 } else { 15 };
                             let next = (now + Duration::from_millis(interval)).min(job.deadline);
-                            Phase::Running(choices.clone(), Timer::new(next), *job)
+                            let display = match choices {
+                                Choices::Light(words, _) if job.kind == Request::Normal && !words.is_empty() => {
+                                    Choices::Popup(words.clone().into())
+                                }
+                                _ => {
+                                    keep_view = true;
+                                    choices.clone()
+                                }
+                            };
+                            Phase::Running(display, Timer::new(next), *job)
                         }
                     }
                     Phase::Editing(_) | Phase::Ready(..) | Phase::Selecting(..) | Phase::Closed => {
@@ -444,7 +454,7 @@ impl Prediction {
             }
             Event::Keep => return,
         };
-        self.view_id = fresh();
+        if !keep_view { self.view_id = fresh(); }
     }
 }
 
@@ -812,6 +822,31 @@ mod tests {
             assert!(p.popup());
             assert_eq!(p.words(), ["壱"]);
         }
+    }
+
+    #[test]
+    fn slow_conversion_shows_current_local_words_once_then_replaces_only_an_unselected_view() {
+        let mut p = Prediction::default();
+        let t = Instant::now();
+        let due = t + Duration::from_millis(500);
+        p.step(edit("いち", Some(Request::Normal), true), t);
+        let poll = |p: &mut Prediction, now, result| {
+            p.step(Event::Poll { id: p.poll_id().unwrap(), result, complete: true }, now);
+        };
+        poll(&mut p, t, None);
+        assert!(!p.popup());
+        poll(&mut p, due, None);
+        let view = p.view_id();
+        assert!(p.popup() && p.job().is_some());
+        poll(&mut p, due + Duration::from_millis(15), None);
+        assert_eq!(view, p.view_id());
+        let mut selected = p.clone();
+        selected.step(Event::Select { reverse: false }, due);
+        assert_eq!(selected.job(), None);
+        assert_eq!(selected.words(), ["一", "二"]);
+        poll(&mut p, due + Duration::from_millis(30), Some(vec!["壱".into()].into()));
+        assert_ne!(view, p.view_id());
+        assert_eq!(p.words(), ["壱"]);
     }
 
     #[test]

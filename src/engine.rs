@@ -1,6 +1,6 @@
 use crate::diag_log::{log, Ai, LogEvent, Route};
 use crate::dictionary::Dictionary;
-use crate::history::History;
+use crate::learning::Learning;
 use crate::model::{CancellationToken, Reranker};
 use crate::{
     validate_request, Candidate, CandidateMetadata, InputKind, Request, SegmentChoice, Snapshot,
@@ -50,7 +50,7 @@ enum CandidateInput {
 
 pub struct Engine {
     dictionary: Dictionary,
-    pub(crate) history: History,
+    pub(crate) learning: Learning,
     sequence: Arc<AtomicU64>,
     pending: Option<Arc<Pending>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -70,7 +70,7 @@ impl Engine {
         let sequence = Arc::new(AtomicU64::new(0));
         let mut engine = Self {
             dictionary,
-            history: History::default(),
+            learning: Learning::default(),
             sequence: sequence.clone(),
             pending: None,
             worker: None,
@@ -260,19 +260,19 @@ impl Engine {
                 .lookup_for(&request.reading, request.private),
             CandidateInput::External(items) | CandidateInput::Ranked(items) => items,
         };
-        let before_history = if !metadata.is_empty() && metadata.len() == candidates.len() {
+        let before_learning = if !metadata.is_empty() && metadata.len() == candidates.len() {
             candidates.iter().map(|c| c.text.clone()).collect()
         } else {
             Vec::new()
         };
         // Preserve the order chosen by the neural pipeline or an explicit segment edit.
         if !already_ranked {
-            self.apply_history(&request, &mut candidates);
+            self.apply_learning(&request, &mut candidates);
         }
-        if !before_history.is_empty() {
+        if !before_learning.is_empty() {
             let mut reordered_meta = Vec::with_capacity(candidates.len());
             for c in &candidates {
-                if let Some(pos) = before_history.iter().position(|t| t == &c.text) {
+                if let Some(pos) = before_learning.iter().position(|t| t == &c.text) {
                     reordered_meta.push(metadata[pos].clone());
                 }
             }
@@ -347,7 +347,7 @@ impl Engine {
                 snapshot.detail = "reranking_pending".into();
             }
         } else if request.private && !sensitive {
-            snapshot.detail = "private_mode_model_and_history_disabled".into();
+            snapshot.detail = "private_mode_model_and_learning_disabled".into();
         }
         self.current = Some(Current {
             request: if sensitive {
@@ -485,8 +485,16 @@ impl Engine {
 
     pub fn commit_text(&mut self, revision: u64, text: &str) -> Result<String, String> {
         if self.freeze_text(revision, text)? && !self.is_repair(text) {
-            self.history
-                .commit(&self.current.as_ref().unwrap().request, text);
+            let request = &self.current.as_ref().unwrap().request;
+            if !crate::learning::is_excluded_from_learning(request, text)
+                && self.dictionary().contains_word(&request.reading, text)
+            {
+                self.learning.learn(
+                    vec![(request.reading.clone(), text.into())],
+                    None,
+                    Default::default(),
+                );
+            }
         }
         Ok(text.to_owned())
     }
@@ -499,38 +507,32 @@ impl Engine {
         }
         self.current = None;
     }
-    pub fn configure_history_storage(&mut self, path: std::path::PathBuf) {
-        self.history.configure_storage(path);
+    pub fn configure_learning_storage(&mut self, path: std::path::PathBuf) {
+        self.learning.configure_storage(path);
     }
-    pub fn reload_history_if_changed(&mut self) -> bool {
-        self.history.reload_if_changed()
+    pub fn reload_learning_if_changed(&mut self) -> bool {
+        self.learning.reload_if_changed()
     }
-    pub fn clear_history_persisted(&mut self) {
-        self.history.clear_persisted();
+    pub fn set_learning(&mut self, enabled: bool) {
+        self.learning.set_enabled(enabled);
     }
-    pub fn set_history(&mut self, enabled: bool) {
-        self.history.set_enabled(enabled);
+    pub fn set_learning_limit(&mut self, limit: usize) {
+        self.learning.set_max_entries(limit);
     }
-    pub fn set_history_limit(&mut self, limit: usize) {
-        self.history.set_max_entries(limit);
+    pub fn learning_enabled(&self) -> bool {
+        self.learning.enabled()
     }
-    pub fn history_enabled(&self) -> bool {
-        self.history.enabled()
+    pub fn learning_len(&self) -> usize {
+        self.learning.len()
     }
-    pub fn history_len(&self) -> usize {
-        self.history.len()
+    pub fn learning_entries_snapshot(&self) -> Vec<(String, String, u32, u64)> {
+        self.learning.entries_snapshot()
     }
-    pub fn history_entries_snapshot(&self) -> Vec<(String, String, u32, u64)> {
-        self.history.entries_snapshot()
+    pub fn learning_bigrams_snapshot(&self) -> Vec<kaeru_engine::BigramRecord> {
+        self.learning.bigrams_snapshot()
     }
-    pub fn history_bigrams_snapshot(&self) -> Vec<crate::history::BigramHistoryEntry> {
-        self.history.bigrams_snapshot()
-    }
-    pub fn history_zero_query_bigrams(&self, left_context: &str, limit: usize) -> Vec<String> {
-        self.history.zero_query_bigrams(left_context, limit)
-    }
-    pub fn clear_history(&mut self) {
-        self.history.clear();
+    pub fn learning_zero_query_bigrams(&self, left_context: &str, limit: usize) -> Vec<String> {
+        self.learning.zero_query_bigrams(left_context, limit)
     }
     pub fn dictionary(&self) -> &Dictionary {
         &self.dictionary
@@ -550,12 +552,12 @@ impl Engine {
     pub fn ai_enabled(&self) -> bool {
         self.ai_enabled && self.pending.is_some()
     }
-    pub fn apply_history(&self, request: &Request, candidates: &mut [Candidate]) {
-        self.history.apply(request, candidates);
+    pub fn apply_learning(&self, request: &Request, candidates: &mut [Candidate]) {
+        self.learning.apply(request, candidates);
         self.dictionary.prioritize_registered(request, candidates);
     }
-    pub fn delete_history_entry(&mut self, reading: &str, surface: &str) -> bool {
-        self.history.delete_entry(reading, surface)
+    pub fn delete_learning_entry(&mut self, reading: &str, surface: &str) -> bool {
+        self.learning.delete_entry(reading, surface)
     }
 }
 
@@ -714,7 +716,7 @@ mod tests {
     #[test]
     fn corrected_surface_is_not_learned_under_the_mistyped_reading() {
         let mut e = Engine::new(Dictionary::demo(), None, Duration::from_millis(30));
-        e.set_history(true);
+        e.set_learning(true);
         let s = e
             .submit_ranked(
                 r("おねががい"),
@@ -732,18 +734,18 @@ mod tests {
             .unwrap();
         e.commit_text(s.revision, "お願い").unwrap();
         assert!(e.is_repair("お願い") && e.is_repair("御願い"));
-        assert_eq!(e.history_len(), 0);
+        assert_eq!(e.learning_len(), 0);
     }
     #[test]
-    fn history_changes_rank() {
+    fn learning_changes_rank() {
         let mut e = Engine::new(Dictionary::demo(), None, Duration::from_millis(30));
-        e.set_history(true);
+        e.set_learning(true);
         let s = e.submit(r("はし")).unwrap();
         e.commit(s.revision, 1).unwrap();
         let s = e.submit(r("はし")).unwrap();
         assert_eq!(s.candidates[0].text, "箸");
-        e.set_history(false);
-        assert_eq!(e.history_len(), 0);
+        e.set_learning(false);
+        assert_eq!(e.learning_len(), 0);
     }
     #[test]
     fn length_limit() {
@@ -772,7 +774,7 @@ mod tests {
     #[test]
     fn duplicate_commit_idempotent() {
         let mut e = Engine::new(Dictionary::demo(), None, Duration::from_millis(30));
-        e.set_history(true);
+        e.set_learning(true);
         let s = e.submit(r("はし")).unwrap();
         assert_eq!(e.commit_text(s.revision, "箸").unwrap(), "箸");
         assert_eq!(e.commit_text(s.revision, "箸").unwrap(), "箸");

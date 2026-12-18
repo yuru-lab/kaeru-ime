@@ -726,6 +726,34 @@ An isolated Linux IBus run exercised 19 scenarios with the real model, including
 
 ## Personal learning
 
+### Encrypted implementation
+
+Linux CPU, Kaeru Large Q5_K_M, four threads pinned to CPUs 2/4/6/8, beam setting 1, GPU layers 0. Compare the pre-change binary from `93e6d8b` (same engine and controller as `c17f873`) with the implementation in this change. Use isolated synthetic profiles and a temporary Secret Service. No user records were used.
+
+**Restart and replay.** Use the paired protocol below with a temporary adaptation of `engine_probe.py` that preserves each synthetic profile across restart. Disable automatic predictions. Of 160 selection attempts, 158 were common to both builds. Add 330 other inputs. Allow 60 ms between selection and focus loss. Each round has 488 Space requests per build. The second includes the queued-write fixes. Neither exercises the later popup timing change.
+
+| Round | Top 1 / 3 / 10 before | Top 1 / 3 / 10 after | Space p50 ms | Space p95 ms | Key p95 ms | Click p95 ms | Inference errors |
+|---|---|---|---|---|---|---|---|
+| 1 | 367 / 413 / 425 | 368 / 413 / 425 | 52.657 → 54.215 | 137.885 → 135.535 | 0.050 → 0.054 | 0.456 → 0.423 | 0 → 0 |
+| 2 | 367 / 413 / 425 | 368 / 412 / 425 | 53.910 → 55.714 | 142.683 → 132.771 | 0.050 → 0.052 | 0.448 → 0.402 | 0 → 0 |
+
+Both rounds kept 61/89 selected words, 67/69 selected phrases and 43/120 typo controls at rank one. Other clean inputs improved from 196 to 197 of 210. The learning file alone fell from 49,436 to 16,603 bytes (66.4%). Both profiles recalled 43/43 previously selected next words with an 80 ms pause. Immediate focus loss revoked pending updates in a separate run and the new profile retained no learning file. The replay with pauses therefore cannot establish recall under rapid focus changes. These development sets cannot establish generalization or exclude a Top-3 or latency regression.
+
+**Release check.** Run `scripts/release_quality.py` with 90 explicit Private conversions, ten ordinary predictions and the separate repeated Space check. The loaded trials add two busy processes pinned to the same CPUs. Before redistributing the combined 210 ms popup budget, unloaded key / short Space p95 (ms) changed from 0.047 / 103.31 to 0.044 / 113.87. Under load, short Space p95 changed from 164.85, 168.31, 165.97 to 178.24, 169.30, 175.84 respectively. Two of three updated runs failed on auxiliary inference with a deadline and a failed decode in each. The reference passed all three. Both builds scored 89.7 with Top 1 / 3 / 10 of 81 / 93 / 94. No limits or scoring checks were relaxed.
+
+**Final popup scheduling.** Sequential generation now shares the paired path's total time limit. The reading receives up to 7/12 of the allowance and continuation receives the actual remainder. Standalone reading retains 90 ms. The split reflects the maximum number of backend calls. See [preedit scheduling](models/japanese-preedit.md). All eight runs passed the existing release checks with 89.7 points, Top 1 / 3 / 10 of 81 / 93 / 94 and no reported inference failures or deadlines.
+
+| Competing workers | First build | Key p95 ms before → after | Short Space p95 ms before → after |
+|---|---|---|---|
+| 0 | Reference | 0.0526 → 0.0448 | 107.27 → 129.40 |
+| 2 | Updated | 0.0718 → 0.0736 | 177.19 → 223.30 |
+| 2 | Reference | 0.0752 → 0.0678 | 177.64 → 169.98 |
+| 2 | Updated | 0.0720 → 0.0729 | 180.57 → 163.00 |
+
+The schedule affects auxiliary prediction only. Private Space clears the KV context at its boundaries. The slower unloaded Space result and the first loaded trial warrant investigation. Three clean loaded runs do not establish that timeouts are eliminated. These timings are headless protocol measurements, not OS display latency. The separate Linux IBus suite passed its 20 scenarios and the unclassified-field check with a dedicated engine and explicit public attributes. Reused engines remain blocked. See [remaining release work](plans/security-hardening.md#実装結果).
+
+### Prototype
+
 **Design experiment only.** Keep word counts and the smallest useful link, a count for two consecutive, individually confirmed words. The link restored the next-word suggestion after restart. Space did not show a Top-1 gain in the error-free runs. A Top-3 regression and slower median Space remain open. See the [storage contract](models/personal-vault.md#学習の保存単位) and [release gates](plans/security-hardening.md#6-各段階の合格条件と出荷判定).
 
 ### Next-word recall

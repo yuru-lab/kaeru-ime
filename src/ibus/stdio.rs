@@ -94,8 +94,19 @@ enum StdioCommand {
         context_id: String,
         text: String,
     },
-    History {
-        enabled: bool,
+    ValidateEdit {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        privacy_generation: u64,
+        commit_id: Option<u64>,
+    },
+    Applied {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        commit_id: u64,
+        applied: bool,
+        #[serde(default)]
+        replacement_verified: bool,
     },
     Status,
     Shutdown,
@@ -121,14 +132,15 @@ pub(super) fn dispatch(
     text: &str,
     namespace: &str,
 ) -> Result<Option<Value>, (Cause, String)> {
-    let mut cmd: StdioCommand = serde_json::from_str(text).map_err(|e| {
+    let mut cmd: StdioCommand = serde_json::from_str(text).map_err(|_| {
         (
             request_failed(Op::Parse, Cause::InvalidCommand),
-            format!("invalid ibus-stdio command: {e}"),
+            "invalid input command, check the command type and fields".to_owned(),
         )
     })?;
     use StdioCommand::*;
     if !namespace.is_empty() {
+        bridge.confirm_delivery = true;
         match &mut cmd {
             ImeKeyEvent { context_id, .. }
             | KeyEvent { context_id, .. }
@@ -144,8 +156,15 @@ pub(super) fn dispatch(
             | PageDown { context_id }
             | CursorUp { context_id }
             | CursorDown { context_id }
+            | ValidateEdit { context_id, .. }
+            | Applied { context_id, .. }
             | Reconvert { context_id, .. } => context_id.insert_str(0, namespace),
-            History { .. } | Status | Shutdown => {}
+            Status | Shutdown => {
+                return Err((
+                    Cause::InvalidCommand,
+                    "management commands are unavailable on the input pipe".into(),
+                ))
+            }
         }
     }
     let mut response = match cmd {
@@ -155,7 +174,7 @@ pub(super) fn dispatch(
             mods,
         } => serde_json::to_value(
             bridge
-                .process_ime_key(&context_id, key, mods)
+                .input_action(&context_id, |b| b.process_ime_key(&context_id, key, mods))
                 .map_err(bridge_failure(Op::KeyEvent))?,
         )
         .unwrap(),
@@ -166,7 +185,9 @@ pub(super) fn dispatch(
             state,
         } => serde_json::to_value(
             bridge
-                .process_key_event(&context_id, keyval, keycode, state)
+                .input_action(&context_id, |b| {
+                    b.process_key_event(&context_id, keyval, keycode, state)
+                })
                 .map_err(bridge_failure(Op::KeyEvent))?,
         )
         .unwrap(),
@@ -204,7 +225,12 @@ pub(super) fn dispatch(
             context_id,
             purpose,
             hints,
-        } => serde_json::to_value(bridge.set_content_type(&context_id, purpose, hints)).unwrap(),
+        } => {
+            let mut view =
+                serde_json::to_value(bridge.set_content_type(&context_id, purpose, hints)).unwrap();
+            view["allow_host_text"] = json!(bridge.allows_host_text(&context_id));
+            view
+        }
         StdioCommand::SetSurroundingText {
             context_id,
             text,
@@ -219,7 +245,7 @@ pub(super) fn dispatch(
             candidate_id,
         } => serde_json::to_value(
             bridge
-                .candidate_clicked(&context_id, index, candidate_id)
+                .native_click(&context_id, index, candidate_id)
                 .map_err(bridge_failure(Op::CandidateClicked))?,
         )
         .unwrap(),
@@ -241,26 +267,35 @@ pub(super) fn dispatch(
                 .map_err(bridge_failure(Op::Reconvert))?,
         )
         .unwrap(),
-        StdioCommand::History { enabled } => {
-            bridge.set_history(enabled);
-            json!({
-                "type": "history",
-                "enabled": bridge.session.engine.history_enabled(),
-                "entries": bridge.session.engine.history_len(),
-            })
+        StdioCommand::ValidateEdit { context_id, privacy_generation, commit_id } => {
+            // A TSF edit can run long after the key response. This request must
+            // neither reactivate a background target nor return any input text.
+            let valid = bridge.validate_edit(&context_id, privacy_generation, commit_id);
+            json!({"handled": valid})
+        }
+        StdioCommand::Applied {
+            context_id,
+            commit_id,
+            applied,
+            replacement_verified,
+        } => {
+            json!({"type": "applied", "accepted": bridge.applied(&context_id, commit_id, applied, replacement_verified)})
         }
         StdioCommand::Status => bridge.session.status(),
         StdioCommand::Shutdown => return Ok(None),
     };
     if !namespace.is_empty() {
         if let Some(Value::String(id)) = response.get_mut("context_id") {
+            let generation = bridge.contexts.get(id).map_or(0, |ctx| ctx.privacy_generation);
             id.drain(..namespace.len());
+            response["privacy_generation"] = json!(generation);
         }
     }
     Ok(Some(response))
 }
 
 pub fn run_stdio(mut bridge: IbusBridge) -> Result<(), (Cause, String)> {
+    bridge.confirm_delivery = bridge.config.path().is_some();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     let mut send = |response: Value| {

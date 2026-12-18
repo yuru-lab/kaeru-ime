@@ -103,7 +103,7 @@ def paced_latency(command):
     words = WORDS + "hashi taishou koushou kanji kaeru shiyou".split()
     for live in (False, True):
         metrics, times, previews = [], [], []
-        with engine(command, config=dict(live_conversion_enabled=live, learning_history_enabled=False),
+        with engine(command, config=dict(live_conversion_enabled=live, private_enabled=False),
                     metrics=metrics) as client:
             reset(client, LEFT)
             client.type_text("ashitanokaigi")
@@ -148,7 +148,7 @@ def verify_reuse(command):
     # Two kana avoid triggering speculative work on an earlier live boundary.
     for live in (False, True):
         metrics = []
-        cfg = dict(live_conversion_enabled=live, learning_history_enabled=False)
+        cfg = dict(live_conversion_enabled=live, private_enabled=False)
         with engine(command, config=cfg, metrics=metrics) as client:
             for stage in ("immediate", "running", "settled"):
                 reset(client, LEFT)
@@ -176,7 +176,7 @@ def verify_reuse(command):
 
 def early_tab(command):
     # This checks the compound itself, not the full sentence or the Kaeru-Bench B1 score.
-    with engine(command, config={"learning_history_enabled": False}) as client:
+    with engine(command, config={"private_enabled": False}) as client:
         for name, groups in [("development", COMPOUND_CONTRAST_GROUPS[:6]),
                              ("remaining", COMPOUND_CONTRAST_GROUPS[6:])]:
             ranks = []

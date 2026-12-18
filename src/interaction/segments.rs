@@ -50,7 +50,7 @@ pub fn to_katakana(reading: &str) -> String {
         .collect()
 }
 
-pub(crate) fn apply_segment_history(
+pub(crate) fn apply_segment_learning(
     engine: &Engine,
     reading: &str,
     private: bool,
@@ -72,7 +72,7 @@ pub(crate) fn apply_segment_history(
             source: c.source.clone(),
         })
         .collect();
-    engine.apply_history(&req, &mut temp);
+    engine.apply_learning(&req, &mut temp);
     let mut reordered = Vec::with_capacity(candidates.len());
     for item in temp {
         if let Some(pos) = candidates.iter().position(|c| c.text == item.text) {
@@ -102,7 +102,7 @@ pub(crate) fn build_sample_segment_state(
         kind: InputKind::Normal,
         private,
     };
-    engine.apply_history(&req, &mut raw);
+    engine.apply_learning(&req, &mut raw);
     let candidates: Vec<SegmentCandidate> = raw
         .into_iter()
         .take(64)
@@ -502,7 +502,7 @@ pub(crate) fn apply_sentence_and_context_patterns(
     };
     if should_promote_leading_particle {
         promote_segment_candidate_by(&mut segments[0], |c| c.text == first_reading);
-        apply_segment_history(
+        apply_segment_learning(
             engine,
             &first_reading,
             request.private,
@@ -793,7 +793,7 @@ pub(crate) fn apply_sentence_and_context_patterns(
         }
 
         if changed {
-            apply_segment_history(engine, &r, request.private, &mut seg.candidates);
+            apply_segment_learning(engine, &r, request.private, &mut seg.candidates);
             if let Some(first) = seg.candidates.first() {
                 seg.selected_index = 0;
                 seg.selected_text = first.text.clone();

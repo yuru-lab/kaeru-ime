@@ -57,8 +57,7 @@ enum PendingRetroFix {
         previous: LastConvRecord,
         right_context: String,
     },
-    AwaitingText {
-        expected: String,
+    AwaitingDelivery {
         reading: String,
         surface: String,
         at: Instant,
@@ -105,17 +104,44 @@ impl DirectEnglishState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) enum PrivacyMode {
+    #[default]
+    Normal,
+    Private,
+    Sensitive,
+}
+
+impl PrivacyMode {
+    fn from_content(purpose: u32, hints: u32) -> Self {
+        if matches!(
+            purpose,
+            IBUS_INPUT_PURPOSE_PASSWORD | IBUS_INPUT_PURPOSE_PIN
+        ) || hints & IBUS_INPUT_HINT_HIDDEN_TEXT != 0
+        {
+            Self::Sensitive
+        } else if hints & IBUS_INPUT_HINT_PRIVATE != 0 {
+            Self::Private
+        } else {
+            Self::Normal
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct ContextState {
     composition_id: u64,
-    purpose_sensitive: bool,
-    hint_private: bool,
+    os_scope: PrivacyMode,
+    privacy: PrivacyMode,
+    pub(super) block_host_text: bool,
+    pub(super) privacy_generation: u64,
+    pub(super) learning_revoked: crate::learning::Revocation,
     direct_mode: bool,
     client_app_id: String,
     direct_english: DirectEnglishState,
     pub(super) left_context: String,
     pub(super) right_context: String,
-    last_commit: Option<(String, String, std::time::Instant)>,
+    deliveries: std::collections::VecDeque<(u64, Instant)>,
     last_conv_record: Option<LastConvRecord>,
     pending_retro_fix: Option<PendingRetroFix>,
     pub(super) zero_query_preds: Vec<String>,
@@ -168,8 +194,49 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
 }
 
 impl ContextState {
+    fn refresh_privacy(&mut self, manual: bool) -> bool {
+        let settings = matches!(
+            self.client_app_id.rsplit(':').next(),
+            Some("kaeru-settings" | "kaeru-settings.exe" | "dev.yurulab.kaeru-settings")
+        );
+        let next = if manual || settings {
+            self.os_scope.max(PrivacyMode::Private)
+        } else {
+            self.os_scope
+        };
+        if next == self.privacy {
+            return false;
+        }
+        // Never carry a restored reading, selected text or a completion into Private.
+        let typed = match &self.mode {
+            ContextMode::Composing(c) => !c.temp_ascii && !c.buf.raw_ascii().is_empty(),
+            ContextMode::Converting(c) => {
+                !c.raw_ascii.is_empty() && c.snapshot["detail"] != "temp_ascii_mixed"
+            }
+            ContextMode::Idle => false,
+        };
+        if !typed || self.privacy != PrivacyMode::Normal || next != PrivacyMode::Private {
+            self.mode = ContextMode::Idle;
+        }
+        self.revoke();
+        self.privacy = next;
+        self.block_host_text = true;
+        self.composition_id = fresh();
+        self.discard_candidates();
+        self.left_context.clear();
+        self.right_context.clear();
+        true
+    }
+
+    fn revoke(&mut self) {
+        self.learning_revoked
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.learning_revoked = Default::default();
+        self.privacy_generation = fresh();
+    }
+
     fn clear_transient(&mut self) {
-        self.last_commit = None;
+        self.deliveries.clear();
         self.last_conv_record = None;
         self.pending_retro_fix = None;
         self.direct_english.clear_all();
@@ -213,7 +280,7 @@ impl ContextState {
     }
 
     pub(super) fn append_context(&mut self, text: &str) {
-        if self.purpose_sensitive || self.hint_private {
+        if self.privacy != PrivacyMode::Normal {
             return;
         }
         let clean = sanitize_context_text(text);
@@ -233,7 +300,8 @@ pub struct IbusBridge {
     stats: crate::stats::StatsTracker,
     last_ai_counted_rev: u64,
     pub(super) contexts: HashMap<String, ContextState>,
-    active_context: Option<String>,
+    pub(super) active_context: Option<String>,
+    pub(super) confirm_delivery: bool,
 }
 
 /// Thin OS adapter translating X11/IBus `(keyval, state)` into OS-agnostic `(ImeKey, ImeModifiers)`.
@@ -303,7 +371,6 @@ impl IbusBridge {
             inline_prediction_enabled: false,
             zero_query_prediction_enabled: false,
             auto_ascii_enabled: false,
-            learning_history_enabled: false,
             candidate_cost_cutoff: 0,
             max_candidates: 64,
             ..crate::config::UserConfig::default()
@@ -317,6 +384,7 @@ impl IbusBridge {
             last_ai_counted_rev: 0,
             contexts: HashMap::new(),
             active_context: None,
+            confirm_delivery: false,
         }
     }
 
@@ -327,11 +395,12 @@ impl IbusBridge {
         let stats = if let Some(p) = config.path() {
             session
                 .engine
-                .configure_history_storage(crate::history::history_path_for(p));
+                .configure_learning_storage(crate::learning::learning_path_for(p));
             crate::stats::StatsTracker::with_path(crate::stats::stats_path_for(p))
         } else {
             crate::stats::StatsTracker::in_memory()
         };
+        session.engine.learning.bind_settings(config.generation);
         session.apply_user_config(config.get());
         Self {
             predictions: Predictions::new(&session),
@@ -342,6 +411,7 @@ impl IbusBridge {
             last_ai_counted_rev: 0,
             contexts: HashMap::new(),
             active_context: None,
+            confirm_delivery: false,
         }
     }
 
@@ -349,31 +419,162 @@ impl IbusBridge {
         self.cancel_prediction();
         self.session.cancel();
         for ctx in self.contexts.values_mut() {
+            ctx.privacy_generation = fresh();
             ctx.discard_candidates();
         }
     }
 
-    pub(super) fn set_history(&mut self, enabled: bool) {
-        if enabled != self.session.engine.history_enabled() {
+    #[cfg(test)]
+    pub(super) fn set_learning(&mut self, enabled: bool) {
+        if enabled != self.session.engine.learning_enabled() {
             self.discard_candidates();
-            self.session.engine.set_history(enabled);
-            self.session.sync_v2_history();
+            self.session.engine.set_learning(enabled);
+            self.session.sync_v2_learning();
         }
     }
 
-    fn reload_config_if_changed(&mut self) -> bool {
-        let hist_changed = self.session.engine.reload_history_if_changed();
-        self.stats.reload_if_changed();
+    pub(super) fn reload_config_if_changed(&mut self) -> bool {
         let changed = self.config.reload_if_changed();
-        if changed || hist_changed {
-            self.discard_candidates();
-            if changed {
-                self.session.apply_user_config(self.config.get());
-            } else {
-                self.session.sync_v2_history();
+        if changed {
+            let manual = self.config.get().private_enabled;
+            for ctx in self.contexts.values_mut() {
+                ctx.refresh_privacy(manual);
             }
         }
-        changed || hist_changed
+        let public = !self.config.get().private_enabled
+            && self
+                .active_context
+                .as_ref()
+                .and_then(|id| self.contexts.get(id))
+                .is_none_or(|c| c.privacy == PrivacyMode::Normal);
+        if public {
+            self.stats.reload_if_changed();
+        }
+        let learning_changed = public && self.session.engine.reload_learning_if_changed();
+        if changed || learning_changed {
+            self.discard_candidates();
+            self.session.clear_context();
+            if changed {
+                self.session.engine.learning.bind_settings(self.config.generation);
+                self.session.apply_user_config(self.config.get());
+            } else {
+                self.session.sync_v2_learning();
+            }
+        }
+        changed || learning_changed
+    }
+
+    // The edit is provisional until the native adapter hands it to this host.
+    pub(super) fn input_action(
+        &mut self,
+        id: &str,
+        event: impl FnOnce(&mut Self) -> Result<IbusAction, String>,
+    ) -> Result<IbusAction, String> {
+        if self.sensitive(id) {
+            return Ok(self.empty_action(id, false, None));
+        }
+        if !self.confirm_delivery {
+            return event(self);
+        }
+        let ctx = self.contexts.entry(id.to_owned()).or_default();
+        if ctx.deliveries.front().is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_secs(30)) {
+            self.reset(id);
+            return Err("Host edit timed out after 30 seconds. Check the input field before retrying.".into());
+        }
+        if ctx.deliveries.len() >= 16 {
+            return Err("16 host edits are awaiting delivery. Let the application finish its pending edits before typing.".into());
+        }
+        let generation = ctx.privacy_generation;
+        let mut deliveries = std::mem::take(&mut ctx.deliveries);
+        if !deliveries.is_empty() {
+            // Keep only delivery IDs in order. The previous edit no longer owns learning.
+            self.session.finish_learning(false);
+            self.session.clear_context();
+            ctx.clear_transient();
+            ctx.left_context.clear();
+            ctx.right_context.clear();
+        }
+        self.session.stage_learning(ctx.learning_revoked.clone());
+        let mut result = event(self);
+        let ctx = self.contexts.get_mut(id).unwrap();
+        if generation == ctx.privacy_generation {
+            ctx.deliveries.append(&mut deliveries);
+        }
+        if let Ok(action) = &mut result {
+            if action.commit_text.is_some() {
+                let commit = fresh();
+                action.commit_id = Some(commit);
+                ctx.deliveries.push_back((commit, Instant::now()));
+                return result;
+            }
+        }
+        self.session.finish_learning(false);
+        result
+    }
+
+    pub(super) fn validate_edit(&mut self, id: &str, generation: u64, commit: Option<u64>) -> bool {
+        generation != 0
+            && self.current_target(id)
+            && !self.reload_config_if_changed()
+            && self.contexts[id].privacy_generation == generation
+            && commit.is_none_or(|requested| {
+                self.contexts[id].deliveries.front().is_some_and(|&(current, created)| {
+                    current == requested && created.elapsed() <= std::time::Duration::from_secs(30)
+                })
+            })
+    }
+
+    pub(super) fn applied(&mut self, id: &str, commit: u64, applied: bool, replacement_verified: bool) -> bool {
+        if !self.current_target(id)
+            || !self.contexts[id]
+                .deliveries.front()
+                .is_some_and(|&(current, _)| current == commit)
+        {
+            return false;
+        }
+        if self.reload_config_if_changed() {
+            self.reset(id);
+            self.session.finish_learning(false);
+            return false;
+        }
+        let (_, created) = self
+            .contexts
+            .get_mut(id)
+            .unwrap()
+            .deliveries
+            .pop_front()
+            .unwrap();
+        let accepted = applied && created.elapsed() <= std::time::Duration::from_secs(30);
+        let public = self.contexts[id].privacy == PrivacyMode::Normal;
+        let last = self.contexts[id].deliveries.is_empty();
+        if last || !accepted {
+            self.session.finish_learning(accepted && public);
+        }
+        if !accepted {
+            self.reset(id);
+        } else if public {
+            self.record_commit_stats(id);
+            if last { self.confirm_replacement(id, replacement_verified); }
+        }
+        accepted
+    }
+
+    // Only a readback performed by the native edit for this delivery ID is evidence.
+    fn confirm_replacement(&mut self, id: &str, verified: bool) {
+        let ctx = self.contexts.get_mut(id).unwrap();
+        if !matches!(ctx.pending_retro_fix, Some(PendingRetroFix::AwaitingDelivery { .. })) {
+            return;
+        }
+        if let Some(PendingRetroFix::AwaitingDelivery { reading, surface, at }) =
+            ctx.pending_retro_fix.take()
+        {
+            if verified && at.elapsed() <= std::time::Duration::from_secs(30) {
+                self.session.stage_learning(ctx.learning_revoked.clone());
+                self.session.record_word(&reading, &surface);
+                self.session.finish_learning(true);
+                self.session.break_chain();
+            }
+        }
     }
 
     fn record_accepted_commit(
@@ -383,8 +584,11 @@ impl IbusBridge {
         reading: Option<&str>,
         source: CommitSource<'_>,
     ) {
-        let ctx = &self.contexts[context_id];
-        let reading = reading.filter(|_| !ctx.purpose_sensitive && !ctx.hint_private);
+        if self.contexts[context_id].privacy != PrivacyMode::Normal {
+            self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Idle;
+            self.session.clear_context();
+            return;
+        }
         if !matches!(source, CommitSource::Conversion(_)) {
             if let Some(r) = reading {
                 self.session.record_word(r, text);
@@ -392,11 +596,8 @@ impl IbusBridge {
                 self.session.break_chain();
             }
         }
-        self.record_commit_stats(context_id);
-        if let Some(reading) = reading.filter(|_| self.session.engine.history_enabled()) {
-            self.maybe_record_compound_suggestion(context_id, reading, text);
-        } else {
-            self.contexts.get_mut(context_id).unwrap().last_commit = None;
+        if !self.confirm_delivery {
+            self.record_commit_stats(context_id);
         }
         self.update_retroactive_fix_state(context_id, text, reading, source);
         let ctx = self.contexts.get_mut(context_id).unwrap();
@@ -415,7 +616,7 @@ impl IbusBridge {
     ) -> IbusAction {
         let ctx = &self.contexts[context_id];
         let verified = reading
-            .filter(|_| !ctx.purpose_sensitive && !ctx.hint_private)
+            .filter(|_| ctx.privacy == PrivacyMode::Normal)
             .filter(|_| prediction.is_none_or(|p| p.can_learn(&text)))
             .and_then(|r| self.session.prediction_reading(r, &text));
         let source = prediction.map_or(CommitSource::Other, CommitSource::Prediction);
@@ -453,7 +654,7 @@ impl IbusBridge {
 
     fn record_commit_stats(&mut self, context_id: &str) {
         let ctx = &self.contexts[context_id];
-        if !ctx.purpose_sensitive && !ctx.hint_private {
+        if ctx.privacy == PrivacyMode::Normal {
             self.stats.record_commit();
             self.stats.flush_if_dirty();
         }
@@ -471,8 +672,7 @@ impl IbusBridge {
         let ctx = self.contexts.get_mut(context_id).unwrap();
         ctx.pending_retro_fix = None;
         let previous = ctx.last_conv_record.take();
-        if ctx.purpose_sensitive
-            || ctx.hint_private
+        if ctx.privacy != PrivacyMode::Normal
             || !self.session.is_v2()
             || !self.config.get().ai_rerank_enabled
             || text.trim().is_empty()
@@ -536,8 +736,8 @@ impl IbusBridge {
             return None;
         };
         let combined_old = format!("{}{right_context}", previous.committed);
-        if ctx.purpose_sensitive
-            || ctx.hint_private
+        if ctx.privacy != PrivacyMode::Normal
+            || ctx.block_host_text
             || !self.config.get().ai_rerank_enabled
             || previous.at.elapsed() > std::time::Duration::from_secs(30)
             || !ctx.left_context.ends_with(&combined_old)
@@ -566,12 +766,11 @@ impl IbusBridge {
             &right_context,
         )?;
         let replacement = format!("{}{right_context}", fix.new_surface);
-        // A native client can decline a guarded replacement. Only its echo can teach it.
+        // A native client can decline a guarded replacement. Require a readback tied to its delivery ID.
         ctx.clear_transient();
         self.session.clear_context();
-        if self.session.engine.history_enabled() {
-            ctx.pending_retro_fix = Some(PendingRetroFix::AwaitingText {
-                expected: replacement.clone(),
+        if self.session.engine.learning_enabled() {
+            ctx.pending_retro_fix = Some(PendingRetroFix::AwaitingDelivery {
                 reading: fix.reading,
                 surface: fix.new_surface,
                 at: Instant::now(),
@@ -582,87 +781,6 @@ impl IbusBridge {
         act.delete_expected_text = Some(combined_old);
         act.dismiss_ui = true;
         Some(act)
-    }
-
-    pub(super) fn is_noun_compound_part(reading: &str, surface: &str) -> bool {
-        let r_len = reading.chars().count();
-        let s_len = surface.chars().count();
-        if !(1..=6).contains(&r_len) || !(1..=6).contains(&s_len) {
-            return false;
-        }
-        let valid_reading = reading.chars().all(|c| {
-            ('ぁ'..='ん').contains(&c)
-                || ('ァ'..='ヿ').contains(&c)
-                || c == 'ー'
-                || c.is_ascii_alphanumeric()
-        });
-        if !valid_reading {
-            return false;
-        }
-        // Restrict compound suggestions strictly to particle-free noun-like segments:
-        // pure Kanji / Katakana / ASCII alphanumeric (no hiragana particles or verb okurigana,
-        // no punctuation or spaces), with at least one Kanji or Katakana character.
-        let mut has_kanji_or_kata = false;
-        for c in surface.chars() {
-            let is_kanji = ('一'..='鿿').contains(&c) || matches!(c, '々' | 'ヶ' | 'ヵ');
-            let is_kata = ('ァ'..='ヿ').contains(&c) || c == 'ー';
-            if is_kanji || is_kata {
-                has_kanji_or_kata = true;
-            } else if !c.is_ascii_alphanumeric() {
-                return false;
-            }
-        }
-        has_kanji_or_kata
-    }
-
-    fn maybe_record_compound_suggestion(&mut self, context_id: &str, reading: &str, surface: &str) {
-        if !self.config.get().suggest_compounds {
-            if let Some(ctx) = self.contexts.get_mut(context_id) {
-                ctx.last_commit = None;
-            }
-            return;
-        }
-        let now = std::time::Instant::now();
-        let cur_valid = Self::is_noun_compound_part(reading, surface)
-            && !self.session.is_repair(surface)
-            && self.session.prediction_reading(reading, surface).as_deref() == Some(reading);
-        let mut compound: Option<(String, String)> = None;
-        if let Some(ctx) = self.contexts.get_mut(context_id) {
-            if ctx.purpose_sensitive || ctx.hint_private {
-                ctx.last_commit = None;
-                return;
-            }
-            if cur_valid {
-                if let Some((prev_r, prev_s, prev_t)) = &ctx.last_commit {
-                    if now.duration_since(*prev_t) <= std::time::Duration::from_secs(8)
-                        && Self::is_noun_compound_part(prev_r, prev_s)
-                    {
-                        let combined_r = format!("{prev_r}{reading}");
-                        let combined_s = format!("{prev_s}{surface}");
-                        if combined_r != combined_s {
-                            compound = Some((combined_r, combined_s));
-                        }
-                    }
-                }
-                ctx.last_commit = Some((reading.to_string(), surface.to_string(), now));
-            } else {
-                ctx.last_commit = None;
-            }
-        }
-        if let Some((comp_r, comp_s)) = compound {
-            let cfg = self.config.get();
-            let active_dict = cfg.active_dictionary_set();
-            let already_in_dict = active_dict.contains(&(comp_r.clone(), comp_s.clone()));
-            if !already_in_dict {
-                let notify = cfg.notify_compound_suggestions;
-                let limit = cfg.suggestion_limit;
-                if let Some(cfg_path) = self.config.path() {
-                    crate::config::record_compound_suggestion_with_limit(
-                        cfg_path, &comp_r, &comp_s, notify, limit,
-                    );
-                }
-            }
-        }
     }
 
     fn extract_snapshot_candidates(snapshot: &Value) -> Vec<String> {
@@ -737,7 +855,7 @@ impl IbusBridge {
         let ctx = &self.contexts[context_id];
         let cfg = self.config.get();
         let left_context = ctx.left_context.clone();
-        let private = ctx.hint_private;
+        let private = ctx.privacy == PrivacyMode::Private;
         let full_text = comp.buf.display_text();
         let cursor_pos = comp.buf.cursor_char_pos();
         let full_char_len = full_text.chars().count();
@@ -802,8 +920,7 @@ impl IbusBridge {
         let ctx = &self.contexts[context_id];
         let v2 = self.session.is_v2();
         let live = v2 && cfg.live_conversion_enabled && !comp.temp_ascii;
-        if ctx.purpose_sensitive
-            || ctx.hint_private
+        if ctx.privacy != PrivacyMode::Normal
             || !(live || cfg.prediction_enabled || cfg.inline_prediction_enabled)
         {
             comp.prediction.step(Event::Clear, Instant::now());
@@ -839,7 +956,7 @@ impl IbusBridge {
             }
         }
 
-        let private = ctx.hint_private;
+        let private = ctx.privacy == PrivacyMode::Private;
         let len = kana.chars().count();
         let ai = cfg.ai_rerank_enabled && !private;
         let mut words = vec![];
@@ -946,6 +1063,7 @@ impl IbusBridge {
         let comp_id = ctx.composition_id;
         let mut comp = comp.clone();
         let previous = comp.prediction.job();
+        let already_visible = comp.prediction.popup();
         let now = Instant::now();
         let event = if failed {
             Event::TimerFailed(id)
@@ -991,7 +1109,9 @@ impl IbusBridge {
             self.cancel_prediction();
             self.launch(context_id, &comp);
         }
-        let action = if let Some(poll_id) = comp.prediction.poll_id() {
+        let action = if !already_visible && comp.prediction.popup() {
+            Self::build_composing_action(context_id, comp_id, &comp, None, self.config.get())
+        } else if let Some(poll_id) = comp.prediction.poll_id() {
             let mut action = self.empty_action(context_id, false, None);
             action.poll_id = Some(poll_id);
             action.poll_after_ms = comp.prediction.delay(Instant::now());
@@ -1025,17 +1145,24 @@ impl IbusBridge {
                 self.session.cancel();
                 self.session.clear_context();
                 if let Some(prev) = self.contexts.get_mut(&prev_id) {
+                    prev.revoke();
                     prev.discard_candidates();
                     prev.left_context.clear();
                     prev.right_context.clear();
-                    if prev.hint_private || prev.purpose_sensitive {
+                    if prev.privacy != PrivacyMode::Normal
+                        || matches!(&prev.mode, ContextMode::Composing(c) if c.buf.raw_ascii().is_empty())
+                    {
                         prev.mode = ContextMode::Idle;
                     }
                 }
             }
             self.active_context = Some(context_id.to_string());
         }
-        self.contexts.entry(context_id.to_string()).or_default();
+        let ctx = self.contexts.entry(context_id.to_string()).or_default();
+        if ctx.privacy_generation == 0 {
+            ctx.privacy_generation = fresh();
+        }
+        ctx.refresh_privacy(self.config.get().private_enabled);
     }
 
     // The frontend may have removed its timer before asking whether we consume the key.
@@ -1093,6 +1220,7 @@ impl IbusBridge {
             })
             .unwrap_or((0, InputStateSync::default()));
         IbusAction {
+            commit_id: None,
             context_id: context_id.to_string(),
             composition_id: comp_id,
             handled,
@@ -1128,6 +1256,7 @@ impl IbusBridge {
         let top = ctx.zero_query_preds[sel_idx].clone();
         if !ctx.zero_query_expanded && cfg.inline_prediction_style == "ghost" {
             return IbusAction {
+                commit_id: None,
                 context_id: context_id.to_string(),
                 composition_id: ctx.composition_id,
                 handled: true,
@@ -1158,6 +1287,7 @@ impl IbusBridge {
         }
         if !ctx.zero_query_expanded {
             return IbusAction {
+                commit_id: None,
                 context_id: context_id.to_string(),
                 composition_id: ctx.composition_id,
                 handled: true,
@@ -1191,6 +1321,7 @@ impl IbusBridge {
             *a = "Tab".to_string();
         }
         IbusAction {
+            commit_id: None,
             context_id: context_id.to_string(),
             composition_id: ctx.composition_id,
             handled: true,
@@ -1229,7 +1360,7 @@ impl IbusBridge {
             && self
                 .contexts
                 .get(context_id)
-                .is_some_and(|c| !c.purpose_sensitive && !c.hint_private && !c.direct_mode);
+                .is_some_and(|c| c.privacy == PrivacyMode::Normal && !c.direct_mode);
         if !eligible {
             if let Some(ctx) = self.contexts.get_mut(context_id) {
                 ctx.clear_zero_query();
@@ -1238,7 +1369,10 @@ impl IbusBridge {
         }
         let (left_ctx, private) = {
             let ctx = self.contexts.get(context_id).unwrap();
-            (ctx.left_context.clone(), ctx.hint_private)
+            (
+                ctx.left_context.clone(),
+                ctx.privacy == PrivacyMode::Private,
+            )
         };
         let limit = cfg.prediction_limit.clamp(1, 6);
         let preds = self
@@ -1474,6 +1608,7 @@ impl IbusBridge {
             None
         };
         IbusAction {
+            commit_id: None,
             context_id: context_id.to_string(),
             composition_id,
             handled: true,
@@ -1639,6 +1774,7 @@ impl IbusBridge {
         }
 
         IbusAction {
+            commit_id: None,
             context_id: context_id.to_string(),
             composition_id,
             handled: true,
@@ -1674,7 +1810,13 @@ impl IbusBridge {
         if !old.is_empty() && old != app_id.trim() {
             self.reset(context_id);
         }
-        self.contexts.get_mut(context_id).unwrap().client_app_id = app_id.trim().to_string();
+        let ctx = self.contexts.get_mut(context_id).unwrap();
+        ctx.client_app_id = app_id.trim().to_string();
+        if ctx.refresh_privacy(self.config.get().private_enabled) {
+            self.cancel_prediction();
+            self.session.cancel();
+            self.session.clear_context();
+        }
     }
 
     fn inline_assist_suppressed(&self, context_id: &str, cfg: &crate::config::UserConfig) -> bool {
@@ -1683,9 +1825,30 @@ impl IbusBridge {
             .is_some_and(|c| cfg.is_inline_prediction_excluded(&c.client_app_id))
     }
 
+    pub(super) fn sensitive(&self, id: &str) -> bool {
+        self.contexts
+            .get(id)
+            .is_some_and(|ctx| ctx.privacy == PrivacyMode::Sensitive)
+    }
+
+    pub(super) fn current_target(&self, id: &str) -> bool {
+        self.active_context.as_deref() == Some(id) && !self.sensitive(id)
+    }
+
+    pub(super) fn allows_host_text(&self, id: &str) -> bool {
+        self.active_context.as_deref() == Some(id)
+            && self
+                .contexts
+                .get(id)
+                .is_some_and(|ctx| !ctx.block_host_text && ctx.privacy == PrivacyMode::Normal)
+    }
+
     pub fn focus_in(&mut self, context_id: &str) -> IbusAction {
-        self.reload_config_if_changed();
         self.ensure_active_context(context_id);
+        if self.sensitive(context_id) {
+            return self.empty_action(context_id, false, None);
+        }
+        self.reload_config_if_changed();
         let cfg = self.config.snapshot();
         let expired = self.contexts.get(context_id).is_some_and(|c| {
             c.zero_query_expires_at
@@ -1716,7 +1879,13 @@ impl IbusBridge {
 
     pub fn focus_out(&mut self, context_id: &str) -> IbusAction {
         let mut act = self.reset(context_id);
-        self.stats.flush_if_dirty();
+        if self
+            .contexts
+            .get(context_id)
+            .is_some_and(|c| c.privacy == PrivacyMode::Normal)
+        {
+            self.stats.flush_if_dirty();
+        }
         if self.active_context.as_deref() == Some(context_id) {
             self.active_context = None;
         }
@@ -1731,6 +1900,7 @@ impl IbusBridge {
             self.session.clear_context();
         }
         if let Some(ctx) = self.contexts.get_mut(context_id) {
+            ctx.revoke();
             ctx.composition_id = ctx.composition_id.wrapping_add(1);
             ctx.mode = ContextMode::Idle;
             ctx.clear_transient();
@@ -1745,21 +1915,14 @@ impl IbusBridge {
     pub fn set_surrounding_text(&mut self, context_id: &str, text: &str, cursor_pos: u32) -> bool {
         // Do NOT call ensure_active_context here: a background window's surrounding-text update
         // must never steal active focus or cancel another window's active conversion!
-        let active = self.active_context.as_deref() == Some(context_id);
-        let confirming = active
-            && matches!(
-                self.contexts[context_id].pending_retro_fix,
-                Some(PendingRetroFix::AwaitingText { .. })
-            );
-        if confirming {
-            self.reload_config_if_changed();
-        }
-        let ctx = self.contexts.entry(context_id.to_string()).or_default();
-        if ctx.purpose_sensitive || ctx.hint_private {
-            ctx.left_context.clear();
-            ctx.right_context.clear();
+        if !self.current_target(context_id) {
             return false;
         }
+        self.reload_config_if_changed();
+        if !self.allows_host_text(context_id) {
+            return false;
+        }
+        let ctx = self.contexts.get_mut(context_id).unwrap();
         // Only sync surrounding text while Idle and not mid-word in Direct English mode
         // (avoids duplicating an in-progress English word like `hum` into `left_context`).
         if !matches!(ctx.mode, ContextMode::Idle) || !ctx.direct_english.word_buf.is_empty() {
@@ -1773,23 +1936,9 @@ impl IbusBridge {
         let raw_after: String = chars[end..after_end].iter().collect();
         let new_left = sanitize_context_text(&raw_before);
         let new_right = sanitize_context_text(&raw_after);
-        if confirming {
-            if let Some(PendingRetroFix::AwaitingText {
-                expected,
-                reading,
-                surface,
-                at,
-            }) = ctx.pending_retro_fix.take()
-            {
-                if at.elapsed() <= std::time::Duration::from_secs(30)
-                    && new_left.ends_with(&expected)
-                {
-                    self.session.record_word(&reading, &surface);
-                    self.session.break_chain();
-                }
-            }
+        if !ctx.deliveries.is_empty() {
+            return false;
         }
-
         let had_visible = !ctx.zero_query_preds.is_empty();
         if had_visible || ctx.zero_query_ai_pending {
             let matches_tail = |expected: &str| {
@@ -1834,24 +1983,19 @@ impl IbusBridge {
     }
 
     pub fn set_content_type(&mut self, context_id: &str, purpose: u32, hints: u32) -> IbusAction {
-        self.ensure_active_context(context_id);
-        let sensitive = purpose == IBUS_INPUT_PURPOSE_PASSWORD || purpose == IBUS_INPUT_PURPOSE_PIN;
-        let private = (hints & IBUS_INPUT_HINT_PRIVATE) != 0;
-        let ctx = &self.contexts[context_id];
-        if sensitive != ctx.purpose_sensitive || private != ctx.hint_private {
+        let ctx = self.contexts.entry(context_id.to_owned()).or_default();
+        ctx.os_scope = PrivacyMode::from_content(purpose, hints);
+        let changed = ctx.refresh_privacy(self.config.get().private_enabled);
+        if self.active_context.as_deref() != Some(context_id) {
+            return self.empty_action(context_id, false, None);
+        }
+        if changed {
             self.cancel_prediction();
             self.session.cancel();
             self.session.clear_context();
-            let ctx = self.contexts.get_mut(context_id).unwrap();
-            if sensitive || ctx.hint_private || ctx.purpose_sensitive {
-                ctx.composition_id = ctx.composition_id.wrapping_add(1);
-                ctx.mode = ContextMode::Idle;
-            }
-            ctx.discard_candidates();
-            ctx.left_context.clear();
-            ctx.right_context.clear();
-            ctx.purpose_sensitive = sensitive;
-            ctx.hint_private = private;
+        }
+        if !self.sensitive(context_id) {
+            self.reload_config_if_changed();
         }
         let ctx = &self.contexts[context_id];
         if let ContextMode::Composing(comp) = &ctx.mode {
@@ -1876,7 +2020,7 @@ impl IbusBridge {
         poll_id: Option<u64>,
         failed: bool,
     ) -> Result<IbusAction, String> {
-        if self.active_context.as_deref() != Some(context_id) {
+        if !self.current_target(context_id) {
             return Ok(self.empty_action(context_id, false, None));
         }
         if self.reload_config_if_changed() {
@@ -1894,8 +2038,7 @@ impl IbusBridge {
         };
         let comp_id = ctx.composition_id;
         let left_context = ctx.left_context.clone();
-        let purpose_sensitive = ctx.purpose_sensitive;
-        let private = ctx.hint_private;
+        let private = ctx.privacy == PrivacyMode::Private;
         match &mut ctx.mode {
             ContextMode::Converting(conv) => {
                 if conv.navigating {
@@ -1904,7 +2047,7 @@ impl IbusBridge {
                     ));
                 }
                 let latest = self.session.poll(conv.revision)?;
-                if !purpose_sensitive && !private && conv.revision != self.last_ai_counted_rev {
+                if !private && conv.revision != self.last_ai_counted_rev {
                     let phase = latest["phase"].as_str().unwrap_or("");
                     let detail = latest["detail"].as_str().unwrap_or("");
                     if phase == "reranked" {
@@ -1934,8 +2077,7 @@ impl IbusBridge {
                     let word = ctx.direct_english.word_buf.clone();
                     let suppressed = ctx.direct_english.suppressed_word.clone();
                     let cur_sugg = ctx.direct_english.suggestion.clone();
-                    if !purpose_sensitive
-                        && !private
+                    if !private
                         && cfg.ai_rerank_enabled
                         && cfg.inline_prediction_enabled
                         && !word.is_empty()
@@ -1975,8 +2117,7 @@ impl IbusBridge {
                 if ctx.zero_query_ai_pending && !ctx.direct_mode {
                     ctx.zero_query_ai_pending = false;
                     let limit = cfg.prediction_limit.clamp(1, 6);
-                    if !purpose_sensitive
-                        && !private
+                    if !private
                         && cfg.ai_rerank_enabled
                         && cfg.inline_prediction_enabled
                         && cfg.zero_query_prediction_enabled
@@ -2038,20 +2179,32 @@ impl IbusBridge {
         }
     }
 
+    pub(super) fn native_click(
+        &mut self,
+        id: &str,
+        index: usize,
+        candidate: Option<u64>,
+    ) -> Result<IbusAction, String> {
+        if !self.current_target(id) || !self.contexts[id].deliveries.is_empty() {
+            return Ok(self.empty_action(id, false, None));
+        }
+        self.input_action(id, |b| b.candidate_clicked(id, index, candidate))
+    }
+
     pub fn candidate_clicked(
         &mut self,
         context_id: &str,
         page_index: usize,
         candidate_id: Option<u64>,
     ) -> Result<IbusAction, String> {
-        if self.active_context.as_deref() != Some(context_id) || page_index >= PAGE_SIZE {
+        if !self.current_target(context_id) || page_index >= PAGE_SIZE {
             return Ok(self.empty_action(context_id, false, None));
         }
         self.reload_config_if_changed();
         let Some(ctx) = self.contexts.get(context_id) else {
             return Ok(self.empty_action(context_id, false, None));
         };
-        if ctx.purpose_sensitive || candidate_id.is_none() {
+        if candidate_id.is_none() {
             return Ok(self.empty_action(context_id, false, None));
         }
         let view = match &ctx.mode {
@@ -2102,7 +2255,9 @@ impl IbusBridge {
     }
 
     pub fn page_step(&mut self, context_id: &str, page_delta: isize) -> IbusAction {
-        self.ensure_active_context(context_id);
+        if !self.current_target(context_id) {
+            return self.empty_action(context_id, false, None);
+        }
         self.reload_config_if_changed();
         let Some(ctx) = self.contexts.get_mut(context_id) else {
             return self.empty_action(context_id, false, None);
@@ -2126,7 +2281,9 @@ impl IbusBridge {
     }
 
     pub fn cursor_step(&mut self, context_id: &str, delta: isize) -> IbusAction {
-        self.ensure_active_context(context_id);
+        if !self.current_target(context_id) {
+            return self.empty_action(context_id, false, None);
+        }
         self.reload_config_if_changed();
         let Some(ctx) = self.contexts.get_mut(context_id) else {
             return self.empty_action(context_id, false, None);
@@ -2464,7 +2621,7 @@ impl IbusBridge {
                     && self
                         .contexts
                         .get(context_id)
-                        .is_some_and(|c| !c.hint_private && !c.purpose_sensitive);
+                        .is_some_and(|c| c.privacy == PrivacyMode::Normal);
                 if let Some(ctx) = self.contexts.get_mut(context_id) {
                     ctx.direct_english.suggestion = next_sugg.clone();
                     ctx.direct_english.ai_pred_pending = want_ai_en;
@@ -2555,7 +2712,7 @@ impl IbusBridge {
                     && self
                         .contexts
                         .get(context_id)
-                        .is_some_and(|c| !c.hint_private && !c.purpose_sensitive);
+                        .is_some_and(|c| c.privacy == PrivacyMode::Normal);
                 if let Some(ctx) = self.contexts.get_mut(context_id) {
                     ctx.direct_english.suggestion = next_sugg.clone();
                     ctx.direct_english.ai_pred_pending = want_ai_en;
@@ -2580,6 +2737,9 @@ impl IbusBridge {
     }
 
     pub fn set_direct_mode(&mut self, context_id: &str, direct: bool) -> IbusAction {
+        if self.sensitive(context_id) {
+            return self.empty_action(context_id, false, None);
+        }
         self.ensure_active_context(context_id);
         self.reload_config_if_changed();
         let committed = match self.contexts[context_id].mode.clone() {
@@ -2616,7 +2776,9 @@ impl IbusBridge {
         let ctx = self.contexts.get_mut(context_id).unwrap();
         ctx.mode = ContextMode::Idle;
         ctx.clear_transient();
-        self.session.clear_context();
+        if committed.is_none() || !self.confirm_delivery {
+            self.session.clear_context();
+        }
         ctx.direct_mode = direct;
         let mut act = self.empty_action(context_id, true, committed);
         act.dismiss_ui = true;
@@ -2636,6 +2798,9 @@ impl IbusBridge {
         _keycode: u32,
         state: u32,
     ) -> Result<IbusAction, String> {
+        if self.sensitive(context_id) {
+            return Ok(self.empty_action(context_id, false, None));
+        }
         let (key, mods) = ibus_event_to_ime_key(keyval, state);
         self.process_ime_key(context_id, key, mods)
     }
@@ -2650,26 +2815,28 @@ impl IbusBridge {
         key: ImeKey,
         mods: ImeModifiers,
     ) -> Result<IbusAction, String> {
+        if self.sensitive(context_id) {
+            return Ok(self.empty_action(context_id, false, None));
+        }
         if mods.is_release {
             return Ok(self.keep_action(context_id));
         }
-        self.predictions.activity();
+        self.ensure_active_context(context_id);
+        self.reload_config_if_changed();
+        if self.contexts[context_id].privacy == PrivacyMode::Normal {
+            self.predictions.activity();
+        }
         if mods.super_or_meta {
             if let Some(dismissed) = self.dismiss_direct_english_ghost(context_id) {
                 return Ok(dismissed);
             }
             return Ok(self.keep_action(context_id));
         }
-        self.ensure_active_context(context_id);
         if matches!(
             self.contexts[context_id].pending_retro_fix,
-            Some(PendingRetroFix::AwaitingText { .. })
+            Some(PendingRetroFix::AwaitingDelivery { .. })
         ) {
             self.contexts.get_mut(context_id).unwrap().pending_retro_fix = None;
-        }
-        // A reload can revoke a selection. Classify this key against the new state.
-        if !self.contexts[context_id].purpose_sensitive {
-            self.reload_config_if_changed();
         }
         if let Some(ctx) = self.contexts.get_mut(context_id) {
             if ctx
@@ -2679,7 +2846,7 @@ impl IbusBridge {
                 ctx.clear_zero_query();
             }
         }
-        let (purpose_sensitive, direct_mode, mode_kind) = {
+        let (direct_mode, mode_kind) = {
             let ctx = self.contexts.get(context_id).unwrap();
             let mk = match &ctx.mode {
                 ContextMode::Idle => {
@@ -2697,18 +2864,11 @@ impl IbusBridge {
                 },
                 ContextMode::Converting(_) => InputModeKind::Converting,
             };
-            (ctx.purpose_sensitive, ctx.direct_mode, mk)
+            (ctx.direct_mode, mk)
         };
         let cfg = self.config.snapshot();
         let toggle_ascii_key = cfg.toggle_ascii_key;
-        let cmd = InputKeyFsm::decide(
-            mode_kind,
-            key,
-            mods,
-            direct_mode,
-            purpose_sensitive,
-            toggle_ascii_key,
-        );
+        let cmd = InputKeyFsm::decide(mode_kind, key, mods, direct_mode, false, toggle_ascii_key);
 
         let live_tab = cfg.live_conversion_enabled
             && self.session.is_v2()
@@ -2726,7 +2886,7 @@ impl IbusBridge {
                 InputCommand::ComposingTabAccept
                     | InputCommand::ComposingCyclePred { reverse: false }
             );
-        let cmd = if self.contexts[context_id].hint_private
+        let cmd = if self.contexts[context_id].privacy == PrivacyMode::Private
             && matches!(cmd, InputCommand::ComposingCyclePred { reverse: false })
         {
             InputCommand::ComposingEnter
@@ -2737,7 +2897,7 @@ impl IbusBridge {
         };
         match cmd {
             InputCommand::PassThrough { clear_idle_context } => {
-                if direct_mode && !purpose_sensitive && !self.contexts[context_id].hint_private {
+                if direct_mode && self.contexts[context_id].privacy == PrivacyMode::Normal {
                     if let Some(eng_action) =
                         self.handle_direct_english_key(context_id, key, mods, &cfg)
                     {
@@ -2893,7 +3053,7 @@ impl IbusBridge {
                 let raw_reading = comp.buf.finish();
                 let (combined_context, private) = {
                     let ctx = self.contexts.get(context_id).unwrap();
-                    (ctx.combined_context(), ctx.hint_private)
+                    (ctx.combined_context(), ctx.privacy == PrivacyMode::Private)
                 };
                 let live = if !comp.temp_ascii
                     && cfg.live_conversion_enabled
@@ -3013,11 +3173,11 @@ impl IbusBridge {
                     (
                         ctx.left_context.clone(),
                         ctx.combined_context(),
-                        ctx.hint_private,
+                        ctx.privacy == PrivacyMode::Private,
                         ctx.composition_id,
                     )
                 };
-                if comp.temp_ascii {
+                if comp.temp_ascii && !private {
                     let mut mixed_cands =
                         if comp.temp_ascii_mixed_mode && !comp.prediction.words().is_empty() {
                             comp.prediction.words().to_vec()
@@ -3199,9 +3359,8 @@ impl IbusBridge {
                 let ContextMode::Converting(conv) = &ctx.mode else {
                     return Ok(self.empty_action(context_id, false, None));
                 };
-                if ctx.hint_private
-                    || purpose_sensitive
-                    || !self.session.engine.history_enabled()
+                if ctx.privacy == PrivacyMode::Private
+                    || !self.session.engine.learning_enabled()
                     || !self.session.can_commit(conv.revision)
                 {
                     return Ok(Self::build_converting_action(
@@ -3389,7 +3548,7 @@ impl IbusBridge {
                         reading: tail_reading.clone(),
                         context: ctx.combined_context(),
                         kind: InputKind::Normal,
-                        private: ctx.hint_private,
+                        private: ctx.privacy == PrivacyMode::Private,
                     },
                     "",
                     false,
@@ -3455,19 +3614,15 @@ impl IbusBridge {
         context_id: &str,
         selected_text: &str,
     ) -> Result<IbusAction, String> {
+        if self.sensitive(context_id) {
+            return Ok(self.empty_action(context_id, false, None));
+        }
         self.ensure_active_context(context_id);
         self.reload_config_if_changed();
+        if !self.allows_host_text(context_id) || selected_text.trim().is_empty() {
+            return Ok(self.empty_action(context_id, false, None));
+        }
         let trimmed = selected_text.trim();
-        if trimmed.is_empty() {
-            return Ok(self.empty_action(context_id, false, None));
-        }
-        let purpose_sensitive = self
-            .contexts
-            .get(context_id)
-            .is_some_and(|c| c.purpose_sensitive);
-        if purpose_sensitive || self.contexts[context_id].hint_private {
-            return Ok(self.empty_action(context_id, false, None));
-        }
         let reading = self.session.reading_for_surface(trimmed);
         if reading.trim().is_empty() {
             return Ok(self.empty_action(context_id, false, None));
@@ -3476,7 +3631,11 @@ impl IbusBridge {
         let (combined_context, private, comp_id) = {
             let ctx = self.contexts.get_mut(context_id).unwrap();
             ctx.composition_id = ctx.composition_id.wrapping_add(1);
-            (ctx.combined_context(), ctx.hint_private, ctx.composition_id)
+            (
+                ctx.combined_context(),
+                ctx.privacy == PrivacyMode::Private,
+                ctx.composition_id,
+            )
         };
         let snap = self.session.submit_unified_with_raw_ascii(
             Request {
@@ -3554,28 +3713,51 @@ mod correction_tests {
     }
 
     #[test]
-    fn only_matching_host_echo_can_teach_a_replacement_once() {
+    fn stale_or_expired_deferred_commit_cannot_be_delivered() {
+        let mut b = IbusBridge::new(Session::new(crate::engine::Engine::new(
+            crate::dictionary::Dictionary::demo(), None, std::time::Duration::from_millis(30),
+        )));
+        b.focus_in("test");
+        let generation = b.contexts["test"].privacy_generation;
+        b.contexts.get_mut("test").unwrap().deliveries.push_back((1, Instant::now()));
+        assert!(b.validate_edit("test", generation, Some(1)));
+        assert!(!b.validate_edit("test", generation, Some(2)));
+        b.contexts.get_mut("test").unwrap().deliveries[0].1 =
+            Instant::now() - std::time::Duration::from_secs(31);
+        assert!(!b.validate_edit("test", generation, Some(1)));
+    }
+
+    #[test]
+    fn only_a_verified_delivery_can_teach_a_replacement_once() {
         for outcome in [
             "accepted", "rejected", "expired", "edited", "private", "focus", "reset",
+            "early_match", "early_mismatch", "early_abort", "early_changed",
         ] {
             let mut b = IbusBridge::new(Session::new(crate::engine::Engine::new(
                 crate::dictionary::Dictionary::demo(),
                 None,
                 std::time::Duration::from_millis(30),
             )));
-            b.set_history(true);
+            b.set_learning(true);
             b.focus_in("test");
             let old = "橋を使う";
             let expected = "箸を使う";
             let ctx = b.contexts.get_mut("test").unwrap();
             ctx.left_context = old.into();
-            ctx.pending_retro_fix = Some(PendingRetroFix::AwaitingText {
-                expected: expected.into(),
+            ctx.pending_retro_fix = Some(PendingRetroFix::AwaitingDelivery {
                 reading: "はし".into(),
                 surface: "箸".into(),
                 at: Instant::now()
                     - std::time::Duration::from_secs(if outcome == "expired" { 31 } else { 0 }),
             });
+            ctx.deliveries.push_back((42, Instant::now()));
+            if outcome.starts_with("early_") {
+                b.set_surrounding_text("test", if outcome == "early_mismatch" { old } else { expected }, 4);
+                if outcome == "early_changed" {
+                    b.set_surrounding_text("test", old, 4);
+                }
+                assert_eq!(b.session.engine.learning_len(), 0);
+            }
             match outcome {
                 "rejected" => {
                     b.set_surrounding_text("test", old, 4);
@@ -3595,10 +3777,13 @@ mod correction_tests {
                 }
                 _ => {}
             }
+            assert!(!b.applied("test", 41, true, true));
+            b.applied("test", 42, outcome != "early_abort", !outcome.starts_with("early_") && outcome != "rejected");
+            assert!(!b.applied("test", 42, true, true));
             for _ in 0..2 {
                 b.set_surrounding_text("test", expected, 4);
             }
-            let entries = b.session.engine.history_entries_snapshot();
+            let entries = b.session.engine.learning_entries_snapshot();
             assert_eq!(
                 entries.len(),
                 usize::from(outcome == "accepted"),

@@ -1,4 +1,4 @@
-//! Core IME conversion session coordinating Kaeru v2 (`kaeru-engine`), history, and demo fallback.
+//! Core IME conversion session coordinating Kaeru v2 (`kaeru-engine`), learning, and demo fallback.
 mod segments;
 #[cfg(test)]
 mod tests;
@@ -165,7 +165,9 @@ fn full_request(
     }
 }
 
+#[derive(Clone)]
 struct Neural {
+    clear_pending: Arc<AtomicBool>,
     model: Arc<Mutex<Model>>,
     lexical: Arc<kaeru_engine::LexicalPredictor<kaeru_engine::VocabTrie>>,
 }
@@ -193,7 +195,17 @@ impl Neural {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Model> {
-        self.model.lock().expect("neural inference worker panicked")
+        let mut state = self.model.lock().expect("neural inference worker panicked");
+        self.clear_if_pending(&mut state);
+        state
+    }
+
+    fn clear_if_pending(&self, state: &mut Model) {
+        if self.clear_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            if let Model::Loaded(engine) = state {
+                engine.clear_context();
+            }
+        }
     }
 }
 
@@ -227,7 +239,6 @@ fn append_unique(out: &mut Vec<String>, items: impl IntoIterator<Item = String>,
     }
 }
 
-
 mod ranking;
 pub(crate) use ranking::Popup;
 
@@ -243,6 +254,11 @@ struct ActiveSession {
 #[cfg(test)]
 pub(crate) type TestConvertFn = fn(&str, &str, &str) -> Vec<String>;
 
+struct LearnedWords {
+    words: Vec<(String, String)>,
+    standalone: bool,
+}
+
 pub struct Session {
     pub engine: Engine,
     v2: Option<Neural>,
@@ -251,7 +267,9 @@ pub struct Session {
     pub candidate_cost_cutoff: i32,
     pub max_candidates: usize,
     pub style_rules: Vec<crate::config::StyleRule>,
-    pub(crate) last_chain_surface: Option<String>,
+    pub(crate) last_word: Option<(String, String)>,
+    staging: Option<crate::learning::Revocation>,
+    pending_learning: Option<LearnedWords>,
     #[cfg(test)]
     test_english: Option<kaeru_engine::EnglishAssist>,
     #[cfg(test)]
@@ -268,7 +286,9 @@ impl Session {
             candidate_cost_cutoff: 0,
             max_candidates: 64,
             style_rules: Vec::new(),
-            last_chain_surface: None,
+            last_word: None,
+            staging: None,
+            pending_learning: None,
             #[cfg(test)]
             test_english: None,
             #[cfg(test)]
@@ -329,12 +349,12 @@ impl Session {
             {
                 return Some(reading.to_owned());
             }
-            if !self.engine.history_enabled() {
+            if !self.engine.learning_enabled() {
                 return None;
             }
             let mut matches = self
                 .engine
-                .history_entries_snapshot()
+                .learning_entries_snapshot()
                 .into_iter()
                 .filter_map(|(r, s, _, _)| (s == text && r.starts_with(reading)).then_some(r));
             let first = matches.next()?;
@@ -360,12 +380,17 @@ impl Session {
     }
 
     pub(crate) fn break_chain(&mut self) {
-        self.last_chain_surface = None;
+        self.last_word = None;
     }
 
     pub(crate) fn clear_context(&mut self) {
+        self.pending_learning = None;
         self.break_chain();
         if let Some(v2) = &mut self.v2 {
+            v2.clear_pending.store(true, std::sync::atomic::Ordering::Release);
+            if let Ok(mut state) = v2.model.try_lock() {
+                v2.clear_if_pending(&mut state);
+            }
             v2.lexical.personal_mut().clear_session_context();
         }
     }
@@ -381,30 +406,189 @@ impl Session {
     }
 
     fn learn(&mut self, request: &Request, text: &str, segments: &[(String, String)]) {
-        if !self.engine.history_enabled() || crate::history::is_excluded_from_history(request, text)
+        if !self.engine.learning_enabled()
+            || crate::learning::is_excluded_from_learning(request, text)
         {
             self.break_chain();
             return;
         }
-        if self.engine.reload_history_if_changed() {
-            self.sync_v2_history();
+        if self.engine.reload_learning_if_changed() {
+            self.sync_v2_learning();
         }
-        let prev = self.last_chain_surface.as_deref();
-        self.engine.history.learn(request, text, prev, segments);
-        if let Some(v2) = &mut self.v2 {
-            let mut personal = v2.lexical.personal_mut();
-            personal.record_commit_with_prev(prev, &request.reading, text, false);
-            if !segments.is_empty() {
-                personal.record_segment_chain(prev, segments, false);
+        use kaeru_engine::LexiconProvider;
+
+        let mono = [(request.reading.clone(), text.to_owned())];
+        let units = if segments.is_empty() {
+            &mono[..]
+        } else {
+            segments
+        };
+        let mut words = Vec::new();
+        for (r, s) in units {
+            if self.engine.dictionary().contains_word(r, s) {
+                words.push((r.clone(), s.clone()));
+                continue;
+            }
+            let Some(v2) = self.v2.as_ref() else {
+                // The dictionary-only path cannot establish arbitrary phrase boundaries.
+                if crate::learning::is_noun_compound_part(r, s)
+                    || (r == s
+                        && r.chars().all(|c| ('ぁ'..='ん').contains(&c))
+                        && r.chars().count() <= 6)
+                {
+                    words.push((r.clone(), s.clone()));
+                }
+                continue;
+            };
+            // Keep the lexicon noun, never its polite verb ending or the entire clause.
+            if let Some((stem, noun)) = ["しました", "します", "いたします", "いたしました"]
+                .iter()
+                .find_map(|suffix| r.strip_suffix(suffix).zip(s.strip_suffix(suffix)))
+                .filter(|(stem, noun)| {
+                    v2.lexical.lexicon.exact_lookup(stem, 64).iter()
+                        .any(|e| matches!(e.pos_cat, 1 | 2) && e.surface == *noun)
+                })
+            {
+                words.push((stem.to_owned(), noun.to_owned()));
+                continue;
+            }
+            if segments.is_empty()
+                && r.chars().count() <= 12
+                && s.chars().count() <= 8
+                && v2
+                    .lexical
+                    .lexicon
+                    .exact_lookup(r, usize::MAX)
+                    .iter()
+                    .any(|e| matches!(e.pos_cat, 1..=5) && e.surface == *s)
+            {
+                words.push((r.clone(), s.clone()));
+                continue;
+            }
+            let mut chunk = Vec::new();
+            let mut rest = s.as_str();
+            let mut pos = 0;
+            let n = r.chars().count();
+            let edges = v2.lexical.lexicon.lattice_edges(r);
+            if segments.is_empty() && n <= 6 && s.chars().count() <= 4 {
+                let single_stem = s.chars().count() == 2
+                    && kaeru_engine::reading_cursor::is_kanji(s.chars().next().unwrap())
+                    && matches!(s.chars().last(), Some('ぁ'..='ん'))
+                    && kaeru_engine::ReadingAligner::new(&v2.lexical.kanji, None)
+                        .verify_surface(r, s, 0)
+                        .complete;
+                let bound = edges
+                    .iter()
+                    .filter(|a| a.start_char == 0 && a.end_char < n && s.starts_with(&a.surface))
+                    .any(|a| {
+                        edges.iter().any(|b| {
+                            b.start_char == a.end_char
+                                && b.end_char == n
+                                && matches!(
+                                    (a.pos_cat, b.pos_cat),
+                                    (8, 1..=4) | (1..=5, 7) | (3, 6)
+                                )
+                                && s[a.surface.len()..] == b.surface
+                        })
+                    });
+                if single_stem || bound {
+                    words.push((r.clone(), s.clone()));
+                    continue;
+                }
+            }
+            while pos < n {
+                let Some(e) = edges
+                    .iter()
+                    .filter(|e| {
+                        e.start_char == pos
+                            && e.end_char > pos
+                            && !e.surface.is_empty()
+                            && rest.starts_with(&e.surface)
+                    })
+                    .max_by_key(|e| (e.end_char, e.surface.len(), std::cmp::Reverse(e.cost)))
+                else {
+                    break;
+                };
+                let size = e.end_char - pos;
+                let content = match e.pos_cat {
+                    1 | 2 => true,
+                    3 => e
+                        .surface
+                        .ends_with(['う', 'く', 'ぐ', 'す', 'つ', 'ぬ', 'ぶ', 'む', 'る']),
+                    4 => e.surface.ends_with('い'),
+                    _ => false,
+                };
+                if content
+                    && size <= 12
+                    && e.surface.chars().count() <= 8
+                    && e.surface
+                        .chars()
+                        .any(kaeru_engine::reading_cursor::is_kanji)
+                {
+                    chunk.push((
+                        r.chars().skip(pos).take(size).collect::<String>(),
+                        e.surface.clone(),
+                    ));
+                }
+                rest = &rest[e.surface.len()..];
+                pos = e.end_char;
+            }
+            if pos == n && rest.is_empty() {
+                words.extend(chunk);
             }
         }
-        // Eviction ties in the two hash tables can choose different victims.
-        if self.v2.is_some() && self.engine.history.at_capacity() {
-            self.refresh_personal_history();
+        let single = words.len() == 1 && words[0].0 == request.reading && words[0].1 == text;
+        let learned = LearnedWords {
+            words,
+            standalone: single,
+        };
+        if self.staging.is_some() {
+            self.pending_learning = Some(learned);
+        } else {
+            self.accept_learning(learned, Default::default());
         }
-        let tail = segments.last().map_or(text, |(_, s)| s.as_str());
-        self.last_chain_surface =
-            (!kaeru_engine::should_break_chain(tail)).then(|| tail.to_owned());
+    }
+    pub(crate) fn stage_learning(&mut self, revoked: crate::learning::Revocation) {
+        self.staging = Some(revoked);
+        self.pending_learning = None;
+    }
+    pub(crate) fn finish_learning(&mut self, applied: bool) {
+        let Some(revoked) = self.staging.take() else {
+            return;
+        };
+        if let Some(learning) = self.pending_learning.take() {
+            if applied
+                && !revoked.load(std::sync::atomic::Ordering::Acquire)
+                && !self.engine.reload_learning_if_changed()
+            {
+                self.accept_learning(learning, revoked);
+            } else {
+                self.sync_v2_learning();
+            }
+        }
+    }
+    fn accept_learning(&mut self, learning: LearnedWords, revoked: crate::learning::Revocation) {
+        let previous = self.last_word.take().filter(|_| learning.standalone);
+        let next = learning
+            .standalone
+            .then(|| (normalize(&learning.words[0].0), learning.words[0].1.clone()))
+            .filter(|(_, s)| !kaeru_engine::should_break_chain(s));
+        if self
+            .engine
+            .learning
+            .learn(learning.words.clone(), previous.clone(), revoked)
+        {
+            self.last_word = next;
+            if let Some(v2) = self.v2.as_ref() {
+                self.engine.learning.reflect(
+                    &mut v2.lexical.personal_mut(),
+                    &learning.words,
+                    previous.as_ref(),
+                );
+            }
+        } else if !self.engine.learning_enabled() {
+            self.refresh_personal_learning();
+        }
     }
 
     /// Post-commit retroactive context verification (`before + candidate + right_context`) for Kaeru v2.
@@ -485,7 +669,7 @@ impl Session {
     ) -> Vec<String>
            + Send
            + 'static {
-        let model = self.v2.as_ref().map(|v| Arc::clone(&v.model));
+        let model = self.v2.clone();
         let max_candidates = self.max_candidates;
         let rules = self.style_rules.clone();
         let live = cfg.live_conversion_enabled;
@@ -511,12 +695,13 @@ impl Session {
             let Some(model) = model else {
                 return Vec::new();
             };
-            let Ok(mut engine) = model.lock() else {
+            let Ok(mut engine) = model.model.lock() else {
                 return Vec::new();
             };
             if Instant::now() >= deadline || cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 return Vec::new();
             }
+            model.clear_if_pending(&mut engine);
             let Ok(engine) = engine.get() else {
                 log(LogEvent::RequestFailed {
                     op: Op::LiveConvert,
@@ -662,6 +847,7 @@ impl Session {
             "kaeru_v2_cursor_beam".into()
         };
         self.v2 = Some(Neural {
+            clear_pending: Arc::default(),
             lexical: v2.lexical_predictor(),
             model: Arc::new(Mutex::new(Model::Loaded(Box::new(v2)))),
         });
@@ -681,14 +867,9 @@ impl Session {
             self.cancel();
         }
         self.engine.set_ai_enabled(cfg.ai_rerank_enabled);
-        self.engine.set_history_limit(cfg.history_limit);
-        self.engine.set_history(cfg.learning_history_enabled);
-        let mut all_entries = cfg.user_dictionary.clone();
-        for path in &cfg.extra_dictionaries {
-            all_entries.extend(crate::config::load_extra_tsv_entries(std::path::Path::new(
-                path,
-            )));
-        }
+        self.engine.set_learning_limit(cfg.learning_limit);
+        self.engine.set_learning(!cfg.private_enabled);
+        let mut all_entries = cfg.dictionary_entries();
         all_entries.retain(|e| {
             !e.reading.trim().is_empty()
                 && !e.surface.trim().is_empty()
@@ -714,31 +895,25 @@ impl Session {
             config.conversion_profile = cfg.conversion_profile.clone();
             config.rewriters = cfg.rewriters.clone();
         }
-        self.sync_v2_history();
+        self.sync_v2_learning();
         self.candidate_cost_cutoff = cfg.candidate_cost_cutoff;
         self.max_candidates = cfg.max_candidates.clamp(4, 64);
         self.style_rules = cfg.effective_style_rules();
     }
-    pub(crate) fn sync_v2_history(&mut self) {
+    pub(crate) fn sync_v2_learning(&mut self) {
         self.clear_context();
-        self.refresh_personal_history();
+        self.refresh_personal_learning();
     }
 
-    fn refresh_personal_history(&mut self) {
+    fn refresh_personal_learning(&mut self) {
         let Some(v2) = self.v2.as_mut() else {
             return;
         };
-        if !self.engine.history_enabled() {
+        if !self.engine.learning_enabled() {
             v2.lexical.personal_mut().clear_history();
             return;
         }
-        let limit = self.engine.history.limit();
-        let snap = self.engine.history_entries_snapshot();
-        v2.lexical
-            .personal_mut()
-            .replace_history_entries(&snap, limit);
-        let bg_snap = self.engine.history_bigrams_snapshot();
-        v2.lexical.personal_mut().replace_bigram_entries(&bg_snap);
+        self.engine.learning.project(&mut v2.lexical.personal_mut());
     }
 
     /// Zero-query next-phrase predictions immediately after committing a word/clause.
@@ -766,7 +941,7 @@ impl Session {
             }
             return out;
         }
-        let mut out = self.engine.history_zero_query_bigrams(left_context, limit);
+        let mut out = self.engine.learning_zero_query_bigrams(left_context, limit);
         if out.len() < limit {
             for surf in kaeru_engine::builtin_followup_predictions(left_context) {
                 if out.len() >= limit {
@@ -979,14 +1154,14 @@ impl Session {
         let norm_reading = normalize(trimmed);
         let mut seen: HashSet<_> = out.iter().cloned().collect();
         // History and sample dictionary lookup for the demo engine.
-        if self.engine.history_enabled() {
+        if self.engine.learning_enabled() {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let mut hist_hits: Vec<(String, f32)> = self
                 .engine
-                .history_entries_snapshot()
+                .learning_entries_snapshot()
                 .into_iter()
                 .filter(|(r, _, _, _)| normalize(r).starts_with(&norm_reading))
                 .map(|(_, s, c, ts)| (s, kaeru_engine::frecency_score(c, ts, now)))
@@ -1059,8 +1234,8 @@ impl Session {
                 "sample_dictionary"
             },
             "model": self.engine.model_name,
-            "history_enabled": self.engine.history_enabled(),
-            "history_entries": self.engine.history_len(),
+            "learning_enabled": self.engine.learning_enabled(),
+            "learning_entries": self.engine.learning_len(),
             "user_dictionary_entries": self.engine.dictionary().user_entry_count(),
             "scope": "single browser scratchpad; no OS input integration",
             "candidate_policy": "up to 64 distinct candidates (8 per page); per-segment selection and boundary resizing supported",
@@ -1088,13 +1263,7 @@ impl Session {
         include_prefix: bool,
         start_ai: bool,
     ) -> Result<Value, String> {
-        self.submit_inner_options(
-            request,
-            raw_ascii,
-            include_prefix,
-            start_ai,
-            None,
-        )
+        self.submit_inner_options(request, raw_ascii, include_prefix, start_ai, None)
     }
     pub(crate) fn submit_inner_options(
         &mut self,
@@ -1105,6 +1274,15 @@ impl Session {
         prepared: Option<Prepared>,
     ) -> Result<Value, String> {
         self.cancel();
+        let mut request = request;
+        if request.private {
+            request.context.clear();
+        }
+        let rules: &[_] = if request.private {
+            &[]
+        } else {
+            &self.style_rules
+        };
         validate_request(&request).map_err(str::to_owned)?;
         // Gate before Mozc receives anything, including for empty compositions.
         if request.kind != InputKind::Normal || request.reading.is_empty() {
@@ -1120,12 +1298,12 @@ impl Session {
                 request.private,
                 self.max_candidates,
             );
-            let ready = model.convert(&req, &self.style_rules, prepared)?;
+            let ready = model.convert(&req, rules, prepared)?;
             let v2_cands = ready.result.candidates;
             let mut seg_cands: Vec<SegmentCandidate> = Vec::with_capacity(v2_cands.len() + 2);
             let mut seen = HashSet::new();
             for cand in v2_cands {
-                let candidate = project_neural_candidate(cand, &self.style_rules);
+                let candidate = project_neural_candidate(cand, rules);
                 if !candidate.text.is_empty()
                     && candidate.text.chars().count() <= 256
                     && seen.insert(candidate.text.clone())
@@ -1170,7 +1348,7 @@ impl Session {
                                 });
                             }
                             for item in items {
-                                let candidate = project_neural_candidate(item, &self.style_rules);
+                                let candidate = project_neural_candidate(item, rules);
                                 if !candidate.text.is_empty()
                                     && candidate.text.chars().count() <= 256
                                     && sc_seen.insert(candidate.text.clone())
@@ -1280,13 +1458,7 @@ impl Session {
                     .iter()
                     .enumerate()
                     .map(|(i, r)| {
-                        build_sample_segment_state(
-                            i,
-                            r,
-                            &self.engine,
-                            request.private,
-                            &self.style_rules,
-                        )
+                        build_sample_segment_state(i, r, &self.engine, request.private, rules)
                     })
                     .collect();
                 if enable_legacy_rules {
@@ -1678,6 +1850,7 @@ impl Session {
         let first_reading: String = tail_chars[..new_len].iter().collect();
         let rest_reading: String = tail_chars[new_len..].iter().collect();
 
+        let rules: &[_] = if private { &[] } else { &self.style_rules };
         let mut new_segments: Vec<SegmentState> = old_segments[..segment].to_vec();
         if let Some(v2) = self.v2.as_mut() {
             let mut state = v2.lock();
@@ -1705,7 +1878,7 @@ impl Session {
             let mut sc_list = Vec::new();
             let mut sc_seen = HashSet::new();
             for cand in first_res.candidates {
-                let candidate = project_neural_candidate(cand, &self.style_rules);
+                let candidate = project_neural_candidate(cand, rules);
                 if !candidate.text.is_empty()
                     && candidate.text.chars().count() <= 256
                     && sc_seen.insert(candidate.text.clone())
@@ -1767,7 +1940,7 @@ impl Session {
                     let mut rc_list = Vec::new();
                     let mut rc_seen = HashSet::new();
                     for item in items {
-                        let candidate = project_neural_candidate(item, &self.style_rules);
+                        let candidate = project_neural_candidate(item, rules);
                         if !candidate.text.is_empty()
                             && candidate.text.chars().count() <= 256
                             && rc_seen.insert(candidate.text.clone())
@@ -1792,7 +1965,7 @@ impl Session {
                 &first_reading,
                 &self.engine,
                 private,
-                &self.style_rules,
+                rules,
             ));
             if !rest_reading.is_empty() {
                 for r in self
@@ -1806,7 +1979,7 @@ impl Session {
                         &r,
                         &self.engine,
                         private,
-                        &self.style_rules,
+                        rules,
                     ));
                 }
             }
@@ -2016,18 +2189,12 @@ impl Session {
         }
         Ok(json!({"text": text}))
     }
-    /// Removes a specific learned `(reading, surface)` entry from both v2 personal index and persisted history.
+    /// Removes a specific learned `(reading, surface)` entry from both v2 personal index and persisted learning.
     pub fn delete_learning_entry(&mut self, reading: &str, surface: &str) -> bool {
         self.clear_context();
-        let mut removed = self.engine.delete_history_entry(reading, surface);
-        if let Some(v2) = self.v2.as_mut() {
-            if v2
-                .lexical
-                .personal_mut()
-                .remove_history_entry(reading, surface)
-            {
-                removed = true;
-            }
+        let removed = self.engine.delete_learning_entry(reading, surface);
+        if removed {
+            self.refresh_personal_learning();
         }
         removed
     }
@@ -2039,7 +2206,7 @@ impl Session {
         if trimmed.is_empty() {
             return String::new();
         }
-        let mut hist = self.engine.history_entries_snapshot();
+        let mut hist = self.engine.learning_entries_snapshot();
         hist.sort_by_key(|e| std::cmp::Reverse((e.2, e.3)));
         if let Some((r, _, _, _)) = hist.iter().find(|(_, s, _, _)| s == trimmed) {
             return normalize(r);

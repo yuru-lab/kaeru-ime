@@ -607,7 +607,7 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
         inline_prediction_enabled: true,
         inline_prediction_style: "chip".into(),
         zero_query_prediction_enabled: true,
-        learning_history_enabled: true,
+        private_enabled: false,
         user_dictionary: vec![crate::config::UserDictEntry {
             reading: "おつかれさまです".into(),
             surface: "お疲れ様です".into(),
@@ -835,6 +835,7 @@ fn surrounding_text_sanitizes_windows_control_chars_and_allows_conversion() {
 #[test]
 fn surrounding_text_and_zenkaku_hankaku_toggle() {
     let mut bridge = make_bridge(false);
+    bridge.focus_in("win-1");
     bridge.set_surrounding_text("win-1", "甘いものが食べたい！続き", 10);
     assert_eq!(
         bridge.contexts.get("win-1").unwrap().left_context,
@@ -918,23 +919,6 @@ fn function_keys_ctrl_shortcuts_and_alt_grave_toggle() {
 }
 
 #[test]
-fn compound_suggestion_only_allows_particle_free_nouns() {
-    assert!(IbusBridge::is_noun_compound_part("くろ", "黒"));
-    assert!(IbusBridge::is_noun_compound_part("ねこ", "猫"));
-    assert!(IbusBridge::is_noun_compound_part("さーばー", "サーバー"));
-    assert!(IbusBridge::is_noun_compound_part("かんり", "管理"));
-    assert!(IbusBridge::is_noun_compound_part("えーあい", "AI変換"));
-
-    // Reject particles, verb/adj okurigana, and punctuation
-    assert!(!IbusBridge::is_noun_compound_part("ねこが", "猫が"));
-    assert!(!IbusBridge::is_noun_compound_part("あめを", "飴を"));
-    assert!(!IbusBridge::is_noun_compound_part("の", "の"));
-    assert!(!IbusBridge::is_noun_compound_part("たべる", "食べる"));
-    assert!(!IbusBridge::is_noun_compound_part("はしった", "走った"));
-    assert!(!IbusBridge::is_noun_compound_part("きょう、", "今日、"));
-}
-
-#[test]
 fn shift_space_inline_cursor_surrounding_and_reconvert() {
     let mut bridge = make_bridge(false);
 
@@ -992,7 +976,7 @@ fn shift_space_inline_cursor_surrounding_and_reconvert() {
 }
 
 #[test]
-fn segment_editing_shows_focused_segment_only_and_deletes_history() {
+fn segment_editing_shows_focused_segment_only_and_deletes_learning() {
     let mut bridge = make_bridge(false);
     let _ = type_ascii(&mut bridge, "win-s", "kyouhahare");
     let conv = bridge
@@ -1025,7 +1009,7 @@ fn segment_editing_shows_focused_segment_only_and_deletes_history() {
     assert_eq!(f7.preedit.spans.len(), 2);
     assert_eq!(f7.preedit.spans[1].text, "ハレ");
 
-    // Ctrl+Delete removes selected history entry without crashing
+    // Ctrl+Delete removes selected learning entry without crashing
     let del_hist = bridge
         .process_key_event("win-s", IBUS_KEY_DELETE, 0, IBUS_CONTROL_MASK)
         .unwrap();
@@ -1061,7 +1045,7 @@ fn configure_auto_ascii_bridge(
         inline_prediction_style: style.into(),
         zero_query_prediction_enabled: true,
         auto_ascii_enabled: true,
-        learning_history_enabled: true,
+        private_enabled: false,
         user_dictionary: extra_dict,
         ..crate::config::UserConfig::default()
     };
@@ -1331,6 +1315,7 @@ fn zero_query_cursor_move_dismissal_via_surrounding_text() {
     configure_auto_ascii_bridge(&mut bridge, "chip", dict);
 
     // Seed pre-commit surrounding context so pre-commit echo window can be tested too
+    bridge.focus_in("win-zqc");
     assert!(!bridge.set_surrounding_text("win-zqc", "先頭、", 3));
     let _ = type_ascii(&mut bridge, "win-zqc", "otsu");
     let zq = bridge
@@ -1361,7 +1346,7 @@ fn zero_query_cursor_move_dismissal_via_surrounding_text() {
     {
         let ctx = bridge.contexts.get("win-zqc").unwrap();
         assert!(ctx.zero_query_preds.is_empty());
-        assert!(bridge.session.last_chain_surface.is_none());
+        assert!(bridge.session.last_word.is_none());
         assert_eq!(ctx.left_context, "別の文章");
     }
     let tab_idle = bridge
@@ -1894,11 +1879,25 @@ fn extending_live_reading_never_selects_or_learns_the_old_prefix() {
         assert_eq!(prefix.preedit.text, "明日");
         let extended = type_ascii(&mut bridge, "live", "na");
         assert_eq!(extended.preedit.text, "明日な");
-        bridge.process_ime_key("live", key, Default::default()).unwrap();
-        let enter = bridge.process_key_event("live", IBUS_KEY_RETURN, 0, 0).unwrap();
-        assert!(enter.commit_text.as_deref().is_some_and(|s| s.ends_with('な')),
-            "{key:?} selected a stale prefix and dropped な from 明日な: {:?}", enter.commit_text);
-        assert!(!bridge.session.engine.history_entries_snapshot().iter()
+        bridge
+            .process_ime_key("live", key, Default::default())
+            .unwrap();
+        let enter = bridge
+            .process_key_event("live", IBUS_KEY_RETURN, 0, 0)
+            .unwrap();
+        assert!(
+            enter
+                .commit_text
+                .as_deref()
+                .is_some_and(|s| s.ends_with('な')),
+            "{key:?} selected a stale prefix and dropped な from 明日な: {:?}",
+            enter.commit_text
+        );
+        assert!(!bridge
+            .session
+            .engine
+            .learning_entries_snapshot()
+            .iter()
             .any(|(r, s, _, _)| r == "あしたな" && s == "明日"));
     }
 }
@@ -1996,16 +1995,19 @@ fn keep_and_permission_changes_respect_the_current_reservation() {
 }
 
 #[test]
-fn candidate_clicks_must_match_the_displayed_view_after_history_or_mode_change() {
+fn candidate_clicks_must_match_the_displayed_view_after_learning_or_mode_change() {
     let mut bridge = make_bridge(false);
-    bridge.set_history(true);
+    bridge.set_learning(true);
     type_ascii(&mut bridge, "a", "a");
     let transform = |b: &mut IbusBridge| {
         b.process_key_event("a", 'i' as u32, 0, IBUS_CONTROL_MASK)
             .unwrap()
     };
     let old = transform(&mut bridge).lookup.candidate_id.unwrap();
-    handle_stdio_command_json(&mut bridge, r#"{"type":"history","enabled":false}"#).unwrap();
+    assert!(
+        handle_stdio_command_json(&mut bridge, r#"{"type":"history","enabled":false}"#).is_err()
+    );
+    bridge.set_learning(false);
     assert!(!bridge.candidate_clicked("a", 0, Some(old)).unwrap().handled);
     let current = transform(&mut bridge).lookup.candidate_id.unwrap();
     for (index, id) in [(0, None), (0, Some(old)), (usize::MAX, Some(current))] {
@@ -2025,7 +2027,7 @@ fn candidate_clicks_must_match_the_displayed_view_after_history_or_mode_change()
         bridge.toggle_direct_mode("a").commit_text.as_deref(),
         Some("ア")
     );
-    assert_eq!(bridge.session.engine.history_len(), 0);
+    assert_eq!(bridge.session.engine.learning_len(), 0);
 }
 
 #[test]
@@ -2061,7 +2063,7 @@ fn repeated_popup_acceptance_never_teaches_the_prefix_as_an_exact_reading() {
     bridge
         .session
         .set_test_convert(|_, _, _| vec!["ありがとう".into(), "未確認の続き".into()]);
-    bridge.session.engine.set_history(true);
+    bridge.session.engine.set_learning(true);
     bridge.focus_in("completion");
     for expected in [
         "ありがとう",
@@ -2083,12 +2085,12 @@ fn repeated_popup_acceptance_never_teaches_the_prefix_as_an_exact_reading() {
             .unwrap();
         assert_eq!(clicked.commit_text.as_deref(), Some(expected));
     }
-    let history = bridge.session.engine.history_entries_snapshot();
+    let learning = bridge.session.engine.learning_entries_snapshot();
     assert!(
-        history.iter().all(|(r, _, _, _)| r != "ありが"),
-        "prefix leaked into exact history: {history:?}"
+        learning.iter().all(|(r, _, _, _)| r != "ありが"),
+        "prefix leaked into exact learning: {learning:?}"
     );
-    assert!(history
+    assert!(learning
         .iter()
         .any(|(r, t, _, _)| r == "ありがとう" && t == "ありがとう"));
 }
@@ -2096,7 +2098,7 @@ fn repeated_popup_acceptance_never_teaches_the_prefix_as_an_exact_reading() {
 #[test]
 fn conversion_clicks_follow_visible_page_and_cannot_replay() {
     let mut bridge = make_bridge(false);
-    bridge.set_history(true);
+    bridge.set_learning(true);
     let id = "conversion-click";
     type_ascii(&mut bridge, id, "hashi");
     let hidden = bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
@@ -2134,7 +2136,7 @@ fn conversion_clicks_follow_visible_page_and_cannot_replay() {
 fn cancelled_conversion_never_emits_text_or_learns_on_commit() {
     for key in [IBUS_KEY_RETURN, b'k' as u32, b'1' as u32] {
         let mut bridge = make_bridge(false);
-        bridge.set_history(true);
+        bridge.set_learning(true);
         let id = "cancelled";
         type_ascii(&mut bridge, id, "hashi");
         bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
@@ -2146,7 +2148,7 @@ fn cancelled_conversion_never_emits_text_or_learns_on_commit() {
             "stale conversion accepted key {key}"
         );
         assert!(bridge.contexts[id].left_context.is_empty());
-        assert_eq!(bridge.session.engine.history_len(), 0);
+        assert_eq!(bridge.session.engine.learning_len(), 0);
     }
 }
 
@@ -2154,7 +2156,7 @@ fn cancelled_conversion_never_emits_text_or_learns_on_commit() {
 fn chain_isolated_across_focus_reset_and_private_boundaries() {
     for boundary in ["switch", "reset", "private", "caret"] {
         let mut b = make_bridge(false);
-        b.set_history(true);
+        b.set_learning(true);
         b.focus_in("a");
         let commit = |b: &mut IbusBridge, id: &str, raw: &str| {
             type_ascii(b, id, raw);
@@ -2189,7 +2191,7 @@ fn chain_isolated_across_focus_reset_and_private_boundaries() {
             "kisha",
         );
         assert!(
-            b.session.engine.history_bigrams_snapshot().is_empty(),
+            b.session.engine.learning_bigrams_snapshot().is_empty(),
             "learned a transition across {boundary}"
         );
     }
@@ -2198,7 +2200,7 @@ fn chain_isolated_across_focus_reset_and_private_boundaries() {
 #[test]
 fn private_switch_revokes_public_conversion_and_does_not_learn() {
     let mut b = make_bridge(false);
-    b.set_history(true);
+    b.set_learning(true);
     type_ascii(&mut b, "a", "hashi");
     b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
     let next = b.set_content_type("a", 0, IBUS_INPUT_HINT_PRIVATE);
@@ -2206,7 +2208,7 @@ fn private_switch_revokes_public_conversion_and_does_not_learn() {
     assert!(!next.lookup.visible);
     b.process_key_event("a", IBUS_KEY_RETURN, 0, 0).unwrap();
     assert_eq!(
-        b.session.engine.history_len(),
+        b.session.engine.learning_len(),
         0,
         "private commit used a public revision"
     );
@@ -2214,7 +2216,7 @@ fn private_switch_revokes_public_conversion_and_does_not_learn() {
 
 #[test]
 fn every_conversion_acceptance_learns_the_displayed_choice_at_most_once() {
-    for history in [true, false] {
+    for learning in [true, false] {
         for key in [
             None,
             Some(IBUS_KEY_RETURN),
@@ -2222,7 +2224,7 @@ fn every_conversion_acceptance_learns_the_displayed_choice_at_most_once() {
             Some(b'k' as u32),
         ] {
             let mut bridge = make_bridge(false);
-            bridge.set_history(history);
+            bridge.set_learning(learning);
             let id = "conversion-paths";
             type_ascii(&mut bridge, id, "hashi");
             bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
@@ -2240,13 +2242,13 @@ fn every_conversion_acceptance_learns_the_displayed_choice_at_most_once() {
                 .candidate_clicked(id, 0, view.lookup.candidate_id)
                 .unwrap();
             assert!(!stale.handled);
-            let entries = bridge.session.engine.history_entries_snapshot();
+            let entries = bridge.session.engine.learning_entries_snapshot();
             assert_eq!(
                 entries.len(),
-                usize::from(history),
+                usize::from(learning),
                 "key {key:?}: {entries:?}"
             );
-            if history {
+            if learning {
                 assert_eq!(entries[0].0, "はし");
                 assert_eq!(&entries[0].1, expected);
                 assert_eq!(entries[0].2, 1, "double learning on key {key:?}");
@@ -2263,7 +2265,7 @@ fn zero_query_click_requires_a_visible_unexpired_row_and_cannot_replay() {
         inline_prediction_enabled: true,
         inline_prediction_style: "chip".into(),
         zero_query_prediction_enabled: true,
-        learning_history_enabled: true,
+        private_enabled: false,
         user_dictionary: vec![crate::config::UserDictEntry {
             reading: "おつかれさまです".into(),
             surface: "お疲れ様です".into(),
@@ -2320,7 +2322,7 @@ fn zero_query_click_requires_a_visible_unexpired_row_and_cannot_replay() {
                 .handled
         );
     }
-    let entries = bridge.session.engine.history_entries_snapshot();
+    let entries = bridge.session.engine.learning_entries_snapshot();
     assert!(entries
         .iter()
         .any(|(r, s, count, _)| r == "おつかれさまです" && s == "お疲れ様です" && *count == 2));
@@ -2333,7 +2335,7 @@ fn zero_query_click_requires_a_visible_unexpired_row_and_cannot_replay() {
 fn partial_commit_never_learns_the_uncommitted_tail_or_a_manual_transform() {
     for transformed in [false, true] {
         let mut bridge = make_bridge(false);
-        bridge.set_history(true);
+        bridge.set_learning(true);
         let id = "partial";
         type_ascii(&mut bridge, id, "kyouhahare");
         bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
@@ -2352,7 +2354,7 @@ fn partial_commit_never_learns_the_uncommitted_tail_or_a_manual_transform() {
         );
         assert_eq!(partial.state.mode, InputModeKind::Converting);
         bridge.reset(id);
-        let entries = bridge.session.engine.history_entries_snapshot();
+        let entries = bridge.session.engine.learning_entries_snapshot();
         assert_eq!(entries.len(), usize::from(!transformed), "{entries:?}");
         if !transformed {
             assert_eq!(entries[0].0, "きょう");
@@ -2363,9 +2365,9 @@ fn partial_commit_never_learns_the_uncommitted_tail_or_a_manual_transform() {
 }
 
 #[test]
-fn deleting_history_drops_the_whole_candidate_view_and_restores_its_reading() {
+fn deleting_learning_drops_the_whole_candidate_view_and_restores_its_reading() {
     let mut bridge = make_bridge(false);
-    bridge.set_history(true);
+    bridge.set_learning(true);
     let id = "delete";
     for first in [true, false] {
         type_ascii(&mut bridge, id, "hashi");
@@ -2377,7 +2379,7 @@ fn deleting_history_drops_the_whole_candidate_view_and_restores_its_reading() {
                 committed.commit_text.as_ref(),
                 view.lookup.candidates.first()
             );
-            assert_eq!(bridge.session.engine.history_len(), 1);
+            assert_eq!(bridge.session.engine.learning_len(), 1);
             assert!(
                 !bridge
                     .candidate_clicked(id, 0, view.lookup.candidate_id)
@@ -2397,10 +2399,10 @@ fn deleting_history_drops_the_whole_candidate_view_and_restores_its_reading() {
                     .unwrap()
                     .handled
             );
-            assert_eq!(bridge.session.engine.history_len(), 0);
+            assert_eq!(bridge.session.engine.learning_len(), 0);
             let raw = bridge.process_key_event(id, IBUS_KEY_RETURN, 0, 0).unwrap();
             assert_eq!(raw.commit_text.as_deref(), Some("はし"));
-            assert_eq!(bridge.session.engine.history_len(), 0);
+            assert_eq!(bridge.session.engine.learning_len(), 0);
         }
     }
 }
@@ -2408,7 +2410,7 @@ fn deleting_history_drops_the_whole_candidate_view_and_restores_its_reading() {
 #[test]
 fn manual_transform_survives_segment_focus_and_skips_learning() {
     let mut bridge = make_bridge(false);
-    bridge.set_history(true);
+    bridge.set_learning(true);
     let id = "transform-focus";
     type_ascii(&mut bridge, id, "kyouhahare");
     bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
@@ -2424,12 +2426,12 @@ fn manual_transform_survives_segment_focus_and_skips_learning() {
         committed.commit_text.as_ref(),
         Some(&transformed.preedit.text)
     );
-    assert_eq!(bridge.session.engine.history_len(), 0);
+    assert_eq!(bridge.session.engine.learning_len(), 0);
 }
 
 #[test]
 fn reload_revokes_pending_inference_and_open_dictionary_views() {
-    use crate::config::{write_config, UserConfig, UserConfigHandle};
+    use crate::config::{update_config, UserConfig, UserConfigHandle};
     use std::fs;
     let dir = std::env::temp_dir().join(format!("kaeru-reload-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -2438,10 +2440,10 @@ fn reload_revokes_pending_inference_and_open_dictionary_views() {
     let mut cfg = UserConfig {
         extra_dictionaries: vec![extra.to_string_lossy().into_owned()],
         live_conversion_enabled: true,
-        learning_history_enabled: true,
+        private_enabled: false,
         ..Default::default()
     };
-    write_config(&path, &cfg).unwrap();
+    update_config(&path, UserConfigHandle::load(Some(path.clone()), None).get(), &cfg).unwrap();
     let mut b = IbusBridge::new_with_user_config(
         make_bridge(false).session,
         UserConfigHandle::load(Some(path.clone()), None),
@@ -2449,16 +2451,18 @@ fn reload_revokes_pending_inference_and_open_dictionary_views() {
     b.session.set_test_convert(|_, _, _| vec!["旧変換".into()]);
     let waiting = type_ascii(&mut b, "a", "ashita").poll_id.unwrap();
     cfg.live_conversion_enabled = false;
-    cfg.learning_history_enabled = false;
-    write_config(&path, &cfg).unwrap();
+    cfg.private_enabled = true;
+    update_config(&path, UserConfigHandle::load(Some(path.clone()), None).get(), &cfg).unwrap();
     let invalidated = b.poll("a", Some(waiting)).unwrap();
     assert!(invalidated.handled);
     assert_eq!(invalidated.preedit.text, "あした");
     assert!(invalidated.poll_id.is_none() && !invalidated.lookup.visible);
-    assert!(!b.session.engine.history_enabled());
+    assert!(!b.session.engine.learning_enabled());
     assert!(!b.poll("a", Some(waiting)).unwrap().handled);
     b.reset("a");
 
+    cfg.private_enabled = false;
+    update_config(&path, UserConfigHandle::load(Some(path.clone()), None).get(), &cfg).unwrap();
     let mut b = IbusBridge::new_with_user_config(
         make_bridge(false).session,
         UserConfigHandle::load(Some(path), None),
@@ -2481,25 +2485,53 @@ fn reload_revokes_pending_inference_and_open_dictionary_views() {
 }
 
 #[test]
-fn external_history_clear_revokes_open_candidates_and_chain() {
+fn external_learning_clear_revokes_open_candidates_and_chain() {
     let mut b = make_bridge(false);
-    let file = std::env::temp_dir().join(format!("kaeru-clear-{}.json", std::process::id()));
-    crate::history::clear_history_file(&file).unwrap();
-    b.session.engine.configure_history_storage(file.clone());
-    b.set_history(true);
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    b.session
+        .engine
+        .configure_learning_storage(crate::learning::learning_path_for(&config));
+    b.set_learning(true);
     b.focus_in("a");
     b.session.record_word("はし", "箸");
     type_ascii(&mut b, "a", "hashi");
     let view = b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
     assert_eq!(view.preedit.text, "箸");
-    std::fs::remove_file(&file).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let saved = loop {
+        if crate::learning::learning_path_for(&config).exists() {
+            if let Ok(view) = crate::learning::load_learning(&config) {
+                if !view.words.is_empty() {
+                    break view;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected one persisted word before resetting the test vault"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    crate::learning::reset_learning(&config, saved.version).unwrap();
+    while b.session.engine.learning_len() != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected the writer to invalidate the active word after reset"
+        );
+        b.poll("a", None).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let click = b
         .candidate_clicked("a", 0, view.lookup.candidate_id)
         .unwrap();
     assert!(click.commit_text.is_none());
-    assert!(b.session.last_chain_surface.is_none());
-    assert_eq!(b.session.engine.history_len(), 0);
-    assert!(!file.exists());
+    assert!(b.session.last_word.is_none());
+    assert_eq!(b.session.engine.learning_len(), 0);
+    assert!(crate::learning::load_learning(&config)
+        .unwrap()
+        .words
+        .is_empty());
 }
 
 #[test]
@@ -2507,7 +2539,7 @@ fn space_never_learns_a_completion_under_its_prefix() {
     let mut b = IbusBridge::new_with_user_config(
         make_bridge(false).session,
         crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
-            learning_history_enabled: true,
+            private_enabled: false,
             prediction_enabled: true,
             user_dictionary: vec![crate::config::UserDictEntry {
                 reading: "はしもと".into(),
@@ -2520,8 +2552,281 @@ fn space_never_learns_a_completion_under_its_prefix() {
     b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
     let accepted = b.process_key_event("a", IBUS_KEY_RETURN, 0, 0).unwrap();
     assert_ne!(accepted.commit_text.as_deref(), Some("橋本"));
-    let entries = b.session.engine.history_entries_snapshot();
+    let entries = b.session.engine.learning_entries_snapshot();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, "はし");
     assert_eq!(Some(&entries[0].1), accepted.commit_text.as_ref());
+}
+
+#[test]
+fn hidden_text_blocks_every_key_and_cannot_restore_host_context() {
+    let mut b = make_bridge(false);
+    type_ascii(&mut b, "a", "ka");
+    let hidden = b.set_content_type("a", 0, (1 << 12) | IBUS_INPUT_HINT_PRIVATE);
+    assert!(!hidden.preedit.visible);
+    assert!(!type_ascii(&mut b, "a", "na").handled);
+    assert!(!b.toggle_direct_mode("a").handled);
+    b.set_content_type("a", 0, 0);
+    b.reset("a");
+    b.set_surrounding_text("a", "secret", 6);
+    assert_eq!(b.contexts["a"].combined_context(), "");
+    assert!(!b.reconvert("a", "橋").unwrap().handled);
+    assert_eq!(type_ascii(&mut b, "a", "na").preedit.text, "な");
+}
+
+#[test]
+fn private_discards_reconversion_even_after_escape_and_ignores_background_hints() {
+    let mut b = make_bridge(false);
+    b.focus_in("a");
+    let view = b.reconvert("a", "橋").unwrap();
+    assert!(view.preedit.visible);
+    b.process_key_event("a", IBUS_KEY_ESCAPE, 0, 0).unwrap();
+    assert!(
+        !b.set_content_type("a", 0, IBUS_INPUT_HINT_PRIVATE)
+            .preedit
+            .visible
+    );
+    b.focus_in("b");
+    let shown = type_ascii(&mut b, "b", "hashi");
+    b.set_content_type("a", IBUS_INPUT_PURPOSE_PIN, 0);
+    assert_eq!(b.focus_in("b").preedit.text, shown.preedit.text);
+}
+
+#[test]
+fn only_the_active_hosts_first_successful_delivery_can_teach() {
+    for outcome in [
+        "success",
+        "abort",
+        "private",
+        "blur",
+        "reset",
+        "replacement",
+    ] {
+        let mut b = make_bridge(false);
+        b.confirm_delivery = true;
+        b.set_learning(true);
+        type_ascii(&mut b, "a", "hashi");
+        b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
+        let view = b
+            .input_action("a", |b| b.process_key_event("a", IBUS_KEY_RETURN, 0, 0))
+            .unwrap();
+        let id = view.commit_id.unwrap();
+        assert_eq!(
+            b.session.engine.learning_len(),
+            0,
+            "learned before delivery"
+        );
+        assert!(!b.applied("b", id, true, false));
+        assert!(!b.applied("a", id + 1, true, false));
+        match outcome {
+            "private" => {
+                b.set_content_type("a", 0, IBUS_INPUT_HINT_PRIVATE);
+            }
+            "blur" => {
+                b.focus_out("a");
+            }
+            "reset" => {
+                b.reset("a");
+            }
+            "replacement" => {
+                b.focus_in("b");
+            }
+            _ => {}
+        }
+        assert_eq!(
+            b.applied("a", id, outcome != "abort", false),
+            outcome == "success",
+            "{outcome}"
+        );
+        assert!(!b.applied("a", id, true, false));
+        assert_eq!(
+            b.session.engine.learning_len(),
+            usize::from(outcome == "success"),
+            "{outcome}"
+        );
+    }
+}
+
+#[test]
+fn private_scope_never_uses_registered_words_or_host_text_even_on_the_first_key() {
+    for (manual, app, hint) in [
+        (true, "editor", 0),
+        (false, "editor", IBUS_INPUT_HINT_PRIVATE),
+        (false, "dev.yurulab.kaeru-settings", 0),
+        (false, "gtk3-im:kaeru-settings", 0),
+        (false, "kaeru-settings.exe", 0),
+        (false, "editor", 0),
+    ] {
+        let config = crate::config::UserConfig {
+            private_enabled: manual,
+            user_dictionary: vec![crate::config::UserDictEntry {
+                reading: "はし".into(),
+                surface: "非公開の登録".into(),
+            }],
+            ..Default::default()
+        };
+        let mut b = IbusBridge::new_with_user_config(
+            make_bridge(false).session,
+            crate::config::UserConfigHandle::in_memory(config),
+        );
+        let public = !manual && app == "editor" && hint == 0;
+        b.set_client_app("a", app);
+        b.focus_in("a");
+        b.set_content_type("a", 0, hint);
+        assert_eq!(b.allows_host_text("a"), public, "{app}");
+        b.set_surrounding_text("a", "文脈", 2);
+        assert_eq!(
+            b.contexts["a"].left_context,
+            if public { "文脈" } else { "" }
+        );
+        let view = type_ascii(&mut b, "a", "hashi");
+        assert!(view.handled);
+        let converted = b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
+        assert_eq!(converted.preedit.text == "非公開の登録", public, "{app}");
+        let accepted = b.process_key_event("a", IBUS_KEY_RETURN, 0, 0).unwrap();
+        assert!(accepted.commit_text.is_some());
+        if !public {
+            assert_eq!(b.contexts["a"].combined_context(), "");
+            assert_eq!(b.session.engine.learning_len(), 0);
+            assert!(accepted.poll_id.is_none() && !accepted.lookup.visible);
+        }
+    }
+}
+
+#[test]
+fn delivery_ack_is_bound_to_the_pipe_and_cannot_change_learning_settings() {
+    let mut b = make_bridge(false);
+    b.set_learning(true);
+    let sender = PipeSession::new(11);
+    let other = PipeSession::new(12);
+    let mut action = None;
+    for key in b"hashi"
+        .iter()
+        .copied()
+        .map(u32::from)
+        .chain([IBUS_KEY_SPACE, IBUS_KEY_RETURN])
+    {
+        let request = serde_json::json!({"type":"key_event","keyval":key});
+        action = sender.dispatch(&mut b, &request.to_string()).unwrap();
+    }
+    let id = action.unwrap()["commit_id"].as_u64().unwrap();
+    let reply = serde_json::json!({"type":"applied","commit_id":id,"applied":true}).to_string();
+    assert_eq!(
+        other.dispatch(&mut b, &reply).unwrap().unwrap()["accepted"],
+        false
+    );
+    assert_eq!(b.session.engine.learning_len(), 0);
+    for command in ["history", "status", "shutdown"] {
+        let request = serde_json::json!({"type":command, "enabled":false});
+        assert!(other.dispatch(&mut b, &request.to_string()).is_err());
+    }
+    assert_eq!(
+        sender.dispatch(&mut b, &reply).unwrap().unwrap()["accepted"],
+        true
+    );
+    assert_eq!(
+        sender.dispatch(&mut b, &reply).unwrap().unwrap()["accepted"],
+        false
+    );
+    assert_eq!(b.session.engine.learning_entries_snapshot()[0].2, 1);
+}
+
+
+#[test]
+fn delayed_delivery_keeps_the_next_reading_but_cannot_teach_a_superseded_commit() {
+    let mut b = make_bridge(false);
+    b.confirm_delivery = true;
+    b.set_learning(true);
+    type_ascii(&mut b, "a", "hashi");
+    b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
+    let first = b.input_action("a", |b| b.process_key_event("a", 'k' as u32, 0, 0)).unwrap();
+    let commit = first.commit_id.unwrap();
+    assert!(first.commit_text.is_some());
+    let next = b.input_action("a", |b| b.process_key_event("a", 'a' as u32, 0, 0)).unwrap();
+    assert_eq!(next.commit_text, None);
+    assert_eq!(next.preedit.text, "か");
+    let generation = b.contexts["a"].privacy_generation;
+    let second = b.input_action("a", |b| b.process_key_event("a", IBUS_KEY_RETURN, 0, 0)).unwrap();
+    assert_eq!(second.commit_text.as_deref(), Some("か"));
+    let next_id = second.commit_id.unwrap();
+    assert!(!b.validate_edit("a", generation, Some(next_id)));
+    assert!(!b.applied("a", next_id, true, false));
+    assert!(b.validate_edit("a", generation, Some(commit)));
+    assert!(b.applied("a", commit, true, false));
+    assert!(!b.validate_edit("a", generation, Some(commit)));
+    assert!(!b.applied("a", commit, true, false));
+    assert!(b.validate_edit("a", generation, Some(next_id)));
+    assert!(b.applied("a", next_id, true, false));
+    assert!(!b.applied("a", next_id, true, false));
+    assert!(b.session.engine.learning_entries_snapshot().iter().all(|(r,_,_,_)| r == "か"));
+}
+
+#[test]
+fn reset_and_focus_replacement_revoke_queued_learning() {
+    for event in ["reset", "focus", "blur"] {
+        let mut b = make_bridge(false);
+        b.focus_in("a");
+        let old = b.contexts["a"].learning_revoked.clone();
+        match event {
+            "reset" => b.reset("a"),
+            "focus" => b.focus_in("b"),
+            _ => b.focus_out("a"),
+        };
+        assert!(old.load(std::sync::atomic::Ordering::Acquire), "{event}");
+        assert!(!b.contexts["a"].learning_revoked.load(std::sync::atomic::Ordering::Acquire));
+    }
+}
+
+#[test]
+fn deferred_edit_permission_is_bodyless_and_bound_to_a_live_pipe_and_generation() {
+    let mut b = make_bridge(false);
+    let sender = PipeSession::new(11);
+    let other = PipeSession::new(12);
+    let scope = |b: &mut IbusBridge, hints| {
+        let request = serde_json::json!({"type":"set_content_type", "purpose":0, "hints":hints});
+        sender.dispatch(b, &request.to_string()).unwrap().unwrap()["privacy_generation"].as_u64().unwrap()
+    };
+    let allowed = |b: &mut IbusBridge, pipe: &PipeSession, generation, expected| {
+        let request = serde_json::json!({"type":"validate_edit", "privacy_generation":generation});
+        assert_eq!(
+            pipe.dispatch(b, &request.to_string()).unwrap().unwrap(),
+            serde_json::json!({"handled":expected}),
+        );
+    };
+    sender.dispatch(&mut b, r#"{"type":"focus_in"}"#).unwrap();
+    let first = scope(&mut b, 0);
+    allowed(&mut b, &sender, first, true);
+    allowed(&mut b, &other, first, false);
+    let private = scope(&mut b, IBUS_INPUT_HINT_PRIVATE);
+    allowed(&mut b, &sender, first, false);
+    allowed(&mut b, &sender, private, true);
+    scope(&mut b, 0);
+    allowed(&mut b, &sender, first, false);
+    allowed(&mut b, &sender, private, false);
+    let normal = scope(&mut b, 0);
+    sender.dispatch(&mut b, r#"{"type":"reset"}"#).unwrap();
+    allowed(&mut b, &sender, normal, false);
+}
+
+#[test]
+fn manual_private_revokes_a_deferred_edit_even_before_the_next_key() {
+    use crate::config::{update_config, UserConfig, UserConfigHandle};
+    let dir = std::env::temp_dir().join(format!("kaeru-deferred-{}-{}", std::process::id(), super::prediction::fresh()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("config.json");
+    let load = || UserConfigHandle::load(Some(path.clone()), None);
+    let mut cfg = UserConfig { private_enabled: false, ..Default::default() };
+    update_config(&path, load().get(), &cfg).unwrap();
+    let mut b = IbusBridge::new_with_user_config(make_bridge(false).session, load());
+    let pipe = PipeSession::new(100);
+    let action = pipe.dispatch(&mut b, r#"{"type":"key_event","keyval":97}"#).unwrap().unwrap();
+    let check = serde_json::json!({
+        "type":"validate_edit", "privacy_generation":action["privacy_generation"]
+    }).to_string();
+    assert_eq!(pipe.dispatch(&mut b, &check).unwrap().unwrap()["handled"], true);
+    cfg.private_enabled = true;
+    update_config(&path, load().get(), &cfg).unwrap();
+    assert_eq!(pipe.dispatch(&mut b, &check).unwrap().unwrap()["handled"], false);
+    drop(b);
+    std::fs::remove_dir_all(dir).unwrap();
 }

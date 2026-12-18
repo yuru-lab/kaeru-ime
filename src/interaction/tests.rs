@@ -377,13 +377,13 @@ use std::time::{Duration, Instant};
     }
 
 #[test]
-fn selected_segment_repair_is_not_an_exact_history_pair() {
+fn selected_segment_repair_is_not_an_exact_learning_pair() {
     let mut session = Session::new(Engine::new(
         crate::dictionary::Dictionary::demo(),
         None,
         Duration::from_millis(30),
     ));
-    session.engine.set_history(true);
+    session.engine.set_learning(true);
     let first = session
         .submit(Request {
             reading: "きしゃのきしゃ".into(),
@@ -408,10 +408,10 @@ fn selected_segment_repair_is_not_an_exact_history_pair() {
     let text = session.active.as_ref().unwrap().candidates.iter()
         .find(|c| c.text.starts_with("帰社先")).unwrap().text.clone();
     assert!(session.is_repair(&text));
-    session.last_chain_surface = Some("先日".into());
+    session.last_word = Some(("せんじつ".into(), "先日".into()));
     session.commit(result["revision"].as_u64().unwrap(), &text).unwrap();
-    assert_eq!(session.engine.history_len(), 0);
-    assert!(session.engine.history_bigrams_snapshot().is_empty());
+    assert_eq!(session.engine.learning_len(), 0);
+    assert!(session.engine.learning_bigrams_snapshot().is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -532,7 +532,7 @@ fn registration_owns_duplicate_spelling_only_until_reload() {
 }
 
 #[test]
-fn registration_beats_history_and_style_across_conversion_and_prediction() {
+fn registration_beats_learning_and_style_across_conversion_and_prediction() {
     let mut session = Session::new(Engine::new(
         crate::dictionary::Dictionary::demo(),
         None,
@@ -541,7 +541,7 @@ fn registration_beats_history_and_style_across_conversion_and_prediction() {
     let path = std::env::temp_dir().join(format!("kaeru-dictionary-{}.tsv", std::process::id()));
     std::fs::write(&path, "はし\t波志\nはしもと\t橋本\n").unwrap();
     let mut cfg = crate::config::UserConfig {
-        learning_history_enabled: true,
+        private_enabled: false,
         user_dictionary: vec![crate::config::UserDictEntry {
             reading: "ハシ".into(),
             surface: "箸".into(),
@@ -578,7 +578,7 @@ fn registration_beats_history_and_style_across_conversion_and_prediction() {
     );
     req.private = true;
     let snap = session.submit_unified(req.clone(), true, false).unwrap();
-    assert_eq!(snap["candidates"][0]["text"], "はし表記");
+    assert_eq!(snap["candidates"][0]["text"], "橋", "Private must not apply personal style rules");
     assert!(snap["candidates"]
         .as_array()
         .unwrap()
@@ -614,13 +614,13 @@ fn private_segments_ignore_registrations_and_ambiguous_prefixes_do_not_teach() {
 }
 
 #[test]
-fn whole_span_commit_is_learned_once_even_on_replay() {
+fn whole_span_override_never_creates_a_sentence_or_a_link_even_on_replay() {
     let mut session = Session::new(Engine::new(
         crate::dictionary::Dictionary::demo(),
         None,
         Duration::from_millis(30),
     ));
-    session.engine.set_history(true);
+    session.engine.set_learning(true);
     session.record_word("まえ", "前");
     let reading = "きしゃのきしゃ";
     let snap = session
@@ -648,22 +648,21 @@ fn whole_span_commit_is_learned_once_even_on_replay() {
     }
     assert!(!session.can_commit(revision));
     assert!(session.commit(revision, "別の候補").is_err());
-    let pairs = session.engine.history_entries_snapshot();
-    assert_eq!(pairs.len(), 2);
-    assert!(pairs.iter().all(|(_, _, n, _)| *n == 1), "{pairs:?}");
-    let bigrams = session.engine.history_bigrams_snapshot();
-    assert_eq!(bigrams.len(), 1);
-    assert_eq!(bigrams[0].count, 1);
+    let pairs = session.engine.learning_entries_snapshot();
+    assert_eq!(pairs.len(), 1);
+    assert_eq!(pairs[0].1, "前");
+    assert!(pairs.iter().all(|(r, _, n, _)| r != reading && *n == 1), "{pairs:?}");
+    assert!(session.engine.learning_bigrams_snapshot().is_empty());
 }
 
 #[test]
-fn demo_correction_never_enters_exact_history_or_prefix_learning() {
+fn demo_correction_never_enters_exact_learning_or_prefix_learning() {
     let mut session = Session::new(Engine::new(
         crate::dictionary::Dictionary::demo(),
         None,
         Duration::from_millis(30),
     ));
-    session.engine.set_history(true);
+    session.engine.set_learning(true);
     let snapshot = session
         .submit(Request {
             reading: "ふにき".into(),
@@ -678,7 +677,7 @@ fn demo_correction_never_enters_exact_history_or_prefix_learning() {
     session
         .commit(snapshot["revision"].as_u64().unwrap(), text)
         .unwrap();
-    assert!(session.engine.history_entries_snapshot().is_empty());
+    assert!(session.engine.learning_entries_snapshot().is_empty());
     assert!(session.is_repair(text));
 }
 

@@ -1086,9 +1086,27 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         out
     }
 
+    pub fn clear_context(&mut self) {
+        self.llama.clear_kv();
+        if let Some(rescorer) = &mut self.rescorer {
+            rescorer.clear_kv();
+        }
+    }
+
     /// Shared by automatic and explicit conversion.
     pub fn convert(&mut self, req: &ConvertRequest) -> Result<ConvertResult, String> {
-        ConversionPipelineFsm::run(self, req)
+        if !req.private {
+            return ConversionPipelineFsm::run(self, req);
+        }
+        // Private conversion uses neither the previous prompt nor the user's profile.
+        let mut isolated = req.clone();
+        isolated.left_context.clear();
+        let profile = std::mem::take(&mut self.config.conversion_profile);
+        self.clear_context();
+        let result = ConversionPipelineFsm::run(self, &isolated);
+        self.clear_context();
+        self.config.conversion_profile = profile;
+        result
     }
 
     /// Non-recursive pure-Japanese sub-segment decoder used by `ConversionPipelineFsm::ComposeMixedSegments`.
@@ -3381,7 +3399,7 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
             }
             protected = pool.len();
             if !req.left_context.is_empty() {
-                for hit in index.bigram_predictions(&req.left_context, &prefix_hira, limit) {
+                for hit in index.context_predictions(&req.left_context, &prefix_hira, limit) {
                     add(&mut pool, hit.surface, hit.source, hit.boost);
                 }
             }
@@ -3485,7 +3503,7 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
                         );
                     }
                 }
-                // (b) PersonalIndex (user_dictionary + persistent history.json) matching tail (e.g. `この変換機能`)
+                // (b) PersonalIndex (user_dictionary + learned words) matching tail (e.g. `この変換機能`)
                 if let Some(personal) = &personal {
                     for hit in personal.prefix_predictions(&tail_hira, 4) {
                         let combined = format!("{head_surf}{}", hit.surface);
@@ -3833,15 +3851,14 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         reading: &str,
         converted: Option<&str>,
     ) -> Vec<Completion> {
-        const READING_MS: u32 = 90;
-        const CONTINUATION_MS: u32 = 120;
+        const TOTAL_MS: u32 = 210;
         let Some(top) = converted.filter(|s| !s.is_empty()) else {
-            return self.predict_japanese_neural(context, reading, 2, READING_MS);
+            return self.predict_japanese_neural(context, reading, 2, 90);
         };
         let left = context.split(" ||| ").next().unwrap_or_default();
         let start = Instant::now();
+        let budget = Duration::from_millis(TOTAL_MS.into());
         if let Some((norm, a, b)) = self.popup_prompts(context, left, reading, top) {
-            let budget = Duration::from_millis((READING_MS + CONTINUATION_MS).into());
             self.llama.set_deadline(budget.saturating_sub(start.elapsed()));
             let result = Prediction::paired(&mut self.llama, &a, &b);
             self.llama.clear_deadline();
@@ -3851,8 +3868,14 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             out.extend(Self::continuations(second, top));
             return out;
         }
-        let mut out = self.predict_japanese_neural(context, reading, 2, READING_MS);
-        out.extend(self.predict_continuations(left, top, 2, CONTINUATION_MS));
+        // One prefill per prompt, then at most six reading and four continuation steps.
+        let mut out = self.predict_japanese_neural(context, reading, 2, TOTAL_MS * 7 / 12);
+        let remaining = budget.saturating_sub(start.elapsed()).as_millis() as u32;
+        if remaining >= 15 {
+            out.extend(self.predict_continuations(left, top, 2, remaining));
+        } else {
+            crate::release_metrics::record_deadline(Some(start + budget - Duration::from_millis(15)));
+        }
         out
     }
 
@@ -4452,13 +4475,30 @@ mod tests {
             limit: 8,
             budget_ms: 0,
         };
+        let mut polite = PredictRequest {
+            prefix_reading: "きょ".into(), left_context: "念のため".into(),
+            private: false, limit: 8, budget_ms: 0,
+        };
+        lexical.personal_mut().apply_learned_word("きょうゆう", "共有", 1, 0);
+        assert_eq!(lexical.predict(&polite).candidates[0].text, "共有します");
+        polite.private = true;
+        assert!(!lexical.predict(&polite).candidates.iter().any(|c| c.source == "personal_compound"));
+        polite.private = false;
+        polite.left_context.clear();
+        assert_eq!(lexical.predict(&polite).candidates[0].text, "共有");
+        lexical.personal_mut().clear_history();
         let snapshot = lexical.personal();
-        assert!(lexical.personal_mut().record_commit_with_prev(
-            Some("ご確認"),
-            "よろしく",
-            "宜しく",
-            false
-        ));
+        let link = crate::BigramRecord {
+            prev_surface: "ご確認".into(),
+            reading: "よろしく".into(),
+            surface: "宜しく".into(),
+            count: 1,
+            last_used_unix: 0,
+        };
+        lexical
+            .personal_mut()
+            .apply_learned_word("よろしく", "宜しく", 1, 0);
+        lexical.personal_mut().apply_learned_link(&link);
         assert!(snapshot.prefix_predictions("よろ", 1).is_empty());
         let top = |req: &PredictRequest| lexical.predict(req).candidates.remove(0).source;
         assert_eq!(top(&req), "personal_bigram");
@@ -4474,7 +4514,8 @@ mod tests {
         req.prefix_reading = "ヨロシク".into();
         {
             let mut personal = lexical.personal_mut();
-            personal.record_commit_with_prev(Some("ご確認"), "よろしく", "宜しく", false);
+            personal.apply_learned_word("よろしく", "宜しく", 1, 0);
+            personal.apply_learned_link(&link);
             personal.add_user_entry("よろしく", "宜敷く");
             personal.add_user_entry("よろしく", "宜しく");
         }

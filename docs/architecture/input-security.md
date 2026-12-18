@@ -1,6 +1,16 @@
 # 入力保護の実装設計
 
-**Critical 設計案・未実装**。[入力保護の要件](../requirements/input-security.md)を満たすために、本文が通る経路と権限を変更する経路を分ける。対象は配布する IME と設定アプリ。状態遷移と機能別の許可は[入力モデル](../models/input-privacy.md)、保存の確定点は[保管庫モデル](../models/personal-vault.md)を正とする。
+**Critical 実装・出荷判定保留**。[入力保護の要件](../requirements/input-security.md)を満たすために、本文が通る経路と権限を変更する経路を分ける。対象は配布する IME と設定アプリ。状態遷移と機能別の許可は[入力モデル](../models/input-privacy.md)、保存の確定点は[保管庫モデル](../models/personal-vault.md)を正とする。
+
+## 現在の境界
+
+[入力コントローラ](../../src/ibus/controller.rs)が実効権限、失効世代、順序付きの引渡し ID を所有する。[入力モデル](../models/input-privacy.md)と同じ権限を Space、ライブ表示、候補操作、再変換、学習と統計に適用する。Private の自動推論は停止し、明示変換は現在の読みだけで行う。変換前後に主モデルと再評価モデルの KV を消す。通常の入力先変更では実行中の仕事を取り消し、モデルが使用中なら次にロックを取得した時点で消す。
+
+[設定](../../src/config.rs)と[学習](../../src/learning.rs)は IME と設定アプリから同じ[保管庫](../../src/vault.rs)を使う。手動 Private の世代は暗号化設定の保存版。ロック取得順は設定、学習。学習書込は両者を保持し、設定更新は比較と書込を一つの排他区間に収める。設定の変更は次のイベントで受信する。設定画面は表示中に約 3 秒間隔で再検査する。全プロセスが同時に表示を消したという保証はない。
+
+Windows の[入力パイプ](../../src/tsf_server.rs)は同一ログオン SID に限定し、リモート接続、初回の同名パイプ、アクセス制御の生成失敗を拒否する。[TSF クライアント](../../platforms/windows/kaeru-tsf/src/pipe_client.rs)は識別レベルを指定する。AppContainer からの接続は未検証。接続先の実行ファイルや署名を認証する機能は未実装。
+
+以下の常駐管理サービス、専用制御接続、起動証明は将来案。実装済みの範囲と制限は[検証記録](../plans/security-hardening.md#実装結果)を参照。
 
 ## 最初に実装する範囲
 
@@ -53,7 +63,7 @@ flowchart LR
 | macOS | `KaeruInputController.swift` の文字取得、起動・切替・解除、確定、再変換、候補、タイマーと `KaeruBridge.swift` の送信・復旧前に [Secure Event Input](https://developer.apple.com/library/archive/technotes/tn2150/_index.html) と対象を確認。機密時は合成 Enter を送らない。Secure Event Input だけではブラウザのプライベート指定を判定しない。子が変わったら切断前の要求を再送しない |
 | Linux | `src/ibus/linux_ffi.rs` のエンジン・接続・focus_in_id・フォーカス世代を束ねる。現行欄に帰属する属性が確定するまで素通し。帰属不明の遅着通知では開かない。[IBus](https://github.com/ibus/ibus/blob/main/src/ibustypes.h) の PASSWORD・PIN・HIDDEN_TEXT は遮断し、PRIVATE ヒントは Private。周辺文の要求前と受動通知のポインタ参照前に検査。確定・選択・タイマー・フォーカス喪失でも再検査 |
 
-**IBus の帰属条件**。現行の [エンジン通知](https://github.com/yuru-lab/kaeru-ime/blob/7077da3b891a896374c5467dd2f82a94738a2446/src/ibus/linux_ffi.rs#L758-L774)にはパスがなく、[上流の ContentType](https://github.com/ibus/ibus/blob/main/bus/inputcontext.c) は書込専用で、[エンジン側](https://github.com/ibus/ibus/blob/main/src/ibusengine.c)には以前の値も残り得る。受信時のフォーカス世代付与、キャッシュ参照、既定値では開けない。まずは一つのバス接続上で一度も他欄・前のフォーカスに使われていない専用エンジンが、一意の実欄への最初の focus-in-id 後、その欄に専属のまま明示的な属性通知を受けた場合だけ許可する。ダミー欄、再利用、順序不明、フォーカス前の属性、未通知では新しい専用インスタンスで確認できるまで遮断。帰属がなくても保護通知は即時に閉じる側にだけ使える。この条件を満たす通常入力が実機で成立するかは未検証。成立しなければ Linux の設計を再検討し、出荷しない。
+**IBus の帰属条件**。現行の [エンジン通知](https://github.com/yuru-lab/kaeru-ime/blob/7077da3b891a896374c5467dd2f82a94738a2446/src/ibus/linux_ffi.rs#L758-L774)にはパスがなく、[上流の ContentType](https://github.com/ibus/ibus/blob/main/bus/inputcontext.c) は書込専用で、[エンジン側](https://github.com/ibus/ibus/blob/main/src/ibusengine.c)には以前の値も残り得る。受信時のフォーカス世代付与、キャッシュ参照、既定値では開けない。まずは一つのバス接続上で一度も他欄・前のフォーカスに使われていない専用エンジンが、一意の実欄への最初の focus-in-id 後、その欄に専属のまま明示的な属性通知を受けた場合だけ許可する。ダミー欄、再利用、順序不明、フォーカス前の属性、未通知では新しい専用インスタンスで確認できるまで遮断。帰属がなくても保護通知は即時に閉じる側にだけ使える。専用のテストクライアントで明示通知後の通常入力を確認した。エンジンを再利用する一般クライアントでの継続入力は出荷前に再検討する。
 
 **境界試験**。TSF 指定なしと Win32 保護の組合せ、先頭が公開で現在選択の照会失敗、同じ実行ファイル・引数の手動起動による登録と個人取得の拒否（管理接続を採用する場合）を試す。IBus は再利用直後に旧欄の公開通知を遅着させ、先頭キーと周辺文を拒否する。別に実際の専用エンジンで公開属性を明示し日本語変換が成功する陽性対照を取る。既存 E2E の通常入力試験を除外・緩和しない。応答停止中の TSF ホストと他アプリの並行動作は[切替試験](../models/input-privacy.md#検証の対応)で確認する。
 

@@ -83,6 +83,13 @@ impl Dictionary {
         }
         Ok(n)
     }
+    pub(crate) fn contains_word(&self, reading: &str, surface: &str) -> bool {
+        let r = normalize(reading);
+        [&self.entries, &self.registered].iter().any(|d| {
+            d.get(&r)
+                .is_some_and(|entries| entries.iter().any(|e| e.text == surface))
+        })
+    }
     pub(crate) fn has_registration(&self, reading: &str) -> bool {
         self.registered.contains_key(&normalize(reading))
     }

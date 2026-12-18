@@ -5,4 +5,4 @@ piece of work. Deleted by the PR that ships its last step; a contract the code k
 following moves into a living doc first.
 
 - [privacy-settings.html](privacy-settings.html) — Local preview of Private and Learning controls using sample data.
-- [security-hardening.md](security-hardening.md) — Input isolation, learning preferences and encrypted storage recovery (Critical proposal).
+- [security-hardening.md](security-hardening.md) — Input isolation, learning preferences and encrypted storage recovery (Critical, under review).

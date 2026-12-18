@@ -5,8 +5,6 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_ENTRY_CHARS: usize = 64;
-const MAX_BIGRAM_KEYS: usize = 512;
-const MAX_BIGRAMS_PER_KEY: usize = 16;
 const FRECENCY_HALF_LIFE_SECS: f32 = 1_209_600.0; // 14 days
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,18 +355,13 @@ pub struct PersonalIndex {
     /// technical/creative terms from the ongoing session, kept compact & bounded).
     session_terms: Vec<SessionTerm>,
     session_seq: u64,
-    max_history: usize,
 }
 
 impl PersonalIndex {
-    pub fn new(max_history: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         Self {
-            user_dict: HashMap::new(),
-            history: HashMap::new(),
-            bigrams: HashMap::new(),
-            session_terms: Vec::new(),
-            session_seq: 0,
-            max_history: max_history.clamp(100, 5000),
+            history: HashMap::with_capacity(capacity.min(5000)),
+            ..Self::default()
         }
     }
 
@@ -402,269 +395,75 @@ impl PersonalIndex {
         self.session_seq = 0;
     }
 
+    /// Loading a snapshot must not populate the current session's context.
     pub fn replace_history_entries(
         &mut self,
         entries: &[(String, String, u32, u64)],
-        max_history: usize,
+        capacity: usize,
     ) {
-        self.max_history = max_history.clamp(100, 5000);
-        self.history.clear();
+        self.clear_history();
+        self.history.reserve(entries.len().min(capacity));
         for (reading, surface, count, ts) in entries {
-            if *count == 0
-                || is_secret_like_string(reading)
-                || is_secret_like_string(surface)
-            {
-                continue;
-            }
-            let r = normalize_hiragana(reading);
-            let s = surface.trim().to_string();
-            if r.is_empty() || s.is_empty() {
-                continue;
-            }
-            let entry = self.history.entry((r, s)).or_insert((0, 0));
-            entry.0 = entry.0.saturating_add(*count);
-            entry.1 = entry.1.max(*ts);
-        }
-        let now = current_unix();
-        while self.history.len() > self.max_history {
-            if let Some(evict) = self
-                .history
-                .iter()
-                .min_by(|(_, &(ca, tsa)), (_, &(cb, tsb))| {
-                    frecency_score(ca, tsa, now)
-                        .total_cmp(&frecency_score(cb, tsb, now))
-                        .then_with(|| (ca, tsa).cmp(&(cb, tsb)))
-                })
-                .map(|(k, _)| k.clone())
-            {
-                self.history.remove(&evict);
-            } else {
-                break;
-            }
+            self.set_word(reading, surface, *count, *ts);
         }
     }
 
-    /// Replaces personal 2-word bigram chains from persistent storage, rejecting secrets and
-    /// sentence-ending triggers.
-    pub fn replace_bigram_entries(&mut self, records: &[BigramRecord]) {
-        self.bigrams.clear();
-        let now = current_unix();
-        for rec in records {
-            if rec.count == 0
-                || is_secret_like_string(&rec.prev_surface)
-                || is_secret_like_string(&rec.reading)
-                || is_secret_like_string(&rec.surface)
-            {
-                continue;
-            }
-            let prev = rec.prev_surface.trim();
-            let r = normalize_hiragana(&rec.reading);
-            let s = rec.surface.trim();
-            if prev.is_empty()
-                || prev.chars().count() > 24
-                || should_break_chain(prev)
-                || r.is_empty()
-                || s.is_empty()
-                || prev == s
-            {
-                continue;
-            }
-            let list = self.bigrams.entry(prev.to_string()).or_default();
-            if let Some(ex) = list.iter_mut().find(|e| e.reading == r && e.surface == s) {
-                ex.count = ex.count.saturating_add(rec.count);
-                ex.last_used_unix = ex.last_used_unix.max(rec.last_used_unix);
-            } else {
-                list.push(BigramEntry {
-                    reading: r,
-                    surface: s.to_string(),
-                    count: rec.count,
-                    last_used_unix: rec.last_used_unix,
-                });
-            }
+    fn set_word(&mut self, reading: &str, surface: &str, count: u32, last_used_unix: u64) -> bool {
+        if count == 0 || is_secret_like_string(reading) || is_secret_like_string(surface) {
+            return false;
         }
-        for list in self.bigrams.values_mut() {
-            list.sort_by(|a, b| {
-                frecency_score(b.count, b.last_used_unix, now)
-                    .total_cmp(&frecency_score(a.count, a.last_used_unix, now))
-                    .then_with(|| (b.count, b.last_used_unix).cmp(&(a.count, a.last_used_unix)))
-            });
-            list.truncate(MAX_BIGRAMS_PER_KEY);
-        }
-        while self.bigrams.len() > MAX_BIGRAM_KEYS {
-            if let Some(evict_k) = self
-                .bigrams
-                .iter()
-                .min_by(|(_, la), (_, lb)| {
-                    let fa = la
-                        .iter()
-                        .map(|e| frecency_score(e.count, e.last_used_unix, now))
-                        .fold(0.0_f32, f32::max);
-                    let fb = lb
-                        .iter()
-                        .map(|e| frecency_score(e.count, e.last_used_unix, now))
-                        .fold(0.0_f32, f32::max);
-                    fa.total_cmp(&fb)
-                })
-                .map(|(k, _)| k.clone())
-            {
-                self.bigrams.remove(&evict_k);
-            } else {
-                break;
-            }
-        }
+        let pair = (normalize_hiragana(reading), surface.trim().to_string());
+        let value = (count, last_used_unix);
+        self.history.insert(pair, value) != Some(value)
     }
 
-    /// Exports all learned 2-word chains sorted by Frecency descending for persistence.
-    pub fn bigram_entries_snapshot(&self) -> Vec<BigramRecord> {
-        let now = current_unix();
-        let mut out = Vec::new();
-        for (prev, entries) in &self.bigrams {
-            for e in entries {
-                out.push(BigramRecord {
-                    prev_surface: prev.clone(),
-                    reading: e.reading.clone(),
-                    surface: e.surface.clone(),
-                    count: e.count,
-                    last_used_unix: e.last_used_unix,
-                });
-            }
-        }
-        out.sort_by(|a, b| {
-            frecency_score(b.count, b.last_used_unix, now)
-                .total_cmp(&frecency_score(a.count, a.last_used_unix, now))
-                .then_with(|| (b.count, b.last_used_unix).cmp(&(a.count, a.last_used_unix)))
-                .then_with(|| a.prev_surface.cmp(&b.prev_surface))
-                .then_with(|| a.surface.cmp(&b.surface))
-        });
-        out
-    }
-
-    pub fn record_commit(&mut self, reading: &str, surface: &str, private: bool) -> bool {
-        self.record_commit_with_prev(None, reading, surface, private)
-    }
-
-    /// Records a committed `(reading, surface)` pair and, when `prev_surface` is provided,
-    /// learns the personal 2-word chain `prev_surface -> (reading, surface)` for <0.1ms
-    /// context-aware next-word prediction. Sensitive/secret strings are strictly excluded.
-    pub fn record_commit_with_prev(
+    /// The learning store owns counts and eviction. A repeated projection changes nothing.
+    pub fn apply_learned_word(
         &mut self,
-        prev_surface: Option<&str>,
         reading: &str,
         surface: &str,
-        private: bool,
-    ) -> bool {
-        if private || is_secret_like_string(reading) || is_secret_like_string(surface) {
-            return false;
+        count: u32,
+        last_used_unix: u64,
+    ) {
+        if self.set_word(reading, surface, count, last_used_unix) {
+            self.update_session_memory(surface.trim());
         }
-        let r = normalize_hiragana(reading);
-        let s = surface.trim().to_string();
-        if r.is_empty() || s.is_empty() {
-            return false;
-        }
-        let now = current_unix();
-        let key = (r.clone(), s.clone());
-        if self.history.len() >= self.max_history && !self.history.contains_key(&key) {
-            if let Some(evict) = self
-                .history
-                .iter()
-                .min_by(|(_, &(ca, tsa)), (_, &(cb, tsb))| {
-                    frecency_score(ca, tsa, now)
-                        .total_cmp(&frecency_score(cb, tsb, now))
-                        .then_with(|| (ca, tsa).cmp(&(cb, tsb)))
-                })
-                .map(|(k, _)| k.clone())
-            {
-                self.history.remove(&evict);
-            }
-        }
-        let entry = self.history.entry(key).or_insert((0, now));
-        entry.0 = entry.0.saturating_add(1);
-        entry.1 = now;
-
-        self.update_session_memory(&s);
-
-        // Learn personal bigram transition (`prev_surface` -> `(r, s)`) unless sentence boundary
-        if let Some(prev_raw) = prev_surface {
-            let prev = prev_raw.trim();
-            if !prev.is_empty()
-                && prev.chars().count() <= 24
-                && !should_break_chain(prev)
-                && !is_secret_like_string(prev)
-                && prev != s
-            {
-                if self.bigrams.len() >= MAX_BIGRAM_KEYS && !self.bigrams.contains_key(prev) {
-                    if let Some(evict_k) = self
-                        .bigrams
-                        .iter()
-                        .min_by(|(_, la), (_, lb)| {
-                            let fa = la
-                                .iter()
-                                .map(|e| frecency_score(e.count, e.last_used_unix, now))
-                                .fold(0.0_f32, f32::max);
-                            let fb = lb
-                                .iter()
-                                .map(|e| frecency_score(e.count, e.last_used_unix, now))
-                                .fold(0.0_f32, f32::max);
-                            fa.total_cmp(&fb)
-                        })
-                        .map(|(k, _)| k.clone())
-                    {
-                        self.bigrams.remove(&evict_k);
-                    }
-                }
-                let list = self.bigrams.entry(prev.to_string()).or_default();
-                if let Some(ex) = list.iter_mut().find(|e| e.reading == r && e.surface == s) {
-                    ex.count = ex.count.saturating_add(1);
-                    ex.last_used_unix = now;
-                } else {
-                    list.push(BigramEntry {
-                        reading: r,
-                        surface: s,
-                        count: 1,
-                        last_used_unix: now,
-                    });
-                    if list.len() > MAX_BIGRAMS_PER_KEY {
-                        list.sort_by(|a, b| {
-                            frecency_score(b.count, b.last_used_unix, now)
-                                .total_cmp(&frecency_score(a.count, a.last_used_unix, now))
-                                .then_with(|| {
-                                    (b.count, b.last_used_unix).cmp(&(a.count, a.last_used_unix))
-                                })
-                        });
-                        list.truncate(MAX_BIGRAMS_PER_KEY);
-                    }
-                }
-            }
-        }
-        true
     }
 
-    /// Learns each segment in a multi-segment commit plus adjacent segment-to-segment bigrams
-    /// (`prev_surface -> seg[0] -> seg[1] -> ...`), resetting across sentence boundaries.
-    pub fn record_segment_chain(
-        &mut self,
-        prev_surface: Option<&str>,
-        segments: &[(String, String)],
-        private: bool,
-    ) {
-        if private || segments.is_empty() {
+    pub fn replace_bigram_entries(&mut self, records: &[BigramRecord]) {
+        self.bigrams.clear();
+        for record in records {
+            self.apply_learned_link(record);
+        }
+    }
+
+    pub fn apply_learned_link(&mut self, record: &BigramRecord) {
+        let prev = record.prev_surface.trim();
+        let surface = record.surface.trim();
+        if record.count == 0
+            || is_secret_like_string(&record.prev_surface)
+            || is_secret_like_string(&record.reading)
+            || is_secret_like_string(&record.surface)
+            || prev.chars().count() > 24
+            || should_break_chain(&record.prev_surface)
+            || prev == surface
+        {
             return;
         }
-        let mut cur_prev = prev_surface
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && !should_break_chain(p))
-            .map(str::to_string);
-        for (seg_reading, seg_surface) in segments {
-            let trimmed_surf = seg_surface.trim();
-            if trimmed_surf.is_empty() {
-                continue;
-            }
-            self.record_commit_with_prev(cur_prev.as_deref(), seg_reading, trimmed_surf, false);
-            cur_prev = if should_break_chain(trimmed_surf) {
-                None
-            } else {
-                Some(trimmed_surf.to_string())
-            };
+        let entry = BigramEntry {
+            reading: normalize_hiragana(&record.reading),
+            surface: surface.to_string(),
+            count: record.count,
+            last_used_unix: record.last_used_unix,
+        };
+        let list = self.bigrams.entry(prev.to_string()).or_default();
+        if let Some(old) = list
+            .iter_mut()
+            .find(|old| old.reading == entry.reading && old.surface == surface)
+        {
+            *old = entry;
+        } else {
+            list.push(entry);
         }
     }
 
@@ -797,7 +596,7 @@ impl PersonalIndex {
     }
 
     /// Instant <0.1ms personal 2-word chain predictions conditioned on the tail of `left_context`.
-    pub fn bigram_predictions(
+    pub fn context_predictions(
         &self,
         left_context: &str,
         prefix_reading: &str,
@@ -805,7 +604,7 @@ impl PersonalIndex {
     ) -> Vec<PersonalHit> {
         let p = normalize_hiragana(prefix_reading);
         let ctx = left_context.trim_end();
-        if p.is_empty() || ctx.is_empty() || limit == 0 || self.bigrams.is_empty() {
+        if p.is_empty() || ctx.is_empty() || limit == 0 {
             return Vec::new();
         }
         let now = current_unix();
@@ -822,6 +621,26 @@ impl PersonalIndex {
                             boost: (4.2 + f * 0.55).min(6.0),
                         });
                     }
+                }
+            }
+        }
+        // Complete learned nouns only when a built-in reply licenses the polite form.
+        // Match before prefix truncation so unrelated dictionary prefixes cannot hide it.
+        for reply in builtin_followup_predictions(ctx) {
+            let Some(noun) = ["いたしました", "いたします", "しました", "します"]
+                .iter().find_map(|suffix| reply.strip_suffix(suffix)) else { continue };
+            for ((reading, word), &(count, last)) in &self.history {
+                if word == noun && reading.starts_with(&p) {
+                    let surface = format!("{noun}します");
+                    if !out.iter().any(|hit| hit.surface == surface) {
+                        out.push(PersonalHit {
+                            reading: format!("{reading}します"),
+                            surface,
+                            source: "personal_compound",
+                            boost: (4.2 + frecency_score(count, last, now) * 0.55).min(6.0),
+                        });
+                    }
+                    break;
                 }
             }
         }
@@ -1002,32 +821,27 @@ impl PersonalIndex {
         }
         spans
     }
-
-    /// Removes a specific `(reading, surface)` entry from personal history and bigram predictions.
-    /// Returns `true` if any entry was removed.
-    pub fn remove_history_entry(&mut self, reading: &str, surface: &str) -> bool {
-        let r = normalize_hiragana(reading);
-        let removed_hist = self.history.remove(&(r.clone(), surface.to_string())).is_some();
-        let mut removed_bg = false;
-        self.bigrams.retain(|prev, entries| {
-            if prev == surface {
-                removed_bg = true;
-                return false;
-            }
-            let before = entries.len();
-            entries.retain(|e| !(e.reading == r && e.surface == surface));
-            if entries.len() != before {
-                removed_bg = true;
-            }
-            !entries.is_empty()
-        });
-        removed_hist || removed_bg
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_capacity_does_not_discard_authenticated_entries() {
+        let entries: Vec<_> = (0..120)
+            .map(|i| ("ことば".to_string(), format!("単語{i}"), 1, 0))
+            .collect();
+        let mut idx = PersonalIndex::new(100);
+        idx.replace_history_entries(&entries, 100);
+        assert_eq!(idx.exact_matches("ことば").len(), entries.len());
+        let links: Vec<_> = entries.iter().map(|(r, s, _, _)| link("前", r, s)).collect();
+        idx.replace_bigram_entries(&links);
+        assert_eq!(
+            idx.context_predictions("前", "こ", entries.len()).len(),
+            links.len()
+        );
+    }
 
     #[test]
     fn frecency_prioritizes_recent_entries_over_stale_ones() {
@@ -1049,60 +863,67 @@ mod tests {
         assert_eq!(hits[0].surface, "記者");
     }
 
-    #[test]
-    fn bigram_snapshot_replace_roundtrip_and_secret_filter() {
-        let mut idx = PersonalIndex::new(200);
-        idx.record_commit_with_prev(Some("お疲れ様です"), "かくにん", "確認", false);
-        idx.record_commit_with_prev(Some("終わりました。"), "つぎ", "次", false);
-        idx.record_commit_with_prev(Some("P@ssw0rd!"), "ひみつ", "秘密", false);
-
-        let snap = idx.bigram_entries_snapshot();
-        assert_eq!(snap.len(), 1);
-        assert_eq!(snap[0].prev_surface, "お疲れ様です");
-        assert_eq!(snap[0].surface, "確認");
-
-        let mut restored = PersonalIndex::new(200);
-        let mut records = snap.clone();
-        records.push(BigramRecord {
-            prev_surface: "sk-secret123".into(),
-            reading: "てすと".into(),
-            surface: "テスト".into(),
-            count: 5,
+    fn link(prev: &str, reading: &str, surface: &str) -> BigramRecord {
+        BigramRecord {
+            prev_surface: prev.into(),
+            reading: reading.into(),
+            surface: surface.into(),
+            count: 1,
             last_used_unix: current_unix(),
-        });
-        records.push(BigramRecord {
-            prev_surface: "改行\nあり".into(),
-            reading: "てすと".into(),
-            surface: "テスト".into(),
-            count: 5,
-            last_used_unix: current_unix(),
-        });
-        restored.replace_bigram_entries(&records);
-        let restored_snap = restored.bigram_entries_snapshot();
-        assert_eq!(restored_snap.len(), 1);
-        assert_eq!(restored_snap[0].surface, "確認");
+        }
     }
 
     #[test]
-    fn segment_chain_learns_adjacent_pairs_and_breaks_at_sentence_end() {
-        let mut idx = PersonalIndex::new(200);
-        let segs = vec![
-            ("きょう".into(), "今日".into()),
-            ("は".into(), "は".into()),
-            ("はれ".into(), "晴れ。".into()),
-            ("あした".into(), "明日".into()),
-            ("も".into(), "も".into()),
+    fn snapshot_and_delta_filter_secrets_and_sentence_boundaries() {
+        let records = [
+            link("お疲れ様です", "かくにん", "確認"),
+            link("終わりました。", "つぎ", "次"),
+            link("P@ssw0rd!", "ひみつ", "秘密"),
+            link("sk-secret123", "てすと", "テスト"),
+            link("改行\nあり", "てすと", "テスト"),
         ];
-        idx.record_segment_chain(Some("おはよう"), &segs, false);
+        let mut idx = PersonalIndex::new(200);
+        for record in &records {
+            idx.apply_learned_link(record);
+        }
+        assert_eq!(idx.bigrams.len(), 1);
+        idx.replace_bigram_entries(&records);
+        assert_eq!(idx.bigrams.len(), 1);
+        assert_eq!(
+            idx.context_predictions("お疲れ様です", "か", 1)[0].surface,
+            "確認"
+        );
+    }
 
-        let z0 = idx.zero_query_predictions("おはよう", 4);
-        assert_eq!(z0.first().map(|h| h.surface.as_str()), Some("今日"));
-        let z1 = idx.zero_query_predictions("今日", 4);
-        assert_eq!(z1.first().map(|h| h.surface.as_str()), Some("は"));
-        let z2 = idx.zero_query_predictions("晴れ。", 4);
-        assert!(z2.is_empty(), "sentence end must break chain: {z2:?}");
-        let z3 = idx.zero_query_predictions("明日", 4);
-        assert_eq!(z3.first().map(|h| h.surface.as_str()), Some("も"));
+    #[test]
+    fn repeated_absolute_counts_match_a_fresh_snapshot_without_inventing_links() {
+        let mut idx = PersonalIndex::new(200);
+        idx.apply_learned_word("きょう", "今日", 1, 0);
+        idx.apply_learned_word("アシタ", "明日", 5, 0);
+        assert!(idx.context_predictions("今日", "あ", 1).is_empty());
+        let mut record = link("今日", "アシタ", "明日");
+        record.last_used_unix = 0;
+        record.count = 5;
+        idx.apply_learned_link(&record);
+        record.count = 2;
+        for _ in 0..2 {
+            idx.apply_learned_word("あした", "明日", 2, 0);
+            idx.apply_learned_link(&record);
+        }
+        let mut snapshot = PersonalIndex::new(200);
+        snapshot.replace_history_entries(&[("あした".into(), "明日".into(), 2, 0)], 200);
+        snapshot.replace_bigram_entries(&[record]);
+        assert_eq!(
+            idx.exact_matches("あした")[0].boost,
+            snapshot.exact_matches("あした")[0].boost
+        );
+        assert_eq!(
+            idx.context_predictions("今日", "あ", 1)[0].boost,
+            snapshot.context_predictions("今日", "あ", 1)[0].boost
+        );
+        assert!(snapshot
+            .build_context_hint_prefix("てすとです", "")
+            .is_empty());
     }
 
     #[test]
@@ -1117,7 +938,11 @@ mod tests {
         assert_eq!(day1[0].source, "builtin_followup");
 
         // Personal learned chain outranks built-in fallback
-        idx.record_commit_with_prev(Some("お疲れ様です"), "おせわになります", "お世話になります", false);
+        idx.apply_learned_link(&link(
+            "お疲れ様です",
+            "おせわになります",
+            "お世話になります",
+        ));
         let personalized = idx.zero_query_predictions("お疲れ様です", 4);
         assert_eq!(
             personalized.first().map(|h| h.surface.as_str()),

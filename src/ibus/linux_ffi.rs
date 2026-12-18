@@ -56,8 +56,8 @@ mod native_ibus {
         ) -> *mut c_void,
         ibus_component_add_engine: unsafe extern "C" fn(*mut c_void, *mut c_void),
         ibus_factory_new: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
-        ibus_engine_new:
-            unsafe extern "C" fn(*const c_char, *const c_char, *mut c_void) -> *mut c_void,
+        ibus_engine_get_type: unsafe extern "C" fn() -> usize,
+        g_object_new: unsafe extern "C" fn(usize, *const c_char, ...) -> *mut c_void,
         ibus_text_new_from_string: unsafe extern "C" fn(*const c_char) -> *mut c_void,
         ibus_text_get_text: unsafe extern "C" fn(*mut c_void) -> *const c_char,
         ibus_attr_list_new: unsafe extern "C" fn() -> *mut c_void,
@@ -145,7 +145,8 @@ mod native_ibus {
             ibus_engine_desc_new: load_sym(ibus, "ibus_engine_desc_new")?,
             ibus_component_add_engine: load_sym(ibus, "ibus_component_add_engine")?,
             ibus_factory_new: load_sym(ibus, "ibus_factory_new")?,
-            ibus_engine_new: load_sym(ibus, "ibus_engine_new")?,
+            ibus_engine_get_type: load_sym(ibus, "ibus_engine_get_type")?,
+            g_object_new: load_sym(gobj, "g_object_new")?,
             ibus_text_new_from_string: load_sym(ibus, "ibus_text_new_from_string")?,
             ibus_text_get_text: load_sym(ibus, "ibus_text_get_text")?,
             ibus_attr_list_new: load_sym(ibus, "ibus_attr_list_new")?,
@@ -187,10 +188,53 @@ mod native_ibus {
         })
     }
 
+    // ContentType carries no focus generation. A delayed public signal must
+    // never grant access to a later focus, even when the client reuses its ID.
+    #[derive(Default)]
+    struct FocusOwner {
+        focused: Option<usize>,
+        fields: HashMap<usize, String>,
+    }
+
+    impl FocusOwner {
+        fn focus(&mut self, engine: usize, path: &str, client: &str) {
+            self.focused = None;
+            let real = path.strip_prefix("/org/freedesktop/IBus/InputContext_")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                && !matches!(client, "" | "dummy" | "fake");
+            if !real {
+                return;
+            }
+            if let std::collections::hash_map::Entry::Vacant(first) = self.fields.entry(engine) {
+                first.insert(client.to_owned());
+                self.focused = Some(engine);
+            }
+        }
+
+        fn content_owner(&self, engine: usize) -> Option<&str> {
+            if self.focused != Some(engine) {
+                return None;
+            }
+            self.fields.get(&engine).map(String::as_str)
+        }
+
+        fn close(&mut self, engine: usize) {
+            if self.focused == Some(engine) {
+                self.focused = None;
+            }
+        }
+
+        fn destroy(&mut self, engine: usize) {
+            self.close(engine);
+            self.fields.remove(&engine);
+        }
+    }
+
     struct NativeDaemonState {
         ffi: IbusFfi,
         connection: usize,
         engine_seq: u64,
+        owner: FocusOwner,
         bridge: IbusBridge,
         pending_timers: HashMap<usize, (c_uint, Option<u64>)>,
         displayed_lookups: HashMap<usize, Option<u64>>,
@@ -246,7 +290,7 @@ mod native_ibus {
         pill: Option<&'a str>,
     }
 
-    fn native_preedit(view: &PreeditView) -> NativePreedit<'_> {
+    fn native_preedit(view: &PreeditView, allow_blur_commit: bool) -> NativePreedit<'_> {
         // IBus commits (1) or clears (0) the entire preedit on blur. Show a mixed
         // completion separately so the host can commit only the typed prefix.
         let mut text = view.text.as_str();
@@ -264,7 +308,7 @@ mod native_ibus {
         NativePreedit {
             text,
             spans,
-            mode: c_uint::from(!spans.iter().any(|s| s.ghost)),
+            mode: c_uint::from(allow_blur_commit && !spans.iter().any(|s| s.ghost)),
             pill,
         }
     }
@@ -274,6 +318,14 @@ mod native_ibus {
         engine: *mut c_void,
         action: &IbusAction,
     ) {
+        let id = &action.context_id;
+        if !st.bridge.current_target(id) {
+            cancel_poll(st, engine);
+            st.displayed_lookups.remove(&(engine as usize));
+            (st.ffi.ibus_engine_hide_lookup_table)(engine);
+            (st.ffi.ibus_engine_hide_preedit_text)(engine);
+            return;
+        }
         let ffi = &st.ffi;
         let commit = action
             .commit_text
@@ -282,17 +334,19 @@ mod native_ibus {
         let count = action.delete_surrounding_chars;
         if count > 0 {
             let expected = action.delete_expected_text.as_deref();
-            if count > c_int::MAX as usize
+            if !st.bridge.allows_host_text(id)
+                || count > c_int::MAX as usize
                 || commit.as_ref().is_none_or(|s| s.as_bytes().is_empty())
                 || !with_surrounding_text(ffi, engine, |text, cursor, anchor| {
                     deletion_matches(text, cursor, anchor, count, expected)
                 })
                 .unwrap_or(false)
             {
+                st.bridge.reset(id);
                 return;
             }
         }
-        let preedit = native_preedit(&action.preedit);
+        let preedit = native_preedit(&action.preedit, st.bridge.allows_host_text(id));
         st.displayed_lookups.remove(&(engine as usize));
         // Hide stale preedit & lookup BEFORE committing when returning to Idle (canonical ibus-mozc order
         // for GTK4 / Wayland / Chromium / Electron compatibility).
@@ -305,6 +359,7 @@ mod native_ibus {
         if let Some(commit) = commit {
             let txt = (ffi.ibus_text_new_from_string)(commit.as_ptr());
             if txt.is_null() {
+                st.bridge.reset(id);
                 return;
             }
             if count > 0 {
@@ -315,6 +370,9 @@ mod native_ibus {
                 );
             }
             (ffi.ibus_engine_commit_text)(engine, txt);
+            if let Some(commit) = action.commit_id {
+                st.bridge.applied(id, commit, true, false);
+            }
         }
         if action.preedit.visible && !preedit.text.is_empty() {
             if let Ok(c_str) = CString::new(preedit.text) {
@@ -507,8 +565,13 @@ mod native_ibus {
         let engine = user_data;
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
-                if let Some((_, action)) = st.pending_ghosts.remove(&(engine as usize)) {
-                    apply_action_to_engine(&mut st, engine, &action);
+                if let Some((source, action)) = st.pending_ghosts.remove(&(engine as usize)) {
+                    if source == (st.ffi.g_source_get_id)((st.ffi.g_main_current_source)())
+                        && st.bridge.current_target(&action.context_id)
+                        && !st.bridge.reload_config_if_changed()
+                    {
+                        apply_action_to_engine(&mut st, engine, &action);
+                    }
                 }
             }
         }
@@ -577,7 +640,15 @@ mod native_ibus {
             let ctx_id = context_id_for_engine(engine);
             if let Some(lock) = NATIVE_STATE.get() {
                 if let Ok(mut st) = lock.lock() {
-                    let action = st.bridge.toggle_direct_mode(&ctx_id);
+                    if !st.bridge.current_target(&ctx_id) {
+                        return;
+                    }
+                    let Ok(action) = st
+                        .bridge
+                        .input_action(&ctx_id, |b| Ok(b.toggle_direct_mode(&ctx_id)))
+                    else {
+                        return;
+                    };
                     let direct = st.bridge.is_direct_mode(&ctx_id);
                     apply_action_to_engine(&mut st, engine, &action);
                     register_mode_properties(&st.ffi, engine, direct);
@@ -600,6 +671,10 @@ mod native_ibus {
         let Ok(mut st) = lock.lock() else {
             return 0;
         };
+        if !st.bridge.current_target(&ctx_id) {
+            st.bridge.contexts.entry(ctx_id).or_default().block_host_text = true;
+            return 0;
+        }
         let was_direct = st.bridge.is_direct_mode(&ctx_id);
         if let Some((old_gid, _)) = st.pending_ghosts.remove(&(engine as usize)) {
             if old_gid != 0 {
@@ -608,7 +683,9 @@ mod native_ibus {
         }
         match st
             .bridge
-            .process_key_event(&ctx_id, keyval, keycode, state)
+            .input_action(&ctx_id, |b| {
+                b.process_key_event(&ctx_id, keyval, keycode, state)
+            })
             .map_err(bridge_failure(Op::KeyEvent))
         {
             Ok(action) => {
@@ -650,38 +727,39 @@ mod native_ibus {
 
     unsafe extern "C" fn on_focus_in_id(
         engine: *mut c_void,
-        _object_path: *const c_char,
+        object_path: *const c_char,
         client: *const c_char,
         _user_data: *mut c_void,
     ) {
-        let ctx_id = context_id_for_engine(engine);
-        if !client.is_null() {
-            if let Ok(client_str) = CStr::from_ptr(client).to_str() {
-                if let Some(lock) = NATIVE_STATE.get() {
-                    if let Ok(mut st) = lock.lock() {
-                        st.bridge.set_client_app(&ctx_id, client_str);
-                    }
-                }
-            }
-        }
-        on_focus_in(engine, std::ptr::null_mut());
-    }
-
-    unsafe extern "C" fn on_focus_in(engine: *mut c_void, _user_data: *mut c_void) {
-        let ctx_id = context_id_for_engine(engine);
+        let as_str = |ptr: *const c_char| {
+            if ptr.is_null() { "" } else { CStr::from_ptr(ptr).to_str().unwrap_or("") }
+        };
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
-                let action = st.bridge.focus_in(&ctx_id);
-                let direct = st.bridge.is_direct_mode(&ctx_id);
-                // This also subscribes to subsequent IBus surrounding-text updates.
-                let NativeDaemonState { ffi, bridge, .. } = &mut *st;
-                with_surrounding_text(ffi, engine, |s, cursor, _| {
-                    bridge.set_surrounding_text(&ctx_id, s, cursor);
-                });
-                apply_action_to_engine(&mut st, engine, &action);
-                register_mode_properties(&st.ffi, engine, direct);
+                // Keep the controller inactive until the field has reported its scope.
+                if let Some(active) = st.bridge.active_context.clone() {
+                    st.bridge.focus_out(&active);
+                }
+                st.owner.focus(engine as usize, as_str(object_path), as_str(client));
+                cancel_poll(&mut st, engine);
+                st.displayed_lookups.remove(&(engine as usize));
+                if let Some((timer, _)) = st.pending_ghosts.remove(&(engine as usize)) {
+                    (st.ffi.g_source_remove)(timer);
+                }
+                (st.ffi.ibus_engine_hide_lookup_table)(engine);
+                (st.ffi.ibus_engine_hide_preedit_text)(engine);
             }
         }
+    }
+
+    unsafe extern "C" fn on_focus_in(engine: *mut c_void, data: *mut c_void) {
+        on_focus_in_id(engine, std::ptr::null(), std::ptr::null(), data);
+    }
+
+    unsafe extern "C" fn on_focus_out_id(
+        engine: *mut c_void, _path: *const c_char, data: *mut c_void,
+    ) {
+        on_focus_out(engine, data);
     }
 
     unsafe extern "C" fn on_destroy(engine: *mut c_void, _user_data: *mut c_void) {
@@ -692,7 +770,10 @@ mod native_ibus {
                 if let Some((id, _)) = st.pending_ghosts.remove(&(engine as usize)) {
                     (st.ffi.g_source_remove)(id);
                 }
-                st.bridge.focus_out(&context_id_for_engine(engine));
+                let id = context_id_for_engine(engine);
+                st.bridge.focus_out(&id);
+                st.bridge.contexts.remove(&id);
+                st.owner.destroy(engine as usize);
             }
         }
     }
@@ -706,6 +787,7 @@ mod native_ibus {
                         (st.ffi.g_source_remove)(old_gid);
                     }
                 }
+                st.owner.close(engine as usize);
                 let action = st.bridge.focus_out(&ctx_id);
                 apply_action_to_engine(&mut st, engine, &action);
             }
@@ -740,6 +822,13 @@ mod native_ibus {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
+                if !st.bridge.current_target(&ctx_id) {
+                    return;
+                }
+                st.bridge.reload_config_if_changed();
+                if !st.bridge.allows_host_text(&ctx_id) {
+                    return;
+                }
                 let c_ptr = (st.ffi.ibus_text_get_text)(text);
                 if !c_ptr.is_null() {
                     if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
@@ -767,8 +856,25 @@ mod native_ibus {
                 if let Some((id, _)) = st.pending_ghosts.remove(&(engine as usize)) {
                     (st.ffi.g_source_remove)(id);
                 }
-                let action = st.bridge.set_content_type(&ctx_id, purpose, hints);
+                let Some(client) = st.owner.content_owner(engine as usize).map(str::to_owned) else {
+                    return;
+                };
+                let first = st.bridge.active_context.as_deref() != Some(ctx_id.as_str());
+                let mut action = st.bridge.set_content_type(&ctx_id, purpose, hints);
+                if first {
+                    st.bridge.set_client_app(&ctx_id, &client);
+                    action = st.bridge.focus_in(&ctx_id);
+                    if st.bridge.allows_host_text(&ctx_id) {
+                        // Subscribe only. The cached buffer may predate classification.
+                        (st.ffi.ibus_engine_get_surrounding_text)(
+                            engine, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+                        );
+                    }
+                }
                 apply_action_to_engine(&mut st, engine, &action);
+                if st.bridge.current_target(&ctx_id) {
+                    register_mode_properties(&st.ffi, engine, st.bridge.is_direct_mode(&ctx_id));
+                }
             }
         }
     }
@@ -789,7 +895,7 @@ mod native_ibus {
                 };
                 if let Ok(action) = st
                     .bridge
-                    .candidate_clicked(&ctx_id, index as usize, id)
+                    .native_click(&ctx_id, index as usize, id)
                     .map_err(bridge_failure(Op::CandidateClicked))
                 {
                     if action.handled {
@@ -872,7 +978,14 @@ mod native_ibus {
                 engine_name
             }
         };
-        let eng = (st.ffi.ibus_engine_new)(name_c, path.as_ptr(), st.connection as *mut c_void);
+        let eng = (st.ffi.g_object_new)(
+            (st.ffi.ibus_engine_get_type)(),
+            c"engine-name".as_ptr(), name_c,
+            c"object-path".as_ptr(), path.as_ptr(),
+            c"connection".as_ptr(), st.connection as *mut c_void,
+            c"has-focus-id".as_ptr(), 1 as c_int,
+            std::ptr::null::<c_char>(),
+        );
         if eng.is_null() {
             return std::ptr::null_mut();
         }
@@ -887,8 +1000,8 @@ mod native_ibus {
         );
         connect(
             eng,
-            c"enable".as_ptr(),
-            on_focus_in as *mut c_void,
+            c"focus-out-id".as_ptr(),
+            on_focus_out_id as *mut c_void,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0,
@@ -1001,8 +1114,9 @@ mod native_ibus {
         eng
     }
 
-    pub(super) fn start(bridge: IbusBridge) -> Result<unsafe extern "C" fn(), Cause> {
+    pub(super) fn start(mut bridge: IbusBridge) -> Result<unsafe extern "C" fn(), Cause> {
         unsafe {
+            bridge.confirm_delivery = true;
             let ffi = load_ibus_ffi()?;
             (ffi.ibus_init)();
             let bus = (ffi.ibus_bus_new)();
@@ -1029,6 +1143,7 @@ mod native_ibus {
                 ffi,
                 connection: conn as usize,
                 engine_seq: 0,
+                owner: FocusOwner::default(),
                 bridge,
                 pending_timers: HashMap::new(),
                 displayed_lookups: HashMap::new(),
@@ -1082,6 +1197,45 @@ mod native_ibus {
         use super::*;
 
         #[test]
+        fn scope_requires_a_current_real_focus_and_never_uses_a_background_engine() {
+            let path = "/org/freedesktop/IBus/InputContext_42";
+            let mut owner = FocusOwner::default();
+            assert_eq!(owner.content_owner(1), None);
+            owner.focus(1, path, "dummy");
+            assert_eq!(owner.content_owner(1), None);
+            owner.focus(1, "", "test");
+            assert_eq!(owner.content_owner(1), None);
+            owner.focus(1, path, "test");
+            assert_eq!(owner.content_owner(1), Some("test"));
+            owner.close(1);
+            assert_eq!(owner.content_owner(1), None);
+            owner.focus(1, path, "test");
+            assert_eq!(owner.content_owner(1), None, "late scope after same-ID refocus");
+            owner.focus(2, path, "other");
+            owner.close(1);
+            assert_eq!(owner.content_owner(1), None);
+            assert_eq!(owner.content_owner(2), Some("other"));
+        }
+
+        #[test]
+        fn engine_reused_for_a_different_field_cannot_accept_a_late_public_scope() {
+            let first = "/org/freedesktop/IBus/InputContext_1";
+            let second = "/org/freedesktop/IBus/InputContext_2";
+            let mut owner = FocusOwner::default();
+            owner.focus(1, first, "test");
+            owner.close(1);
+            owner.focus(1, second, "test");
+            assert_eq!(owner.content_owner(1), None);
+            owner.focus(1, first, "test");
+            assert_eq!(owner.content_owner(1), None);
+            owner.destroy(1);
+            owner.focus(1, second, "test");
+            assert_eq!(owner.content_owner(1), Some("test"));
+            owner.focus(1, second, "other");
+            assert_eq!(owner.content_owner(1), None);
+        }
+
+        #[test]
         fn replacement_requires_the_exact_unicode_tail_and_no_selection() {
             let matches = |cursor, anchor, n, expected| {
                 deletion_matches("左🍵東京右", cursor, anchor, n, expected)
@@ -1109,14 +1263,15 @@ mod native_ibus {
                 spans: vec![span("入力", false)],
                 ..Default::default()
             };
-            let ordinary = native_preedit(&view);
+            assert_eq!(native_preedit(&view, false).mode, 0);
+            let ordinary = native_preedit(&view, true);
             assert_eq!(
                 (ordinary.text, ordinary.mode, ordinary.pill),
                 ("入力", 1, None)
             );
             view.text.push('中');
             view.spans.push(span("中", true));
-            let mixed = native_preedit(&view);
+            let mixed = native_preedit(&view, true);
             assert_eq!(
                 (mixed.text, mixed.mode, mixed.pill),
                 ("入力", 1, Some("入力中"))
@@ -1125,7 +1280,7 @@ mod native_ibus {
             view.text = "put".into();
             view.spans = vec![span("put", true)];
             view.ghost_display = Some("input".into());
-            let ghost = native_preedit(&view);
+            let ghost = native_preedit(&view, true);
             assert_eq!(
                 (ghost.text, ghost.mode, ghost.pill),
                 ("put", 0, Some("input"))

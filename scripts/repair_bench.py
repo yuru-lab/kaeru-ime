@@ -16,7 +16,7 @@ def run(old, new, args, fixture):
     with fixture.open(encoding="utf-8") as f:
         cases = list(csv.DictReader(f, delimiter="\t"))
     metrics = [[], []]
-    cfg = {"learning_history_enabled": False}
+    cfg = {"private_enabled": False}
     with engine([old, *args], config=cfg, metrics=metrics[0]) as before, \
             engine([new, *args], config=cfg, metrics=metrics[1]) as after:
         first = {"clean": 0, "typo": 1}

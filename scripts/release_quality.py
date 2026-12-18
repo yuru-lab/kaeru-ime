@@ -86,7 +86,7 @@ def run_suite(command, cases, report):
         check_edits(client)
         report["edits_passed"] = True
     # A fresh process keeps the fixture and personal history out of the score.
-    with engine(command, config={"learning_history_enabled": False}, metrics=report["metrics"]) as client:
+    with engine(command, config={"private_enabled": False}, metrics=report["metrics"]) as client:
         # Keep the same resident process for 100 consecutive Space/Enter operations.
         for n in range(10):
             client.focus(f"required-{n}")

@@ -34,6 +34,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
@@ -168,7 +169,7 @@ impl WorkerState {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     HANDLE::default(),
                 )
             };
@@ -302,37 +303,22 @@ impl WorkerState {
         connect_if_needed: bool,
     ) -> Option<String> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(20) as u64);
-        for attempt in 0..2 {
-            let was_connected = self.is_handle_valid();
-            if !was_connected && !connect_if_needed {
-                return None;
-            }
-            if !self.ensure_connected() {
-                return None;
-            }
-            let mut payload = Vec::with_capacity(json_line.len() + 1);
-            payload.extend_from_slice(json_line.as_bytes());
-            payload.push(b'\n');
-
-            if !self.write_all(&payload, deadline) {
-                self.disconnect();
-                if !was_connected || attempt == 1 || Instant::now() >= deadline {
-                    return None;
-                }
-                continue;
-            }
-            if let Some(line) = self.read_line(deadline) {
-                if is_shutdown_envelope(&line) {
-                    self.disconnect();
-                    return None;
-                }
+        if (!self.is_handle_valid() && !connect_if_needed) || !self.ensure_connected() {
+            return None;
+        }
+        let mut payload = Vec::with_capacity(json_line.len() + 1);
+        payload.extend_from_slice(json_line.as_bytes());
+        payload.push(b'\n');
+        // A failed read may follow a successful commit. Never replay it on a new connection.
+        if self.write_all(&payload, deadline) {
+            if let Some(line) = self
+                .read_line(deadline)
+                .filter(|s| !is_shutdown_envelope(s))
+            {
                 return Some(line);
             }
-            self.disconnect();
-            if !was_connected || Instant::now() >= deadline {
-                return None;
-            }
         }
+        self.disconnect();
         None
     }
 
@@ -361,11 +347,16 @@ impl WorkerState {
                 }
             }
         }
+        let scope = json!({"type":"set_content_type", "context_id":cid, "purpose":0});
+        let permission = self.execute(&scope.to_string(), FAST_IO_TIMEOUT_MS, false)?;
+        if !permission.handled || permission.privacy_generation == 0 {
+            return None;
+        }
         self.execute(line, FAST_IO_TIMEOUT_MS, false)
     }
 
     fn execute_ack(&mut self, json_line: &str, timeout_ms: u32) -> bool {
-        self.execute_line(json_line, timeout_ms, true)
+        self.execute_line(json_line, timeout_ms, false)
             .is_some_and(|line| is_ack_response(&line))
     }
 }
@@ -467,7 +458,7 @@ impl PipeClient {
     }
 
     pub fn send_request(&mut self, json_line: &str) -> Option<IbusAction> {
-        self.send_request_with_timeout(json_line, DEFAULT_IO_TIMEOUT_MS, true)
+        self.send_request_with_timeout(json_line, DEFAULT_IO_TIMEOUT_MS, false)
     }
 
     pub fn send_request_fast(&mut self, json_line: &str) -> Option<IbusAction> {

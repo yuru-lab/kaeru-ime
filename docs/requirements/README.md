@@ -10,4 +10,4 @@ One file per area of the product. Each:
 6. **Why this shape** — grounds with refs.
 
 - [diagnostics.md](diagnostics.md): the local log and "診断情報をコピー": what a bug report carries, and what it never does.
-- [input-security.md](input-security.md) — Proposed privacy, learning and recovery requirements with acceptance tests.
+- [input-security.md](input-security.md) — Privacy, learning and recovery requirements with acceptance tests.

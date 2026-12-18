@@ -8,6 +8,9 @@ fn sample_action(handled: bool, mode: InputModeKind, commit: Option<&str>) -> Ib
         dismiss_ui: false,
         delete_surrounding_chars: 0,
         delete_expected_text: None,
+        commit_id: None,
+        allow_host_text: false,
+        privacy_generation: 1,
         commit_text: commit.map(str::to_string),
         preedit: PreeditView::default(),
         lookup: LookupView::default(),
@@ -595,24 +598,35 @@ fn commit_requires_existing_composition_prevents_async_server_duplicate_without_
         "Preedit-only updates without commit_text do not require existing composition"
     );
 
-    // 6. next_async_commit_queued arms ONLY when a composition commit was deferred (!session_ran)
-    //    and clears on sync execution (including sync ConvertingPartialCommit) or empty composition.
-    assert!(
-        next_async_commit_queued(false, true, true, false, true),
-        "Deferred commit against an active composition MUST set async_commit_queued=true"
-    );
-    assert!(
-        !next_async_commit_queued(false, true, true, true, true),
-        "Synchronous commit (including partial commit that opens a new composition) MUST NOT set async_commit_queued"
-    );
-    assert!(
-        !next_async_commit_queued(true, true, false, false, false),
-        "async_commit_queued clears when no composition remains"
-    );
-    assert!(
-        next_async_commit_queued(true, true, true, false, true),
-        "Subsequent deferred literal preserves async_commit_queued while original commit is pending"
-    );
+    // Derive pending status from the queue, including after a synchronous partial commit.
+    let mut edits = EditQueue::default();
+    let mut generation = EditGeneration::default();
+    let mut edit = |text| PendingEdit {
+        action: sample_action(true, InputModeKind::Idle, text),
+        generation: generation.next_render(),
+        only_if_composing: false,
+    };
+    let a = edit(Some("甲"));
+    let owner = a.generation;
+    assert!(edits.enqueue(a));
+    assert!(edits.has_commit());
+    assert!(!edits.enqueue(edit(None)));
+    assert!(!edits.enqueue(edit(Some("乙"))), "B must not request a sync lock ahead of deferred A");
+    for expected in ["甲", "乙"] {
+        let write = edits.take(owner).unwrap();
+        assert!(!write.only_if_composing);
+        assert_eq!(write.action.commit_text.as_deref(), Some(expected));
+    }
+    assert!(edits.take(owner).is_none());
+    assert!(!edits.has_commit());
+    let next = edit(Some("丙"));
+    let next_owner = next.generation;
+    assert!(edits.enqueue(next));
+    assert!(edits.take(owner).is_none());
+    assert!(!edits.abandon(owner));
+    assert!(edits.abandon(next_owner));
+    assert!(!edits.has_commit());
+    assert!(edits.take(next_owner).is_none());
 }
 
 #[test]
@@ -733,4 +747,17 @@ fn guarded_replacement_checks_scalar_count_before_using_utf16_range() {
     assert_eq!(action.replacement_guard().unwrap().len(), 3);
     action.commit_text = None;
     assert!(action.replacement_guard().is_none());
+}
+
+
+#[test]
+fn enter_recovery_requires_the_same_authorization_for_preedit_permission_and_key() {
+    let permission = sample_action(true, InputModeKind::Idle, None);
+    let mut reply = sample_action(false, InputModeKind::Idle, None);
+    assert!(permission.can_recover_preedit(1, Some(&reply)));
+    assert!(!permission.can_recover_preedit(0, Some(&reply)));
+    assert!(!permission.can_recover_preedit(2, Some(&reply)));
+    assert!(!permission.can_recover_preedit(1, None));
+    reply.privacy_generation = 2;
+    assert!(!permission.can_recover_preedit(1, Some(&reply)));
 }
