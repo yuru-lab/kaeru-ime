@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(unix)]
 mod native_ibus {
     use super::*;
+    use super::super::controller::PrivacyMode;
     use crate::diag_log::Op;
     use crate::ibus::bridge_failure;
 
@@ -70,6 +71,7 @@ mod native_ibus {
             unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint, c_int, c_uint),
         ibus_engine_hide_preedit_text: unsafe extern "C" fn(*mut c_void),
         ibus_engine_commit_text: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        ibus_engine_get_content_type: unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut c_uint),
         ibus_engine_get_surrounding_text:
             unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut c_uint, *mut c_uint),
         ibus_engine_delete_surrounding_text: unsafe extern "C" fn(*mut c_void, c_int, c_uint),
@@ -161,6 +163,7 @@ mod native_ibus {
             )?,
             ibus_engine_hide_preedit_text: load_sym(ibus, "ibus_engine_hide_preedit_text")?,
             ibus_engine_commit_text: load_sym(ibus, "ibus_engine_commit_text")?,
+            ibus_engine_get_content_type: load_sym(ibus, "ibus_engine_get_content_type")?,
             ibus_engine_get_surrounding_text: load_sym(ibus, "ibus_engine_get_surrounding_text")?,
             ibus_engine_delete_surrounding_text: load_sym(
                 ibus,
@@ -188,45 +191,94 @@ mod native_ibus {
         })
     }
 
-    // ContentType carries no focus generation. A delayed public signal must
-    // never grant access to a later focus, even when the client reuses its ID.
+    // One engine serves many fields. Only restrictions survive a focus boundary.
     #[derive(Default)]
     struct FocusOwner {
-        focused: Option<usize>,
-        fields: HashMap<usize, String>,
+        fields: HashMap<usize, u64>,
+        active: Option<(usize, String)>,
+        protected: HashMap<u64, PrivacyMode>,
+        pending: HashMap<u64, std::sync::Weak<std::sync::atomic::AtomicBool>>,
     }
 
     impl FocusOwner {
-        fn focus(&mut self, engine: usize, path: &str, client: &str) {
-            self.focused = None;
-            let real = path.strip_prefix("/org/freedesktop/IBus/InputContext_")
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                && !matches!(client, "" | "dummy" | "fake");
-            if !real {
+        fn field(path: &str) -> Option<u64> {
+            let id = path.strip_prefix("/org/freedesktop/IBus/InputContext_")?;
+            if id.starts_with('+') { return None; }
+            id.parse().ok()
+        }
+
+        fn focus(&mut self, engine: usize, path: &str, client: &str) -> bool {
+            self.active = None;
+            let Some(field) = Self::field(path) else { return false };
+            if client.is_empty() || client == "dummy" || client.starts_with("fake") {
+                return false;
+            }
+            self.active = Some((engine, client.to_owned()));
+            self.fields.insert(engine, field) != Some(field)
+        }
+
+        fn bind(&mut self, bridge: &mut IbusBridge, engine: usize, path: &str, client: &str) {
+            if let Some(active) = bridge.active_context.clone() {
+                bridge.focus_out(&active);
+            }
+            let previous = self.fields.get(&engine).copied();
+            if !self.focus(engine, path, client) {
                 return;
             }
-            if let std::collections::hash_map::Entry::Vacant(first) = self.fields.entry(engine) {
-                first.insert(client.to_owned());
-                self.focused = Some(engine);
+            let slot = context_id_for_engine(engine as *mut c_void);
+            if let Some(field) = previous {
+                self.detach(bridge, &slot, field);
+            }
+            let field = self.fields[&engine];
+            let ctx = bridge.contexts.entry(slot).or_default();
+            ctx.block_host_text = self.protected.contains_key(&field);
+            if let Some(token) = self.pending.remove(&field).and_then(|r| r.upgrade()) {
+                ctx.learning_revoked = token;
             }
         }
 
-        fn content_owner(&self, engine: usize) -> Option<&str> {
-            if self.focused != Some(engine) {
+        fn detach(&mut self, bridge: &mut IbusBridge, slot: &str, field: u64) {
+            let Some(ctx) = bridge.contexts.remove(slot) else { return };
+            if ctx.block_host_text {
+                // Manual protection leaves a host-text ban, not an OS mode override.
+                self.protected.entry(field).or_default();
+            }
+            // A returning field may revoke a confirmed but unpublished word.
+            // No input text or strong reference survives here.
+            self.pending.retain(|_, r| r.strong_count() != 0);
+            if std::sync::Arc::strong_count(&ctx.learning_revoked) > 1 {
+                self.pending.insert(field, std::sync::Arc::downgrade(&ctx.learning_revoked));
+            }
+        }
+
+        fn client(&self, engine: usize) -> Option<&str> {
+            self.active.as_ref().filter(|(e, _)| *e == engine).map(|(_, c)| c.as_str())
+        }
+
+        fn close(&mut self, engine: usize, path: Option<&str>) -> bool {
+            if self.client(engine).is_none()
+                || path.is_some_and(|p| Self::field(p).as_ref() != self.fields.get(&engine))
+            {
+                return false;
+            }
+            self.active = None;
+            true
+        }
+
+        fn observe(&mut self, engine: usize, purpose: u32, hints: u32) -> Option<PrivacyMode> {
+            let field = self.fields.get(&engine)?;
+            let scope = PrivacyMode::from_content(purpose, hints);
+            // A late restriction may still revoke an outstanding save after blur.
+            if scope == PrivacyMode::Normal && self.client(engine).is_none() {
                 return None;
             }
-            self.fields.get(&engine).map(String::as_str)
-        }
-
-        fn close(&mut self, engine: usize) {
-            if self.focused == Some(engine) {
-                self.focused = None;
+            if scope != PrivacyMode::Normal {
+                let floor = self.protected.entry(*field).or_default();
+                *floor = (*floor).max(scope);
             }
-        }
-
-        fn destroy(&mut self, engine: usize) {
-            self.close(engine);
-            self.fields.remove(&engine);
+            // FREE_FORM without hints and an omitted declaration have identical values.
+            let default = if (purpose, hints) == (0, 0) { PrivacyMode::Private } else { scope };
+            Some(self.protected.get(field).copied().unwrap_or_default().max(default))
         }
     }
 
@@ -671,8 +723,34 @@ mod native_ibus {
         let Ok(mut st) = lock.lock() else {
             return 0;
         };
+        // FocusInId precedes daemon scope synchronization. Identical scopes produce
+        // no set-content-type signal, so sample the local value at the first ordered key.
+        if st.bridge.active_context.as_deref() != Some(&ctx_id) {
+            let (mut purpose, mut hints) = (IBUS_INPUT_PURPOSE_PASSWORD, 0);
+            (st.ffi.ibus_engine_get_content_type)(engine, &mut purpose, &mut hints);
+            let Some(scope) = st.owner.observe(engine as usize, purpose, hints) else {
+                return 0;
+            };
+            let Some(client) = st.owner.client(engine as usize).map(str::to_owned) else {
+                return 0;
+            };
+            st.bridge.set_os_scope(&ctx_id, scope);
+            if scope == PrivacyMode::Sensitive {
+                return 0;
+            }
+            st.bridge.set_client_app(&ctx_id, &client);
+            st.bridge.focus_in(&ctx_id);
+            if st.bridge.allows_host_text(&ctx_id) {
+                // Subscribe without reading libibus's previous field buffer.
+                (st.ffi.ibus_engine_get_surrounding_text)(
+                    engine, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+                );
+            }
+            if st.bridge.current_target(&ctx_id) {
+                register_mode_properties(&st.ffi, engine, st.bridge.is_direct_mode(&ctx_id));
+            }
+        }
         if !st.bridge.current_target(&ctx_id) {
-            st.bridge.contexts.entry(ctx_id).or_default().block_host_text = true;
             return 0;
         }
         let was_direct = st.bridge.is_direct_mode(&ctx_id);
@@ -736,11 +814,8 @@ mod native_ibus {
         };
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
-                // Keep the controller inactive until the field has reported its scope.
-                if let Some(active) = st.bridge.active_context.clone() {
-                    st.bridge.focus_out(&active);
-                }
-                st.owner.focus(engine as usize, as_str(object_path), as_str(client));
+                let NativeDaemonState { owner, bridge, .. } = &mut *st;
+                owner.bind(bridge, engine as usize, as_str(object_path), as_str(client));
                 cancel_poll(&mut st, engine);
                 st.displayed_lookups.remove(&(engine as usize));
                 if let Some((timer, _)) = st.pending_ghosts.remove(&(engine as usize)) {
@@ -757,9 +832,10 @@ mod native_ibus {
     }
 
     unsafe extern "C" fn on_focus_out_id(
-        engine: *mut c_void, _path: *const c_char, data: *mut c_void,
+        engine: *mut c_void, path: *const c_char, _data: *mut c_void,
     ) {
-        on_focus_out(engine, data);
+        let path = if path.is_null() { None } else { CStr::from_ptr(path).to_str().ok() };
+        close_focus(engine, path);
     }
 
     unsafe extern "C" fn on_destroy(engine: *mut c_void, _user_data: *mut c_void) {
@@ -772,22 +848,31 @@ mod native_ibus {
                 }
                 let id = context_id_for_engine(engine);
                 st.bridge.focus_out(&id);
-                st.bridge.contexts.remove(&id);
-                st.owner.destroy(engine as usize);
+                let NativeDaemonState { owner, bridge, .. } = &mut *st;
+                owner.close(engine as usize, None);
+                if let Some(field) = owner.fields.remove(&(engine as usize)) {
+                    owner.detach(bridge, &id, field);
+                }
             }
         }
     }
 
     unsafe extern "C" fn on_focus_out(engine: *mut c_void, _user_data: *mut c_void) {
+        close_focus(engine, None);
+    }
+
+    unsafe fn close_focus(engine: *mut c_void, path: Option<&str>) {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
+                if !st.owner.close(engine as usize, path) {
+                    return;
+                }
                 if let Some((old_gid, _)) = st.pending_ghosts.remove(&(engine as usize)) {
                     if old_gid != 0 {
                         (st.ffi.g_source_remove)(old_gid);
                     }
                 }
-                st.owner.close(engine as usize);
                 let action = st.bridge.focus_out(&ctx_id);
                 apply_action_to_engine(&mut st, engine, &action);
             }
@@ -853,28 +938,18 @@ mod native_ibus {
         let ctx_id = context_id_for_engine(engine);
         if let Some(lock) = NATIVE_STATE.get() {
             if let Ok(mut st) = lock.lock() {
+                let Some(scope) = st.owner.observe(engine as usize, purpose, hints) else {
+                    return;
+                };
+                // A scope signal can revoke immediately, but never activates a field.
+                if scope == PrivacyMode::Normal {
+                    return;
+                }
                 if let Some((id, _)) = st.pending_ghosts.remove(&(engine as usize)) {
                     (st.ffi.g_source_remove)(id);
                 }
-                let Some(client) = st.owner.content_owner(engine as usize).map(str::to_owned) else {
-                    return;
-                };
-                let first = st.bridge.active_context.as_deref() != Some(ctx_id.as_str());
-                let mut action = st.bridge.set_content_type(&ctx_id, purpose, hints);
-                if first {
-                    st.bridge.set_client_app(&ctx_id, &client);
-                    action = st.bridge.focus_in(&ctx_id);
-                    if st.bridge.allows_host_text(&ctx_id) {
-                        // Subscribe only. The cached buffer may predate classification.
-                        (st.ffi.ibus_engine_get_surrounding_text)(
-                            engine, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
-                        );
-                    }
-                }
+                let action = st.bridge.set_os_scope(&ctx_id, scope);
                 apply_action_to_engine(&mut st, engine, &action);
-                if st.bridge.current_target(&ctx_id) {
-                    register_mode_properties(&st.ffi, engine, st.bridge.is_direct_mode(&ctx_id));
-                }
             }
         }
     }
@@ -1197,42 +1272,67 @@ mod native_ibus {
         use super::*;
 
         #[test]
-        fn scope_requires_a_current_real_focus_and_never_uses_a_background_engine() {
+        fn scope_requires_a_real_current_field_and_survives_refocus() {
             let path = "/org/freedesktop/IBus/InputContext_42";
+            let other = "/org/freedesktop/IBus/InputContext_43";
             let mut owner = FocusOwner::default();
-            assert_eq!(owner.content_owner(1), None);
-            owner.focus(1, path, "dummy");
-            assert_eq!(owner.content_owner(1), None);
-            owner.focus(1, "", "test");
-            assert_eq!(owner.content_owner(1), None);
-            owner.focus(1, path, "test");
-            assert_eq!(owner.content_owner(1), Some("test"));
-            owner.close(1);
-            assert_eq!(owner.content_owner(1), None);
-            owner.focus(1, path, "test");
-            assert_eq!(owner.content_owner(1), None, "late scope after same-ID refocus");
-            owner.focus(2, path, "other");
-            owner.close(1);
-            assert_eq!(owner.content_owner(1), None);
-            assert_eq!(owner.content_owner(2), Some("other"));
+            for (id, client) in [(path, "dummy"), (path, "fake-client"), ("", "test"), ("other", "test")] {
+                owner.focus(1, id, client);
+                assert_eq!(owner.observe(1, 0, 2), None);
+            }
+            for first in [true, false] {
+                assert_eq!(owner.focus(1, path, "test"), first);
+                assert_eq!(owner.observe(1, 0, 2), Some(PrivacyMode::Normal));
+                assert!(!owner.close(1, Some(other)));
+                assert_eq!(owner.observe(2, 0, 2), None);
+                assert!(owner.close(1, Some(path)));
+                assert_eq!(owner.observe(1, 0, 2), None);
+            }
         }
 
         #[test]
-        fn engine_reused_for_a_different_field_cannot_accept_a_late_public_scope() {
-            let first = "/org/freedesktop/IBus/InputContext_1";
-            let second = "/org/freedesktop/IBus/InputContext_2";
+        fn shared_engine_preserves_confirmed_words_and_isolates_host_text() {
+            let mut bridge = crate::ibus::tests::make_bridge(false);
             let mut owner = FocusOwner::default();
-            owner.focus(1, first, "test");
-            owner.close(1);
-            owner.focus(1, second, "test");
-            assert_eq!(owner.content_owner(1), None);
-            owner.focus(1, first, "test");
-            assert_eq!(owner.content_owner(1), None);
-            owner.destroy(1);
-            owner.focus(1, second, "test");
-            assert_eq!(owner.content_owner(1), Some("test"));
-            owner.focus(1, second, "other");
-            assert_eq!(owner.content_owner(1), None);
+            let slot = context_id_for_engine(std::ptr::dangling_mut::<c_void>());
+            let bind = |owner: &mut FocusOwner, bridge: &mut IbusBridge, field, hints| {
+                let path = format!("/org/freedesktop/IBus/InputContext_{field}");
+                owner.bind(bridge, 1, &path, "client");
+                bridge.set_os_scope(&slot, owner.observe(1, 0, hints).unwrap());
+                bridge.focus_in(&slot);
+            };
+            bind(&mut owner, &mut bridge, 1, 2);
+            let word = bridge.contexts[&slot].learning_revoked.clone();
+            bind(&mut owner, &mut bridge, 2, IBUS_INPUT_HINT_PRIVATE);
+            assert!(!bridge.allows_host_text(&slot));
+            assert!(!word.load(std::sync::atomic::Ordering::Acquire));
+            bind(&mut owner, &mut bridge, 1, IBUS_INPUT_HINT_PRIVATE);
+            assert!(word.load(std::sync::atomic::Ordering::Acquire));
+            bind(&mut owner, &mut bridge, 3, 2);
+            assert!(bridge.allows_host_text(&slot));
+            let pending = bridge.contexts[&slot].learning_revoked.clone();
+            owner.close(1, None);
+            bridge.focus_out(&slot);
+            let late = owner.observe(1, IBUS_INPUT_PURPOSE_PIN, 0).unwrap();
+            bridge.set_os_scope(&slot, late);
+            assert!(pending.load(std::sync::atomic::Ordering::Acquire));
+        }
+
+        #[test]
+        fn a_delayed_public_signal_never_reopens_a_protected_path() {
+            let path = "/org/freedesktop/IBus/InputContext_1";
+            let other = "/org/freedesktop/IBus/InputContext_2";
+            let mut owner = FocusOwner::default();
+            owner.focus(1, path, "test");
+            assert_eq!(owner.observe(1, 0, IBUS_INPUT_HINT_PRIVATE), Some(PrivacyMode::Private));
+            assert_eq!(owner.observe(1, 0, 2), Some(PrivacyMode::Private));
+            assert_eq!(owner.observe(1, IBUS_INPUT_PURPOSE_PIN, 0), Some(PrivacyMode::Sensitive));
+            assert!(owner.close(1, Some(path)));
+            assert!(owner.focus(1, other, "test"));
+            assert_eq!(owner.observe(1, 0, 0), Some(PrivacyMode::Private));
+            assert_eq!(owner.observe(1, 0, 2), Some(PrivacyMode::Normal));
+            owner.focus(2, path, "test");
+            assert_eq!(owner.observe(2, 0, 2), Some(PrivacyMode::Sensitive));
         }
 
         #[test]

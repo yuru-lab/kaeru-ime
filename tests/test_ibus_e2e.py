@@ -137,7 +137,7 @@ def run_ibus_e2e(installed=False, unclassified=False):
                 | IBus.Capabilite.FOCUS
                 | IBus.Capabilite.SURROUNDING_TEXT
             )
-            ctx = bus.create_input_context("kaeru-v2-e2e")
+            ctx = bus.create_input_context("dummy" if unclassified else "kaeru-v2-e2e")
             ctx.set_capabilities(caps)
 
             state = {"preedit": "", "candidates": [], "lookup_vis": False, "commits": [], "deletes": []}
@@ -324,7 +324,8 @@ def run_ibus_e2e(installed=False, unclassified=False):
             cfg["live_conversion_enabled"] = True
             cfg["prediction_ai_rerank"] = True
             cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-            ctx.reset()  # Keep the verified field. Refocus is tested separately below.
+            ctx.focus_out()
+            ctx.focus_in()
             pump(40)
             type_str("kyouhatennkigaii")
             pump(550)
@@ -369,7 +370,8 @@ def run_ibus_e2e(installed=False, unclassified=False):
             cfg["live_conversion_enabled"] = False
             cfg["prediction_ai_rerank"] = True
             cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-            ctx.reset()  # Keep the verified field. Refocus is tested separately below.
+            ctx.focus_out()
+            ctx.focus_in()
             pump(40)
             for romaji, expected_any in [
                 ("konnni", ("こんにちは", "こんにちは。")),
@@ -426,7 +428,7 @@ def run_ibus_e2e(installed=False, unclassified=False):
             blob = store.read_bytes()
             assert blob.startswith(b"KIME") and "変換機能".encode() not in blob
             assert not (td_path / "history.json").exists()
-            ctx.reset()  # Keep the verified field. Refocus is tested separately below.
+            ctx.reset()  # Deliver surrounding text within the verified focus.
             pump(40)
             ctx.set_surrounding_text(
                 IBus.Text.new_from_string("ライブ変換はまだ微妙なところかな。まぁいっか。"),
@@ -616,7 +618,31 @@ def run_ibus_e2e(installed=False, unclassified=False):
             clear_esc()
             passed.append(f"19. ConversionRouteFsm mixed sentences (`typoをチェック`, `FSMでモデル化すべきですね`), Rank-2+ typo & no-refocus hot-reload E2E")
 
-            # 20. A delayed public signal must never unlock a reused engine.
+            # IBus suppresses duplicate ContentType notifications, including on refocus.
+            def refocus(target):
+                ctx.focus_out()
+                pump(20)
+                target.focus_in()
+                assert target.process_key_event(ord("k"), 0, 0), "first key lost on refocus"
+                assert target.process_key_event(ord("a"), 0, 0), "second key lost on refocus"
+                pump(30)
+                if target == ctx:
+                    assert state["preedit"] == "か", f"refocus lost kana: {state['preedit']!r}"
+                target.reset()
+                pump(20)
+
+            refocus(ctx)
+            assert not state["preedit"], "reset left a stale preedit after refocus"
+            other = bus.create_input_context("kaeru-other")
+            other.set_capabilities(caps)
+            other.set_content_type(0, 2)
+            refocus(other)
+            other.focus_out()
+            ctx.focus_in()
+            pump(20)
+            passed.append("20. Same field and another field accept unchanged content types")
+
+            # 21. A delayed public signal must never unlock a reused engine.
             pump(200)
             before = store.read_bytes()
             commits = len(state["commits"])
@@ -632,7 +658,27 @@ def run_ibus_e2e(installed=False, unclassified=False):
             assert not ctx.process_key_event(ord("x"), 0, 0), "stale scope reopened a reused engine"
             pump(100)
             assert len(state["commits"]) == commits and store.read_bytes() == before
-            passed.append("20. Password, PIN and stale public notifications pass through")
+            passed.append("21. Password, PIN and stale public notifications pass through")
+            ctx.focus_out()
+            fresh = bus.create_input_context("kaeru-default")
+            fresh.set_capabilities(caps)
+            seen = []
+            fresh.connect("commit-text", lambda _c, t: seen.append(t.get_text()))
+            fresh.focus_in()
+            for k in [*map(ord, "nihon"), 0x20, 0xFF0D]:
+                assert fresh.process_key_event(k, 0, 0), "default free-form field lost input"
+            pump(150)
+            assert seen == ["日本"], f"expected one Japanese commit in default field, got {seen}"
+            assert store.read_bytes() == before, "default free-form field learned personal input"
+            passed.append("22. Default free-form accepts Japanese with no learning")
+            for purpose, hints in [(8, 0), (9, 0), (0, 1 << 12), (9, 1 << 11)]:
+                fresh.focus_out()
+                fresh = bus.create_input_context("kaeru-protected")
+                fresh.set_capabilities(caps)
+                fresh.set_content_type(purpose, hints)
+                fresh.focus_in()
+                assert not fresh.process_key_event(ord("x"), 0, 0), f"protected initial key consumed: {purpose}, {hints}"
+            passed.append("23. Pre-focused password, PIN and hidden fields reject first key")
             print("KAERU IME MOZC-FREE IBUS E2E PASSED:")
             for p in passed:
                 print(f"  [PASS] {p}")
