@@ -1,0 +1,72 @@
+# 入力保護の実装設計
+
+**Critical 設計案・未実装**。[入力保護の要件](../requirements/input-security.md)を満たすために、本文が通る経路と権限を変更する経路を分ける。対象は配布する IME と設定アプリ。状態遷移と機能別の許可は[入力モデル](../models/input-privacy.md)、保存の確定点は[保管庫モデル](../models/personal-vault.md)を正とする。
+
+## プロセスと権限
+
+```mermaid
+flowchart LR
+  UI[設定ウィンドウ] -->|本人の操作| Owner[設定アプリの Rust バックエンド]
+  Owner -->|暗号文| Store[(個人保管庫)]
+  Owner -->|鍵の取得と保護| OS[OS 鍵サービス]
+  Owner <-->|許可の配信と確認・許可済み学習| Controller[常駐 Rust コントローラ]
+  Native[OS 入力アダプタ] <-->|入力・表示・失効通知| Controller
+  Controller -->|用途別の要求| Worker[推論ワーカー]
+```
+
+| 境界 | 実装先と契約 |
+|---|---|
+| 管理 | `apps/kaeru-settings/src-tauri/src/lib.rs` の Rust 側をログインごとに単一起動し、ウィンドウを閉じても存続。非表示時は WebView を保持しない。管理操作はローカルの同梱設定画面からの Tauri コマンドに限定し、外部ナビゲーション・別ウィンドウ・外部コンテンツに許可を与えない。二重起動と OS メニューからは画面を開く要求のみ。コマンドラインで設定を変更できない |
+| 制御 | OS のログイン時または配布版 IME 起動時に上記バックエンドを起動。`src/main.rs` の常駐プロセスだけが別のローカル接続で登録。設定側が許可・失効・必要な読み取り専用データを送り、常駐側が確認と確定済みの学習差分を送る。任意読出し、設定変更、ファイル指定、履歴削除を受けない。TSF ホスト、一般 CLI、試験プロセスには接続させない |
+| 入力 | `src/ibus/controller.rs` の `IbusBridge` が入力先を管理。Linux は同一プロセスの呼出し、macOS は起動した子の専用入出力、Windows はログオン単位の入力パイプ。各アダプタは本文を取得できるかを先に判定し、表示・ホスト反映前にも再確認する。権限昇格や他接続への操作を認めない |
+| 推論 | `src/interaction/mod.rs` が利用可能な辞書・文脈を選び、`src/ibus/prediction.rs` が実行と取消を管理。モデルは管理接続や保存先を持たない。標準辞書と重みだけを公開データとして共有する |
+
+**接続の信頼条件**。制御は Windows では専用パイプ、Unix では専用 0700 ディレクトリ内のソケットを使う。両端とも接続相手の OS 資格情報、ログインセッション、実行中の配布実体を確認してからデータを渡す。Windows は[サーバー PID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeserverprocessid)と[クライアント PID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getnamedpipeclientprocessid)から得たプロセスハンドル・トークンとインストール先の署名、macOS は[監査トークン](https://developer.apple.com/documentation/security/ksecguestattributeaudit)に結び付く署名要件、Linux は peer credentials、プロセスの生存と開始時刻、導入済み実行ファイルのデバイス・inode とセッションを照合する。PID、名前、自己申告だけで通さない。照合不能な配布形態は未対応とし、各 OS で成立することを配布前の必須検証とする。同一ユーザーが改変できる実行環境の侵害は防御範囲外。
+
+**起動の証明**。実行ファイルの一致だけでは登録できない。Linux・Windows は設定バックエンド自身が配布版の常駐子を固定の起動構成で一度だけ起動する。既存ランチャーは起動要求までとする。macOS は OS の登録済み入力ソースとして動く署名済み IMK 親と設定側の専用接続を検証し、その親が直接起動した配布版の子だけを対象とする。シェルや任意の外部ランチャーに権限を継承させない。
+
+起動元が子専用の片方向ハンドルを渡し、設定側は子のプロセス実体・起動 ID を登録して、当該ハンドル経由で一回限りの乱数を渡す。登録要求は身元照合済みの制御接続でこの値を提示し、発行先の実体と一致して初めて消費する。期限切れ、再利用、他の子、標準入出力・引数・環境変数による代用を拒否。再起動した管理側には旧接続の閉鎖確認だけを許し、新しい配信は起動を証明し直した子に限定する。通常 CLI の `--user-config`、試験用パス、任意ライブラリや設定の環境上書きは配布版の権限を得られない。既存の起動スクリプト・監視再起動・診断・テストを同時更新する。
+
+**入力パイプ**。`src/tsf_server.rs` と `platforms/windows/kaeru-tsf/src/pipe_client.rs` でユーザーとログオン SID、セッションを相互照合し、クライアントはサーバー実体も照合する。ホストアプリは信頼済み管理者として扱わない。初回インスタンスの先取防止、遠隔拒否、ログオン SID に必要な個別の読書き権のみ付与。新規インスタンス作成権を含む汎用書込を避ける。[Microsoft のパイプ権限仕様](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights)に従い、ACL 構築や確認が失敗すれば接続を開かない。AppContainer 等での互換性確保に全員許可を使わない。
+
+## 入力プロトコル
+
+`src/ibus/stdio.rs` のコマンドと `src/ibus/protocol.rs` の `IbusAction` の両端を同時更新する。旧形式の自動判定を廃止。Linux の直接呼出しも同じ型で検証する。通常の打鍵で設定サービスに往復しない。
+
+1. 起動時にプロトコル版を照合。受信側が接続 ID を採番し、欄の選択ごとに新しい入力先 ID を発行する。名前空間は接続との組で扱い、文字列連結やクライアント指定の既定 ID を使わない。版不一致・未登録時は遮断。
+2. 本文のない `Focus / Scope / Blur / Reset` が対象と属性を更新する。OS 側の欄世代と通知順を検査し、同じ欄の属性変化でも古い許可を先に閉じる。許可応答を受けるまで文字・周辺文を送らない。機密化や切断は待たずに現地で破棄。旧応答が新欄を開くことはない。
+3. 本文を伴う要求は接続に結び付いた `(target, generation, seq)` と操作種別を必須にする。`generation` はコントローラが発行し、現在の管理権限・欄世代・データ失効世代に結び付ける。`seq` は対象ごとの単調増加値。応答にも同じ組と該当する `revision / view_id / poll_id / commit_id` を返す。重複、逆順、欠番、桁あふれ、未知の種別・フィールド、不正な型は処理せず再同期。古い接続の要求に対して現行の欄を変更しない。
+4. 入力側の許可リストはキー、候補操作、ポーリングとタイマー失敗、許可時の周辺文・再変換、確定結果、失効確認。`History / Status / Shutdown` は配布版の入力経路から除く。単体試験・CLI は隔離した一時プロファイルと同じ新形式を使い、本番の個人データ・管理接続に届かない。子の終了は所有者によるチャネル切断で扱う。
+5. 受信は本文のデコード前に長さを制限する。JSONL なら改行まで無制限に読まない。入力フレームの初期上限案は両方向 1 MiB、接続 64、各接続に通常要求 1 件実行中と失効通知専用の枠。応答・制御側もキュー、同時送信、分割転送の総量と期限を固定し、上限値と前後を検査する。超過・部分受信の期限切れは接続を閉じ、再送せず、診断は原因コードだけにする。送受信中に共有コントローラのロックを保持しない。
+
+### 本文取得前の判定
+
+| アダプタ | 許可の根拠と停止点 |
+|---|---|
+| Windows | `text_service.rs` のテストキー、実キー、フォーカス、編集セッション、タイマーと `popup.rs`。現在の Edit・RichEdit に対する既存の `ES_PASSWORD` または `EM_GETPASSWORDCHAR` の保護信号、secure フラグまたは [InputScope](https://learn.microsoft.com/en-us/windows/win32/api/inputscope/ne-inputscope-inputscope) の IS_PASSWORD、IS_NUMERIC_PASSWORD、IS_NUMERIC_PIN、IS_ALPHANUMERIC_PIN、IS_ALPHANUMERIC_PIN_SET、IS_PRIVATE のいずれかで遮断。名前付き定数で全要素を調べる。照会要求と実行結果の両方を確認し、成功した指定なしと失敗・未実行を分ける。現在の選択範囲を取得できなければ遮断し、文書先頭で代用しない。失効時はローカル復旧、保留リセット、候補クリックも破棄 |
+| macOS | `KaeruInputController.swift` の文字取得、起動・切替・解除、確定、再変換、候補、タイマーと `KaeruBridge.swift` の送信・復旧前に [Secure Event Input](https://developer.apple.com/library/archive/technotes/tn2150/_index.html) と対象を確認。機密時は合成 Enter を送らない。子が変わったら切断前の要求を再送しない |
+| Linux | `src/ibus/linux_ffi.rs` のエンジン・接続・focus_in_id・フォーカス世代を束ねる。現行欄に帰属する属性が確定するまで素通し。帰属不明の遅着通知では開かない。[IBus](https://github.com/ibus/ibus/blob/main/src/ibustypes.h) の PASSWORD・PIN・HIDDEN_TEXT は遮断し、PRIVATE ヒントは Private。周辺文の要求前と受動通知のポインタ参照前に検査。確定・選択・タイマー・フォーカス喪失でも再検査 |
+
+**IBus の帰属条件**。現行の [エンジン通知](https://github.com/yuru-lab/kaeru-ime/blob/7077da3b891a896374c5467dd2f82a94738a2446/src/ibus/linux_ffi.rs#L758-L774)にはパスがなく、[上流の ContentType](https://github.com/ibus/ibus/blob/main/bus/inputcontext.c) は書込専用で、[エンジン側](https://github.com/ibus/ibus/blob/main/src/ibusengine.c)には以前の値も残り得る。受信時のフォーカス世代付与、キャッシュ参照、既定値では開けない。まずは一つのバス接続上で一度も他欄・前のフォーカスに使われていない専用エンジンが、一意の実欄への最初の focus-in-id 後、その欄に専属のまま明示的な属性通知を受けた場合だけ許可する。ダミー欄、再利用、順序不明、フォーカス前の属性、未通知では新しい専用インスタンスで確認できるまで遮断。帰属がなくても保護通知は即時に閉じる側にだけ使える。この条件を満たす通常入力が実機で成立するかは未検証。成立しなければ Linux の設計を再検討し、出荷しない。
+
+**境界試験**。TSF 指定なしと Win32 保護の組合せ、先頭が公開で現在選択の照会失敗、同じ実行ファイル・引数の手動起動による登録と個人取得の拒否を試す。IBus は再利用直後に旧欄の公開通知を遅着させ、先頭キーと周辺文を拒否する。別に実際の専用エンジンで公開属性を明示し日本語変換が成功する陽性対照を取る。既存 E2E の通常入力試験を除外・緩和しない。応答停止中の TSF ホストと他アプリの並行動作は[切替試験](../models/input-privacy.md#検証の対応)で確認する。
+
+## 推論と確定の境界
+
+`PrivacyMode` は [許可表](../models/input-privacy.md#許可表)から Rust 側で導出。`Sensitive` には要求を作る経路がない。`Private` 用の要求は現在の読み、明示した変換種別、公開辞書、取消識別子だけを受け取る。個人索引を含む `Session` の複製、既存の外部辞書を混ぜたフォールバック、先読み結果の昇格は禁止する。`Normal` でも鍵や同意がない情報は渡さない。設定、統計、履歴のファイル再読込を打鍵経路から外す。
+
+既存の仕事 ID に入力先・世代を束ね、`Predictions::start / take_full / result`、同期 Space、英語、校正、再ランキング、補助モデルも同じ境界で扱う。失効は推論ロックの外で通知する。各ランタイムを所有するワーカーが実行終了時に全系列・接頭辞・下書き・補助キャッシュの破棄を確認し、次の用途へ貸す。中断・エラー時も必ず通す。再利用条件は[実行中の仕事](../models/input-privacy.md#モードとイベント)に従う。
+
+**確定処理**。`Session::commit` の確定候補検証と学習を分ける。`record_accepted_commit` の各呼出しを一つの受理処理に集約し、Enter、Tab、クリック、自動、部分、ライブ、補完、直接英語、再変換を網羅する。
+
+- コントローラは確定の意図を一度だけ作り、ホスト用本文と一回限りの `commit_id` を返す。学習対象の読み・分節・補正由来は許可された場合だけ Rust 側に保留する。Private は学習用の保留を作らない。
+- アダプタは反映直前に対象・許可・置換範囲を再検査し、適用した ID を再適用しない。OS への引渡しが成功した時だけ本文なしで `Applied(id)` を返す。TSF は編集セッション内の実行結果、macOS と IBus は現行の対象への API 呼出し完了までを観測範囲とし、アプリ内部の保存成功は保証しない。失敗・不明時は `Aborted(id)` とし再送しない。
+- [確定の保留](../models/input-privacy.md#確定の保留)を有効な `Applied` で消費した時だけ、許可された文脈・学習・提案・統計・校正を更新する。校正置換の学習だけは置換後の本文一致も必要とし、`set_surrounding_text` 内の独立した学習を廃止する。誤入力補正や学習不可の選択は連鎖を切る。失効・期限超過・切断は保留を破棄。確認前に進めた編集で古い候補を復元しない。ホストに既に渡した文字は巻き戻さない。
+
+## Why this shape
+
+| 根拠 | 種別 | 参照 | 再検討条件 |
+|---|---|---|---|
+| 接続別の欄名だけでは管理命令を制限できない | 設計上の制約 | [共有ディスパッチ](https://github.com/yuru-lab/kaeru-ime/blob/7077da3b891a896374c5467dd2f82a94738a2446/src/ibus/stdio.rs#L124-L162) | 管理経路の廃止 |
+| 子への再送とホスト側の復旧が独立して動く | 設計上の制約 | [再送](https://github.com/yuru-lab/kaeru-ime/blob/7077da3b891a896374c5467dd2f82a94738a2446/platforms/macos/KaeruIME/KaeruBridge.swift#L288-L315)、[TSF の復旧](../models/windows-tsf-composition.md) | ホストが確定の重複を排除する |
+| 変換の学習と別経路の記録が存在する | 設計上の制約 | [変換](https://github.com/yuru-lab/kaeru-ime/blob/7077da3b891a896374c5467dd2f82a94738a2446/src/interaction/mod.rs#L1987-L2019)、[記録](https://github.com/yuru-lab/kaeru-ime/blob/7077da3b891a896374c5467dd2f82a94738a2446/src/ibus/controller.rs#L379-L406) | 確定経路が変わる |
