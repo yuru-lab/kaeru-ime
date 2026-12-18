@@ -414,12 +414,39 @@ impl IbusBridge {
     }
 
     fn discard_candidates(&mut self) {
+        self.invalidate_views(false);
+    }
+
+    fn invalidate_views(&mut self, learning_stopped: bool) -> bool {
         self.cancel_prediction();
         self.session.cancel();
-        for ctx in self.contexts.values_mut() {
+        let mut invalidated = true;
+        for (id, ctx) in &mut self.contexts {
+            // A failed save cannot undo a host edit. Keep its follow-up only if
+            // the same rows, in the same order, are available without learning.
+            if learning_stopped
+                && self.active_context.as_ref() == Some(id)
+                && ctx.privacy == PrivacyMode::Normal
+                && matches!(ctx.mode, ContextMode::Idle)
+                && !ctx.direct_mode
+                && (ctx.zero_query_preds.is_empty()
+                    || ctx.zero_query_preds
+                        == self.session.zero_query_predictions(
+                            &ctx.left_context,
+                            false,
+                            self.config.get().prediction_limit.clamp(1, 6),
+                        ))
+            {
+                ctx.last_conv_record = None;
+                ctx.pending_retro_fix = None;
+                ctx.zero_query_ai_pending = false;
+                invalidated = false;
+                continue;
+            }
             ctx.privacy_generation = fresh();
             ctx.discard_candidates();
         }
+        invalidated
     }
 
     #[cfg(test)]
@@ -449,17 +476,15 @@ impl IbusBridge {
             self.stats.reload_if_changed();
         }
         let learning_changed = public && self.session.engine.reload_learning_if_changed();
-        if changed || learning_changed {
+        if changed {
             self.discard_candidates();
-            self.session.clear_context();
-            if changed {
-                self.session.engine.learning.bind_settings(self.config.generation);
-                self.session.apply_user_config(self.config.get());
-            } else {
-                self.session.sync_v2_learning();
-            }
+            self.session.engine.learning.bind_settings(self.config.generation);
+            self.session.apply_user_config(self.config.get());
+        } else if learning_changed {
+            self.session.sync_v2_learning();
+            return self.invalidate_views(!self.session.engine.learning_enabled());
         }
-        changed || learning_changed
+        changed
     }
 
     // The edit is provisional until the native adapter hands it to this host.

@@ -599,8 +599,7 @@ fn live_prediction_tab_select_and_user_dictionary() {
     assert!(!tab_commit.preedit.visible);
 }
 
-#[test]
-fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
+fn tab_chain_bridge() -> IbusBridge {
     let mut bridge = make_bridge(false);
     let cfg = crate::config::UserConfig {
         prediction_enabled: false,
@@ -616,6 +615,55 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
     };
     bridge.session.apply_user_config(&cfg);
     bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+    bridge
+}
+
+#[test]
+fn failed_learning_write_preserves_only_independent_tab_completions() {
+    for timing in ["before_tab", "before_ack", "personal"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::learning::learning_path_for(&dir.path().join("config.json"));
+        let mut b = tab_chain_bridge();
+        b.confirm_delivery = true;
+        b.session.engine.configure_learning_storage(path.clone());
+        b.session.engine.learning.bind_settings(1);
+        b.set_learning(true);
+        type_ascii(&mut b, "a", "otsu");
+        let tab = |b: &mut IbusBridge| {
+            b.input_action("a", |b| b.process_key_event("a", IBUS_KEY_TAB, 0, 0)).unwrap()
+        };
+        let first = tab(&mut b);
+        assert_eq!(first.commit_text.as_deref(), Some("お疲れ様です"));
+        // Hold the writer until the desired delivery. Generation 0 rejects its batch.
+        let pending = crate::vault::with_snapshot(&path.with_file_name("settings"), |_, generation| {
+            assert_eq!(generation, 0);
+            assert!(b.applied("a", first.commit_id.unwrap(), true, false));
+            Ok((timing == "before_ack").then(|| tab(&mut b)))
+        }).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !b.session.engine.learning.suppress_revoked() {
+            assert!(std::time::Instant::now() < deadline, "writer did not reject the stale batch");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if timing == "personal" {
+            b.contexts.get_mut("a").unwrap().zero_query_preds[0] = "学習した候補".into();
+            assert!(tab(&mut b).commit_text.is_none());
+        } else {
+            let next = pending.unwrap_or_else(|| tab(&mut b));
+            assert_eq!(next.commit_text.as_deref(), Some("よろしくお願いいたします"));
+            let id = next.commit_id.unwrap();
+            assert!(b.applied("a", id, true, false));
+            assert!(!b.applied("a", id, true, false));
+        }
+        assert!(!b.session.engine.learning_enabled());
+        assert_eq!(b.session.engine.learning_len(), 0);
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
+    let mut bridge = tab_chain_bridge();
 
     // 1. Typing in chip mode shows compact 1-line chip with [Tab] badge
     let typed = type_ascii(&mut bridge, "win-zq", "otsu");

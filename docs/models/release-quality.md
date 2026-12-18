@@ -54,6 +54,10 @@ Pass on all three platforms → Verify release files → Publish
   bridge and the Windows server pipe respectively. Check the macOS signature and minimum
   deployment version and the Windows TSF DLL registration. The Linux tarball and Windows
   ZIP each have a separate exact conversion and inference check.
+- On Linux, run the installed engine and IBus tests in separate disposable D-Bus
+  sessions with an unlocked [test keyring](../../scripts/release/with-test-keyring.sh).
+  On the disposable macOS runner, set a temporary unlocked keychain as the default
+  for the tests. Encrypted learning requires a working OS key store on both hosts.
 - [The test client](../../scripts/release_quality.py) starts a clean process for
   `kyouhaiitenki` → Space → Enter → `今日はいい天気`. A separate editing session tests
   Backspace, Escape, direct English passthrough, return to kana, and consecutive Tab
