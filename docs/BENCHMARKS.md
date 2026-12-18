@@ -624,3 +624,86 @@ A separate pass used the twelve words in `scripts/typing_bench.py` at 60 ms per 
 An earlier paired pass during severe host I/O pressure returned the same 490 ordered lists. Median Space was 86.66 → 84.66 ms and p95 480.65 → 522.68 ms, with one over-budget reference request. A reference Space took 32.9 s while the engine recorded 321 ms. The origin of the gap is unverified. A temporary storage quota error invalidated the first release reports. The first ranking runs also recorded auxiliary deadlines (10 without competitors during workspace checks, 4 with two competitors on the updated build). The tables above use complete reruns after removing the partial asset copy and isolating temporary configuration and logs.
 
 The blind ranking gate passed without synthetic competition. The updated build used 1,422 conversion calls versus 1,476. All 150 rows matched. With two competitors, a reference-first pass failed the strict auxiliary checks on both builds. The reference recorded one auxiliary deadline and the updated build three, each paired with a backend failure. Three updated popup lists differed below first place. Reversing run order, both passed with all 150 rows identical to the unloaded reference. Every pass retained 84/90 correct leaders for both normal display and Space, zero takeovers, and 2/35/43 completion hits. Auxiliary prediction runs separately after the prepared conversion is handed off. Intermittent completion timeouts remain unresolved. Native macOS, Windows and GPU performance is unverified.
+
+## CPU team recovery
+
+Compared `1d9d794` and `acbca53` on an Intel Core i5-12600 under Linux, Kaeru Large Q5_K_M and llama.cpp v1.2.0 (AVX2, GNU OpenMP), four requested CPU threads, GPU layers zero and configured beam width one. The [CPU contention procedure](#cpu-contention) defines affinity, load, deadlines and commands. Use a tmpfs temporary directory for the isolated client configurations. Host I/O pressure and other processes varied during the runs.
+
+### Choosing a worker count
+
+We tried spin limits from 128 through 4,096. On 18 release conversions without added competition, 128 and 512 gave median Space times of 107.6 and 101.0 ms. The prior 1,024 gave 80.2 ms. In a second sweep 3,072 gave 75.2 ms and 4,096 gave 101.5 ms. These short sweeps were insufficient to pick a new default. Rebuilding just the CPU libraries from the pinned source with `GGML_NATIVE=ON` yielded 85.4 vs 75.3 ms on 26 inputs without competitors and 127.5 vs 117.2 ms with two. We kept the portable runtime. This compared two builds of llama.cpp. Other inference engines were not evaluated.
+
+In an intermediate build starting immediately with four workers and 3,072 spins, the first conversion with three competitors took 392 ms, with one backend call lasting 218 ms. The previous build took 233 ms with a longest call of 93 ms. The final implementation starts with at most two CPU workers, then probes higher parallelism on a successful primary prefill. In a subsequent pilot with `d3b4f09` the first conversion took 241 → 194 ms, with a longest call of 118 → 89 ms. With two competitors that first conversion took 97 → 136 ms. Individual startup samples are noisy.
+
+The `bcb81fc` pilot used 3,072 spins. It cut median Space from 58.31 to 56.24 ms for the 490 paired conversions but clean-input p95 rose from 111.04 to 124.31 ms. In two further tests we varied only the spin limit on this same binary. With two competitors, measured OpenMP barrier time per conversion summed across participating threads grew from 38.37 to 79.43 ms and from 36.00 to 61.36 ms in reverse order. Without added competition it went from 63.89 to 130.92 ms and from 54.03 to 40.81 ms. We kept the original 1,024 limit. Explicit wait settings still take precedence. The remaining tables use the final build.
+
+### Contextual completion
+
+Each resident process ran the same 150 inputs from `scripts/ranking_blind.tsv` using `ranking_bench.probe(client, case, "settled")`. Alternate which binary runs first by row, disable learning and set the popup delay to 60 ms. Times cover reset, typing, polling until settled and Space for the 90 complete-input controls. They are protocol timings, not native display latency. Count only auxiliary deadline events. An aborted call can also emit a failure record for the same event.
+
+| Competing processes | Median (ms) | Mean (ms) | p95 (ms) | Auxiliary deadline events | Affected inputs / 150 |
+|---|---:|---:|---:|---:|---:|
+| 0 | 109.19 → 99.21 | 107.43 → 102.42 | 172.44 → 144.47 | 0 → 0 | 0 → 0 |
+| 2 | 161.71 → 161.03 | 165.23 → 161.61 | 255.90 → 236.45 | 0 → 0 | 0 → 0 |
+| 3 | 269.59 → 260.46 | 265.98 → 256.24 | 398.80 → 380.42 | 19 → 7 | 14 → 6 |
+
+All six runs retained 84/90 correct leaders for both the normal popup and Space, zero takeovers and identical Space lists within each pair. No prepared conversion failed. Both builds matched all 150 unloaded reference rows with zero and two competitors, with 2/35/43 completion hits at Top 1/3/10 out of 90. With three competitors the reference differed from its unloaded run on 13 popup lists and the updated build on six, all below first place. Completion hits improved from 2/33/41 to 2/34/42. One correct suggestion on `irasshai-extend2` was still missing compared with the unloaded run.
+
+Within the 88 rows with left context and at least three kana, median times were 119.04 → 112.37, 177.29 → 176.77 and 303.71 → 290.72 ms. At three competitors these rows accounted for 15 → 3 deadline events. The two-kana cases had 3 → 4 events and do not run continuation. These counters cover all auxiliary work, including rescoring. They cannot distinguish which prediction timed out. The mean backend time for the prepared conversion alone was 27.63 → 26.90, 48.20 → 46.04 and 80.42 → 75.59 ms.
+
+The median of paired changes was −0.40, −1.12 and −2.53 ms. Descriptive 95% bootstrap intervals were [−1.22, 0.02], [−3.48, 0.16] and [−14.62, −0.44] ms (2,000 resamples, seed 1217). Marginal percentiles and paired changes answer different questions. These samples do not show a consistent per-input speedup without competition.
+
+The two searches formerly needed up to twelve calls. Separate prompts and shared generation need at most eight when eligible. The reading and continuation use their original seed limits, filters and order. They share their combined 210 ms allowance, bounded by the job deadline. A failed shared batch can lose an already finished group. Separate generation still uses 90 and 120 ms. A pair rejected for capacity after tokenization incurs extra encoding work.
+
+A discarded prototype batched the prompt rows too. Seven unprompted popup lists changed below first place even without timeouts. A real-model test with left context also caught a different second continuation after combining prompts. Keeping the prefills separate restored both texts and mean log probabilities within 0.0001 in that test. In an earlier scheduler-only stress run with two competitors and unrelated machine-wide CPU pressure, 117 auxiliary deadlines changed 75 popup lists and two leaders against the unloaded reference. That run failed the strict ranking checks. The paired tests do not establish a bound under arbitrary system load.
+
+### Conversion accuracy and latency
+
+The [490-input procedure](#verified-kana-tails) returned identical ordered Space lists on every input. All 45 first-place repairs matched the accepted answers. No conversion failed or exceeded its budget in this comparison.
+
+| Inputs | Top 1 / 3 / 10 on both | Median Space (ms) | Mean Space (ms) | p95 Space (ms) |
+|---|---|---:|---:|---:|
+| 360 clean | 337 / 345 / 348 | 60.32 → 58.21 | 69.62 → 68.98 | 147.95 → 149.49 |
+| 130 typo | 47 / 72 / 72 | 90.44 → 90.76 | 100.59 → 99.40 | 194.95 → 187.72 |
+| 490 combined | 384 / 417 / 420 | 64.94 → 63.86 | 77.84 → 77.05 | 168.08 → 159.91 |
+
+The median paired change was −0.48 ms (descriptive 95% bootstrap interval −0.65 to −0.24 ms, 2,000 resamples, seed 1217). Of 490 pairs, 287 were faster. Clean-input p95 and typo median rose slightly. Backend calls totaled 6,674 → 6,684, unchanged for 470 pairs. Mean time inside llama.cpp was 73.57 → 72.87 ms per conversion, median 61.52 → 60.18 ms and p95 161.72 → 152.49 ms. With both builds at four workers throughout, 442 pairs had identical call counts and a median paired Space change of −0.51 ms. An earlier run at `08c1d9b` retained all ordered lists but a 65-call request took 1,063 ms against a 1,024 ms budget.
+
+### Release and typing checks
+
+Both Linux runs of `scripts/release_quality.py` passed with score 89.7. All 100 reported top tens matched the reference. Each Space distribution covers 90 non-prediction cases. The release gates ran in separate processes at different times. On the updated run without synthetic competition, 20/110 requests used a single worker at some point. With two competitors no request did. Changes in host load can dominate these measurements.
+
+| Competing processes | Median Space (ms) | p95 Space (ms) | Short-input p95 (ms) | Key p95 (ms) |
+|---|---:|---:|---:|---:|
+| 0 | 82.11 → 79.98 | 206.31 → 222.06 | 115.38 → 309.59 | 0.148 → 0.174 |
+| 2 | 127.75 → 102.41 | 313.16 → 249.91 | 221.80 → 153.40 | 0.185 → 0.151 |
+
+On the same 37 short inputs (at most 24 keys) within the interleaved 490-case run, median Space was 50.89 → 56.66 ms and p95 was 109.37 → 104.31 ms. The large short-input p95 regression did not recur in that run. The independent full blind ranking checks passed with both zero and two competitors. All 150 rows matched the unloaded reference. This includes checks for immediate, in-flight and settled Space, plus live display. No auxiliary failures occurred in either full check.
+
+A separate unpaired `typing_bench.paced_latency` run reused 197/223 prompt tokens in both builds but showed worse median immediate Space (36.59 → 61.21 ms) and live preview (78.81 → 85.52 ms). To reduce order effects, keep both clients resident, warm each with the same conversion and alternate the first client per word. Repeat the 12 words with order reversed. Service timers between keystrokes at 60 ms intervals. Across the resulting 24 pairs per mode, median / p95 immediate Space was 63.82 / 102.73 → 56.84 / 93.47 ms. Live preview was 85.62 / 156.51 → 93.09 / 142.30 ms. Candidate lists matched throughout. Live median regressed in this sample.
+
+Automatic work can abort when the next key supersedes it. A further 12-word paired pass checked the intent of unsuccessful metrics. Both builds recorded 48 incomplete prepared requests in normal mode and 24 in live mode. None exceeded the deadline. Every explicit conversion succeeded and all candidate lists matched. The metrics do not individually identify the cause of each abort. On this repeat, Space medians were 60.17 → 65.82 ms and live medians were 85.42 → 85.48 ms. These small samples do not support a reliable typing speedup.
+
+### Scheduling measurements
+
+For each load, keep both engines resident on CPUs 2, 4, 6 and 8. Use the first 60 indices `(17 * i) % 90` into the non-prediction release cases. Alternate the first binary by input. Use a fresh private context with learning disabled. Immediately before and after each `client.convert`, sum CPU time and runnable wait from `/proc/<pid>/task/*/schedstat` and voluntary switches from the corresponding `status` files. Those counters include typing and Enter. Space timing covers only that key. Backend time sums the request's timed llama.cpp calls. Runnable wait excludes time asleep.
+
+| Competitors | Median Space (ms) | p95 Space (ms) | Mean backend (ms) | Mean CPU (ms) | Mean runnable wait (ms) | Mean voluntary switches |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 | 65.79 → 66.39 | 153.74 → 150.66 | 66.88 → 67.60 | 266.84 → 260.50 | 1.59 → 0.62 | 219.57 → 158.70 |
+| 2 | 105.94 → 102.52 | 255.45 → 246.85 | 114.01 → 112.10 | 226.65 → 225.02 | 5.61 → 3.29 | 208.93 → 164.92 |
+| 3 | 179.84 → 179.43 | 436.89 → 424.72 | 197.08 → 197.74 | 200.84 → 202.88 | 10.42 → 8.91 | 247.77 → 227.42 |
+
+All 180 pairs agreed and stayed within budget. In these runs the minimum team size under two competitors was always two, and under three it was one. Tail latency, runnable wait and voluntary switches fell. Mean backend time increased slightly under zero and three competitors. An earlier trial with 3,072 spins during compilation also lost a long first choice after exceeding its time budget.
+
+### OpenMP synchronization
+
+For a separate diagnostic, instrument the Linux test process only. Wrap `GOMP_barrier` with `CLOCK_MONOTONIC` timestamps before and after the real function. Accumulate elapsed nanoseconds and call counts in separate cache-line-aligned slots per thread. The runtime is loaded before main for this probe, so explicitly set `GOMP_SPINCOUNT=1024` for both binaries before launching them. Use the first 36 inputs from the scheduling procedure, then repeat with fresh processes and reversed binary order. Sum over all participants and divide by 72 conversions per binary. This includes spinning, sleeping, preemption and the overhead of timing. Simultaneous waits overlap. Summed thread time cannot be subtracted from Space latency. No instrumentation ships in the IME.
+
+| Competitors | First pass (thread ms) | Reverse order (thread ms) | Overall (thread ms) | Mean barrier entries across threads |
+|---|---:|---:|---:|---:|
+| 0 | 22.16 → 23.16 | 24.02 → 22.28 | 23.09 → 22.72 | 31,262 → 31,238 |
+| 2 | 28.00 → 17.64 | 25.41 → 18.38 | 26.71 → 18.01 | 16,942 → 16,856 |
+| 3 | 24.41 → 11.04 | 25.60 → 11.05 | 25.00 → 11.05 | 343 → 233 |
+
+Under competition both orders showed less aggregate barrier time. Without competition the direction varied. With three competitors the team spent most of its time at one worker, where ggml bypasses the barrier. This limits the impact of any synchronization improvement on overall conversion time. Native macOS and Windows timing, GPU paths and other inference engines remain unverified.
