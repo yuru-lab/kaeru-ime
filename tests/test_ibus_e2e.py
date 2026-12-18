@@ -679,6 +679,22 @@ def run_ibus_e2e(installed=False, unclassified=False):
                 fresh.focus_in()
                 assert not fresh.process_key_event(ord("x"), 0, 0), f"protected initial key consumed: {purpose}, {hints}"
             passed.append("23. Pre-focused password, PIN and hidden fields reject first key")
+            # 24. Case 21 saw a weaker declaration and then a matching FocusOutId.
+            # Returning to that same real context must allow manual conversion only.
+            fresh.focus_out()
+            ctx.focus_in()
+            for k in [*map(ord, "nihon"), 0x20, 0xFF0D]:
+                assert ctx.process_key_event(k, 0, 0), "same context stayed blocked after a confirmed return"
+            pump(200)
+            assert state["commits"][commits:] == ["日本"], "expected one fresh commit after PIN"
+            assert store.read_bytes() == before, "reused context learned after PIN"
+            for purpose, hints in [(8, 0), (9, 0), (0, 1 << 12)]:
+                ctx.set_content_type(purpose, hints)
+                assert not ctx.process_key_event(ord("x"), 0, 0), "new protection failed after return"
+                ctx.set_content_type(0, 2)
+                assert not ctx.process_key_event(ord("x"), 0, 0), "same-focus public event reopened input"
+                refocus(ctx)
+            passed.append("24. Same ID recovers in Private across blur and blocks renewed protection")
             print("KAERU IME MOZC-FREE IBUS E2E PASSED:")
             for p in passed:
                 print(f"  [PASS] {p}")
