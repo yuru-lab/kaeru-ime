@@ -192,8 +192,13 @@ extern "C" fn abort_cb(user_data: *mut c_void) -> bool {
         return false;
     }
     let state = unsafe { &*(user_data as *const AbortState) };
-    state.job.as_ref().is_some_and(InferenceLimits::stopped)
-        || state.deadline.is_some_and(|dl| Instant::now() >= dl)
+    // set_deadline already clamps the step to the job deadline.
+    let job = state.job.as_ref();
+    job.is_some_and(|j| j.cancel.load(Ordering::Relaxed))
+        || state
+            .deadline
+            .or_else(|| job.map(|j| j.deadline))
+            .is_some_and(|end| Instant::now() >= end)
 }
 
 /// Resolved library symbols, before model loading and context allocation.
@@ -531,8 +536,11 @@ impl LlamaRuntime {
         cp.n_batch = cfg.n_batch;
         cp.n_ubatch = cfg.n_batch.min(192);
         cp.n_seq_max = cfg.n_seq_max.max(2);
-        cp.n_threads = cfg.n_threads.max(1);
-        cp.n_threads_batch = cfg.n_threads.max(1);
+        let cpu = cfg.n_gpu_layers == 0;
+        let threads = cfg.n_threads.max(1);
+        let parallelism = crate::parallelism::Parallelism::new(if cpu { threads } else { 1 });
+        cp.n_threads = if cpu { parallelism.width() } else { threads };
+        cp.n_threads_batch = cp.n_threads;
         cp.flash_attn_type = 1; // LLAMA_FLASH_ATTN_TYPE_ENABLED (required for Q8_0 V cache)
         cp.type_k = 8; // GGML_TYPE_Q8_0 (50% smaller KV cache vs FP16, zero accuracy drop)
         cp.type_v = 8; // GGML_TYPE_Q8_0
@@ -658,11 +666,7 @@ impl LlamaRuntime {
             ctx,
             vocab,
             batch,
-            parallelism: crate::parallelism::Parallelism::new(if cfg.n_gpu_layers == 0 {
-                cfg.n_threads.max(1)
-            } else {
-                1
-            }),
+            parallelism,
             abort_state,
             n_vocab,
             n_ctx: cfg.n_ctx,
@@ -745,6 +749,10 @@ impl LlamaRuntime {
         if self.parallelism.width() <= 1 || self.parallelism.width() < self.config.n_threads {
             return 0;
         }
+        self.spare_batch_slots(pos, beam_width)
+    }
+
+    fn spare_batch_slots(&self, pos: i32, beam_width: usize) -> usize {
         // The previous bank can still own KV cells after a beam collapses.
         let reserved = (pos as usize).saturating_mul(beam_width);
         (self.n_ctx as usize)
@@ -821,36 +829,28 @@ impl LlamaRuntime {
     }
 
     pub fn tokenize(&self, text: &str, add_special: bool, parse_special: bool) -> Result<Vec<i32>, String> {
-        let n = unsafe {
+        let len = i32::try_from(text.len()).map_err(|_| "text exceeds llama_tokenize byte limit")?;
+        let encode = |tokens: &mut [i32]| unsafe {
             (self.api.tokenize)(
                 self.vocab,
                 text.as_ptr() as *const c_char,
-                text.len() as i32,
-                std::ptr::null_mut(),
-                0,
-                add_special,
-                parse_special,
-            )
-        };
-        let count = if n < 0 { -n } else { n };
-        if count <= 0 {
-            return Ok(Vec::new());
-        }
-        let mut tokens = vec![0i32; count as usize];
-        let got = unsafe {
-            (self.api.tokenize)(
-                self.vocab,
-                text.as_ptr() as *const c_char,
-                text.len() as i32,
+                len,
                 tokens.as_mut_ptr(),
-                count,
+                tokens.len() as i32,
                 add_special,
                 parse_special,
             )
         };
-        if got < 0 {
+        // Most IME inputs fit in one pass, including BOS/EOS and byte tokens.
+        let mut tokens = vec![0; (text.len() + 2).min(256)];
+        let mut got = encode(&mut tokens);
+        if got < 0 && got != i32::MIN {
+            tokens.resize((-got) as usize, 0);
+            got = encode(&mut tokens);
+        }
+        if got < 0 || got as usize > tokens.len() {
             release_metrics::record_failure();
-            return Err("llama_tokenize failed".into());
+            return Err(format!("llama_tokenize returned {got} for {} slots. Check model and tokenizer compatibility.", tokens.len()));
         }
         tokens.truncate(got as usize);
         Ok(tokens)
@@ -1343,6 +1343,27 @@ pub fn trim_process_heap() {
 pub fn trim_process_heap() {}
 
 #[test]
+fn abort_observes_job_between_steps_and_cancel_during_decode() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut state = AbortState {
+        job: Some(InferenceLimits {
+            cancel: cancel.clone(),
+            deadline: Instant::now(),
+        }),
+        deadline: None,
+    };
+    let aborted = |s: &mut AbortState| abort_cb(std::ptr::from_mut(s).cast());
+    assert!(aborted(&mut state));
+    state.job.as_mut().unwrap().deadline = Instant::now() + Duration::from_secs(10);
+    state.deadline = Some(Instant::now());
+    assert!(aborted(&mut state));
+    state.deadline = None;
+    assert!(!aborted(&mut state));
+    cancel.store(true, Ordering::Relaxed);
+    assert!(aborted(&mut state));
+}
+
+#[test]
 fn greedy_token_matches_first_rank_even_on_ties() {
     for logits in [&[][..], &[0.0], &[0.0, -1.0, 1.0, 1.0], &[-3.0, -3.0]] {
         assert_eq!(greedy_token(logits), top_k_log_probs(logits, 1).first().map(|p| p.0));
@@ -1398,7 +1419,8 @@ fn verified_tail_matches_serial_decode_after_a_mismatch() {
     let batch = engine.llama.n_batch;
     let limit = engine.llama.n_ctx() as i32 / 2;
     assert_eq!(engine.llama.draft_capacity(limit, 2), 0);
-    assert_eq!(engine.llama.draft_capacity(limit - 1, 2), 1);
+    assert_eq!(engine.llama.spare_batch_slots(limit, 2), 0);
+    assert_eq!(engine.llama.spare_batch_slots(limit - 1, 2), 1);
     // Limit only the Rust batch builder. llama.cpp needs room for all sequence IDs.
     for (reading, expected) in [
         ("きょうもはれました", "今日も晴れました"),
@@ -1431,6 +1453,10 @@ fn verified_tail_matches_serial_decode_after_a_mismatch() {
 #[cfg(target_os = "linux")]
 fn greedy_draft_preserves_output_and_conversion_cache() {
     let Some(mut rt) = test_runtime() else { return };
+    let tags = "\u{ee00}".repeat(300);
+    let tag = rt.tokenize("\u{ee00}", false, true).unwrap();
+    assert_eq!(tag.len(), 1);
+    assert_eq!(rt.tokenize(&tags, false, true).unwrap(), tag.repeat(300));
     let normal = rt
         .tokenize_prompt_str("\u{ee00}レンラククダササイ\u{ee01}")
         .unwrap();
