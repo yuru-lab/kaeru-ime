@@ -726,7 +726,7 @@ An isolated Linux IBus run exercised 19 scenarios with the real model, including
 
 ## Personal learning
 
-**Design experiment only.** Keep word counts and the smallest useful link, a count for two consecutive, individually confirmed words. The link restored the next-word suggestion after restart. Space did not show a Top-1 gain in the error-free runs. A Top-3 regression and slower median Space remain open. See the [storage contract](models/personal-vault.md#個人学習の保存単位) and [release gates](plans/security-hardening.md#6-各段階の合格条件と出荷判定).
+**Design experiment only.** Keep word counts and the smallest useful link, a count for two consecutive, individually confirmed words. The link restored the next-word suggestion after restart. Space did not show a Top-1 gain in the error-free runs. A Top-3 regression and slower median Space remain open. See the [storage contract](models/personal-vault.md#学習の保存単位) and [release gates](plans/security-hardening.md#6-各段階の合格条件と出荷判定).
 
 ### Next-word recall
 

@@ -2,7 +2,7 @@
 <html lang="ja">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kaeru IME · Private と個人学習の画面案</title>
+<title>Kaeru IME · Private と学習の画面案</title>
 <link rel="stylesheet" href="../../apps/kaeru-settings/src/styles.css">
 <style>
 [hidden]{display:none!important}
@@ -44,7 +44,7 @@ dialog form{justify-content:flex-end}
       <button aria-current="page" value="home"><img src="../../apps/kaeru-settings/public/icons/keyboard.png" alt="">入力と変換</button>
       <button disabled><img src="../../apps/kaeru-settings/public/icons/book.png" alt="">ユーザー辞書</button>
       <button disabled><img src="../../apps/kaeru-settings/public/icons/letter-case.png" alt="">表記統一</button>
-      <button value="personal"><img src="../../apps/kaeru-settings/public/icons/clock.png" alt="">個人学習</button>
+      <button value="personal"><img src="../../apps/kaeru-settings/public/icons/clock.png" alt="">学習</button>
       <button disabled><img src="../../apps/kaeru-settings/public/icons/adjustments-horizontal.png" alt="">詳細設定</button>
     </nav>
     <p>画面案<br>サンプル専用です。<br>実データには影響しません。</p>
@@ -53,7 +53,7 @@ dialog form{justify-content:flex-end}
   <main id="home">
     <h1>入力と変換</h1>
     <div class="group">
-      <label class="setting"><span>Private<small>オンにすると、個人学習データを使わず、新しい入力からも学習しません。</small></span>
+      <label class="setting"><span>Private<small>オンにすると、学習データを使わず、新しい入力からも学習しません。</small></span>
         <input type="checkbox" role="switch" id="private" aria-label="Private">
       </label>
     </div>
@@ -65,7 +65,7 @@ dialog form{justify-content:flex-end}
     </fieldset>
   </main>
   <main id="personal" hidden>
-    <h1>個人学習</h1>
+    <h1>学習</h1>
     <p>よく使う単語とそのつながりを、この端末での変換や予測に使います。</p>
     <section id="data" class="group list">
       <input id="search" type="search" aria-label="学習した単語を検索" placeholder="よみ・表記で検索">
@@ -75,10 +75,10 @@ dialog form{justify-content:flex-end}
       </table>
       <p class="empty" hidden></p>
     </section>
-    <p id="paused" hidden>Private がオンのため、個人学習データを表示しません。</p>
+    <p id="paused" hidden>Private がオンのため、学習データを表示しません。</p>
     <section id="manage">
       <div class="group">
-        <div class="setting"><span>個人学習のリセット<small>学習したすべての単語とつながりを削除します。<br>ユーザー辞書と設定は残ります。</small></span>
+        <div class="setting"><span>学習のリセット</span>
           <button class="danger" id="reset">すべてリセット</button></div>
       </div>
     </section>
@@ -95,6 +95,7 @@ for (const tab of document.querySelectorAll("nav button:enabled")) {
     document.querySelector("nav [aria-current]").removeAttribute("aria-current");
     tab.setAttribute("aria-current", "page");
     for (const page of document.querySelectorAll("main")) page.hidden = page.id !== tab.value;
+    render();
   };
 }
 const element = id => document.getElementById(id);
@@ -109,7 +110,11 @@ function render() {
   body.replaceChildren();
   element("data").hidden = element("manage").hidden = paused;
   element("paused").hidden = !paused;
-  if (paused) return;
+  if (paused || element("personal").hidden) {
+    if (dialog.open) dialog.close("cancel");
+    element("search").value = "";
+    return;
+  }
   for (const word of words) {
     const filter = element("search").value;
     if (!word.reading.includes(filter) && !word.text.includes(filter)) continue;
@@ -142,14 +147,16 @@ function render() {
   element("reset").disabled = !words.length;
 }
 function confirmDelete(word) {
-  element("question").textContent = word ? "「" + word.text + "」を削除しますか？" : "個人学習をすべてリセットしますか？";
+  element("question").textContent = word ? "「" + word.text + "」を削除しますか？" : "学習をすべてリセットしますか？";
   element("impact").textContent = (word ? "この単語と前後のつながりを削除します。" :
     "検索条件にかかわらず、すべての単語とつながりを削除します。") +
     "関連する登録提案も消えます。ユーザー辞書は残ります。この操作は取り消せません。";
   element("apply").textContent = word ? "削除" : "すべてリセット";
   dialog.returnValue = "";
   dialog.onclose = () => {
-    if (dialog.returnValue !== "yes") return;
+    dialog.onclose = null;
+    element("question").textContent = "";
+    if (dialog.returnValue !== "yes" || element("private").checked || element("personal").hidden) return;
     if (word) {
       words.splice(words.indexOf(word), 1);
       for (const w of words) if (w.next === word.id) { delete w.next; delete w.uses; }
@@ -160,7 +167,7 @@ function confirmDelete(word) {
 }
 element("reset").onclick = () => confirmDelete();
 element("search").oninput = render;
-element("private").onchange = () => { element("search").value = ""; render(); };
+element("private").onchange = render;
 render();
 </script>
 </html>
