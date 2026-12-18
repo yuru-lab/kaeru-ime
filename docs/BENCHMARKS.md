@@ -593,3 +593,34 @@ The median paired difference was +2.7 ms. Bounded spinning trades some throughpu
 At 60 ms per keystroke on twelve inputs, immediate Space took 43.0 ms at the median without competing workers and 86.2 ms with two workers. Live preview took 87.4 and 85.3 ms respectively. Both runs reused 197 of 223 prompt tokens for immediate Space. On the ten release typos, immediate, running and settled Space agreed on their lists and live agreed on first choice. Each run used 20 prepared and 10 direct searches.
 
 To reproduce the release and ranking comparisons, use the [inference audit arguments](#inference-audit). Select four separate physical cores with `taskset -c 2,4,6,8` on this host. Run the two commands from [candidate generation](#candidate-generation) separately on each binary with the same affinity, first alone and then alongside two processes on that mask. Each competitor spins on `time.monotonic()` for at most 130 seconds. Stop both when the client exits and cap each client at 120 seconds. Leave `GOMP_SPINCOUNT` and `OMP_WAIT_POLICY` unset. For the paired check, alternate the first binary on successive inputs with learning disabled, using the four fixtures above plus the 90 non-prediction rows from the release suite.
+
+## Verified kana tails
+
+Compared `804d1dd` with `d7261ee` through Linux `ibus-stdio` on Kaeru Large Q5_K_M, CPU only, four threads, configured beam width one. Use the [CPU contention procedure](#cpu-contention) and [inference audit arguments](#inference-audit) with a writable temporary directory on tmpfs. Leave the scheduler unconstrained for the paired 490 inputs. Capture the full list returned by Space for each binary before grading. The four repair fixtures alternate the first binary within each input class. The 90 release conversions alternate it by row. Learning was off.
+
+The original 90 conversions spent 1,377 of 1,679 backend calls in the exact reading beam. A single surviving beam can evaluate a short kana suffix in the same batch as the chosen token. Only rows matching the usual search survive. Broader drafts with a single CPU worker added about 8 ms of median paired main-thread CPU time in two exploratory comparisons on 40 inputs. The implementation disables drafting with one worker, during CPU throttling and for GPU contexts. No change to search width, scoring, thread recovery or deadlines.
+
+| Inputs | Top 1 / 3 / 10 on both | Decode calls | Median Space (ms) | p95 Space (ms) |
+|---|---|---|---:|---:|
+| 360 clean | 337 / 345 / 348 | 5,013 → 4,551 | 55.46 → 54.92 | 125.40 → 124.35 |
+| 130 typo | 47 / 72 / 72 | 2,305 → 2,111 | 75.47 → 76.48 | 175.29 → 171.68 |
+| 490 combined | 384 / 417 / 420 | 7,318 → 6,662 | 62.04 → 61.67 | 149.60 → 147.49 |
+
+All ordered lists matched, including 45 correct repair leaders. Neither build reported a conversion failure or exceeded its budget. Mean Space was 70.71 → 70.63 ms. The median of paired differences was +0.17 ms. A descriptive 95% bootstrap interval resampling input pairs (2,000 draws, Python seed 1217) was −0.76 to +0.71 ms. This does not establish a general latency improvement. The 182 inputs saving at least two calls had a median paired difference of −1.64 ms, the 109 saving one +0.39 ms, and the 199 saving none +1.89 ms. These groups are defined after decoding. Unused rows still cost work.
+
+For the release gate, bind both the engine and the client to the four physical cores above. Each row below compares one run per binary. All four scored 89.7, agreed on the reported lists across all 100 cases, and passed the original timing and inference checks.
+
+| Competing workers | Median / p95 Space over 90 conversions (ms) | Short-input p95 (ms) | Key p95 (ms) | Decode calls across 110 measured requests |
+|---|---|---|---|---:|
+| 0 | 64.65 / 180.74 → 69.17 / 162.18 | 96.08 → 119.29 | 0.125 → 0.128 | 1,881 → 1,753 |
+| 2 | 120.00 / 290.09 → 123.05 / 293.81 | 182.66 → 190.53 | 0.170 → 0.172 | 1,881 → 1,881 |
+
+With two competitors, every measured request dropped to one or two workers on both builds. The single-run latency differences include scheduler variation. In particular the short-input measurements regressed. The reduced call count alone does not measure typing latency.
+
+To check the short-input result, repeat just the 90 release conversions four times with the same affinity and no synthetic competitors. Alternate binary order per input and reverse the starting binary each pass. All 360 pairs matched with zero budget overruns. Median / p95 Space was 78.05 / 197.80 → 74.32 / 182.20 ms. The median paired difference was −1.94 ms. Across the 148 measurements with at most 24 keystrokes the corresponding times were 60.20 / 124.46 → 53.91 / 119.18 ms. These are repeated measures of the same inputs. The reference throttled on 85 conversions and the updated build on 21. For the 260 pairs where both stayed at four threads, median / p95 was 74.30 / 181.16 → 73.57 / 180.66 ms. The larger difference includes uneven CPU availability.
+
+A separate pass used the twelve words in `scripts/typing_bench.py` at 60 ms per key with timers serviced, once per binary. Median immediate Space was 40.25 → 35.36 ms and median final live preview 85.24 → 75.22 ms. Both reused 197 of 223 prompt tokens. The ten release typos agreed between immediate, running and settled Space, with live matching the first choice. Both used 20 prepared and 10 direct searches. The sample is small and the two passes ran at different times.
+
+An earlier paired pass during severe host I/O pressure returned the same 490 ordered lists. Median Space was 86.66 → 84.66 ms and p95 480.65 → 522.68 ms, with one over-budget reference request. A reference Space took 32.9 s while the engine recorded 321 ms. The origin of the gap is unverified. A temporary storage quota error invalidated the first release reports. The first ranking runs also recorded auxiliary deadlines (10 without competitors during workspace checks, 4 with two competitors on the updated build). The tables above use complete reruns after removing the partial asset copy and isolating temporary configuration and logs.
+
+The blind ranking gate passed without synthetic competition. The updated build used 1,422 conversion calls versus 1,476. All 150 rows matched. With two competitors, a reference-first pass failed the strict auxiliary checks on both builds. The reference recorded one auxiliary deadline and the updated build three, each paired with a backend failure. Three updated popup lists differed below first place. Reversing run order, both passed with all 150 rows identical to the unloaded reference. Every pass retained 84/90 correct leaders for both normal display and Space, zero takeovers, and 2/35/43 completion hits. Auxiliary prediction runs separately after the prepared conversion is handed off. Intermittent completion timeouts remain unresolved. Native macOS, Windows and GPU performance is unverified.
