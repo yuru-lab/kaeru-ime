@@ -505,12 +505,8 @@ impl Session {
                 }
                 let mut extra = Vec::new();
                 if neural && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    extra = v2.predict_japanese_neural(&context, &reading, 2, 90);
-                    if (3..=64).contains(&len) {
-                        if let Some(top) = converted.first() {
-                            extra.extend(v2.predict_continuations(left, top, 2, 120));
-                        }
-                    }
+                    let top = converted.first().filter(|_| (3..=64).contains(&len));
+                    extra = v2.predict_popup(&context, &reading, top.map(String::as_str));
                 }
                 Popup {
                     converted,

@@ -3814,6 +3814,116 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         Ok(result)
     }
 
+    fn continuation_prompt(left_context: &str, converted_prefix: &str) -> String {
+        let left_tail: String = left_context
+            .chars()
+            .rev()
+            .take(64)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if left_tail.is_empty() {
+            converted_prefix.to_string()
+        } else {
+            format!("{left_tail}\n{converted_prefix}")
+        }
+    }
+
+    fn has_digit(s: &str) -> bool {
+        s.chars().any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+    }
+
+    fn continuations(branches: Vec<Completion>, converted_prefix: &str) -> Vec<Completion> {
+        let mut out: Vec<Completion> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for Completion { text, mean_log_prob: avg_lp } in branches {
+            let trimmed_cont = text.trim();
+            if !trimmed_cont.is_empty() {
+                let full = format!("{converted_prefix}{trimmed_cont}");
+                if full.chars().count() <= 256 && seen.insert(full.clone()) {
+                    out.push(Completion {
+                        text: full,
+                        mean_log_prob: avg_lp,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn readings(branches: Vec<Completion>, norm: &str, allow_digits: bool) -> Vec<Completion> {
+        let mut out: Vec<Completion> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for Completion { text, mean_log_prob: avg_lp } in branches {
+            let cand = text.trim_matches('、').trim();
+            let cand_chars = cand.chars().count();
+            if avg_lp >= -1.15
+                && (1..=16).contains(&cand_chars)
+                && cand != norm
+                && (allow_digits || !Self::has_digit(cand))
+                && seen.insert(cand.to_string())
+            {
+                out.push(Completion {
+                    text: cand.to_string(),
+                    mean_log_prob: avg_lp,
+                });
+            }
+        }
+        out
+    }
+
+    /// Run both contextual prompts together only if the KV and batch can hold both.
+    pub fn predict_popup(
+        &mut self,
+        context: &str,
+        reading: &str,
+        converted: Option<&str>,
+    ) -> Vec<Completion> {
+        const READING_MS: u32 = 90;
+        const CONTINUATION_MS: u32 = 120;
+        let Some(top) = converted.filter(|s| !s.is_empty()) else {
+            return self.predict_japanese_neural(context, reading, 2, READING_MS);
+        };
+        let left = context.split(" ||| ").next().unwrap_or_default();
+        let start = Instant::now();
+        if let Some((norm, a, b)) = self.popup_prompts(context, left, reading, top) {
+            let budget = Duration::from_millis((READING_MS + CONTINUATION_MS).into());
+            self.llama.set_deadline(budget.saturating_sub(start.elapsed()));
+            let result = Prediction::paired(&mut self.llama, &a, &b);
+            self.llama.clear_deadline();
+            let (first, second) = result.unwrap_or_default();
+            let digits = Self::has_digit(context) || Self::has_digit(reading);
+            let mut out = Self::readings(first, &norm, digits);
+            out.extend(Self::continuations(second, top));
+            return out;
+        }
+        let mut out = self.predict_japanese_neural(context, reading, 2, READING_MS);
+        out.extend(self.predict_continuations(left, top, 2, CONTINUATION_MS));
+        out
+    }
+
+    fn popup_prompts(
+        &self,
+        context: &str,
+        left: &str,
+        reading: &str,
+        top: &str,
+    ) -> Option<(String, Vec<i32>, Vec<i32>)> {
+        // With no left context, batching short prompts changed lower-ranked suggestions.
+        if left.is_empty() || self.rescorer.is_some() || !self.llama.has_v2_pua_tags() {
+            return None;
+        }
+        let norm = normalize_hiragana(reading);
+        if !(2..=24).contains(&norm.chars().count()) {
+            return None;
+        }
+        let prompt = Self::format_v2_pua_prompt(context, &norm, Some('\u{ee0a}'), true, 64, 32);
+        let a = self.tokenize_prompt(&prompt).ok()?;
+        let b = self.llama.tokenize(&Self::continuation_prompt(left, top), true, false).ok()?;
+        self.llama.fits_pair(&a, &b).then_some((norm, a, b))
+    }
+
     /// True Neural Forward Continuation Prediction (先の文字・文節予測) using the loaded
     /// Japanese Causal LM (`llm-jp-3` rescorer when available).
     /// Runs after the full conversion has been handed off to Space.
@@ -3839,19 +3949,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         if converted_prefix.is_empty() || max_items == 0 {
             return Vec::new();
         }
-        let left_tail: String = left_context
-            .chars()
-            .rev()
-            .take(64)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let prompt = if left_tail.is_empty() {
-            converted_prefix.to_string()
-        } else {
-            format!("{left_tail}\n{converted_prefix}")
-        };
+        let prompt = Self::continuation_prompt(left_context, converted_prefix);
         lm.set_deadline(Duration::from_millis(budget_ms.clamp(15, 250) as u64));
         let result = (|| -> Result<Vec<Completion>, String> {
             let pref = lm.tokenize(&prompt, true, false)?;
@@ -3859,24 +3957,10 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 return Ok(Vec::new());
             }
             let (source, first_idx) = lm.auxiliary_prefix(&pref)?;
-            let mut out: Vec<Completion> = Vec::new();
-            let mut seen: HashSet<String> = HashSet::new();
             let branches = Prediction::Continuation.generate(
                 lm, source, first_idx, pref.len() as i32, max_items,
             )?;
-            for Completion { text, mean_log_prob: avg_lp } in branches {
-                let trimmed_cont = text.trim();
-                if !trimmed_cont.is_empty() {
-                    let full = format!("{converted_prefix}{trimmed_cont}");
-                    if full.chars().count() <= 256 && seen.insert(full.clone()) {
-                        out.push(Completion {
-                            text: full,
-                            mean_log_prob: avg_lp,
-                        });
-                    }
-                }
-            }
-            Ok(out)
+            Ok(Self::continuations(branches, converted_prefix))
         })();
         lm.clear_deadline();
         result.unwrap_or_default()
@@ -4010,33 +4094,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 return Ok(Vec::new());
             }
             let (source, first_idx) = self.llama.auxiliary_prefix(&pref)?;
-            let has_digit = |s: &str| -> bool {
-                s.chars()
-                    .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
-            };
-            let allow_digits = has_digit(left_context) || has_digit(prefix_reading);
-
-            let mut out: Vec<Completion> = Vec::new();
-            let mut seen: HashSet<String> = HashSet::new();
+            let allow_digits = Self::has_digit(left_context) || Self::has_digit(prefix_reading);
             let branches = Prediction::Reading.generate(
                 &mut self.llama, source, first_idx, pref.len() as i32, max_items,
             )?;
-            for Completion { text, mean_log_prob: avg_lp } in branches {
-                let cand = text.trim_matches('、').trim();
-                let cand_chars = cand.chars().count();
-                if avg_lp >= -1.15
-                    && (1..=16).contains(&cand_chars)
-                    && cand != norm
-                    && (allow_digits || !has_digit(cand))
-                    && seen.insert(cand.to_string())
-                {
-                    out.push(Completion {
-                        text: cand.to_string(),
-                        mean_log_prob: avg_lp,
-                    });
-                }
-            }
-            Ok(out)
+            Ok(Self::readings(branches, &norm, allow_digits))
         })();
         self.llama.clear_deadline();
         result.unwrap_or_default()

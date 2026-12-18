@@ -10,6 +10,9 @@ pub(crate) enum Prediction {
 }
 
 struct Branch {
+    kind: Prediction,
+    source: i32,
+    pos: i32,
     pending: Option<i32>,
     text: String,
     logp: f32,
@@ -80,10 +83,42 @@ impl Prediction {
         pos: i32,
         limit: usize,
     ) -> Result<Vec<Completion>, String> {
-        let (k, min, cap, steps) = match self {
-            Self::Continuation => (12, -4.5, 3, 4),
-            Self::Reading => (6, -1.65, 2, 6),
-            Self::ZeroQuery => (6, -1.45, 2, 6),
+        let seeds = self.seeds(lm, source, first, pos, limit)?;
+        Self::complete(lm, seeds, lm.branch_capacity(source))
+    }
+
+    pub(crate) fn paired(
+        lm: &mut LlamaRuntime,
+        a: &[i32],
+        b: &[i32],
+    ) -> Result<(Vec<Completion>, Vec<Completion>), String> {
+        if !lm.fits_pair(a, b) || lm.is_aborted() {
+            return Err("prediction pair unavailable: check capacity and cancellation".into());
+        }
+        // Combining prompt rows changed quantized seed scores. Batch only the generated tokens.
+        let (seq_a, reading) = lm.auxiliary_prefix(a)?;
+        let mut seeds = Self::Reading.seeds(lm, seq_a, reading, a.len() as i32, 2)?;
+        let split = seeds.len();
+        let seq_b = seq_a - 1;
+        let continuation = lm.prefill_branch(seq_b, b)?;
+        seeds.extend(Self::Continuation.seeds(lm, seq_b, continuation, b.len() as i32, 2)?);
+        let mut first = Self::complete(lm, seeds, 4)?;
+        let second = first.split_off(split.min(first.len()));
+        Ok((first, second))
+    }
+
+    fn seeds(
+        self,
+        lm: &LlamaRuntime,
+        source: i32,
+        first: i32,
+        pos: i32,
+        limit: usize,
+    ) -> Result<Vec<Branch>, String> {
+        let (k, min, cap) = match self {
+            Self::Continuation => (12, -4.5, 3),
+            Self::Reading => (6, -1.65, 2),
+            Self::ZeroQuery => (6, -1.45, 2),
         };
         let mut seeds: Vec<Branch> = Vec::new();
         for (tok, lp) in top_k_log_probs(lm.logits_slice(first)?, k) {
@@ -100,6 +135,9 @@ impl Prediction {
                 continue;
             }
             seeds.push(Branch {
+                kind: self,
+                source,
+                pos,
                 pending: (!self.finished(piece)).then_some(tok),
                 text: piece.into(),
                 logp: lp,
@@ -109,7 +147,15 @@ impl Prediction {
                 break;
             }
         }
-        let decoded = self.decode(lm, source, pos, steps, &mut seeds);
+        Ok(seeds)
+    }
+
+    fn complete(
+        lm: &mut LlamaRuntime,
+        mut seeds: Vec<Branch>,
+        capacity: usize,
+    ) -> Result<Vec<Completion>, String> {
+        let decoded = Self::decode(lm, capacity, &mut seeds);
         lm.keep_only_seq(0);
         decoded?;
         if lm.is_aborted() {
@@ -124,28 +170,21 @@ impl Prediction {
             .collect())
     }
 
-    fn decode(
-        self,
-        lm: &mut LlamaRuntime,
-        source: i32,
-        pos: i32,
-        steps: i32,
-        seeds: &mut [Branch],
-    ) -> Result<(), String> {
+    fn decode(lm: &mut LlamaRuntime, capacity: usize, seeds: &mut [Branch]) -> Result<(), String> {
         let mut batch = Vec::with_capacity(seeds.len());
-        for group in seeds.chunks_mut(lm.branch_capacity(source)) {
+        for group in seeds.chunks_mut(capacity) {
             for (i, b) in group.iter().enumerate() {
                 if b.pending.is_some() {
                     let seq = (i + 1) as i32;
                     lm.rm_seq(seq, -1, -1);
-                    lm.cp_seq(source, seq, 0, pos);
+                    lm.cp_seq(b.source, seq, 0, b.pos);
                 }
             }
-            for depth in 0..steps {
+            for depth in 0..6 {
                 batch.clear();
                 for (i, b) in group.iter().enumerate() {
                     if let Some(tok) = b.pending {
-                        batch.push(((i + 1) as i32, tok, pos + depth));
+                        batch.push(((i + 1) as i32, tok, b.pos + depth));
                     }
                 }
                 if lm.is_aborted() {
@@ -160,7 +199,10 @@ impl Prediction {
                     b.pending = None;
                     if let Some(&(tok, lp)) = top_k_log_probs(lm.logits_slice(idx)?, 1).first() {
                         if !lm.is_stop_token(tok) {
-                            self.advance(b, tok, lp, lm.token_piece(tok));
+                            b.kind.advance(b, tok, lp, lm.token_piece(tok));
+                            if depth == 3 && b.kind == Self::Continuation {
+                                b.pending = None;
+                            }
                         }
                     }
                 }
@@ -173,6 +215,9 @@ impl Prediction {
 #[test]
 fn branch_stops_at_its_own_boundary() {
     let mut b = Branch {
+        kind: Prediction::Reading,
+        source: 0,
+        pos: 1,
         pending: Some(3),
         text: "予定".into(),
         logp: -0.2,

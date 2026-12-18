@@ -926,6 +926,22 @@ impl LlamaRuntime {
         Ok(last_idx)
     }
 
+    pub(crate) fn fits_pair(&self, a: &[i32], b: &[i32]) -> bool {
+        let tokens = a.len() + b.len();
+        !self.cached_prefix.is_empty() && !a.is_empty() && !b.is_empty()
+            && self.n_seq_max >= 7 && self.n_batch >= 4
+            && tokens <= self.n_batch.min(192) as usize
+            && self.cached_prefix.len() + tokens + 64 < self.n_ctx as usize
+    }
+
+    pub(crate) fn prefill_branch(&mut self, source: i32, prompt: &[i32]) -> Result<i32, String> {
+        if self.is_aborted() {
+            return Err("prediction cancelled before prefill".into());
+        }
+        self.rm_seq(source, -1, -1);
+        self.decode_prefix(source, prompt, 0, &[]).map(|(idx, _)| idx)
+    }
+
     /// Keep the conversion prompt on seq 0 for Space. Seeds use seqs 1 through 3.
     pub(crate) fn auxiliary_prefix(&mut self, prefix: &[i32]) -> Result<(i32, i32), String> {
         self.prefill_auxiliary(prefix, &[])
@@ -1068,11 +1084,15 @@ impl LlamaRuntime {
         }
         unsafe { (self.api.batch_ext_clear)(self.batch) };
         let mut indices = Vec::with_capacity(items.len());
-        for &(seq_id, tok, pos) in items {
+        for (i, &(seq_id, tok, pos)) in items.iter().enumerate() {
             let idx = unsafe { (self.api.batch_ext_add_token)(self.batch, seq_id, tok) };
-            unsafe {
-                (self.api.batch_ext_set_pos)(self.batch, idx, &pos);
-                (self.api.batch_ext_set_output_logits)(self.batch, idx, true);
+            let accepted = idx >= 0 && unsafe {
+                (self.api.batch_ext_set_pos)(self.batch, idx, &pos)
+                    && (self.api.batch_ext_set_output_logits)(self.batch, idx, true)
+            };
+            if !accepted {
+                release_metrics::record_failure();
+                return Err(format!("llama rejected row {i} (index {idx}), check batch and sequence limits"));
             }
             indices.push(idx);
         }
@@ -1447,6 +1467,35 @@ fn verified_tail_matches_serial_decode_after_a_mismatch() {
         assert_eq!(serial[0], expected);
         assert_eq!(run(batch), serial, "check unverified KV after {reading}");
     }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn paired_predictions_match_separate_prompts_and_keep_conversion() {
+    use crate::completion::Prediction;
+    let Some(mut rt) = test_runtime() else { return };
+    let prefix = rt.tokenize_prompt_str("\u{ee00}ヨテイ\u{ee01}").unwrap();
+    let a = rt.tokenize_prompt_str("\u{ee0a}\u{ee02}明日の\u{ee00}ヨテイ\u{ee01}").unwrap();
+    let b = rt.tokenize("明日の\n予定", true, false).unwrap();
+    let idx = rt.eval_prefix_cached(&prefix).unwrap();
+    assert!(rt.fits_pair(&a, &b));
+    assert!(!rt.fits_pair(&[], &b));
+    assert!(!rt.fits_pair(&a, &[0; 192]));
+    let expected = greedy_token(rt.logits_slice(idx).unwrap());
+    let (first, second) = Prediction::paired(&mut rt, &a, &b).unwrap();
+    assert!(!first.is_empty());
+    for (kind, prompt, paired) in [(Prediction::Reading, a, first), (Prediction::Continuation, b, second)] {
+        let (seq, row) = rt.auxiliary_prefix(&prompt).unwrap();
+        let single = kind.generate(&mut rt, seq, row, prompt.len() as i32, 2).unwrap();
+        assert_eq!(paired.len(), single.len());
+        for (x, y) in paired.iter().zip(single) {
+            assert_eq!(x.text, y.text);
+            assert!((x.mean_log_prob - y.mean_log_prob).abs() < 1e-4);
+        }
+    }
+    assert_eq!(rt.cached_prefix, prefix);
+    let idx = rt.eval_prefix_cached(&prefix).unwrap();
+    assert_eq!(greedy_token(rt.logits_slice(idx).unwrap()), expected);
 }
 
 #[test]
