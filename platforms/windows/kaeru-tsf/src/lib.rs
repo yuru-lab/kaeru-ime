@@ -8,6 +8,8 @@ mod display_attr;
 mod keys;
 #[cfg(windows)]
 mod langbar;
+#[cfg(any(windows, test))]
+mod menu;
 #[cfg(windows)]
 mod pipe_client;
 #[cfg(windows)]
