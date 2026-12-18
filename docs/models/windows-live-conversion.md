@@ -23,7 +23,7 @@ stateDiagram-v2
 ```
 
 On focus or the next periodic refresh, Settings reconciles the conversion radio
-buttons even when a radio retains keyboard focus. In-flight saves and unsaved
+buttons even when a radio or drop-down retains keyboard focus. In-flight saves and unsaved
 text or numeric edits keep their existing refresh guards.
 
 The sibling `kaeru-settings.exe` accepts one of `--live-conversion-read`,
@@ -40,6 +40,7 @@ while showing the menu.
 |---|---|---|
 | Reading | Settings reports off or on | Open with the corresponding check |
 | Reading | Launch or read failure, unexpected exit or timeout | Open with conversion disabled and a hint to check Settings |
+| Open | Popup cannot acquire foreground | Closed. Destroy the temporary owner without tracking a menu |
 | Open | Choose live conversion with known value | Saving. Request the opposite of the displayed value once |
 | Open | Dismiss, other choice or unavailable value | Closed. Only run the selected mode or settings action, if any |
 | Saving | Settings reads the expected value and saves successfully | Closed. Reopen to read again |
@@ -48,7 +49,10 @@ while showing the menu.
 | Closed or Open after timeout | Late result | The receiver is gone. No UI update or retry |
 
 Selection requires an open menu. Other result events cannot reach a different
-invocation through its private channel. A worker holds the DLL while it runs.
+invocation through its private channel. The preference worker and launch worker each occupy one slot.
+A timed-out worker keeps its slot. The next call and DLL unload check can release
+it only after Windows signals that the thread has exited. A busy slot rejects
+another call of the same kind. The shortcut can still run during a stuck read.
 A timed-out save can still commit. Never kill a writer midway or claim rollback.
 
 ## Invariants and guards
@@ -71,3 +75,6 @@ opened app after an upgrade. Verify the separate Windows Options entry opens Set
 Settings invocation keeps the existing [writer and conflict check](../../src/config.rs)
 outside arbitrary TSF hosts. [Button callbacks](https://learn.microsoft.com/en-us/windows/win32/tsf/language-bar)
 and menu callbacks are distinct, so the right mouse button needs an explicit path.
+[TrackPopupMenu](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackpopupmenu#remarks)
+requires a foreground owner for outside-click dismissal and a queued message for
+the next invocation. Check both by dismissing and immediately reopening the menu.

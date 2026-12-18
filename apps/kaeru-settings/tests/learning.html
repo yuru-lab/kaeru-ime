@@ -60,8 +60,14 @@ try {
     check(document.activeElement === $(`[name=live_conversion_enabled][value=${live}]:checked`),
       "Returning from the taskbar must focus the saved conversion choice, expected live=" + live);
   }
+  $('[name=show_candidates_on_second_space]').focus();
+  config = { ...config, live_conversion_enabled: true };
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  check(document.activeElement === $('[name=live_conversion_enabled][value=true]:checked') && !$('[name=show_candidates_on_second_space]'),
+    "A focused timing dropdown must not keep the old conversion mode visible");
   pauseSave = true;
-  $('[name=live_conversion_enabled][value=true]').click();
+  $('[name=live_conversion_enabled][value=false]').click();
   $('[name=private_enabled]').click();
   check($('[name=private_enabled]').checked === config.private_enabled,
     "A busy save must not leave a rejected Private switch in the wrong position");
