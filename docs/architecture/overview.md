@@ -2,6 +2,8 @@
 
 > **Status: as-built, for review.** Drafted from the committed code at `52138d026` as the initial baseline design. After the owner's review this becomes the living architecture doc; from then on, behaviour changes update this doc in the same PR.
 
+> The [security plan](../plans/security-hardening.md) and [input privacy model](../models/input-privacy.md) describe proposed changes to session boundaries and personal data storage.
+
 Kaeru IME is a local-first Japanese and bilingual AI Input Method Editor built around a single OS-agnostic Rust engine and stateful IME controller shared across Linux, macOS, and Windows. All inference, dictionary lookup, personal learning, and configuration storage execute locally without network telemetry ([src/main.rs#L18-L30](https://github.com/yuru-lab/kaeru-ime/blob/52138d026a9e1195c0f25fa8db498ca1c91fd877/src/main.rs#L18-L30)).
 
 ```mermaid

@@ -12,3 +12,4 @@ at each edge, guards with their level, and *Why this shape*.
 | [diagnostic-log.md](diagnostic-log.md) | Resident diagnostic file lifecycle and retention | Current |
 | [release-quality.md](release-quality.md) | Packaged engine verification and release publication | Current |
 | [japanese-preedit.md](japanese-preedit.md) | Japanese typing, prediction and live preview scheduling across the Rust controller and OS timers | Current |
+| [input-privacy.md](input-privacy.md) | Input permissions, session boundaries, learning consent and encrypted storage recovery | Proposed |
