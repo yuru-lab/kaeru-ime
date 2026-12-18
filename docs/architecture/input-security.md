@@ -2,7 +2,13 @@
 
 **Critical 設計案・未実装**。[入力保護の要件](../requirements/input-security.md)を満たすために、本文が通る経路と権限を変更する経路を分ける。対象は配布する IME と設定アプリ。状態遷移と機能別の許可は[入力モデル](../models/input-privacy.md)、保存の確定点は[保管庫モデル](../models/personal-vault.md)を正とする。
 
+## 最初に実装する範囲
+
+[入力欄ごとの判定](../models/input-privacy.md#入力欄ごとの判定)は既存の OS アダプタと Rust コントローラで完結する。属性が変われば現在の入力先だけを失効させ、確定・履歴参照・保存にも同じ判定を使う。設定アプリを起動していなくても動作する。全プロセスへの権限配信、起動証明、追加の常駐プロセスはこの機能に導入しない。
+
 ## プロセスと権限
+
+以下の管理・制御経路は全アプリの手動切替と暗号鍵の一元管理を同時に必要とする場合の検討案。採用は保留し、入力パイプ自体のアクセス制限と切り離す。
 
 ```mermaid
 flowchart LR
@@ -43,17 +49,17 @@ flowchart LR
 
 | アダプタ | 許可の根拠と停止点 |
 |---|---|
-| Windows | `text_service.rs` のテストキー、実キー、フォーカス、編集セッション、タイマーと `popup.rs`。現在の Edit・RichEdit に対する既存の `ES_PASSWORD` または `EM_GETPASSWORDCHAR` の保護信号、secure フラグまたは [InputScope](https://learn.microsoft.com/en-us/windows/win32/api/inputscope/ne-inputscope-inputscope) の IS_PASSWORD、IS_NUMERIC_PASSWORD、IS_NUMERIC_PIN、IS_ALPHANUMERIC_PIN、IS_ALPHANUMERIC_PIN_SET、IS_PRIVATE のいずれかで遮断。名前付き定数で全要素を調べる。照会要求と実行結果の両方を確認し、成功した指定なしと失敗・未実行を分ける。現在の選択範囲を取得できなければ遮断し、文書先頭で代用しない。失効時はローカル復旧、保留リセット、候補クリックも破棄 |
-| macOS | `KaeruInputController.swift` の文字取得、起動・切替・解除、確定、再変換、候補、タイマーと `KaeruBridge.swift` の送信・復旧前に [Secure Event Input](https://developer.apple.com/library/archive/technotes/tn2150/_index.html) と対象を確認。機密時は合成 Enter を送らない。子が変わったら切断前の要求を再送しない |
+| Windows | `text_service.rs` のテストキー、実キー、フォーカス、編集セッション、タイマーと `popup.rs`。現在の Edit・RichEdit に対する既存の `ES_PASSWORD` または `EM_GETPASSWORDCHAR` の保護信号、secure フラグまたは [InputScope](https://learn.microsoft.com/en-us/windows/win32/api/inputscope/ne-inputscope-inputscope) の IS_PASSWORD、IS_NUMERIC_PASSWORD、IS_NUMERIC_PIN、IS_ALPHANUMERIC_PIN、IS_ALPHANUMERIC_PIN_SET のいずれかで遮断。IS_PRIVATE 単独は Private にし、機密指定と併記なら遮断を優先。名前付き定数で全要素を調べる。照会要求と実行結果の両方を確認し、成功した指定なしと失敗・未実行を分ける。現在の選択範囲を取得できなければ遮断し、文書先頭で代用しない。失効時はローカル復旧、保留リセット、候補クリックも破棄 |
+| macOS | `KaeruInputController.swift` の文字取得、起動・切替・解除、確定、再変換、候補、タイマーと `KaeruBridge.swift` の送信・復旧前に [Secure Event Input](https://developer.apple.com/library/archive/technotes/tn2150/_index.html) と対象を確認。機密時は合成 Enter を送らない。Secure Event Input だけではブラウザのプライベート指定を判定しない。子が変わったら切断前の要求を再送しない |
 | Linux | `src/ibus/linux_ffi.rs` のエンジン・接続・focus_in_id・フォーカス世代を束ねる。現行欄に帰属する属性が確定するまで素通し。帰属不明の遅着通知では開かない。[IBus](https://github.com/ibus/ibus/blob/main/src/ibustypes.h) の PASSWORD・PIN・HIDDEN_TEXT は遮断し、PRIVATE ヒントは Private。周辺文の要求前と受動通知のポインタ参照前に検査。確定・選択・タイマー・フォーカス喪失でも再検査 |
 
 **IBus の帰属条件**。現行の [エンジン通知](https://github.com/yuru-lab/kaeru-ime/blob/7077da3b891a896374c5467dd2f82a94738a2446/src/ibus/linux_ffi.rs#L758-L774)にはパスがなく、[上流の ContentType](https://github.com/ibus/ibus/blob/main/bus/inputcontext.c) は書込専用で、[エンジン側](https://github.com/ibus/ibus/blob/main/src/ibusengine.c)には以前の値も残り得る。受信時のフォーカス世代付与、キャッシュ参照、既定値では開けない。まずは一つのバス接続上で一度も他欄・前のフォーカスに使われていない専用エンジンが、一意の実欄への最初の focus-in-id 後、その欄に専属のまま明示的な属性通知を受けた場合だけ許可する。ダミー欄、再利用、順序不明、フォーカス前の属性、未通知では新しい専用インスタンスで確認できるまで遮断。帰属がなくても保護通知は即時に閉じる側にだけ使える。この条件を満たす通常入力が実機で成立するかは未検証。成立しなければ Linux の設計を再検討し、出荷しない。
 
-**境界試験**。TSF 指定なしと Win32 保護の組合せ、先頭が公開で現在選択の照会失敗、同じ実行ファイル・引数の手動起動による登録と個人取得の拒否を試す。IBus は再利用直後に旧欄の公開通知を遅着させ、先頭キーと周辺文を拒否する。別に実際の専用エンジンで公開属性を明示し日本語変換が成功する陽性対照を取る。既存 E2E の通常入力試験を除外・緩和しない。応答停止中の TSF ホストと他アプリの並行動作は[切替試験](../models/input-privacy.md#検証の対応)で確認する。
+**境界試験**。TSF 指定なしと Win32 保護の組合せ、先頭が公開で現在選択の照会失敗、同じ実行ファイル・引数の手動起動による登録と個人取得の拒否（管理接続を採用する場合）を試す。IBus は再利用直後に旧欄の公開通知を遅着させ、先頭キーと周辺文を拒否する。別に実際の専用エンジンで公開属性を明示し日本語変換が成功する陽性対照を取る。既存 E2E の通常入力試験を除外・緩和しない。応答停止中の TSF ホストと他アプリの並行動作は[切替試験](../models/input-privacy.md#検証の対応)で確認する。
 
 ## 推論と確定の境界
 
-`PrivacyMode` は [許可表](../models/input-privacy.md#許可表)から Rust 側で導出。`Sensitive` には要求を作る経路がない。`Private` 用の要求は現在の読み、明示した変換種別、公開辞書、取消識別子だけを受け取る。個人索引を含む `Session` の複製、既存の外部辞書を混ぜたフォールバック、先読み結果の昇格は禁止する。`Normal` でも鍵や同意がない情報は渡さない。設定、統計、履歴のファイル再読込を打鍵経路から外す。
+`PrivacyMode` は [許可表](../models/input-privacy.md#許可表)から Rust 側で導出。`Sensitive` には要求を作る経路がない。`Private` 用の要求は現在の読み、明示した変換種別、公開辞書、取消識別子だけを受け取る。個人索引を含む `Session` の複製、既存の外部辞書を混ぜたフォールバック、先読み結果の昇格は禁止する。`Normal` でも鍵や設定で利用を許可されていない情報は渡さない。設定、統計、履歴のファイル再読込を打鍵経路から外す。
 
 既存の仕事 ID に入力先・世代を束ね、`Predictions::start / take_full / result`、同期 Space、英語、校正、再ランキング、補助モデルも同じ境界で扱う。失効は推論ロックの外で通知する。各ランタイムを所有するワーカーが実行終了時に全系列・接頭辞・下書き・補助キャッシュの破棄を確認し、次の用途へ貸す。中断・エラー時も必ず通す。再利用条件は[実行中の仕事](../models/input-privacy.md#モードとイベント)に従う。
 

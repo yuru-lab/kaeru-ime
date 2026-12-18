@@ -13,4 +13,4 @@ at each edge, guards with their level, and *Why this shape*.
 | [release-quality.md](release-quality.md) | Packaged engine verification and release publication | Current |
 | [japanese-preedit.md](japanese-preedit.md) | Japanese typing, prediction and live preview scheduling across the Rust controller and OS timers | Current |
 | [input-privacy.md](input-privacy.md) | Input permissions, session revocation and commit acknowledgements | Proposed |
-| [personal-vault.md](personal-vault.md) | Key access, consent, encrypted persistence, migration and recovery | Proposed |
+| [personal-vault.md](personal-vault.md) | Key access, learning preferences, encrypted persistence, migration and recovery | Proposed |
