@@ -707,3 +707,19 @@ For a separate diagnostic, instrument the Linux test process only. Wrap `GOMP_ba
 | 3 | 24.41 → 11.04 | 25.60 → 11.05 | 25.00 → 11.05 | 343 → 233 |
 
 Under competition both orders showed less aggregate barrier time. Without competition the direction varied. With three competitors the team spent most of its time at one worker, where ggml bypasses the barrier. This limits the impact of any synchronization improvement on overall conversion time. Native macOS and Windows timing, GPU paths and other inference engines remain unverified.
+
+## Commit and dictionary isolation
+
+Compared the shared commit path with `0092ad5` using Kaeru Large Q5_K_M, Linux CPU, four threads, beam setting 1 and the [paired Space procedure](#verified-kana-tails). Both processes used the same lexicon and libllama. Each case started in a new private context with learning off. This isolates candidate generation from personalization. Dictionary changes, learning and commit behavior require separate tests.
+
+| Inputs | Top 1 / 3 / 10 on both | Median Space (ms) | Mean Space (ms) | p95 Space (ms) |
+|---|---|---:|---:|---:|
+| 360 clean | 337 / 345 / 348 | 48.50 → 48.19 | 57.37 → 57.14 | 106.30 → 105.95 |
+| 130 typo | 47 / 72 / 72 | 66.42 → 68.22 | 74.74 → 74.69 | 134.69 → 135.83 |
+| 490 combined | 384 / 417 / 420 | 52.96 → 53.49 | 61.98 → 61.80 | 130.21 → 132.03 |
+
+All 490 ordered lists matched, with 6,653 decode calls per build and no inference failures or budget overruns. The median paired change was +0.12 ms. The typo median and combined p95 rose slightly. The results do not establish a general speedup.
+
+The 100-case release check scored 89.7 for both builds in both conditions. With processes pinned to logical CPUs 2, 4, 6 and 8, short-input p95 was 94.85 → 94.55 ms alone and 155.54 → 152.95 ms with two competing CPU workers. Key p95 stayed under 0.16 ms. These are single runs. Normal and live Space also matched immediate conversion with one search per input. In the paced check, Space reused 197 of 223 prompt tokens.
+
+An isolated Linux IBus run exercised 19 scenarios with the real model, including dictionary registration, history reload, live Enter and a guarded replacement after two commits. In a separate context-free probe, the model's first choice for `だい３しゃ` remained `第3社`. Looking up the spoken number and verifying the resulting spelling restored `第3者` and `第３者` at positions two and three. This input is outside the paired 490. Native macOS and Windows behavior remains unverified.

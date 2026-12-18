@@ -14,7 +14,21 @@
 | 生のキー列、かな、カーソル | 親の `ComposingState.buf`（`PreeditBuffer`） | キー判定・描画・確定。親が編集後の読みと末尾の状態を渡す |
 | 表示世代、表示用の先頭、現在の候補、選択位置 | `Prediction::step` | 表示・キー判定は射影。選択位置は Selecting だけが持つ |
 | 予約・期限・候補生成開始時刻・必要な仕事 | `Prediction::step` | OS のタイマーは予約の写し。OS は仕事の有効性を決めない |
+| 本変換の候補と選択位置 | 探索中は `CandidatePool` が候補を集約し、結果を受け取った親の `ConvertingState` が表示と選択を管理する | 単漢字・異体字は順位付きの索引から取得する。探索側は選択・確定状態を持たない |
 | モデルと KV キャッシュ、物理的な実行・結果置き場 | セッションの推論実行先 | 依頼の不変な写しを読み、仕事 ID 付きの結果を返す。編集状態に書き込めない |
+
+## 確定と学習の境界
+
+| 状態とイベント | 遷移と副作用 |
+|---|---|
+| 未確定の版に有効な候補を指定 | `Engine` が版と候補を検証し、一度だけ確定済みにする。表示用の `ActiveSession` は確定フラグを持たない。同じ版と文字列の再送は同じ応答だけを返し、別の候補や古い版は拒否する |
+| 公開・学習有効・読みを検証できた確定 | `Session` が直前の表記を一度だけ消費する。履歴に全文・文節・隣接語をまとめて記録し、個人索引に反映する。次の連鎖には末尾の文節を使う |
+| 補正元の誤入力、未検証の読み、秘密らしい文字列、学習無効 | 学習せずに連鎖を切る。候補の生成・選択・キャンセルだけでは記録しない |
+| 入力先の変更、フォーカス解除、リセット、周辺テキストの移動、権限境界 | 現在の入力先にだけ属する連鎖・短期の話題語・校正・補完を失効させる。非アクティブな入力先の通知で他の入力先の連鎖は消さない |
+| 設定・追加辞書・履歴の変更 | キー、候補選択、結果回収の前に変更を検出する。予約と推論を破棄してから設定・個人索引を更新する。編集中の読みを保ち、変換中も読みへ戻す。古い候補は確定しない |
+| プライベートへの移行 | 周辺文脈と予測を破棄し、読みだけを保持する。プライベート中は学習・自動予測・文脈蓄積を行わない。公開へ戻すときは入力を引き継がない。パスワード・PIN は未確定入力自体を破棄する |
+
+登録辞書の読みが完全一致した場合は、登録順の先頭候補群をモデル採点と履歴から保護する。プライベート入力時は候補探索、予測、再採点の全段階で個人索引を参照しない。
 
 ## 制御状態とデータ
 
@@ -88,9 +102,26 @@ stateDiagram-v2
 | 本変換 | Space・変換キー・ライブの通常 Tab。現在の原文と左右文脈を親に渡して Closed。親は下記の規則で本変換を引き取り、成功で Converting、失敗なら原文から新しい Editing に戻しエラーを返す。旧予約を再利用しない |
 | 終了 | 未選択の Esc、reset、focus_out、機密入力への移行、モード離脱、切断・破棄。確定せず Closed。OS が確定を求める場合は先に Commit を送る |
 
-**キー分類の優先順**　選択中の文字追加は上記の確定、選択中の Backspace は解除、Delete は編集。通常 Tab はインラインのみで候補があれば直接採用、それ以外は選択。ライブの通常 Tab は候補数によらず本変換、Shift+Tab は逆巡回。↑ は未選択なら Keep、先頭なら Release、途中なら Select で一つ前を選択する。通常の通過キーや編集中の PageUp/Down は Keep。未知のコマンドを Keep に丸めず、新しい列挙子には明示的な分類を要する。
+**キー分類の優先順**　選択中の文字追加は上記の確定、選択中の Backspace は解除、Delete は編集。private の通常 Tab は予測のない場合は原文を確定する。その他の通常 Tab はインラインのみで候補があれば直接採用、それ以外は選択。ライブの通常 Tab は候補数によらず本変換、Shift+Tab は逆巡回。↑ は未選択なら Keep、先頭なら Release、途中なら Select で一つ前を選択する。通常の通過キーや編集中の PageUp/Down は Keep。未知のコマンドを Keep に丸めず、新しい列挙子には明示的な分類を要する。
 
-**確定の優先順**　有効なクリック先または直接採用対象、手動選択、ライブの全文一致候補、許可された未一致時の本変換、原文の順。未一致時は未完成の末尾も含む確定読みと生キー列を渡し、失敗・空なら原文。通常の未選択 Enter は原文。クリックは表示した候補集合の識別子と位置を照合し、失効していれば無操作。学習は親が確定した読みと表記に対して許可時のみ行う。日本語の補完は確定時に辞書・かな・読み照合から全文の読みを確認する。確認できない続きを入力途中の読みで学習しない。
+**確定の優先順**　有効なクリック先または直接採用対象、手動選択、ライブの全文一致候補、許可された未一致時の本変換、原文の順。未一致時は未完成の末尾も含む確定読みと生キー列を渡し、失敗・空なら原文。通常の未選択 Enter は原文。クリックは表示した候補集合の識別子と位置を照合し、失効していれば無操作。学習は親が確定した読みと表記に対して許可時のみ行う。日本語の補完は確定時に辞書・かな・読み照合から全文の読みを確認する。確認できない続きを入力途中の読みで学習しない。補正由来の表記は非同期の表示候補と一緒に受け渡し、手動選択・解除で推論の予約を失効させた後も、手動変形と同様にその読みで学習しない。
+
+### 親の確定処理
+
+親は表示中の候補から確定対象を決め、権利を検証してから一度だけ確定する。Enter・Tab・番号・クリック・次文字による確定は同じ経路を通り、通常とライブの差は対象の決定までとする。
+
+| 条件 | 遷移と効果 |
+|---|---|
+| 非表示・範囲外・古い一覧 ID・期限切れのクリック、本変換の失効した版 | 確定・文脈更新・学習なし。次の編集を変更しない |
+| 文節の手動変形 | Session が新しい文節候補と全文候補を同じ版で作成する。フォーカス移動でも手動変形を保持し、候補の一部に手動変形があれば全文を学習しない |
+| 有効な本変換 | Session が選択表記を確定して学習する。手動変形だけで作った表記は学習しない |
+| 有効な補完・確定後予測、部分確定 | 読みが確認できた範囲だけ学習対象にする。複数の登録読みがある補完は完全一致を優先し、一意に定まらない続きを推定しない。補正前の読み、未確定の残りは学習しない |
+| 受理した確定 | 確定した表記を一度だけ文脈に追記し、直前の校正保留を捨てる。公開入力で校正が有効なら直前の変換と今回の右文脈を校正用に保留する。登録辞書の確定表記と誤入力補正を再校正対象にしない |
+| 確定後 | 通常は Idle。入力モード切替時は表示中の表記を確定して予測・校正・連鎖を消去。次文字があれば新しい編集、部分確定は残りを新しい版で本変換し、失敗時も残りの読みを編集中に戻す。確定済みの接頭部を再送しない |
+| 変換中の履歴削除 | 公開入力・履歴有効・有効な版でだけ削除する。削除成功時は旧一覧と文節を失効させ、原文の編集に戻す |
+| 文脈校正の採用 | 保留を一度だけ取り出し、公開入力・校正有効・直前の本文一致・30 秒以内を確認。ショートカットを押したときだけ同音候補をモデルで照合し、成立時だけ差し替えを要求する |
+| 差し替え要求 → 本文の確認待ち | OS 側は選択範囲が空で直前の文字列が完全に一致した場合に限り置換する。Linux は文字数、macOS と Windows は照合対象の UTF-16 長を使う。フォーカス解除で未採用の補完を確定しない |
+| 確認待ち → 消費・失効 | 同じ入力先の次の周辺テキストが置換後の末尾に一致した場合だけ補正語を学習する。本文不一致・次の編集・設定変更・フォーカス変更・期限切れなら学習しない。確認通知を返さないアプリでも置換要求だけでは学習しない |
 
 ### 予約・発火・回収の処理
 
@@ -120,7 +151,7 @@ stateDiagram-v2
 | 状態 | 条件と遷移 |
 |---|---|
 | RescoreContext | 通常候補を再採点して ResolveAnchor |
-| ResolveAnchor | 同音語などの採点基準をここで一度だけ保存する。通常首位がなければ完全一致の辞書とラティスを試し、補正を評価する場合は最後に元の読みを比較対象にする。明示的な処理、補正禁止、分割済み、読み制約付き探索以外なら EnrichCandidates。それ以外は EvaluateTypo |
+| ResolveAnchor | 数字表記が有効なら、かなと数字が混ざる読みの数をかなに展開して辞書を一度照合する。対応する漢数字が一意で、数字へ戻して読みが検証できる語だけを通常の辞書候補に含める。登録語・推論首位の扱いは変えない。同音語などの採点基準をここで一度だけ保存する。通常首位がなければ完全一致の辞書とラティスを試し、補正を評価する場合は最後に元の読みを比較対象にする。明示的な処理、補正禁止、分割済み、読み制約付き探索以外なら EnrichCandidates。それ以外は EvaluateTypo |
 | EvaluateTypo | 専用タグに対応し、打鍵から再現した 5〜24 文字のかななら VerifyCorrection。短い語・読みだけの再変換・タグ非対応は辞書に基づく ExpandReadings |
 | VerifyCorrection | EE09 と通常首位の下書きを同じバッチで評価する。一致した KV は保持し、最初の相違から逐次生成する。終端に達したら主案と次点トークンの証拠を検査する。手動案の読みが異なるか確信度が低ければ、語の候補も残す。通常案と一致した場合は両方の根拠が弱いときだけ語の探索を続ける。それ以外は助詞・語尾だけを残す。期限内で読みの候補が残れば ExpandReadings、それ以外は EnrichCandidates |
 | ExpandReadings | 最大 2 読みのそれぞれで、終端まで生成した候補をスコアで比較してから手動案を選ぶ。読みの裏付けがありモデルが強く支持した語尾は自然さの差が小さくても手動選択を許す。EnrichCandidates に進む |
@@ -217,7 +248,7 @@ stateDiagram-v2
 
 ## OS への通知
 
-- 日本語編集中の予約は `poll_after_ms` と `poll_id` の組で返す。起動時に表示解禁前なら初回は解禁時刻、そうでなければ 10 ms 後、以降はライブで 5 ms、通常で 15 ms を上限に、起動から 1600 ms の期限まで照会する。`handled=false` の再予約は表示を変更しない。`timer_failed` は該当する `poll_id` を返す。編集中のクリックは `lookup.candidate_id` を添える。英数・確定後予測・本変換の照会にはこの予約を使わない。
+- 日本語編集中の予約は `poll_after_ms` と `poll_id` の組で返す。起動時に表示解禁前なら初回は解禁時刻、そうでなければ 10 ms 後、以降はライブで 5 ms、通常で 15 ms を上限に、起動から 1600 ms の期限まで照会する。`handled=false` の再予約は表示を変更しない。`timer_failed` は該当する `poll_id` を返す。編集中・本変換・確定後予測のクリックは `lookup.candidate_id` を添える。英数・確定後予測・本変換の照会にはこの予約を使わない。
 - macOS は未確定文字列がある間、Space・変換キーで周辺テキストを取り直さない。Rust が周辺テキストを受け付けるのは Idle のみで、編集中は開始時の左右文脈を使う。macOS は子プロセスの世代と取り消し済みの作業を通信前後に確認する。Windows は接続ごとに入力先を分離し、切断時に破棄する。[TSF の状態](windows-tsf-composition.md) も参照。
 - Linux では GLib の登録番号と、最後に表示した一覧の ID を使う。IBus のクリック通知が渡すのは位置だけなので、一覧を描き替えた後に届く旧一覧の同じ行へのクリックは識別できない。非表示の一覧と無効な位置へのクリックは受け付けない。
 
@@ -243,18 +274,19 @@ stateDiagram-v2
 
 | # | 根拠 | 種別 | 参照 | 見直す条件 |
 |---|---|---|---|---|
-| G1 | 選択中と停止待ちでは Poll の効果が違う | rule | [遷移](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L268-L425)、[66 セル](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L615-L693) | 編集イベントや状態の追加 |
-| G2 | 推論処理中も次の打鍵と削除に応答する必要がある | requirement | [実行と中断](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L427-L581)、[実行を止めるテスト](https://github.com/yuru-lab/kaeru-ime/blob/82b910688e95717203e0cceffbd3a5173c69a3c8/src/ibus/tests.rs#L1893-L1937) | モデル所有者や通信経路の変更 |
-| G3 | 「明日な」で ↓ や逆巡回をすると「明日」だけが確定する不具合があった | incident | [全文条件](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L243-L266)、[回帰テスト](https://github.com/yuru-lab/kaeru-ime/blob/82b910688e95717203e0cceffbd3a5173c69a3c8/src/ibus/tests.rs#L1866-L1891) | 部分変換の保持や確定規則の変更 |
-| G4 | 遅れて届く旧予約が現在の結果を消費すると次の更新が失われる | incident | [照合と回収](https://github.com/yuru-lab/kaeru-ime/blob/82b910688e95717203e0cceffbd3a5173c69a3c8/src/ibus/controller.rs#L859-L923)、[タイマーのテスト](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L696-L833) | OS が予約の一意性を保証する場合 |
-| G5 | 通常表示の待ち時間と本変換を重ねる。Space は同じ結果を引き取り、編集後の推論では一致する KV を使える | measurement | [計測](../BENCHMARKS.md#shared-conversion)、[予約](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L284-L325)、[系列の分離](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L887-L1076) | 推論時間やモデルの系列数の変更 |
-| G6 | 編集中に周辺テキストを送っても左右文脈は更新されない | rule | [受理条件](https://github.com/yuru-lab/kaeru-ime/blob/82b910688e95717203e0cceffbd3a5173c69a3c8/src/ibus/controller.rs#L1670-L1686)、[macOS の同期](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/platforms/macos/KaeruIME/KaeruInputController.swift#L330-L340) | 編集中に文脈を更新する場合 |
-| G7 | 推論中の Space と回収後の Space は、いずれも同じ本変換を一度だけ使える | measurement | [引き取り](https://github.com/yuru-lab/kaeru-ime/blob/65c36422bbc79c5e2765700073441d8352106c55/src/interaction/mod.rs#L29-L140)、[検索回数の検査](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/scripts/typing_bench.py#L147-L174) | 探索条件や文脈の変更 |
-| G8 | 無入力時はモデルを解放し辞書と再開に必要な情報を保持する | rule | [モデルの遷移](https://github.com/yuru-lab/kaeru-ime/blob/65c36422bbc79c5e2765700073441d8352106c55/crates/kaeru-engine/src/decoder.rs#L179-L227)、[待機処理](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L436-L460) | 再読込時間やメモリ制約の変更 |
-| G9 | 通常入力で毎回候補生成まで進めると CPU 使用時間が増え、次の読みで再利用できる KV が減る | measurement | [打鍵間隔を設けた計測](../BENCHMARKS.md#inference-while-typing)、[生成開始と中断のテスト](https://github.com/yuru-lab/kaeru-ime/blob/06a92e84e2ee3835697898fbfcf95d1eb90c10d2/src/ibus/prediction.rs#L752-L790) | 機種ごとの電力や速度が判明したとき |
+| G1 | 選択中と停止待ちでは Poll の効果が違う | rule | [遷移](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/prediction.rs#L292-L449)、[66 セル](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/prediction.rs#L681-L759) | 編集イベントや状態の追加 |
+| G2 | 推論処理中も次の打鍵と削除に応答する必要がある | requirement | [実行と中断](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/prediction.rs#L451-L615)、[実行を止めるテスト](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/tests.rs#L1906-L1950) | モデル所有者や通信経路の変更 |
+| G3 | 「明日な」で ↓ や逆巡回をすると「明日」だけが確定する不具合があった | incident | [全文条件](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/prediction.rs#L267-L290)、[回帰テスト](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/tests.rs#L1879-L1904) | 部分変換の保持や確定規則の変更 |
+| G4 | 遅れて届く旧予約が現在の結果を消費すると次の更新が失われる | incident | [照合と回収](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/controller.rs#L934-L1004)、[タイマーのテスト](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/prediction.rs#L762-L899) | OS が予約の一意性を保証する場合 |
+| G5 | 通常表示の待ち時間と本変換を重ねる。Space は同じ結果を引き取り、編集後の推論では一致する KV を使える | measurement | [計測](../BENCHMARKS.md#shared-conversion)、[予約](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/prediction.rs#L308-L349)、[系列の分離](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L887-L1076) | 推論時間やモデルの系列数の変更 |
+| G6 | 編集中に周辺テキストを送っても左右文脈は更新されない | rule | [受理条件](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/controller.rs#L1745-L1770)、[macOS の同期](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/platforms/macos/KaeruIME/KaeruInputController.swift#L330-L340) | 編集中に文脈を更新する場合 |
+| G7 | 推論中の Space と回収後の Space は、いずれも同じ本変換を一度だけ使える | measurement | [引き取り](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/interaction/mod.rs#L30-L193)、[検索回数の検査](https://github.com/yuru-lab/kaeru-ime/blob/d2d0a9b2f01bee312e4a9c6757f484186686ea02/scripts/typing_bench.py#L147-L174) | 探索条件や文脈の変更 |
+| G8 | 無入力時はモデルを解放し辞書と再開に必要な情報を保持する | rule | [モデルの遷移](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/crates/kaeru-engine/src/decoder.rs#L178-L226)、[待機処理](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/prediction.rs#L460-L484) | 再読込時間やメモリ制約の変更 |
+| G9 | 通常入力で毎回候補生成まで進めると CPU 使用時間が増え、次の読みで再利用できる KV が減る | measurement | [打鍵間隔を設けた計測](../BENCHMARKS.md#inference-while-typing)、[生成開始と中断のテスト](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/prediction.rs#L818-L856) | 機種ごとの電力や速度が判明したとき |
 | G10 | 補完が首位に来ても、Space とライブは読み全体の変換を使う。補完を選ぶまでは確定も学習もしない | measurement | [文脈を変えた比較](../BENCHMARKS.md#left-context-and-completion)、[順位決定](../../crates/kaeru-engine/src/ranking.rs)、[表示候補](../../src/interaction/ranking.rs) | 未選択の補完を Enter や Space で採用する仕様に変えるとき |
-| G11 | 補正先の読みを検証できたときだけ、通常の首位に対する自然さの差を使う。確定時に誤った読みを記録しない | measurement | [候補生成の比較](../BENCHMARKS.md#candidate-generation)、[補正の探索](https://github.com/yuru-lab/kaeru-ime/blob/d7261eee4d1f69137afbc5412ba9246063332949/crates/kaeru-engine/src/decoder.rs#L1266-L1465)、[読み照合](https://github.com/yuru-lab/kaeru-ime/blob/bc2fc43e138a7c3b525b5eb67066bd2c51ed5651/crates/kaeru-engine/src/reading_cursor.rs#L424-L551)、[比較対象の決定](https://github.com/yuru-lab/kaeru-ime/blob/bc2fc43e138a7c3b525b5eb67066bd2c51ed5651/crates/kaeru-engine/src/conversion_fsm.rs#L678-L784)、[再採点後の比較](https://github.com/yuru-lab/kaeru-ime/blob/bc2fc43e138a7c3b525b5eb67066bd2c51ed5651/crates/kaeru-engine/src/conversion_fsm.rs#L147-L197) | 許可する編集や確定時の学習を変更するとき |
-| G12 | CPU が競合すると同期の待ち時間だけで変換期限を超え得る。完了した本変換を補完のロック待ちに戻さない | measurement | [負荷試験](../BENCHMARKS.md#cpu-contention)、[初回推論と復帰](../BENCHMARKS.md#cpu-team-recovery)、[並列数の遷移](https://github.com/yuru-lab/kaeru-ime/blob/08c1d9b0a8bb5a4df0e7238cb549e02462243f0a/crates/kaeru-engine/src/parallelism.rs#L4-L79)、[補完の分岐](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/completion.rs#L78-L213)、[補完の選択](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/decoder.rs#L3877-L3925)、[個別推論との比較](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L1474-L1499)、[引き取りの検査](https://github.com/yuru-lab/kaeru-ime/blob/65c36422bbc79c5e2765700073441d8352106c55/src/interaction/tests.rs#L419-L501) | CPU 構成、推論ランタイム、待機設定の変更 |
-| G13 | 先読みは並列数が上限にあるときだけ使い、通常の探索と一致した行だけを採用する | measurement | [速度と精度](../BENCHMARKS.md#verified-kana-tails)、[容量制限](https://github.com/yuru-lab/kaeru-ime/blob/d3b4f092d19c106b8c7addba26499e41d75570d0/crates/kaeru-engine/src/llama_ffi.rs#L748-L763)、[照合](https://github.com/yuru-lab/kaeru-ime/blob/d7261eee4d1f69137afbc5412ba9246063332949/crates/kaeru-engine/src/decoder.rs#L2621-L2636)、[実モデル比較](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L1418-L1470) | モデル、トークナイザ、バッチ処理、CPU 構成の変更 |
+| G11 | 補正先の読みを検証できたときだけ、通常の首位に対する自然さの差を使う。確定時に誤った読みを記録しない | measurement | [候補生成の比較](../BENCHMARKS.md#candidate-generation)、[補正の探索](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/crates/kaeru-engine/src/decoder.rs#L1229-L1427)、[読み照合](https://github.com/yuru-lab/kaeru-ime/blob/bc2fc43e138a7c3b525b5eb67066bd2c51ed5651/crates/kaeru-engine/src/reading_cursor.rs#L424-L551)、[比較対象の決定](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/crates/kaeru-engine/src/conversion_fsm.rs#L675-L798)、[再採点後の比較](https://github.com/yuru-lab/kaeru-ime/blob/bc2fc43e138a7c3b525b5eb67066bd2c51ed5651/crates/kaeru-engine/src/conversion_fsm.rs#L147-L197) | 許可する編集や確定時の学習を変更するとき |
+| G12 | CPU が競合すると同期の待ち時間だけで変換期限を超え得る。完了した本変換を補完のロック待ちに戻さない | measurement | [負荷試験](../BENCHMARKS.md#cpu-contention)、[初回推論と復帰](../BENCHMARKS.md#cpu-team-recovery)、[並列数の遷移](https://github.com/yuru-lab/kaeru-ime/blob/08c1d9b0a8bb5a4df0e7238cb549e02462243f0a/crates/kaeru-engine/src/parallelism.rs#L4-L79)、[補完の分岐](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/completion.rs#L78-L213)、[補完の選択](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/crates/kaeru-engine/src/decoder.rs#L3830-L3878)、[個別推論との比較](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L1474-L1499)、[引き取りの検査](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/interaction/tests.rs#L419-L502) | CPU 構成、推論ランタイム、待機設定の変更 |
+| G13 | 先読みは並列数が上限にあるときだけ使い、通常の探索と一致した行だけを採用する | measurement | [速度と精度](../BENCHMARKS.md#verified-kana-tails)、[容量制限](https://github.com/yuru-lab/kaeru-ime/blob/d3b4f092d19c106b8c7addba26499e41d75570d0/crates/kaeru-engine/src/llama_ffi.rs#L748-L763)、[照合](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/crates/kaeru-engine/src/decoder.rs#L2584-L2599)、[実モデル比較](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L1418-L1470) | モデル、トークナイザ、バッチ処理、CPU 構成の変更 |
+| G14 | 確定操作の違いで学習回数を変えない。入力先・辞書・権限が変わったとき、以前の推論や選択を次の入力に使わない | rule | [確定経路](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/tests.rs#L2154-L2257)、[辞書・履歴更新](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/tests.rs#L2431-L2504)、[実測](../BENCHMARKS.md#commit-and-dictionary-isolation) | 確定方法・設定監視・候補識別子の変更 |
 
 **除外した設計**　独立した予約フラグの併用（G1）、Swift 側の応答破棄だけに頼る方式（G2、G4）、表示用の先頭を候補として共有する方式（G3）。
