@@ -56,6 +56,17 @@ struct KaeruAction: Decodable {
     let poll_id: UInt64?
     var session: UUID? // Local process identity, assigned under the bridge lock.
     let state: KaeruStateSync?
+
+    // The daemon counts Unicode scalars. IMK ranges count UTF-16 code units.
+    func replacementRange(at selection: NSRange) -> NSRange? {
+        guard let count = delete_surrounding_chars, (1...256).contains(count),
+              let expected = delete_expected_text, expected.unicodeScalars.count == count,
+              let text = commit_text, !text.isEmpty,
+              selection.location != NSNotFound, selection.length == 0 else { return nil }
+        let length = expected.utf16.count
+        guard selection.location >= length else { return nil }
+        return NSRange(location: selection.location - length, length: length)
+    }
 }
 
 // MARK: - Persistent Child-Process Bridge to `kaeru-ime ibus-stdio --user-config`

@@ -10,7 +10,7 @@ pub(crate) struct Popup<'a> {
     pub converted: Vec<String>,
     pub reading: &'a str,
     pub confidence: f32,
-    pub protected: bool,
+    pub protected: usize,
 }
 
 impl<'a> Popup<'a> {
@@ -20,7 +20,7 @@ impl<'a> Popup<'a> {
             converted,
             reading,
             confidence: 0.,
-            protected: false,
+            protected: 0,
         }
     }
 
@@ -54,7 +54,7 @@ impl<'a> Popup<'a> {
                 text.as_str(),
                 Evidence {
                     anchor: i == 0,
-                    protected: i == 0 && self.protected,
+                    protected: i < self.protected,
                     prior: if i == 0 {
                         strength
                     } else {
@@ -154,6 +154,20 @@ impl<'a> Popup<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_registrations_keep_their_order_after_popup_rescoring() {
+        let mut popup = Popup::new(vec!["箸".into(), "波志".into(), "橋".into()], "はし");
+        popup.protected = 2;
+        let words = popup.rank(
+            vec!["橋".into(), "箸".into(), "波志".into()],
+            &[5., 1., 1.],
+            &[],
+            &[],
+            3,
+        );
+        assert_eq!(words, ["箸", "波志", "橋"]);
+    }
 
     #[test]
     fn context_can_reverse_the_choice_without_extra_generation() {

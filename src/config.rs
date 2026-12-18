@@ -712,37 +712,45 @@ fn resolve_settings_app_binary() -> Option<PathBuf> {
 pub struct UserConfigHandle {
     path: Option<PathBuf>,
     last_sig: Option<(SystemTime, u64)>,
+    extra_signatures: Vec<Option<(SystemTime, u64)>>,
     last_reload_error: Option<Cause>,
     config: Arc<UserConfig>,
 }
 
 impl UserConfigHandle {
     pub fn in_memory(config: UserConfig) -> Self {
+        let config = config.sanitized();
         Self {
             path: None,
             last_sig: None,
+            extra_signatures: config
+                .extra_dictionaries
+                .iter()
+                .map(|p| Self::signature(p))
+                .collect(),
             last_reload_error: None,
-            config: Arc::new(config.sanitized()),
+            config: Arc::new(config),
         }
     }
 
+    fn signature(path: &str) -> Option<(SystemTime, u64)> {
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
     pub fn load_default_or_create() -> Self {
-        Self::load(None)
+        Self::load(default_config_path(), None)
     }
 
     pub fn for_resident(mode: Mode) -> Self {
-        Self::load(Some(mode))
+        Self::load(default_config_path(), Some(mode))
     }
 
-    fn load(mode: Option<Mode>) -> Self {
-        let mut handle = Self {
-            path: default_config_path(),
-            last_sig: None,
-            last_reload_error: None,
-            config: Arc::new(UserConfig::default()),
-        };
+    pub(crate) fn load(path: Option<PathBuf>, mode: Option<Mode>) -> Self {
+        let mut handle = Self::in_memory(UserConfig::default());
+        handle.path = path;
         let Some(path) = handle.path() else {
-            return Self::in_memory(UserConfig::default());
+            return handle;
         };
         // A custom config named "logs" must not be replaced by the log directory.
         let can_log = path
@@ -776,16 +784,27 @@ impl UserConfigHandle {
 
     pub fn reload_if_changed(&mut self) -> bool {
         let result = self.try_reload();
-        if result == Ok(false) {
-            return false;
+        let paths = &self.config.extra_dictionaries;
+        let mut changed = result == Ok(true);
+        if changed {
+            self.extra_signatures = paths.iter().map(|p| Self::signature(p)).collect();
+        } else {
+            for (path, previous) in paths.iter().zip(&mut self.extra_signatures) {
+                let current = Self::signature(path);
+                changed |= *previous != current;
+                *previous = current;
+            }
         }
-        // Idle keystrokes retry an unreadable config. Do not log their timing.
+        if result == Ok(false) {
+            return changed;
+        }
+        // Keystrokes retry an unreadable config. Do not log their timing.
         let cause = result.err();
         if cause.is_none() || self.last_reload_error != cause {
             log(LogEvent::ConfigReload { cause });
             self.last_reload_error = cause;
         }
-        result.is_ok()
+        changed
     }
 
     fn try_reload(&mut self) -> Result<bool, Cause> {

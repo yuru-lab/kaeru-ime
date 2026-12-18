@@ -9,7 +9,7 @@ use kaeru_engine::llama_ffi::GenerationGate;
 const AMBIGUOUS_PAUSE: Duration = Duration::from_millis(110);
 
 // Never restart the counter on focus, reset or a return to the same spelling.
-fn fresh() -> u64 {
+pub(super) fn fresh() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -50,12 +50,27 @@ impl Timer {
 }
 
 #[derive(Clone, Debug, Default)]
+pub(super) struct Output {
+    words: Vec<String>,
+    repairs: Vec<String>,
+}
+
+impl From<Vec<String>> for Output {
+    fn from(words: Vec<String>) -> Self {
+        Self {
+            words,
+            repairs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 enum Choices {
     #[default]
     None,
     Light(Vec<String>, Vec<f32>),
-    Popup(Vec<String>),
-    Live(Vec<String>),
+    Popup(Output),
+    Live(Output),
     Transform(String),
 }
 
@@ -63,7 +78,8 @@ impl Choices {
     fn words(&self) -> &[String] {
         match self {
             Self::None => &[],
-            Self::Light(items, _) | Self::Popup(items) | Self::Live(items) => items,
+            Self::Light(items, _) => items,
+            Self::Popup(out) | Self::Live(out) => &out.words,
             Self::Transform(word) => std::slice::from_ref(word),
         }
     }
@@ -118,7 +134,7 @@ pub(super) enum Event {
     Convert,
     Poll {
         id: u64,
-        result: Option<Vec<String>>,
+        result: Option<Output>,
         complete: bool,
     },
     TimerFailed(u64),
@@ -141,6 +157,14 @@ impl Prediction {
     pub fn words(&self) -> &[String] {
         self.choices().words()
     }
+    pub fn can_learn(&self, text: &str) -> bool {
+        match self.choices() {
+            Choices::Transform(_) => false,
+            Choices::Popup(out) | Choices::Live(out) => !out.repairs.iter().any(|t| t == text),
+            Choices::None | Choices::Light(..) => true,
+        }
+    }
+
     pub fn priors(&self) -> &[f32] {
         match self.choices() {
             Choices::Light(_, scores) => scores,
@@ -240,14 +264,14 @@ impl Prediction {
         Phase::Running(choices, Timer::new(first), job)
     }
 
-    fn settle(&mut self, kind: Request, result: Vec<String>, complete: bool) -> Phase {
-        let result = if result.iter().any(|s| s.trim().is_empty()) {
-            vec![]
+    fn settle(&mut self, kind: Request, result: Output, complete: bool) -> Phase {
+        let result = if result.words.iter().any(|s| s.trim().is_empty()) {
+            Output::default()
         } else {
             result
         };
         if kind == Request::Live {
-            if let Some(text) = result.first() {
+            if let Some(text) = result.words.first() {
                 self.prefix = Some(Arc::new(Prefix {
                     reading: self.reading.clone(),
                     text: text.clone(),
@@ -258,8 +282,8 @@ impl Prediction {
             }
             return Phase::Editing(Choices::None);
         }
-        Phase::Editing(Choices::Popup(if result.is_empty() {
-            self.words().to_vec()
+        Phase::Editing(Choices::Popup(if result.words.is_empty() {
+            self.words().to_vec().into()
         } else {
             result
         }))
@@ -370,23 +394,23 @@ impl Prediction {
                         if now < timer.due {
                             Phase::Waiting(choices.clone(), Timer::new(timer.due), *kind, *show_at)
                         } else if *kind == Request::Local {
-                            Phase::Editing(Choices::Popup(choices.words().to_vec()))
+                            Phase::Editing(Choices::Popup(choices.words().to_vec().into()))
                         } else {
                             Self::run(choices.clone(), *kind, now, *show_at)
                         }
                     }
                     Phase::Running(choices, _, job) => {
                         if now >= job.deadline {
-                            self.settle(job.kind, vec![], complete)
+                            self.settle(job.kind, Output::default(), complete)
                         } else if now < job.show_at {
                             Phase::Running(choices.clone(), Timer::new(job.show_at), *job)
-                        } else if let Some(words) = result {
+                        } else if let Some(output) = result {
                             let job = *job;
                             let reusable = complete
-                                && !words.is_empty()
+                                && !output.words.is_empty()
                                 && job.kind != Request::Rerank
-                                && words.iter().all(|w| !w.trim().is_empty());
-                            match self.settle(job.kind, words, complete) {
+                                && output.words.iter().all(|w| !w.trim().is_empty());
+                            match self.settle(job.kind, output, complete) {
                                 Phase::Editing(list) if reusable => Phase::Ready(list, job),
                                 phase => phase,
                             }
@@ -415,7 +439,7 @@ impl Prediction {
                 if kind == Request::Normal && now < show_at {
                     Phase::Editing(self.choices().clone())
                 } else {
-                    self.settle(kind, vec![], false)
+                    self.settle(kind, Output::default(), false)
                 }
             }
             Event::Keep => return,
@@ -467,7 +491,7 @@ pub(super) struct Predictions {
 struct Active {
     job: Job,
     cancel: Arc<AtomicBool>,
-    result: mpsc::Receiver<Vec<String>>,
+    result: mpsc::Receiver<Output>,
     prepared: mpsc::Receiver<Prepared>,
     demanded: Arc<AtomicBool>,
     promote: Option<mpsc::Sender<()>>,
@@ -492,7 +516,7 @@ impl Predictions {
     pub fn start(
         &mut self,
         job: Job,
-        task: impl FnOnce(Instant, Arc<AtomicBool>, Option<GenerationGate>, Delivery) -> Vec<String>
+        task: impl FnOnce(Instant, Arc<AtomicBool>, Option<GenerationGate>, Delivery<'_>) -> Vec<String>
             + Send
             + 'static,
     ) {
@@ -527,8 +551,18 @@ impl Predictions {
         });
         *worker.slot.lock().unwrap() = Some(Box::new(move || {
             if Instant::now() < job.deadline && !cancel.load(Ordering::Relaxed) {
-                let words = task(job.deadline, cancel, gate, Delivery { full, demanded });
-                let _ = tx.send(words);
+                let mut repairs = Vec::new();
+                let words = task(
+                    job.deadline,
+                    cancel,
+                    gate,
+                    Delivery {
+                        full,
+                        demanded,
+                        repairs: &mut repairs,
+                    },
+                );
+                let _ = tx.send(Output { words, repairs });
             }
         }));
         if let Err(mpsc::TrySendError::Disconnected(_)) = worker.wake.try_send(()) {
@@ -558,14 +592,14 @@ impl Predictions {
             .ok()
     }
 
-    pub fn result(&self, job: Job) -> Option<Vec<String>> {
+    pub fn result(&self, job: Job) -> Option<Output> {
         let Some(active) = self.active.as_ref().filter(|a| a.job == job) else {
-            return Some(vec![]);
+            return Some(Output::default());
         };
         match active.result.try_recv() {
             Ok(items) => Some(items),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(vec![]),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Output::default()),
         }
     }
 }
@@ -612,6 +646,38 @@ mod tests {
     }
 
     #[test]
+    fn repair_metadata_survives_selection_and_release_but_not_edits() {
+        let now = Instant::now();
+        let mut p = Prediction::default();
+        p.step(edit("ふいんき", Some(Request::Live), true), now);
+        p.step(
+            Event::Poll {
+                id: p.poll_id().unwrap(),
+                result: Some(Output {
+                    words: vec!["雰囲気".into(), "ふいんき".into()],
+                    repairs: vec!["雰囲気".into()],
+                }),
+                complete: true,
+            },
+            now,
+        );
+        assert_eq!(p.full_live("ふいんき"), Some("雰囲気"));
+        for event in [
+            Event::Keep,
+            Event::Select { reverse: false },
+            Event::Release,
+        ] {
+            p.step(event, now);
+            assert!(!p.can_learn("雰囲気"));
+            assert!(p.can_learn("ふいんき"));
+        }
+        p.step(edit("ふんいき", None, true), now);
+        assert!(p.can_learn("雰囲気"));
+        p.step(Event::Transform("フンイキ".into()), now);
+        assert!(!p.can_learn("フンイキ"));
+    }
+
+    #[test]
     fn transition_table_and_effects() {
         let now = Instant::now();
         let mut editing = Prediction::default();
@@ -632,7 +698,7 @@ mod tests {
         ready.step(
             Event::Poll {
                 id: running.poll_id().unwrap(),
-                result: Some(vec!["壱".into()]),
+                result: Some(vec!["壱".into()].into()),
                 complete: true,
             },
             due,
@@ -658,7 +724,7 @@ mod tests {
                 (
                     Event::Poll {
                         id,
-                        result: Some(vec!["壱".into()]),
+                        result: Some(vec!["壱".into()].into()),
                         complete: true,
                     },
                     "ERDDSC",
@@ -698,7 +764,7 @@ mod tests {
         let mut p = Prediction::default();
         let poll = |id| Event::Poll {
             id,
-            result: Some(vec!["壱".into()]),
+            result: Some(vec!["壱".into()].into()),
             complete: true,
         };
         for delay in [60, 150, 500, 1500] {
@@ -819,7 +885,7 @@ mod tests {
         p.step(
             Event::Poll {
                 id: p.poll_id().unwrap(),
-                result: Some(vec!["遅着".into()]),
+                result: Some(vec!["遅着".into()].into()),
                 complete: true,
             },
             job.deadline,
@@ -844,7 +910,7 @@ mod tests {
         p.step(
             Event::Poll {
                 id: p.poll_id().unwrap(),
-                result: Some(vec!["明日".into()]),
+                result: Some(vec!["明日".into()].into()),
                 complete: true,
             },
             t,
@@ -859,7 +925,7 @@ mod tests {
             p.step(
                 Event::Poll {
                     id: stale,
-                    result: Some(vec!["失効".into()]),
+                    result: Some(vec!["失効".into()].into()),
                     complete: true,
                 },
                 t,

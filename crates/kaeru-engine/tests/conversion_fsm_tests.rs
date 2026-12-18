@@ -447,3 +447,77 @@ fn typed_correction_uses_the_same_fsm_before_and_after_space() {
         );
     }
 }
+
+#[test]
+fn registrations_are_ordered_and_private_conversion_excludes_personal_lattice_edges() {
+    let Some(mut engine) = try_load_real_engine("models/kaeru-large-Q5_K_M.gguf") else {
+        eprintln!("skipping dictionary test: install Kaeru Large, lexicon and libllama");
+        return;
+    };
+    let lexical = engine.lexical_predictor();
+    let reading = "くろねこ";
+    let entries = ["極秘黒猫", "追加黒猫"];
+    for text in entries {
+        lexical.personal_mut().add_user_entry(reading, text);
+    }
+
+    let mut req = ConvertRequest {
+        reading: reading.into(),
+        budget_ms: 5000,
+        max_candidates: 64,
+        allow_typos: false,
+        ..Default::default()
+    };
+    let public = engine.convert(&req).unwrap().candidates;
+    assert!(public.iter().take(2).map(|c| c.text.as_str()).eq(entries));
+    req.private = true;
+    let private = engine.convert(&req).unwrap().candidates;
+    assert!(
+        !private.iter().any(|c| entries.contains(&c.text.as_str())),
+        "a private candidate used a personal lattice edge: {:?}",
+        private.iter().find(|c| entries.contains(&c.text.as_str()))
+    );
+    let mut pred = kaeru_engine::PredictRequest {
+        prefix_reading: reading.into(),
+        left_context: "隣の".into(),
+        private: false,
+        limit: 8,
+        budget_ms: 2000,
+    };
+    let full = engine.predict(&pred).unwrap().candidates;
+    assert!(full.iter().take(2).map(|c| c.text.as_str()).eq(entries));
+    pred.private = true;
+    let private = engine.predict(&pred).unwrap().candidates;
+    assert!(!private.iter().any(|c| entries.contains(&c.text.as_str())));
+}
+
+#[test]
+fn mixed_number_compounds_preserve_digits_without_left_context() {
+    let Some(mut engine) = try_load_real_engine("models/kaeru-large-Q5_K_M.gguf") else {
+        eprintln!("skipping compound test: install Kaeru Large, lexicon and libllama");
+        return;
+    };
+    for (reading, narrow, wide) in [
+        ("だい３しゃ", "第3者", "第３者"),
+        ("3かくかんけい", "3角関係", "３角関係"),
+    ] {
+        let result = engine
+            .convert(&ConvertRequest {
+                reading: reading.into(),
+                budget_ms: 5000,
+                max_candidates: 16,
+                ..Default::default()
+            })
+            .unwrap();
+        for expected in [narrow, wide] {
+            assert!(
+                result
+                    .candidates
+                    .iter()
+                    .any(|c| c.text == expected && c.reading_verified),
+                "missing verified numeric variant {expected} for {reading}: {:?}",
+                result.candidates
+            );
+        }
+    }
+}

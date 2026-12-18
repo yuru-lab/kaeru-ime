@@ -36,9 +36,21 @@ struct Current {
     committed: Option<String>,
 }
 
+pub(crate) const CORRECTION: &str = "typo_correction";
+
+pub(crate) fn is_repair_source(source: &str) -> bool {
+    matches!(source, "kaeru_neural_typo" | CORRECTION)
+}
+
+enum CandidateInput {
+    Dictionary,
+    External(Vec<Candidate>),
+    Ranked(Vec<Candidate>),
+}
+
 pub struct Engine {
     dictionary: Dictionary,
-    history: History,
+    pub(crate) history: History,
     sequence: Arc<AtomicU64>,
     pending: Option<Arc<Pending>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -146,7 +158,7 @@ impl Engine {
         engine
     }
     pub fn submit(&mut self, request: Request) -> Result<Snapshot, String> {
-        self.submit_inner(request, None, Vec::new(), Vec::new())
+        self.submit_inner(request, CandidateInput::Dictionary, Vec::new(), Vec::new())
     }
     /// Accept real IME candidates without replacing their text with generated words.
     /// The caller must supply trusted input-scope flags and enforce its own UI epoch.
@@ -172,62 +184,67 @@ impl Engine {
         metadata: Vec<CandidateMetadata>,
         segments: Vec<SegmentChoice>,
     ) -> Result<Snapshot, String> {
-        if request.kind == InputKind::Normal {
-            if texts.len() > 64 {
-                return Err("at most 64 external candidates are supported".into());
-            }
-            let mut seen = std::collections::HashSet::new();
-            for text in &texts {
-                if text.is_empty()
-                    || text.chars().count() > 256
-                    || text.chars().any(char::is_control)
-                    || !seen.insert(text.clone())
-                {
-                    return Err("invalid or duplicate external candidate".into());
-                }
-            }
-        }
         let candidates = texts
             .into_iter()
-            .map(|text| Candidate {
-                text,
-                source: "external_ime".into(),
+            .enumerate()
+            .map(|(i, text)| {
+                let edited = metadata
+                    .get(i)
+                    .is_some_and(|m| m.edit_kind.is_reading_modified());
+                Candidate {
+                    text,
+                    source: if edited { CORRECTION } else { "external_ime" }.into(),
+                }
             })
             .collect();
-        self.submit_inner(request, Some(candidates), metadata, segments)
+        self.submit_inner(
+            request,
+            CandidateInput::External(candidates),
+            metadata,
+            segments,
+        )
     }
-    pub fn submit_external_candidates_with_segments(
+
+    pub(crate) fn submit_ranked(
         &mut self,
         request: Request,
         candidates: Vec<Candidate>,
-        metadata: Vec<CandidateMetadata>,
-        segments: Vec<SegmentChoice>,
     ) -> Result<Snapshot, String> {
-        if request.kind == InputKind::Normal {
-            if candidates.len() > 64 {
-                return Err("at most 64 external candidates are supported".into());
-            }
-            let mut seen = std::collections::HashSet::new();
-            for c in &candidates {
-                if c.text.is_empty()
-                    || c.text.chars().count() > 256
-                    || c.text.chars().any(char::is_control)
-                    || !seen.insert(c.text.clone())
-                {
-                    return Err("invalid or duplicate external candidate".into());
-                }
-            }
-        }
-        self.submit_inner(request, Some(candidates), metadata, segments)
+        self.submit_inner(
+            request,
+            CandidateInput::Ranked(candidates),
+            Vec::new(),
+            Vec::new(),
+        )
     }
+
     fn submit_inner(
         &mut self,
         request: Request,
-        external: Option<Vec<Candidate>>,
+        input: CandidateInput,
         mut metadata: Vec<CandidateMetadata>,
         segments: Vec<SegmentChoice>,
     ) -> Result<Snapshot, String> {
         validate_request(&request).map_err(str::to_owned)?;
+        if let (
+            InputKind::Normal,
+            CandidateInput::External(candidates) | CandidateInput::Ranked(candidates),
+        ) = (&request.kind, &input)
+        {
+            if candidates.len() > 64 {
+                return Err("at most 64 external candidates are supported".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            for c in candidates {
+                if c.text.is_empty()
+                    || c.text.chars().count() > 256
+                    || c.text.chars().any(char::is_control)
+                    || !seen.insert(&c.text)
+                {
+                    return Err("invalid or duplicate external candidate".into());
+                }
+            }
+        }
         let start = Instant::now();
         let revision = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
         // Purge already-arrived old results. No typed text is logged or persisted.
@@ -235,14 +252,24 @@ impl Engine {
             *rx.lock().unwrap() = None;
         }
         let sensitive = request.kind != InputKind::Normal;
-        let mut candidates = if sensitive {
-            Vec::new()
-        } else {
-            external.unwrap_or_else(|| self.dictionary.lookup(&request.reading))
+        let already_ranked = matches!(input, CandidateInput::Ranked(_));
+        let mut candidates = match input {
+            _ if sensitive => Vec::new(),
+            CandidateInput::Dictionary => self
+                .dictionary
+                .lookup_for(&request.reading, request.private),
+            CandidateInput::External(items) | CandidateInput::Ranked(items) => items,
         };
-        let before_history: Vec<String> = candidates.iter().map(|c| c.text.clone()).collect();
-        self.history.apply(&request, &mut candidates);
-        if !metadata.is_empty() && metadata.len() == before_history.len() {
+        let before_history = if !metadata.is_empty() && metadata.len() == candidates.len() {
+            candidates.iter().map(|c| c.text.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        // Preserve the order chosen by the neural pipeline or an explicit segment edit.
+        if !already_ranked {
+            self.apply_history(&request, &mut candidates);
+        }
+        if !before_history.is_empty() {
             let mut reordered_meta = Vec::with_capacity(candidates.len());
             for c in &candidates {
                 if let Some(pos) = before_history.iter().position(|t| t == &c.text) {
@@ -282,7 +309,12 @@ impl Engine {
             total_us: base_us,
         };
         let mut waiting = false;
-        if !sensitive && !request.private && !candidates.is_empty() && self.ai_enabled {
+        if !already_ranked
+            && !sensitive
+            && !request.private
+            && !candidates.is_empty()
+            && self.ai_enabled
+        {
             if let Some(pending) = &self.pending {
                 let default_limit = if self.model_name.contains("zenz")
                     || self.model_name.contains("context_rule")
@@ -351,10 +383,18 @@ impl Engine {
                         match message.result {
                             Ok(mut reordered) => {
                                 for old in &current.snapshot.candidates {
-                                    if !reordered.iter().any(|c| c.text == old.text) {
+                                    if let Some(item) =
+                                        reordered.iter_mut().find(|c| c.text == old.text)
+                                    {
+                                        if is_repair_source(&old.source) {
+                                            item.source.clone_from(&old.source);
+                                        }
+                                    } else {
                                         reordered.push(old.clone());
                                     }
                                 }
+                                self.dictionary
+                                    .prioritize_registered(&current.request, &mut reordered);
                                 reordered.truncate(64);
                                 current.snapshot.candidates = reordered;
                                 current.snapshot.phase = "reranked".into();
@@ -401,23 +441,37 @@ impl Engine {
             .ok_or("invalid candidate")?
             .text
             .clone();
+        self.commit_text(revision, &text)
+    }
+
+    pub(crate) fn can_commit(&self, revision: u64) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|c| c.snapshot.revision == revision && c.committed.is_none())
+    }
+
+    pub(crate) fn freeze_text(&mut self, revision: u64, text: &str) -> Result<bool, String> {
+        let current = self.current.as_mut().ok_or("no active conversion")?;
+        if current.snapshot.revision != revision {
+            return Err("stale revision".into());
+        }
         if let Some(committed) = &current.committed {
-            return if committed == &text {
-                Ok(committed.clone())
+            return if committed == text {
+                Ok(false)
             } else {
                 Err("conversion already committed".into())
             };
         }
-        if current.snapshot.candidates[index].source != "kaeru_neural_typo" {
-            self.history.commit(&current.request, &text);
+        if !current.snapshot.candidates.iter().any(|c| c.text == text) {
+            return Err("candidate is not in this conversion".into());
         }
-        current.committed = Some(text.clone());
+        current.committed = Some(text.to_owned());
         // Freeze chosen candidates; a later result can never change a committed value.
         current.waiting = false;
         self.sequence.fetch_add(1, Ordering::AcqRel);
         current.snapshot.phase = "committed".into();
         current.snapshot.detail = "candidate_committed".into();
-        Ok(text)
+        Ok(true)
     }
     pub(crate) fn is_repair(&self, text: &str) -> bool {
         self.current.as_ref().is_some_and(|current| {
@@ -425,22 +479,16 @@ impl Engine {
                 .snapshot
                 .candidates
                 .iter()
-                .any(|c| c.text == text && c.source == "kaeru_neural_typo")
+                .any(|c| c.text == text && is_repair_source(&c.source))
         })
     }
 
     pub fn commit_text(&mut self, revision: u64, text: &str) -> Result<String, String> {
-        let current = self.current.as_ref().ok_or("no active conversion")?;
-        if current.snapshot.revision != revision {
-            return Err("stale revision".into());
+        if self.freeze_text(revision, text)? && !self.is_repair(text) {
+            self.history
+                .commit(&self.current.as_ref().unwrap().request, text);
         }
-        let index = current
-            .snapshot
-            .candidates
-            .iter()
-            .position(|c| c.text == text)
-            .ok_or("candidate is not in this conversion")?;
-        self.commit(revision, index)
+        Ok(text.to_owned())
     }
     pub fn cancel_current(&mut self) {
         self.sequence.fetch_add(1, Ordering::AcqRel);
@@ -478,16 +526,6 @@ impl Engine {
     pub fn history_bigrams_snapshot(&self) -> Vec<crate::history::BigramHistoryEntry> {
         self.history.bigrams_snapshot()
     }
-    pub fn record_history_bigram(&mut self, prev_surface: &str, reading: &str, surface: &str) {
-        self.history.record_bigram(prev_surface, reading, surface);
-    }
-    pub fn record_segment_chain_history(
-        &mut self,
-        prev_surface: Option<&str>,
-        segments: &[(String, String)],
-    ) {
-        self.history.record_segment_chain(prev_surface, segments);
-    }
     pub fn history_zero_query_bigrams(&self, left_context: &str, limit: usize) -> Vec<String> {
         self.history.zero_query_bigrams(left_context, limit)
     }
@@ -514,9 +552,7 @@ impl Engine {
     }
     pub fn apply_history(&self, request: &Request, candidates: &mut [Candidate]) {
         self.history.apply(request, candidates);
-    }
-    pub fn record_segment_history(&mut self, request: &Request, text: &str) {
-        self.history.commit(request, text);
+        self.dictionary.prioritize_registered(request, candidates);
     }
     pub fn delete_history_entry(&mut self, reading: &str, surface: &str) -> bool {
         self.history.delete_entry(reading, surface)
@@ -680,7 +716,7 @@ mod tests {
         let mut e = Engine::new(Dictionary::demo(), None, Duration::from_millis(30));
         e.set_history(true);
         let s = e
-            .submit_external_candidates_with_segments(
+            .submit_ranked(
                 r("おねががい"),
                 vec![
                     Candidate {
@@ -692,8 +728,6 @@ mod tests {
                         source: "kaeru_neural_typo".into(),
                     },
                 ],
-                vec![],
-                vec![],
             )
             .unwrap();
         e.commit_text(s.revision, "お願い").unwrap();

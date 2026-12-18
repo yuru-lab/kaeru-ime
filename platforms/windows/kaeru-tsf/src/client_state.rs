@@ -373,6 +373,21 @@ fn synthesize_local_recovery(
 }
 
 #[cfg(any(windows, test))]
+impl IbusAction {
+    /// The wire counts Unicode scalars, while TSF range endpoints use UTF-16 units.
+    pub(crate) fn replacement_guard(&self) -> Option<Vec<u16>> {
+        let expected = self.delete_expected_text.as_deref()?;
+        if !(1..=256).contains(&self.delete_surrounding_chars)
+            || expected.chars().count() != self.delete_surrounding_chars
+            || self.commit_text.as_deref()?.is_empty()
+        {
+            return None;
+        }
+        Some(expected.encode_utf16().collect())
+    }
+}
+
+#[cfg(any(windows, test))]
 impl LookupView {
     pub(crate) fn accepts_click(
         &self,

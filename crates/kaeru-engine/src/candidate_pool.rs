@@ -564,6 +564,24 @@ mod tests {
     }
 
     #[test]
+    fn explicit_registrations_keep_order_and_provenance_despite_model_evidence() {
+        let mut pool = CandidatePool::new();
+        for text in ["好", "幸"] {
+            let mut entry = mk(text, EditKind::Exact);
+            entry.source = "user_dictionary".into();
+            pool.push(CandidateLayer::PersonalExact, entry);
+        }
+        pool.push(CandidateLayer::PrimaryExact, mk("幸", EditKind::Exact));
+        pool.push(CandidateLayer::ExplicitDelegate, mk("幸", EditKind::Exact));
+        pool.support("好", -1., -1.);
+        pool.support("幸", 1., 1.);
+        let (out, _) = pool.finalize(2);
+        assert_eq!(out[0].text, "好");
+        assert_eq!(out[1].text, "幸");
+        assert!(out.iter().all(|c| c.source == "user_dictionary"));
+    }
+
+    #[test]
     fn typo_cannot_hijack_primary_exact() {
         let mut pool = CandidatePool::new();
         // Even if someone pushes a Typo into PrimaryExact first, it MUST be demoted to VerifiedTypoRepair!

@@ -1,13 +1,12 @@
 //! Unified Kaeru v2 Conversion & Prediction Engine supporting all 3 experimental strategies
 //! (`ReadingCursorBeam`, `NeuralLattice`, `HybridAlignBeam`) + `RawGreedy` baseline.
-use crate::candidate_fsm::{is_noisy_lexicon_surface, CandidateEvent, CandidateMenuFsm};
 use crate::candidate_pool::{CandidateLayer, CandidatePool, RepairEvidence};
 use crate::completion::Prediction;
 use crate::conversion_fsm::{ConversionPipelineFsm, ConversionTrace, ReadingSearch};
 use crate::english::EnglishAssist;
 use crate::graph::KnowledgeGraph;
 use crate::lattice::LatticeBuilder;
-use crate::lexicon::{KanjiReadingsTable, LexiconProvider};
+use crate::lexicon::{is_noisy_lexicon_surface, KanjiReadingsTable, LexiconProvider};
 use crate::llama_ffi::{greedy_token, top_k_log_probs, InferenceLimits, LlamaRuntime, ModelSource};
 use crate::personal::PersonalIndex;
 use crate::reading_cursor::{CursorState, ReadingAligner};
@@ -402,42 +401,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         });
         let job = Job(self);
         run(job.0)
-    }
-
-    /// Initializes a clean staged `CandidateMenuFsm` (`TopAi -> WithLexicon -> Exhaustive`)
-    /// for a reading/segment with its initial AI candidates.
-    pub fn open_candidate_fsm(
-        &self,
-        reading: &str,
-        top_ai: Vec<CandidateItem>,
-    ) -> CandidateMenuFsm {
-        let mut fsm = CandidateMenuFsm::new();
-        fsm.apply(
-            CandidateEvent::Begin {
-                reading: reading.to_string(),
-                top_ai,
-            },
-            &self.lexical.lexicon,
-            &self.tankanji,
-        );
-        fsm
-    }
-
-    /// Expands a reading through all FSM stages (`TopAi -> WithLexicon -> Exhaustive`) so EVERY
-    /// matching symbol, dictionary homophone, single kanji (JIS1..4 / itaiji / kyujitai), and
-    /// kana literal is returned in deterministic deduplicated order.
-    pub fn expand_exhaustive_candidates(
-        &self,
-        reading: &str,
-        top_ai: Vec<CandidateItem>,
-    ) -> Vec<CandidateItem> {
-        let mut fsm = self.open_candidate_fsm(reading, top_ai);
-        fsm.apply(
-            CandidateEvent::ExpandAll,
-            &self.lexical.lexicon,
-            &self.tankanji,
-        );
-        fsm.candidates().to_vec()
     }
 
     /// Attaches a zero-copy mmap `KnowledgeGraph` (`KRUGPH01`) for sub-millisecond
@@ -1162,7 +1125,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         total_blocked += blk;
 
         if direct_beams.is_empty() {
-            direct_beams = self.fallback_lattice_candidates(&norm, false, 3, -10.0);
+            direct_beams = self.lattice_candidates(&norm, req, false, 3, -10.0);
         }
 
         // Particle-split comparison right after an ASCII span (`FSM` + `で` + `もでるかすべきですね`)
@@ -1420,8 +1383,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             if self.llama.is_aborted() || (i > 0 && start.elapsed() >= budget) {
                 break;
             }
-            let Ok((items, count)) =
-                self.run_cursor_beam_for_reading(&req.left_context, reading, *kind, None, 0)
+            let Ok((items, count)) = self.run_cursor_beam_for_reading(req, reading, *kind, None, 0)
             else {
                 continue;
             };
@@ -1506,16 +1468,17 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
     }
 
-    /// Emergency SudachiDict lattice fallback used when neural beam search returns empty.
-    pub(crate) fn fallback_lattice_candidates(
+    /// Shared lattice for compound expansion and recovery when a beam is empty.
+    pub(crate) fn lattice_candidates(
         &self,
         norm: &str,
+        req: &ConvertRequest,
         allow_typos: bool,
         max_candidates: usize,
         base_score: f32,
     ) -> Vec<CandidateItem> {
-        let personal = self.lexical.personal();
-        let builder = LatticeBuilder::new(&self.lexical.lexicon, Some(&personal));
+        let personal = self.lexical.personal_for(req.private);
+        let builder = LatticeBuilder::new(&self.lexical.lexicon, personal.as_deref());
         let paths = builder.generate_nbest(norm, max_candidates + 4, allow_typos);
         paths
             .into_iter()
@@ -1667,7 +1630,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         private: bool,
         max_per_seg: usize,
     ) -> impl ExactSizeIterator<Item = (String, String, Vec<CandidateItem>)> + '_ {
-        let personal = (!private).then(|| self.lexical.personal());
+        let personal = self.lexical.personal_for(private);
         let segs = crate::segmenter::segment_surface(
             reading,
             surface,
@@ -1883,8 +1846,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         let mut out = Vec::new();
         if !text.is_empty() {
-            let personal = self.lexical.personal();
-            let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
+            let personal = self.lexical.personal_for(req.private);
+            let aligner = ReadingAligner::new(&self.lexical.kanji, personal.as_deref());
             let rep = aligner.verify_surface(norm, &text, if req.allow_typos { 1 } else { 0 });
             out.push(CandidateItem {
                 text,
@@ -1898,7 +1861,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 reading_verified: rep.complete,
             });
         }
-        self.append_lattice_tail(norm, req.allow_typos, req.max_candidates, &mut out);
+        self.append_lattice_tail(norm, req, &mut out);
         Ok((out, 0))
     }
 
@@ -1950,7 +1913,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         for chunk in chunks {
             if self.llama.is_aborted() {
-                let mut fb = self.fallback_lattice_candidates(chunk, false, 3, -5.0);
+                let mut fb = self.lattice_candidates(chunk, req, false, 3, -5.0);
                 if fb.is_empty() {
                     fb.push(CandidateItem {
                         text: chunk.clone(),
@@ -1979,7 +1942,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 .unwrap_or_default();
             total_blocked += blk;
             if cands.is_empty() {
-                cands = self.fallback_lattice_candidates(chunk, false, 3, -5.0);
+                cands = self.lattice_candidates(chunk, req, false, 3, -5.0);
             }
             if cands.is_empty() {
                 cands.push(CandidateItem {
@@ -2059,7 +2022,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         pool: Option<&mut CandidatePool>,
     ) -> Result<(Vec<CandidateItem>, usize), String> {
         let (mut exact_done, blocked) = self.run_cursor_beam_for_reading(
-            &req.left_context,
+            req,
             norm,
             EditKind::Exact,
             pool,
@@ -2322,7 +2285,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
     fn run_cursor_beam_for_reading(
         &mut self,
-        left_context: &str,
+        req: &ConvertRequest,
         reading: &str,
         base_edit_kind: EditKind,
         pool: Option<&mut CandidatePool>,
@@ -2330,7 +2293,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
     ) -> Result<(Vec<CandidateItem>, usize), String> {
         let rchars: Vec<char> = reading.chars().collect();
         let rlen = rchars.len();
-        let prompt = self.format_prompt(left_context, reading);
+        let prompt = self.format_prompt(&req.left_context, reading);
         let prefix = self.tokenize_prompt(&prompt)?;
         let first_idx = self.llama.eval_prefix_cached(&prefix)?;
         let prefix_len = prefix.len() as i32;
@@ -2359,8 +2322,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
             cursor: CursorState,
         }
 
-        let personal = self.lexical.personal();
-        let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
+        let personal = self.lexical.personal_for(req.private);
+        let aligner = ReadingAligner::new(&self.lexical.kanji, personal.as_deref());
         let mut blocked = 0usize;
         let mut finished: Vec<CandidateItem> = Vec::new();
         let mut eos_log_probs = Vec::new();
@@ -2699,8 +2662,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         norm: &str,
         req: &ConvertRequest,
     ) -> Result<(Vec<CandidateItem>, usize), String> {
-        let personal = self.lexical.personal();
-        let builder = LatticeBuilder::new(&self.lexical.lexicon, Some(&personal));
+        let personal = self.lexical.personal_for(req.private);
+        let builder = LatticeBuilder::new(&self.lexical.lexicon, personal.as_deref());
         let paths = builder.generate_nbest(norm, self.config.lattice_nbest, req.allow_typos);
         if paths.is_empty() {
             return Ok((Vec::new(), 0));
@@ -2770,8 +2733,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         let (raw_exact, _) = self.convert_raw_greedy(norm, req)?;
         if let Some(first) = raw_exact.into_iter().next() {
             if first.source == "raw_greedy" {
-                let personal = self.lexical.personal();
-                let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
+                let personal = self.lexical.personal_for(req.private);
+                let aligner = ReadingAligner::new(&self.lexical.kanji, personal.as_deref());
                 let rep =
                     aligner.verify_surface(norm, &first.text, if req.allow_typos { 1 } else { 0 });
                 if rep.complete {
@@ -2801,8 +2764,9 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 if let Ok((vraw, _)) = self.convert_raw_greedy(&vread, &vreq) {
                     if let Some(first) = vraw.into_iter().next() {
                         if first.source == "raw_greedy" {
-                            let personal = self.lexical.personal();
-                            let aligner = ReadingAligner::new(&self.lexical.kanji, Some(&personal));
+                            let personal = self.lexical.personal_for(req.private);
+                            let aligner =
+                                ReadingAligner::new(&self.lexical.kanji, personal.as_deref());
                             let rep = aligner.verify_surface(&vread, &first.text, 0);
                             if rep.complete {
                                 let mut bonus = if verified_drafts
@@ -2860,7 +2824,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
 
         verified_drafts.sort_by(|a, b| b.score.total_cmp(&a.score));
-        self.append_lattice_tail(norm, req.allow_typos, req.max_candidates, &mut verified_drafts);
+        self.append_lattice_tail(norm, req, &mut verified_drafts);
         Ok((verified_drafts, blocked))
     }
 
@@ -3073,13 +3037,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         Some(nb - na)
     }
 
-    fn append_lattice_tail(
-        &self,
-        norm: &str,
-        allow_typos: bool,
-        max_candidates: usize,
-        out: &mut Vec<CandidateItem>,
-    ) {
+    fn append_lattice_tail(&self, norm: &str, req: &ConvertRequest, out: &mut Vec<CandidateItem>) {
+        let max_candidates = req.max_candidates;
         if out.len() >= max_candidates {
             return;
         }
@@ -3121,26 +3080,9 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 }
             }
             if out.is_empty() {
-                let personal = self.lexical.personal();
-                let builder = LatticeBuilder::new(&self.lexical.lexicon, Some(&personal));
-                let paths = builder.generate_nbest(norm, max_candidates + 4, allow_typos);
-                for (i, p) in paths.into_iter().enumerate() {
-                    if is_noisy_lexicon_surface(&p.surface, norm) {
-                        continue;
-                    }
-                    if !out.iter().any(|c| c.text == p.surface) {
-                        out.push(CandidateItem {
-                            text: p.surface,
-                            source: "lexicon_lattice".into(),
-                            score: base_score - (i as f32) * 0.25 - p.typo_penalty,
-                            edit_kind: p.edit_kind,
-                            reading_verified: true,
-                        });
-                        if out.len() >= body_cap {
-                            break;
-                        }
-                    }
-                }
+                let paths =
+                    self.lattice_candidates(norm, req, req.allow_typos, max_candidates, base_score);
+                out.extend(paths.into_iter().take(body_cap));
             }
         }
 
@@ -3229,6 +3171,11 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
             .lock()
             .expect("personal update panicked; restart the engine before reading history")
             .clone()
+    }
+
+    /// Private requests must not read the index, even for alignment or lattice edges.
+    pub(crate) fn personal_for(&self, private: bool) -> Option<Arc<PersonalIndex>> {
+        (!private).then(|| self.personal())
     }
 
     /// Copy only if a lookup is still using the previous snapshot.
@@ -3385,24 +3332,26 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
     /// Collect and rank by prior, including local context and history, without model scoring.
     pub fn predict(&self, req: &PredictRequest) -> PredictResult {
         let start = Instant::now();
-        let mut result = self.collect(req);
-        let words = &mut result.candidates;
+        let (mut words, _) = self.collect(req);
         // If related compounds agree on a complete word, offer it before guessing the suffix.
         if words.first().is_some_and(|c| c.source == "graph_predict")
             && req.prefix_reading.chars().count() >= 3
         {
             let reading = normalize_hiragana(&req.prefix_reading);
             for entry in self.lexicon.exact_lookup(&reading, 32) {
-                if promote_shared_word(words, entry.surface) {
+                if promote_shared_word(&mut words, entry.surface) {
                     break;
                 }
             }
         }
-        result.elapsed_us = start.elapsed().as_micros() as u64;
-        result
+        PredictResult {
+            candidates: words,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        }
     }
 
-    fn collect(&self, req: &PredictRequest) -> PredictResult {
+    /// Return the bounded pool and the length of its fixed exact-registration prefix.
+    fn collect(&self, req: &PredictRequest) -> (Vec<CandidateItem>, usize) {
         fn add(pool: &mut Vec<CandidateItem>, text: String, source: &str, score: f32) {
             // Earlier sources own duplicates, in particular a context bigram before history.
             if !pool.iter().any(|item| item.text == text) {
@@ -3416,22 +3365,27 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
             }
         }
 
-        let t0 = Instant::now();
-        let personal = self.personal();
+        let personal = self.personal_for(req.private);
         let prefix_hira = normalize_hiragana(&req.prefix_reading);
         let limit = req.limit.clamp(1, 16);
         let mut pool = Vec::new();
+        let mut protected = 0;
 
-        // 0. Instant <0.1ms Personal Bigram (2-word chain) predictions conditioned on left_context!
-        if !req.private && !prefix_hira.is_empty() && !req.left_context.is_empty() {
-            for hit in personal.bigram_predictions(&req.left_context, &prefix_hira, limit) {
+        // Claim exact registrations before context bigrams, then ordinary history.
+        if let Some(index) = personal.as_ref().filter(|_| !prefix_hira.is_empty()) {
+            let mut hits = index.prefix_predictions(&prefix_hira, limit);
+            for hit in hits.extract_if(.., |hit| {
+                hit.source == "user_dictionary" && hit.reading == prefix_hira
+            }) {
                 add(&mut pool, hit.surface, hit.source, hit.boost);
             }
-        }
-
-        // 1. Instant <0.5ms PersonalIndex prefix predictions (user dict + persistent history.json)
-        if !req.private && !prefix_hira.is_empty() {
-            for hit in personal.prefix_predictions(&prefix_hira, limit) {
+            protected = pool.len();
+            if !req.left_context.is_empty() {
+                for hit in index.bigram_predictions(&req.left_context, &prefix_hira, limit) {
+                    add(&mut pool, hit.surface, hit.source, hit.boost);
+                }
+            }
+            for hit in hits {
                 add(&mut pool, hit.surface, hit.source, hit.boost);
             }
         }
@@ -3532,7 +3486,7 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
                     }
                 }
                 // (b) PersonalIndex (user_dictionary + persistent history.json) matching tail (e.g. `この変換機能`)
-                if !req.private {
+                if let Some(personal) = &personal {
                     for hit in personal.prefix_predictions(&tail_hira, 4) {
                         let combined = format!("{head_surf}{}", hit.surface);
                         add(
@@ -3731,13 +3685,10 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
         }
 
         // Both paths use the same bounded pool and stable order for ties.
-        pool.sort_by(|a, b| b.score.total_cmp(&a.score));
+        pool[protected..].sort_by(|a, b| b.score.total_cmp(&a.score));
         pool.truncate(limit.min(8));
-
-        PredictResult {
-            candidates: pool,
-            elapsed_us: t0.elapsed().as_micros() as u64,
-        }
+        let protected = protected.min(pool.len());
+        (pool, protected)
     }
 }
 
@@ -3746,8 +3697,8 @@ impl<L: LexiconProvider> ConversionEngine<L> {
     pub fn predict(&mut self, req: &PredictRequest) -> Result<PredictResult, String> {
         let t0 = Instant::now();
         self.llama.check_job()?;
-        let mut result = self.lexical.collect(req);
-        let pool = &mut result.candidates;
+        let (mut candidates, protected) = self.lexical.collect(req);
+        let pool = &mut candidates[protected..];
         let budget = Duration::from_millis(req.budget_ms.max(10) as u64);
         self.llama.set_deadline(budget);
 
@@ -3810,8 +3761,10 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
         self.llama.clear_deadline();
         self.llama.check_job()?;
-        result.elapsed_us = t0.elapsed().as_micros() as u64;
-        Ok(result)
+        Ok(PredictResult {
+            candidates,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+        })
     }
 
     fn continuation_prompt(left_context: &str, converted_prefix: &str) -> String {
@@ -4516,5 +4469,22 @@ mod tests {
         req.private = false;
         lexical.personal_mut().clear_history();
         assert_eq!(top(&req), "phrase_prefix");
+
+        req.left_context = "ご確認".into();
+        req.prefix_reading = "ヨロシク".into();
+        {
+            let mut personal = lexical.personal_mut();
+            personal.record_commit_with_prev(Some("ご確認"), "よろしく", "宜しく", false);
+            personal.add_user_entry("よろしく", "宜敷く");
+            personal.add_user_entry("よろしく", "宜しく");
+        }
+        let result = lexical.predict(&req);
+        assert_eq!(result.candidates[0].text, "宜敷く");
+        assert_eq!(result.candidates[1].text, "宜しく");
+        assert_eq!(result.candidates[1].source, "user_dictionary");
+        req.private = true;
+        assert!(lexical.predict(&req).candidates.iter().all(|item| {
+            item.source != "user_dictionary" && !item.source.starts_with("personal_")
+        }));
     }
 }

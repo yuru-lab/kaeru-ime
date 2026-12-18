@@ -529,6 +529,8 @@ def run_ibus_e2e(installed=False):
             # 17. Post-commit Retroactive Context Correction (`箸` + `を渡る` -> Ctrl+Shift+R -> `橋を渡る`!)
             ctx.process_key_event(0xFF0D, 0, 0)
             pump(30)
+            ctx.set_surrounding_text(IBus.Text.new_from_string(""), 0, 0)
+            pump(30)
             type_str("hashi")
             ctx.process_key_event(0x0020, 0, 0)
             pump(250)
@@ -548,6 +550,10 @@ def run_ibus_e2e(installed=False):
                 ctx.process_key_event(0xFF0D, 0, 0)
                 pump(300)
                 assert state["commits"][-1] == "を渡る", state["commits"][-1]
+                # Model an editor that has applied both commits with a collapsed selection.
+                applied = "".join(state["commits"][-2:])
+                ctx.set_surrounding_text(IBus.Text.new_from_string(applied), len(applied), len(applied))
+                pump(30)
                 deletes_before = len(state["deletes"])
                 # Press Ctrl+Shift+R (0x0052, state = IBUS_SHIFT_MASK | IBUS_CONTROL_MASK = 5)
                 handled_retro = ctx.process_key_event(0x0052, 0, 5)
@@ -556,6 +562,9 @@ def run_ibus_e2e(installed=False):
                 assert len(state["deletes"]) == deletes_before + 1, f"expected delete_surrounding_text, got {state['deletes']}"
                 assert state["deletes"][-1] == (-4, 4), f"unexpected delete range: {state['deletes'][-1]}"
                 assert state["commits"][-1] == "橋を渡る", f"retroactive fix failed: {state['commits'][-1]!r}"
+                corrected = state["commits"][-1]
+                ctx.set_surrounding_text(IBus.Text.new_from_string(corrected), len(corrected), len(corrected))
+                pump(30)
                 passed.append("17. Post-commit retroactive context correction (箸 + を渡る -> Ctrl+Shift+R -> 橋を渡る)")
             else:
                 raise AssertionError(f"expected both 橋 and 箸 in candidates for はし: {hashi_cands}")

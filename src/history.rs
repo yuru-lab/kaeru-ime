@@ -12,7 +12,7 @@ pub const DEFAULT_MAX_HISTORY_ENTRIES: usize = 1000;
 pub const MIN_HISTORY_ENTRIES: usize = 100;
 pub const MAX_HISTORY_ENTRIES_CAP: usize = 5000;
 pub const MAX_BIGRAM_ENTRIES: usize = 1024;
-const MAX_ENTRY_CHARS: usize = 64;
+use kaeru_engine::personal::is_secret_like_string;
 
 pub type BigramHistoryEntry = kaeru_engine::BigramRecord;
 
@@ -56,143 +56,6 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// Returns true if `s` looks like a password, PIN, API token, email/URL, or mixed-symbol secret.
-pub fn is_secret_like_string(s: &str) -> bool {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_ENTRY_CHARS {
-        return true;
-    }
-    if trimmed.chars().any(char::is_control) {
-        return true;
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    const SECRET_PREFIXES: &[&str] = &[
-        "sk-",
-        "pk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "akia",
-        "asia",
-        "bearer ",
-        "basic ",
-        "eyj",
-        "-----begin",
-    ];
-    if SECRET_PREFIXES.iter().any(|p| lower.starts_with(p)) {
-        return true;
-    }
-    if lower.contains("://") {
-        return true;
-    }
-
-    let mut ascii_upper = 0usize;
-    let mut ascii_lower = 0usize;
-    let mut ascii_digit = 0usize;
-    let mut ascii_symbol = 0usize;
-    let mut has_non_ascii = false;
-    let mut digits_only_len = 0usize;
-    let mut all_digit_or_sep = true;
-
-    for c in trimmed.chars() {
-        // High-risk secret / credential symbols are never learned in any context.
-        if matches!(
-            c,
-            '@' | '#'
-                | '$'
-                | '%'
-                | '^'
-                | '&'
-                | '*'
-                | '='
-                | '|'
-                | '\\'
-                | '~'
-                | '`'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-                | '＠'
-                | '＃'
-                | '＄'
-                | '％'
-                | '＾'
-                | '＆'
-                | '＊'
-                | '＝'
-                | '｜'
-                | '＼'
-                | '｀'
-        ) {
-            return true;
-        }
-        if c.is_ascii_uppercase() {
-            ascii_upper += 1;
-            all_digit_or_sep = false;
-        } else if c.is_ascii_lowercase() {
-            ascii_lower += 1;
-            all_digit_or_sep = false;
-        } else if c.is_ascii_digit() {
-            ascii_digit += 1;
-            digits_only_len += 1;
-        } else if ('０'..='９').contains(&c) {
-            has_non_ascii = true;
-            digits_only_len += 1;
-        } else if c.is_ascii_punctuation() {
-            ascii_symbol += 1;
-            if c != '-' && c != ' ' {
-                all_digit_or_sep = false;
-            }
-        } else if c.is_whitespace() || c == 'ー' || c == '－' {
-            if !c.is_ascii() {
-                has_non_ascii = true;
-            }
-        } else {
-            has_non_ascii = true;
-            all_digit_or_sep = false;
-        }
-    }
-
-    // PINs, OTP codes, credit-card/phone-like numeric sequences (>= 4 digits)
-    if all_digit_or_sep && digits_only_len >= 4 {
-        return true;
-    }
-
-    let ascii_letters = ascii_upper + ascii_lower;
-    let ascii_alnum = ascii_letters + ascii_digit;
-
-    // Any ASCII symbol mixed with ASCII letters or digits (e.g. P@ssw0rd!, pass_123, a!1)
-    if ascii_symbol > 0 && ascii_alnum > 0 {
-        return true;
-    }
-
-    // Pure-ASCII password-like strings (mixed case + digits, or long alphanumeric tokens)
-    if !has_non_ascii {
-        let classes = usize::from(ascii_upper > 0)
-            + usize::from(ascii_lower > 0)
-            + usize::from(ascii_digit > 0);
-        if classes >= 3 && ascii_alnum >= 4 {
-            return true;
-        }
-        if ascii_digit > 0 && ascii_letters > 0 && ascii_alnum >= 6 {
-            return true;
-        }
-        if ascii_alnum >= 16 && !trimmed.contains(' ') {
-            return true;
-        }
-    }
-
-    false
 }
 
 /// Returns true when the conversion pair must NEVER be recorded in or loaded from history.
@@ -306,12 +169,11 @@ pub fn load_history_count(path: &Path) -> usize {
 pub fn delete_history_entry_file(path: &Path, reading: &str, surface: &str) -> Result<(), String> {
     let mut file = load_history_file(path);
     let norm = crate::dictionary::normalize(reading);
-    file.entries
-        .retain(|e| !((e.reading == reading || e.reading == norm) && e.surface == surface));
-    file.bigrams.retain(|b| {
-        b.prev_surface != surface
-            && !((b.reading == reading || b.reading == norm) && b.surface == surface)
-    });
+    let surface = surface.trim();
+    let keep = |r: &str, s: &str| s.trim() != surface || crate::dictionary::normalize(r) != norm;
+    file.entries.retain(|e| keep(&e.reading, &e.surface));
+    file.bigrams
+        .retain(|b| b.prev_surface.trim() != surface && keep(&b.reading, &b.surface));
     save_history_file(path, &file)
 }
 
@@ -391,6 +253,14 @@ impl History {
                 .then_with(|| a.surface.cmp(&b.surface))
         });
         out
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.max_entries
+    }
+
+    pub(crate) fn at_capacity(&self) -> bool {
+        self.counts.len() >= self.max_entries || self.bigrams.len() >= MAX_BIGRAM_ENTRIES
     }
 
     pub fn set_max_entries(&mut self, limit: usize) {
@@ -497,10 +367,13 @@ impl History {
         let file = load_history_file_with_limit(path, self.max_entries);
         self.counts.clear();
         for entry in file.entries {
-            self.counts.insert(
-                (entry.reading, entry.surface),
-                (entry.count, entry.last_used_unix),
+            let key = (
+                crate::dictionary::normalize(&entry.reading),
+                entry.surface.trim().to_owned(),
             );
+            let (count, ts) = self.counts.entry(key).or_default();
+            *count = count.saturating_add(entry.count);
+            *ts = (*ts).max(entry.last_used_unix);
         }
         self.bigrams.clear();
         for b in file.bigrams {
@@ -510,7 +383,11 @@ impl History {
             }
             let entry = self
                 .bigrams
-                .entry((b.prev_surface, norm_r, b.surface))
+                .entry((
+                    b.prev_surface.trim().to_owned(),
+                    norm_r,
+                    b.surface.trim().to_owned(),
+                ))
                 .or_insert((0, 0));
             entry.0 = entry.0.saturating_add(b.count);
             entry.1 = entry.1.max(b.last_used_unix);
@@ -565,7 +442,10 @@ impl History {
         if !self.enabled || is_excluded_from_history(r, text) {
             return false;
         }
-        let key = (r.reading.clone(), text.to_string());
+        let key = (
+            crate::dictionary::normalize(&r.reading),
+            text.trim().to_owned(),
+        );
         if self.counts.len() >= self.max_entries && !self.counts.contains_key(&key) {
             self.evict_to_limit();
             if self.counts.len() >= self.max_entries {
@@ -637,38 +517,39 @@ impl History {
     }
 
     pub fn commit(&mut self, r: &Request, text: &str) {
+        self.reload_if_changed();
+        self.learn(r, text, None, &[]);
+    }
+
+    pub(crate) fn learn(
+        &mut self,
+        r: &Request,
+        text: &str,
+        prev_surface: Option<&str>,
+        segments: &[(String, String)],
+    ) {
         if !self.enabled || is_excluded_from_history(r, text) {
             return;
         }
-        self.reload_if_changed();
         let now = now_unix();
-        if self.commit_unigram_in_memory(r, text, now) {
-            self.save_to_disk();
+        self.commit_unigram_in_memory(r, text, now);
+        if let Some(prev) = prev_surface {
+            self.record_bigram_in_memory(prev, &r.reading, text, now);
         }
+        self.record_segments(prev_surface, segments, now);
+        self.save_to_disk();
     }
 
-    pub fn record_bigram(&mut self, prev_surface: &str, reading: &str, surface: &str) {
-        if !self.enabled {
-            return;
-        }
-        self.reload_if_changed();
-        let now = now_unix();
-        if self.record_bigram_in_memory(prev_surface, reading, surface, now) {
-            self.save_to_disk();
-        }
-    }
-
-    pub fn record_segment_chain(&mut self, prev_surface: Option<&str>, segments: &[(String, String)]) {
-        if !self.enabled || segments.is_empty() {
-            return;
-        }
-        self.reload_if_changed();
-        let now = now_unix();
+    fn record_segments(
+        &mut self,
+        prev_surface: Option<&str>,
+        segments: &[(String, String)],
+        now: u64,
+    ) {
         let mut cur_prev = prev_surface
             .map(str::trim)
             .filter(|p| !p.is_empty() && !kaeru_engine::should_break_chain(p))
             .map(str::to_string);
-        let mut changed = false;
         for (seg_r, seg_s) in segments {
             let trimmed_s = seg_s.trim();
             if trimmed_s.is_empty() {
@@ -680,22 +561,18 @@ impl History {
                 kind: InputKind::Normal,
                 private: false,
             };
-            if self.commit_unigram_in_memory(&req, trimmed_s, now) {
-                changed = true;
+            if !self.commit_unigram_in_memory(&req, trimmed_s, now) {
+                cur_prev = None;
+                continue;
             }
             if let Some(prev) = cur_prev.as_deref() {
-                if self.record_bigram_in_memory(prev, seg_r, trimmed_s, now) {
-                    changed = true;
-                }
+                self.record_bigram_in_memory(prev, seg_r, trimmed_s, now);
             }
             cur_prev = if kaeru_engine::should_break_chain(trimmed_s) {
                 None
             } else {
                 Some(trimmed_s.to_string())
             };
-        }
-        if changed {
-            self.save_to_disk();
         }
     }
 
@@ -741,15 +618,16 @@ impl History {
             return;
         }
         let now = now_unix();
+        let reading = crate::dictionary::normalize(&r.reading);
         items.sort_by(|a, b| {
             let (ca, tsa) = self
                 .counts
-                .get(&(r.reading.clone(), a.text.clone()))
+                .get(&(reading.clone(), a.text.trim().to_owned()))
                 .copied()
                 .unwrap_or((0, 0));
             let (cb, tsb) = self
                 .counts
-                .get(&(r.reading.clone(), b.text.clone()))
+                .get(&(reading.clone(), b.text.trim().to_owned()))
                 .copied()
                 .unwrap_or((0, 0));
             kaeru_engine::frecency_score(cb, tsb, now)
@@ -759,18 +637,15 @@ impl History {
     }
 
     pub fn delete_entry(&mut self, reading: &str, surface: &str) -> bool {
+        let hira = crate::dictionary::normalize(reading);
+        let surface = surface.trim();
         let mut removed = self
             .counts
-            .remove(&(reading.to_string(), surface.to_string()))
+            .remove(&(hira.clone(), surface.to_owned()))
             .is_some();
-        let hira = crate::dictionary::normalize(reading);
-        if hira != reading {
-            removed |= self.counts.remove(&(hira.clone(), surface.to_string())).is_some();
-        }
         let bg_before = self.bigrams.len();
-        self.bigrams.retain(|(prev, r, s), _| {
-            prev != surface && !((r == reading || r == &hira) && s == surface)
-        });
+        self.bigrams
+            .retain(|(prev, r, s), _| prev != surface && !(r == &hira && s == surface));
         if self.bigrams.len() != bg_before {
             removed = true;
         }
@@ -792,6 +667,30 @@ mod tests {
             kind: InputKind::Normal,
             private: false,
         }
+    }
+
+    #[test]
+    fn deleting_a_kana_variant_survives_reloading_legacy_history() {
+        let path = std::env::temp_dir().join(format!("kaeru-kana-{}.json", std::process::id()));
+        let original = r#"{"version":1,"entries":[{"reading":"カナ","surface":"仮名","count":2},{"reading":"かな","surface":"仮名","count":1}]}"#;
+        for from_settings in [false, true] {
+            fs::write(&path, original).unwrap();
+            let mut h = History::default();
+            h.configure_storage(path.clone());
+            h.set_enabled(true);
+            assert_eq!(
+                h.entries_snapshot(),
+                vec![("かな".into(), "仮名".into(), 3, 0)]
+            );
+            if from_settings {
+                delete_history_entry_file(&path, "かな", "仮名").unwrap();
+            } else {
+                assert!(h.delete_entry("かな", "仮名"));
+            }
+            h.load_from_disk();
+            assert!(h.is_empty());
+        }
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -990,10 +889,21 @@ mod tests {
         assert!(h_v1.bigrams_snapshot().is_empty());
 
         // 2. Record bigram chains & segment chains, verify secret & sentence-end exclusion
-        h_v1.record_bigram("お疲れ様です", "かくにんします", "確認します");
-        h_v1.record_bigram("終わりました。", "つぎ", "次");
-        h_v1.record_bigram("P@ssw0rd!", "ひみつ", "秘密");
-        h_v1.record_segment_chain(
+        let request = |reading: &str| Request {
+            reading: reading.into(),
+            context: String::new(),
+            kind: InputKind::Normal,
+            private: false,
+        };
+        h_v1.learn(
+            &request("かくにんします"),
+            "確認します",
+            Some("お疲れ様です"),
+            &[],
+        );
+        h_v1.learn(&request("つぎ"), "次", Some("終わりました。"), &[]);
+        h_v1.learn(&request("ひみつ"), "秘密", Some("P@ssw0rd!"), &[]);
+        h_v1.record_segments(
             Some("今日は"),
             &[
                 ("てんき".into(), "天気".into()),
@@ -1001,7 +911,9 @@ mod tests {
                 ("いいです。".into(), "良いです。".into()),
                 ("あした".into(), "明日".into()),
             ],
+            now_unix(),
         );
+        h_v1.save_to_disk();
 
         // 3. Reload into fresh History instance (restart simulation)
         let mut h_reloaded = History::default();

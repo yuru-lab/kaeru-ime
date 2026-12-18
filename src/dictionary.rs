@@ -5,6 +5,7 @@ use std::path::Path;
 #[derive(Clone)]
 pub struct Dictionary {
     entries: BTreeMap<String, Vec<Candidate>>,
+    registered: BTreeMap<String, Vec<Candidate>>,
 }
 
 impl Default for Dictionary {
@@ -16,6 +17,7 @@ impl Dictionary {
     pub fn demo() -> Self {
         let mut d = Self {
             entries: BTreeMap::new(),
+            registered: BTreeMap::new(),
         };
         for line in include_str!("../data/demo_dictionary.tsv").lines() {
             if let Some((reading, value)) = line.split_once('\t') {
@@ -27,28 +29,21 @@ impl Dictionary {
         d
     }
     pub fn add(&mut self, reading: &str, text: &str, source: &str) {
-        let values = self.entries.entry(normalize(reading)).or_default();
+        let entries = if source == "user_dictionary" {
+            &mut self.registered
+        } else {
+            &mut self.entries
+        };
+        let values = entries.entry(normalize(reading)).or_default();
         if !values.iter().any(|x| x.text == text) {
-            let candidate = Candidate {
-                text: text.to_string(),
-                source: source.to_string(),
-            };
-            if source == "user_dictionary" {
-                let pos = values
-                    .iter()
-                    .position(|x| x.source != "user_dictionary")
-                    .unwrap_or(values.len());
-                values.insert(pos, candidate);
-            } else {
-                values.push(candidate);
-            }
+            values.push(Candidate {
+                text: text.to_owned(),
+                source: source.to_owned(),
+            });
         }
     }
     pub fn replace_user_entries(&mut self, entries: &[crate::config::UserDictEntry]) {
-        for values in self.entries.values_mut() {
-            values.retain(|c| c.source != "user_dictionary");
-        }
-        self.entries.retain(|_, v| !v.is_empty());
+        self.registered.clear();
         for e in entries {
             self.add(&e.reading, &e.surface, "user_dictionary");
         }
@@ -88,75 +83,91 @@ impl Dictionary {
         }
         Ok(n)
     }
-    pub fn user_entries(&self, reading: &str) -> Vec<Candidate> {
-        let reading = normalize(reading);
-        self.entries
-            .get(&reading)
-            .into_iter()
-            .flatten()
-            .filter(|c| c.source == "user_dictionary")
-            .cloned()
-            .collect()
+    pub(crate) fn has_registration(&self, reading: &str) -> bool {
+        self.registered.contains_key(&normalize(reading))
     }
-    /// Returns exact user dictionary matches plus stem+particle expansions
-    /// (e.g., `せいりゅう` -> `聖竜` also matches segment `せいりゅうの` -> `聖竜の`).
-    pub fn user_entries_with_particles(&self, reading: &str) -> Vec<Candidate> {
-        let norm = normalize(reading);
-        let mut out = self.user_entries(&norm);
-        let particles = [
-            "から", "まで", "より", "って", "です", "だよ", "だね", "たち", "の", "が", "を", "に",
-            "は", "と", "へ", "も", "で", "や", "だ", "な", "ら",
-        ];
-        for p in particles {
-            if let Some(stem) = norm.strip_suffix(p) {
-                if !stem.is_empty() {
-                    for entry in self.user_entries(stem) {
-                        let combined = format!("{}{p}", entry.text);
-                        if !out.iter().any(|c| c.text == combined) {
-                            out.push(Candidate {
-                                text: combined,
-                                source: "user_dictionary".to_string(),
-                            });
-                        }
-                    }
-                }
-            }
+
+    pub(crate) fn registered_prefix(&self, reading: &str) -> impl Iterator<Item = (&str, &str)> {
+        let prefix = normalize(reading);
+        self.registered
+            .range(prefix.clone()..)
+            .take_while(move |(key, _)| key.starts_with(&prefix))
+            .flat_map(|(key, items)| items.iter().map(move |c| (key.as_str(), c.text.as_str())))
+    }
+
+    /// Match the neural prefix prior: exact first, then the shortest untyped suffix.
+    pub(crate) fn prefix_surfaces(&self, reading: &str) -> impl Iterator<Item = &str> {
+        let mut hits: Vec<_> = self.registered_prefix(reading).collect();
+        hits.sort_by_key(|(key, _)| key.len());
+        hits.into_iter().map(|(_, text)| text)
+    }
+
+    pub(crate) fn prioritize_registered(
+        &self,
+        request: &crate::Request,
+        candidates: &mut [Candidate],
+    ) {
+        if request.private || self.registered.is_empty() {
+            return;
         }
-        out
+        if let Some(entries) = self.registered.get(&normalize(&request.reading)) {
+            candidates.sort_by_key(|c| {
+                entries
+                    .iter()
+                    .position(|e| e.text == c.text)
+                    .unwrap_or(usize::MAX)
+            });
+        }
     }
+
     pub fn user_entry_count(&self) -> usize {
-        self.entries
-            .values()
-            .flatten()
-            .filter(|c| c.source == "user_dictionary")
-            .count()
+        self.registered.values().map(Vec::len).sum()
     }
+
+    fn entries_for(&self, key: &str, private: bool) -> impl Iterator<Item = &Candidate> {
+        self.registered
+            .get(key)
+            .filter(|_| !private)
+            .into_iter()
+            .chain(self.entries.get(key))
+            .flatten()
+    }
+
     pub fn lookup(&self, reading: &str) -> Vec<Candidate> {
+        self.lookup_for(reading, false)
+    }
+    pub(crate) fn lookup_for(&self, reading: &str, private: bool) -> Vec<Candidate> {
         let reading = normalize(reading);
         if reading.is_empty() {
             return Vec::new();
         }
-        let mut results = self.entries.get(&reading).cloned().unwrap_or_default();
+        let mut results: Vec<Candidate> = Vec::new();
+        for item in self.entries_for(&reading, private) {
+            if !results.iter().any(|c| c.text == item.text) {
+                results.push(item.clone());
+                if results.len() == 64 {
+                    return results;
+                }
+            }
+        }
         // Transparent small demo segmentation, not a Mozc-quality lattice.
         if results.is_empty() {
             let chars: Vec<char> = reading.chars().collect();
             let mut memo = HashMap::new();
-            if let Some(parts) = self.segment_parts(&chars, 0, &mut memo) {
+            if let Some(parts) = self.segment_parts(&chars, 0, private, &mut memo) {
                 if let Some((first, tail)) = parts.split_first() {
                     let suffix: String = tail
                         .iter()
-                        .filter_map(|p| self.entries.get(p).and_then(|e| e.first()))
+                        .filter_map(|p| self.entries_for(p, private).next())
                         .map(|c| c.text.as_str())
                         .collect();
-                    if let Some(first_entries) = self.entries.get(first) {
-                        for entry in first_entries {
-                            let combined = format!("{}{suffix}", entry.text);
-                            if !results.iter().any(|x| x.text == combined) {
-                                results.push(Candidate {
-                                    text: combined,
-                                    source: "sample_segmentation".into(),
-                                });
-                            }
+                    for entry in self.entries_for(first, private).take(64) {
+                        let combined = format!("{}{suffix}", entry.text);
+                        if !results.iter().any(|x| x.text == combined) {
+                            results.push(Candidate {
+                                text: combined,
+                                source: "sample_segmentation".into(),
+                            });
                         }
                     }
                 }
@@ -183,13 +194,13 @@ impl Dictionary {
         results.truncate(64);
         results
     }
-    pub fn segment_readings(&self, reading: &str) -> Vec<String> {
+    pub fn segment_readings(&self, reading: &str, private: bool) -> Vec<String> {
         let trimmed = reading.trim();
         let norm = normalize(trimmed);
         if norm.is_empty() {
             return Vec::new();
         }
-        if self.entries.contains_key(&norm) {
+        if self.entries_for(&norm, private).next().is_some() {
             return vec![trimmed.to_string()];
         }
         let orig_chars: Vec<char> = trimmed.chars().collect();
@@ -198,7 +209,7 @@ impl Dictionary {
             return vec![trimmed.to_string()];
         }
         let mut memo = HashMap::new();
-        let Some(parts) = self.segment_parts(&norm_chars, 0, &mut memo) else {
+        let Some(parts) = self.segment_parts(&norm_chars, 0, private, &mut memo) else {
             return vec![trimmed.to_string()];
         };
         const ATTACHED: &[&str] = &[
@@ -230,6 +241,7 @@ impl Dictionary {
         &self,
         chars: &[char],
         start: usize,
+        private: bool,
         memo: &mut HashMap<usize, Option<Vec<String>>>,
     ) -> Option<Vec<String>> {
         if start == chars.len() {
@@ -241,8 +253,8 @@ impl Dictionary {
         let mut result = None;
         for end in (start + 1..=chars.len()).rev() {
             let part: String = chars[start..end].iter().collect();
-            if self.entries.contains_key(&part) {
-                if let Some(mut rest) = self.segment_parts(chars, end, memo) {
+            if self.entries_for(&part, private).next().is_some() {
+                if let Some(mut rest) = self.segment_parts(chars, end, private, memo) {
                     let mut combined = vec![part];
                     combined.append(&mut rest);
                     result = Some(combined);

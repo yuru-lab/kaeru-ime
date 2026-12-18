@@ -56,7 +56,7 @@ pub(crate) fn apply_segment_history(
     private: bool,
     candidates: &mut Vec<SegmentCandidate>,
 ) {
-    if private || !engine.history_enabled() || candidates.len() <= 1 {
+    if private || candidates.len() <= 1 {
         return;
     }
     let req = Request {
@@ -88,8 +88,14 @@ pub(crate) fn build_sample_segment_state(
     reading: &str,
     engine: &Engine,
     private: bool,
+    rules: &[crate::config::StyleRule],
 ) -> SegmentState {
-    let mut raw = engine.dictionary().lookup(reading);
+    let mut raw = engine.dictionary().lookup_for(reading, private);
+    let mut seen = HashSet::new();
+    raw.retain_mut(|c| {
+        c.text = super::styled_candidate(&c.text, &c.source, rules);
+        seen.insert(c.text.clone())
+    });
     let req = Request {
         reading: normalize(reading),
         context: String::new(),
@@ -125,8 +131,6 @@ pub(crate) fn build_combined_choices(
     segments: &[SegmentState],
     focused_segment: usize,
     include_other_segment_alternatives: bool,
-    full_user_entries: &[Candidate],
-    user_surfaces: &mut HashSet<String>,
 ) -> Result<Vec<CombinedChoice>, String> {
     if segments.is_empty() || focused_segment >= segments.len() {
         return Err("invalid segment state".into());
@@ -134,26 +138,9 @@ pub(crate) fn build_combined_choices(
     let mut choices = Vec::new();
     let mut seen = HashSet::new();
 
-    if segments.len() > 1 && focused_segment == 0 {
-        for entry in full_user_entries {
-            if entry.text.chars().count() <= 256 && seen.insert(entry.text.clone()) {
-                user_surfaces.insert(entry.text.clone());
-                let mut seg_texts: Vec<String> =
-                    segments.iter().map(|s| s.selected_text.clone()).collect();
-                seg_texts[0] = entry.text.clone();
-                choices.push(CombinedChoice {
-                    text: entry.text.clone(),
-                    segment_texts: seg_texts,
-                    ..Default::default()
-                });
-            }
-        }
-    }
-
     let mut add_multi_variant = |overrides: &[(usize, usize)]| {
         let mut text = String::new();
         let mut segment_texts = Vec::with_capacity(segments.len());
-        let mut has_user = false;
         for (i, seg) in segments.iter().enumerate() {
             let pick = if let Some((_, cand_idx)) = overrides.iter().find(|(s, _)| *s == i) {
                 seg.candidates.get(*cand_idx)
@@ -165,16 +152,10 @@ pub(crate) fn build_combined_choices(
             let Some(cand) = pick else {
                 return;
             };
-            if cand.source == "user_dictionary" {
-                has_user = true;
-            }
             text.push_str(&cand.text);
             segment_texts.push(cand.text.clone());
         }
         if text.chars().count() <= 256 && seen.insert(text.clone()) {
-            if has_user {
-                user_surfaces.insert(text.clone());
-            }
             choices.push(CombinedChoice {
                 text,
                 segment_texts,

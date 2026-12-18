@@ -394,6 +394,10 @@ impl PersonalIndex {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.bigrams.clear();
+        self.clear_session_context();
+    }
+
+    pub fn clear_session_context(&mut self) {
         self.session_terms.clear();
         self.session_seq = 0;
     }

@@ -716,3 +716,21 @@ fn blocked_fields_and_context_round_trips_reject_every_deferred_edit() {
         );
     }
 }
+
+#[test]
+fn guarded_replacement_checks_scalar_count_before_using_utf16_range() {
+    let mut action = sample_action(true, InputModeKind::Idle, Some("新しい文"));
+    action.delete_surrounding_chars = 2;
+    assert!(action.replacement_guard().is_none());
+    action.delete_expected_text = Some("𠮷野".into());
+    assert_eq!(
+        action.replacement_guard(),
+        Some(vec![0xd842, 0xdfb7, 0x91ce])
+    );
+    action.delete_surrounding_chars = 3;
+    assert!(action.replacement_guard().is_none());
+    action.delete_expected_text = Some("か\u{3099}き".into());
+    assert_eq!(action.replacement_guard().unwrap().len(), 3);
+    action.commit_text = None;
+    assert!(action.replacement_guard().is_none());
+}

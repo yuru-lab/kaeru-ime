@@ -1885,13 +1885,28 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                 .unwrap_or("")
                 .encode_utf16()
                 .collect();
+            let guard = if self.action.delete_surrounding_chars > 0
+                || self.action.delete_expected_text.is_some()
+            {
+                let Some(expected) = self.action.replacement_guard() else {
+                    return Ok(());
+                };
+                Some(expected)
+            } else {
+                None
+            };
             let taken_comp = if let Ok(mut st) = self.inner.try_borrow_mut() {
+                if guard.is_some() && st.composition.is_some() {
+                    return Ok(());
+                }
                 st.last_preedit.clear();
                 let comp = st.composition.take();
                 if comp.is_some() {
                     st.async_commit_queued = false;
                 }
                 comp
+            } else if guard.is_some() {
+                return Ok(());
             } else {
                 None
             };
@@ -1916,32 +1931,32 @@ impl ITfEditSession_Impl for KaeruEditSession_Impl {
                         && fetched > 0
                     {
                         if let Some(sel_range) = std::mem::ManuallyDrop::take(&mut sels[0].range) {
-                            if self.action.delete_surrounding_chars == 0 {
-                                commit_range(&self.context, ec, sel_range, &utf16);
-                            } else if sel_range.IsEmpty(ec).map(|b| b.as_bool()).unwrap_or(false) {
-                                let del = self.action.delete_surrounding_chars.min(256) as i32;
-                                let _ = sel_range.Collapse(ec, TF_ANCHOR_START);
-                                let mut shifted = 0i32;
-                                let _ = sel_range.ShiftStart(ec, -del, &mut shifted, std::ptr::null());
-                                let mut matches_expected = shifted.unsigned_abs() as usize
-                                    == self.action.delete_surrounding_chars;
-                                if matches_expected {
-                                    if let Some(ref expected) = self.action.delete_expected_text {
-                                        let mut buf = [0u16; 256];
-                                        let mut got = 0u32;
-                                        if sel_range.GetText(ec, 0, &mut buf, &mut got).is_ok() {
-                                            let existing =
-                                                String::from_utf16_lossy(&buf[..got as usize]);
-                                            matches_expected = existing == *expected;
-                                        } else {
-                                            matches_expected = false;
-                                        }
-                                    }
+                            if let Some(expected) = guard {
+                                if !sel_range.IsEmpty(ec).is_ok_and(|b| b.as_bool()) {
+                                    return Ok(());
                                 }
-                                if matches_expected {
-                                    commit_range(&self.context, ec, sel_range, &utf16);
+                                let shift = -(expected.len() as i32);
+                                let mut shifted = 0i32;
+                                if sel_range
+                                    .ShiftStart(ec, shift, &mut shifted, std::ptr::null())
+                                    .is_err()
+                                    || shifted != shift
+                                {
+                                    return Ok(());
+                                }
+                                let mut buf = vec![0u16; expected.len()];
+                                let mut got = 0u32;
+                                if sel_range.GetText(ec, 0, &mut buf, &mut got).is_err()
+                                    || got as usize != expected.len()
+                                    || buf != expected
+                                    || !self.inner.try_borrow().is_ok_and(|st| {
+                                        st.accepts(&self.context, self.generation, false)
+                                    })
+                                {
+                                    return Ok(());
                                 }
                             }
+                            commit_range(&self.context, ec, sel_range, &utf16);
                         }
                     }
                 }

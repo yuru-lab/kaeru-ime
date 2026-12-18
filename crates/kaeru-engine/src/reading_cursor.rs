@@ -49,7 +49,7 @@ fn kana_to_hira(c: char) -> char {
 }
 
 #[inline]
-fn normalize_width(c: char) -> char {
+pub(crate) fn normalize_width(c: char) -> char {
     let o = c as u32;
     // Fullwidth ASCII !..~ -> halfwidth
     if (0xFF01..=0xFF5E).contains(&o) {

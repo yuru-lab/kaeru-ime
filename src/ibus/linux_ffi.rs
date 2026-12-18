@@ -203,43 +203,131 @@ mod native_ibus {
         format!("engine-{:x}", engine as usize)
     }
 
+    // IBus owns the text. Consume it before making another call into the engine.
+    unsafe fn with_surrounding_text<T>(
+        ffi: &IbusFfi,
+        engine: *mut c_void,
+        read: impl FnOnce(&str, c_uint, c_uint) -> T,
+    ) -> Option<T> {
+        let mut text = std::ptr::null_mut();
+        let (mut cursor, mut anchor) = (0, 0);
+        (ffi.ibus_engine_get_surrounding_text)(engine, &mut text, &mut cursor, &mut anchor);
+        if text.is_null() {
+            return None;
+        }
+        let ptr = (ffi.ibus_text_get_text)(text);
+        if ptr.is_null() {
+            return None;
+        }
+        Some(read(CStr::from_ptr(ptr).to_str().ok()?, cursor, anchor))
+    }
+
+    fn deletion_matches(
+        text: &str,
+        cursor: c_uint,
+        anchor: c_uint,
+        count: usize,
+        expected: Option<&str>,
+    ) -> bool {
+        let Some(start) = (cursor as usize).checked_sub(count) else {
+            return false;
+        };
+        cursor == anchor
+            && count > 0
+            && expected.is_some_and(|s| {
+                s.chars().count() == count && text.chars().skip(start).take(count).eq(s.chars())
+            })
+    }
+
+    struct NativePreedit<'a> {
+        text: &'a str,
+        spans: &'a [PreeditSpan],
+        mode: c_uint,
+        pill: Option<&'a str>,
+    }
+
+    fn native_preedit(view: &PreeditView) -> NativePreedit<'_> {
+        // IBus commits (1) or clears (0) the entire preedit on blur. Show a mixed
+        // completion separately so the host can commit only the typed prefix.
+        let mut text = view.text.as_str();
+        let mut spans = view.spans.as_slice();
+        let mut pill = view.ghost_display.as_deref();
+        if let Some((last, typed)) = spans.split_last() {
+            if last.ghost && !typed.is_empty() {
+                if let Some(prefix) = text.strip_suffix(&last.text) {
+                    pill = Some(text);
+                    text = prefix;
+                    spans = typed;
+                }
+            }
+        }
+        NativePreedit {
+            text,
+            spans,
+            mode: c_uint::from(!spans.iter().any(|s| s.ghost)),
+            pill,
+        }
+    }
+
     unsafe fn apply_action_to_engine(
         st: &mut NativeDaemonState,
         engine: *mut c_void,
         action: &IbusAction,
     ) {
         let ffi = &st.ffi;
+        let commit = action
+            .commit_text
+            .as_deref()
+            .and_then(|s| CString::new(s).ok());
+        let count = action.delete_surrounding_chars;
+        if count > 0 {
+            let expected = action.delete_expected_text.as_deref();
+            if count > c_int::MAX as usize
+                || commit.as_ref().is_none_or(|s| s.as_bytes().is_empty())
+                || !with_surrounding_text(ffi, engine, |text, cursor, anchor| {
+                    deletion_matches(text, cursor, anchor, count, expected)
+                })
+                .unwrap_or(false)
+            {
+                return;
+            }
+        }
+        let preedit = native_preedit(&action.preedit);
         st.displayed_lookups.remove(&(engine as usize));
         // Hide stale preedit & lookup BEFORE committing when returning to Idle (canonical ibus-mozc order
         // for GTK4 / Wayland / Chromium / Electron compatibility).
-        let hide_preedit_first =
-            action.commit_text.is_some() && (!action.preedit.visible || action.preedit.text.is_empty());
+        let hide_preedit_first = action.commit_text.is_some()
+            && (!action.preedit.visible || action.preedit.text.is_empty());
         if hide_preedit_first {
             (ffi.ibus_engine_hide_lookup_table)(engine);
             (ffi.ibus_engine_hide_preedit_text)(engine);
         }
-        if action.delete_surrounding_chars > 0 {
-            let n = action.delete_surrounding_chars as u32;
-            (ffi.ibus_engine_delete_surrounding_text)(engine, -(n as c_int), n);
-        }
-        if let Some(commit) = &action.commit_text {
-            if let Ok(c_str) = CString::new(commit.as_str()) {
-                let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
-                (ffi.ibus_engine_commit_text)(engine, txt);
+        if let Some(commit) = commit {
+            let txt = (ffi.ibus_text_new_from_string)(commit.as_ptr());
+            if txt.is_null() {
+                return;
             }
+            if count > 0 {
+                (ffi.ibus_engine_delete_surrounding_text)(
+                    engine,
+                    -(count as c_int),
+                    count as c_uint,
+                );
+            }
+            (ffi.ibus_engine_commit_text)(engine, txt);
         }
-        if action.preedit.visible && !action.preedit.text.is_empty() {
-            if let Ok(c_str) = CString::new(action.preedit.text.as_str()) {
+        if action.preedit.visible && !preedit.text.is_empty() {
+            if let Ok(c_str) = CString::new(preedit.text) {
                 let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
                 let attrs = (ffi.ibus_attr_list_new)();
-                if action.preedit.spans.is_empty() {
-                    let total_chars = action.preedit.text.chars().count() as c_uint;
+                if preedit.spans.is_empty() {
+                    let total_chars = preedit.text.chars().count() as c_uint;
                     // IBUS_ATTR_UNDERLINE_SINGLE = 1, IBUS_ATTR_UNDERLINE_DOUBLE = 2
                     let base_ul = (ffi.ibus_attr_underline_new)(1, 0, total_chars);
                     (ffi.ibus_attr_list_append)(attrs, base_ul);
                 } else {
                     let mut offset = 0u32;
-                    for span in &action.preedit.spans {
+                    for span in preedit.spans {
                         let len = span.text.chars().count() as u32;
                         if len > 0 {
                             if span.ghost {
@@ -251,11 +339,8 @@ mod native_ibus {
                                 (ffi.ibus_attr_list_append)(attrs, fg);
                             } else if !span.no_underline {
                                 let ul_kind = if span.focused { 2 } else { 1 };
-                                let ul = (ffi.ibus_attr_underline_new)(
-                                    ul_kind,
-                                    offset,
-                                    offset + len,
-                                );
+                                let ul =
+                                    (ffi.ibus_attr_underline_new)(ul_kind, offset, offset + len);
                                 (ffi.ibus_attr_list_append)(attrs, ul);
                                 if span.focused {
                                     let bg = (ffi.ibus_attr_background_new)(
@@ -277,32 +362,21 @@ mod native_ibus {
                     }
                 }
                 (ffi.ibus_text_set_attributes)(txt, attrs);
-                let all_ghost = !action.preedit.spans.is_empty()
-                    && action.preedit.spans.iter().all(|s| s.ghost);
-                // mode 0 = IBUS_ENGINE_PREEDIT_CLEAR (safe for pure-ghost text so focus loss never commits)
-                // mode 1 = IBUS_ENGINE_PREEDIT_COMMIT
-                let mode = if all_ghost { 0 } else { 1 };
                 (ffi.ibus_engine_update_preedit_text_with_mode)(
                     engine,
                     txt,
                     action.preedit.cursor_chars,
                     1,
-                    mode,
+                    preedit.mode,
                 );
             }
         } else if !hide_preedit_first {
             (ffi.ibus_engine_hide_preedit_text)(engine);
         }
 
-        let english_pill = if !action.lookup.visible && action.preedit.visible {
-            action
-                .preedit
-                .ghost_display
-                .as_deref()
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
+        let pill = preedit
+            .pill
+            .filter(|s| !s.is_empty() && action.preedit.visible && !action.lookup.visible);
         if action.lookup.visible && !action.lookup.candidates.is_empty() {
             let page_size = if action.lookup.compact_chip {
                 1
@@ -332,7 +406,7 @@ mod native_ibus {
             (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
             st.displayed_lookups
                 .insert(engine as usize, action.lookup.candidate_id);
-        } else if let Some(pill) = english_pill {
+        } else if let Some(pill) = pill {
             let tbl = (ffi.ibus_lookup_table_new)(1, 0, 0, 1);
             let display = format!("{pill}  [Tab]");
             if let Ok(c_str) = CString::new(display.as_str()) {
@@ -599,25 +673,11 @@ mod native_ibus {
             if let Ok(mut st) = lock.lock() {
                 let action = st.bridge.focus_in(&ctx_id);
                 let direct = st.bridge.is_direct_mode(&ctx_id);
-                let mut surr_text: *mut c_void = std::ptr::null_mut();
-                let mut cur_pos: c_uint = 0;
-                let mut anc_pos: c_uint = 0;
-                // Calling `ibus_engine_get_surrounding_text` signals IBus (`RequireSurroundingText`)
-                // so GTK/Qt/Chrome/Wayland clients actively deliver `set-surrounding-text` updates!
-                (st.ffi.ibus_engine_get_surrounding_text)(
-                    engine,
-                    &mut surr_text,
-                    &mut cur_pos,
-                    &mut anc_pos,
-                );
-                if !surr_text.is_null() {
-                    let c_ptr = (st.ffi.ibus_text_get_text)(surr_text);
-                    if !c_ptr.is_null() {
-                        if let Ok(s) = CStr::from_ptr(c_ptr).to_str() {
-                            st.bridge.set_surrounding_text(&ctx_id, s, cur_pos);
-                        }
-                    }
-                }
+                // This also subscribes to subsequent IBus surrounding-text updates.
+                let NativeDaemonState { ffi, bridge, .. } = &mut *st;
+                with_surrounding_text(ffi, engine, |s, cursor, _| {
+                    bridge.set_surrounding_text(&ctx_id, s, cursor);
+                });
                 apply_action_to_engine(&mut st, engine, &action);
                 register_mode_properties(&st.ffi, engine, direct);
             }
@@ -1014,6 +1074,62 @@ mod native_ibus {
             }
             request_name(bus, c"org.freedesktop.IBus.KaeruIme".as_ptr(), 0);
             Ok(main_loop)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn replacement_requires_the_exact_unicode_tail_and_no_selection() {
+            let matches = |cursor, anchor, n, expected| {
+                deletion_matches("左🍵東京右", cursor, anchor, n, expected)
+            };
+            assert!(matches(4, 4, 3, Some("🍵東京")));
+            assert!(!matches(4, 3, 3, Some("🍵東京")));
+            assert!(!matches(4, 4, 3, Some("🍵大阪")));
+            assert!(!matches(4, 4, 2, Some("🍵東京")));
+            assert!(!matches(4, 4, 3, None));
+            assert!(!matches(2, 2, 3, Some("🍵東京")));
+            assert!(!matches(6, 6, 2, Some("京右")));
+        }
+
+        #[test]
+        fn focus_loss_can_only_commit_typed_text() {
+            let span = |text: &str, ghost| PreeditSpan {
+                text: text.into(),
+                focused: false,
+                ghost,
+                no_underline: false,
+            };
+            let mut view = PreeditView {
+                visible: true,
+                text: "入力".into(),
+                spans: vec![span("入力", false)],
+                ..Default::default()
+            };
+            let ordinary = native_preedit(&view);
+            assert_eq!(
+                (ordinary.text, ordinary.mode, ordinary.pill),
+                ("入力", 1, None)
+            );
+            view.text.push('中');
+            view.spans.push(span("中", true));
+            let mixed = native_preedit(&view);
+            assert_eq!(
+                (mixed.text, mixed.mode, mixed.pill),
+                ("入力", 1, Some("入力中"))
+            );
+            assert_eq!(mixed.spans.len(), 1);
+            view.text = "put".into();
+            view.spans = vec![span("put", true)];
+            view.ghost_display = Some("input".into());
+            let ghost = native_preedit(&view);
+            assert_eq!(
+                (ghost.text, ghost.mode, ghost.pill),
+                ("put", 0, Some("input"))
+            );
         }
     }
 }

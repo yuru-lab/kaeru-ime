@@ -802,6 +802,7 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
     let priv_tab = bridge
         .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
         .unwrap();
+    assert_eq!(priv_tab.commit_text.as_deref(), Some("おつ"));
     assert_eq!(priv_tab.state.mode, InputModeKind::Idle);
     assert!(!priv_tab.lookup.visible);
     assert!(!priv_tab.preedit.visible);
@@ -1360,7 +1361,7 @@ fn zero_query_cursor_move_dismissal_via_surrounding_text() {
     {
         let ctx = bridge.contexts.get("win-zqc").unwrap();
         assert!(ctx.zero_query_preds.is_empty());
-        assert!(ctx.last_chain_surface.is_none());
+        assert!(bridge.session.last_chain_surface.is_none());
         assert_eq!(ctx.left_context, "別の文章");
     }
     let tab_idle = bridge
@@ -1547,6 +1548,18 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
     assert_ne!(
         after_pw.preedit.ghost_display.as_deref(),
         Some("implementation")
+    );
+
+    bridge.set_content_type("win-eng", 0, IBUS_INPUT_HINT_PRIVATE);
+    let private = type_ascii(&mut bridge, "win-eng", "imple");
+    assert!(!private.handled);
+    assert!(private.preedit.ghost_display.is_none());
+    assert!(!private.lookup.visible);
+    assert!(
+        !bridge
+            .process_key_event("win-eng", IBUS_KEY_TAB, 0, 0)
+            .unwrap()
+            .handled
     );
 
     // 7. Terminal / IDE host app exclusion: Ghostty, Windows Terminal, VSCode keep native Tab uncontested
@@ -1849,7 +1862,7 @@ fn supported_completion_can_lead_without_displacing_a_confident_conversion() {
     let choices = |confidence, protected, lp| {
         let mut popup = Popup::new(vec!["おはよ".into()], "おはよ");
         popup.confidence = confidence;
-        popup.protected = protected;
+        popup.protected = usize::from(protected);
         let generated = kaeru_engine::decoder::Completion {
             text: "おはよう".into(),
             mean_log_prob: lp,
@@ -2078,4 +2091,437 @@ fn repeated_popup_acceptance_never_teaches_the_prefix_as_an_exact_reading() {
     assert!(history
         .iter()
         .any(|(r, t, _, _)| r == "ありがとう" && t == "ありがとう"));
+}
+
+#[test]
+fn conversion_clicks_follow_visible_page_and_cannot_replay() {
+    let mut bridge = make_bridge(false);
+    bridge.set_history(true);
+    let id = "conversion-click";
+    type_ascii(&mut bridge, id, "hashi");
+    let hidden = bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert!(!hidden.lookup.visible);
+    assert!(
+        !bridge
+            .candidate_clicked(id, 0, hidden.lookup.candidate_id)
+            .unwrap()
+            .handled
+    );
+    let view = bridge.cursor_step(id, 1);
+    let old = view
+        .lookup
+        .candidate_id
+        .expect("visible conversion needs a click ID");
+    let refreshed = bridge.cursor_step(id, 1);
+    let current = refreshed.lookup.candidate_id;
+    assert_ne!(Some(old), current);
+    for stale in [None, Some(old)] {
+        assert!(!bridge.candidate_clicked(id, 0, stale).unwrap().handled);
+    }
+    let action = bridge.candidate_clicked(id, 0, current).unwrap();
+    assert_eq!(
+        action.commit_text.as_ref(),
+        refreshed.lookup.candidates.first()
+    );
+    assert!(!bridge.candidate_clicked(id, 0, current).unwrap().handled);
+    assert_eq!(
+        bridge.contexts[id].left_context,
+        action.commit_text.unwrap()
+    );
+}
+
+#[test]
+fn cancelled_conversion_never_emits_text_or_learns_on_commit() {
+    for key in [IBUS_KEY_RETURN, b'k' as u32, b'1' as u32] {
+        let mut bridge = make_bridge(false);
+        bridge.set_history(true);
+        let id = "cancelled";
+        type_ascii(&mut bridge, id, "hashi");
+        bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+        bridge.cursor_step(id, 1);
+        bridge.session.cancel();
+        let action = bridge.process_key_event(id, key, 0, 0).unwrap();
+        assert_eq!(
+            action.commit_text, None,
+            "stale conversion accepted key {key}"
+        );
+        assert!(bridge.contexts[id].left_context.is_empty());
+        assert_eq!(bridge.session.engine.history_len(), 0);
+    }
+}
+
+#[test]
+fn chain_isolated_across_focus_reset_and_private_boundaries() {
+    for boundary in ["switch", "reset", "private", "caret"] {
+        let mut b = make_bridge(false);
+        b.set_history(true);
+        b.focus_in("a");
+        let commit = |b: &mut IbusBridge, id: &str, raw: &str| {
+            type_ascii(b, id, raw);
+            b.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+            assert!(b
+                .process_key_event(id, IBUS_KEY_RETURN, 0, 0)
+                .unwrap()
+                .commit_text
+                .is_some());
+        };
+        commit(&mut b, "a", "hashi");
+        match boundary {
+            "switch" => {
+                b.focus_in("b");
+            }
+            "reset" => {
+                b.reset("a");
+            }
+            "private" => {
+                b.set_content_type("a", 0, IBUS_INPUT_HINT_PRIVATE);
+                assert!(b.contexts["a"].left_context.is_empty());
+                type_ascii(&mut b, "a", "himitsu");
+                assert!(!b.set_content_type("a", 0, 0).preedit.visible);
+            }
+            _ => {
+                b.set_surrounding_text("a", "別の入力", 4);
+            }
+        }
+        commit(
+            &mut b,
+            if boundary == "switch" { "b" } else { "a" },
+            "kisha",
+        );
+        assert!(
+            b.session.engine.history_bigrams_snapshot().is_empty(),
+            "learned a transition across {boundary}"
+        );
+    }
+}
+
+#[test]
+fn private_switch_revokes_public_conversion_and_does_not_learn() {
+    let mut b = make_bridge(false);
+    b.set_history(true);
+    type_ascii(&mut b, "a", "hashi");
+    b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
+    let next = b.set_content_type("a", 0, IBUS_INPUT_HINT_PRIVATE);
+    assert_eq!(next.preedit.text, "はし");
+    assert!(!next.lookup.visible);
+    b.process_key_event("a", IBUS_KEY_RETURN, 0, 0).unwrap();
+    assert_eq!(
+        b.session.engine.history_len(),
+        0,
+        "private commit used a public revision"
+    );
+}
+
+#[test]
+fn every_conversion_acceptance_learns_the_displayed_choice_at_most_once() {
+    for history in [true, false] {
+        for key in [
+            None,
+            Some(IBUS_KEY_RETURN),
+            Some(b'1' as u32),
+            Some(b'k' as u32),
+        ] {
+            let mut bridge = make_bridge(false);
+            bridge.set_history(history);
+            let id = "conversion-paths";
+            type_ascii(&mut bridge, id, "hashi");
+            bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+            let view = bridge.cursor_step(id, 0);
+            let expected = &view.lookup.candidates[0];
+            let action = match key {
+                Some(key) => bridge.process_key_event(id, key, 0, 0),
+                None => bridge.candidate_clicked(id, 0, view.lookup.candidate_id),
+            }
+            .unwrap();
+            assert_eq!(action.commit_text.as_ref(), Some(expected), "key {key:?}");
+            assert_eq!(&bridge.contexts[id].left_context, expected);
+            assert_eq!(action.preedit.visible, key == Some(b'k' as u32));
+            let stale = bridge
+                .candidate_clicked(id, 0, view.lookup.candidate_id)
+                .unwrap();
+            assert!(!stale.handled);
+            let entries = bridge.session.engine.history_entries_snapshot();
+            assert_eq!(
+                entries.len(),
+                usize::from(history),
+                "key {key:?}: {entries:?}"
+            );
+            if history {
+                assert_eq!(entries[0].0, "はし");
+                assert_eq!(&entries[0].1, expected);
+                assert_eq!(entries[0].2, 1, "double learning on key {key:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_query_click_requires_a_visible_unexpired_row_and_cannot_replay() {
+    let mut bridge = make_bridge(false);
+    let cfg = crate::config::UserConfig {
+        prediction_enabled: false,
+        inline_prediction_enabled: true,
+        inline_prediction_style: "chip".into(),
+        zero_query_prediction_enabled: true,
+        learning_history_enabled: true,
+        user_dictionary: vec![crate::config::UserDictEntry {
+            reading: "おつかれさまです".into(),
+            surface: "お疲れ様です".into(),
+        }],
+        ..Default::default()
+    };
+    bridge.session.apply_user_config(&cfg);
+    bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+    let id = "zq-click";
+    for expired in [true, false] {
+        let chip = type_ascii(&mut bridge, id, "otsu");
+        let prediction = bridge
+            .candidate_clicked(id, 0, chip.lookup.candidate_id)
+            .unwrap();
+        let token = prediction
+            .lookup
+            .candidate_id
+            .expect("visible chip needs an ID");
+        assert_eq!(prediction.commit_text.as_deref(), Some("お疲れ様です"));
+        assert!(
+            !bridge
+                .candidate_clicked(id, 1, Some(token))
+                .unwrap()
+                .handled
+        );
+        assert!(
+            !bridge
+                .candidate_clicked(id, 0, chip.lookup.candidate_id)
+                .unwrap()
+                .handled
+        );
+        let expanded = bridge.process_key_event(id, IBUS_KEY_DOWN, 0, 0).unwrap();
+        assert!(
+            !bridge
+                .candidate_clicked(id, 0, Some(token))
+                .unwrap()
+                .handled
+        );
+        if expired {
+            bridge.contexts.get_mut(id).unwrap().zero_query_expires_at =
+                Some(std::time::Instant::now());
+        }
+        let clicked = bridge
+            .candidate_clicked(id, 1, expanded.lookup.candidate_id)
+            .unwrap();
+        assert_eq!(
+            clicked.commit_text.as_deref(),
+            (!expired).then_some("確認しました")
+        );
+        assert!(
+            !bridge
+                .candidate_clicked(id, 1, expanded.lookup.candidate_id)
+                .unwrap()
+                .handled
+        );
+    }
+    let entries = bridge.session.engine.history_entries_snapshot();
+    assert!(entries
+        .iter()
+        .any(|(r, s, count, _)| r == "おつかれさまです" && s == "お疲れ様です" && *count == 2));
+    assert!(!entries
+        .iter()
+        .any(|(r, _, _, _)| r == "おつ" || r == "確認しました"));
+}
+
+#[test]
+fn partial_commit_never_learns_the_uncommitted_tail_or_a_manual_transform() {
+    for transformed in [false, true] {
+        let mut bridge = make_bridge(false);
+        bridge.set_history(true);
+        let id = "partial";
+        type_ascii(&mut bridge, id, "kyouhahare");
+        bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+        bridge
+            .process_key_event(id, IBUS_KEY_LEFT, 0, IBUS_SHIFT_MASK)
+            .unwrap();
+        if transformed {
+            bridge.process_key_event(id, IBUS_KEY_F8, 0, 0).unwrap();
+        }
+        let partial = bridge
+            .process_key_event(id, IBUS_KEY_RETURN, 0, IBUS_SHIFT_MASK)
+            .unwrap();
+        assert_eq!(
+            partial.commit_text.as_deref(),
+            Some(if transformed { "ｷｮｳ" } else { "今日" })
+        );
+        assert_eq!(partial.state.mode, InputModeKind::Converting);
+        bridge.reset(id);
+        let entries = bridge.session.engine.history_entries_snapshot();
+        assert_eq!(entries.len(), usize::from(!transformed), "{entries:?}");
+        if !transformed {
+            assert_eq!(entries[0].0, "きょう");
+            assert_eq!(entries[0].1, "今日");
+            assert_eq!(entries[0].2, 1);
+        }
+    }
+}
+
+#[test]
+fn deleting_history_drops_the_whole_candidate_view_and_restores_its_reading() {
+    let mut bridge = make_bridge(false);
+    bridge.set_history(true);
+    let id = "delete";
+    for first in [true, false] {
+        type_ascii(&mut bridge, id, "hashi");
+        bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+        let view = bridge.cursor_step(id, 0);
+        if first {
+            let committed = bridge.set_direct_mode(id, true);
+            assert_eq!(
+                committed.commit_text.as_ref(),
+                view.lookup.candidates.first()
+            );
+            assert_eq!(bridge.session.engine.history_len(), 1);
+            assert!(
+                !bridge
+                    .candidate_clicked(id, 0, view.lookup.candidate_id)
+                    .unwrap()
+                    .handled
+            );
+            bridge.set_direct_mode(id, false);
+        } else {
+            let after = bridge
+                .process_key_event(id, IBUS_KEY_DELETE, 0, IBUS_CONTROL_MASK)
+                .unwrap();
+            assert_eq!(after.preedit.text, "はし");
+            assert!(!after.lookup.visible);
+            assert!(
+                !bridge
+                    .candidate_clicked(id, 0, view.lookup.candidate_id)
+                    .unwrap()
+                    .handled
+            );
+            assert_eq!(bridge.session.engine.history_len(), 0);
+            let raw = bridge.process_key_event(id, IBUS_KEY_RETURN, 0, 0).unwrap();
+            assert_eq!(raw.commit_text.as_deref(), Some("はし"));
+            assert_eq!(bridge.session.engine.history_len(), 0);
+        }
+    }
+}
+
+#[test]
+fn manual_transform_survives_segment_focus_and_skips_learning() {
+    let mut bridge = make_bridge(false);
+    bridge.set_history(true);
+    let id = "transform-focus";
+    type_ascii(&mut bridge, id, "kyouhahare");
+    bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+    bridge
+        .process_key_event(id, IBUS_KEY_LEFT, 0, IBUS_SHIFT_MASK)
+        .unwrap();
+    let transformed = bridge.process_key_event(id, IBUS_KEY_F8, 0, 0).unwrap();
+    assert!(transformed.preedit.text.starts_with("ｷｮｳ"));
+    let focused = bridge.process_key_event(id, IBUS_KEY_RIGHT, 0, 0).unwrap();
+    assert_eq!(focused.preedit.text, transformed.preedit.text);
+    let committed = bridge.process_key_event(id, IBUS_KEY_RETURN, 0, 0).unwrap();
+    assert_eq!(
+        committed.commit_text.as_ref(),
+        Some(&transformed.preedit.text)
+    );
+    assert_eq!(bridge.session.engine.history_len(), 0);
+}
+
+#[test]
+fn reload_revokes_pending_inference_and_open_dictionary_views() {
+    use crate::config::{write_config, UserConfig, UserConfigHandle};
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("kaeru-reload-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let extra = dir.join("words.tsv");
+    let path = dir.join("config.json");
+    let mut cfg = UserConfig {
+        extra_dictionaries: vec![extra.to_string_lossy().into_owned()],
+        live_conversion_enabled: true,
+        learning_history_enabled: true,
+        ..Default::default()
+    };
+    write_config(&path, &cfg).unwrap();
+    let mut b = IbusBridge::new_with_user_config(
+        make_bridge(false).session,
+        UserConfigHandle::load(Some(path.clone()), None),
+    );
+    b.session.set_test_convert(|_, _, _| vec!["旧変換".into()]);
+    let waiting = type_ascii(&mut b, "a", "ashita").poll_id.unwrap();
+    cfg.live_conversion_enabled = false;
+    cfg.learning_history_enabled = false;
+    write_config(&path, &cfg).unwrap();
+    let invalidated = b.poll("a", Some(waiting)).unwrap();
+    assert!(invalidated.handled);
+    assert_eq!(invalidated.preedit.text, "あした");
+    assert!(invalidated.poll_id.is_none() && !invalidated.lookup.visible);
+    assert!(!b.session.engine.history_enabled());
+    assert!(!b.poll("a", Some(waiting)).unwrap().handled);
+    b.reset("a");
+
+    let mut b = IbusBridge::new_with_user_config(
+        make_bridge(false).session,
+        UserConfigHandle::load(Some(path), None),
+    );
+    type_ascii(&mut b, "a", "hashi");
+    fs::write(&extra, "はし\t固有表記\n").unwrap();
+    let space = |b: &mut IbusBridge| b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
+    let old = space(&mut b);
+    assert_eq!(old.preedit.text, "固有表記");
+    fs::write(&extra, "はし\t変更後の表記\n").unwrap();
+    let stale = b
+        .candidate_clicked("a", 0, old.lookup.candidate_id)
+        .unwrap();
+    assert!(stale.commit_text.is_none());
+    let new = space(&mut b);
+    assert_eq!(new.preedit.text, "変更後の表記");
+    fs::remove_file(&extra).unwrap();
+    assert_ne!(space(&mut b).preedit.text, "変更後の表記");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn external_history_clear_revokes_open_candidates_and_chain() {
+    let mut b = make_bridge(false);
+    let file = std::env::temp_dir().join(format!("kaeru-clear-{}.json", std::process::id()));
+    crate::history::clear_history_file(&file).unwrap();
+    b.session.engine.configure_history_storage(file.clone());
+    b.set_history(true);
+    b.focus_in("a");
+    b.session.record_word("はし", "箸");
+    type_ascii(&mut b, "a", "hashi");
+    let view = b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert_eq!(view.preedit.text, "箸");
+    std::fs::remove_file(&file).unwrap();
+    let click = b
+        .candidate_clicked("a", 0, view.lookup.candidate_id)
+        .unwrap();
+    assert!(click.commit_text.is_none());
+    assert!(b.session.last_chain_surface.is_none());
+    assert_eq!(b.session.engine.history_len(), 0);
+    assert!(!file.exists());
+}
+
+#[test]
+fn space_never_learns_a_completion_under_its_prefix() {
+    let mut b = IbusBridge::new_with_user_config(
+        make_bridge(false).session,
+        crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+            learning_history_enabled: true,
+            prediction_enabled: true,
+            user_dictionary: vec![crate::config::UserDictEntry {
+                reading: "はしもと".into(),
+                surface: "橋本".into(),
+            }],
+            ..Default::default()
+        }),
+    );
+    type_ascii(&mut b, "a", "hashi");
+    b.process_key_event("a", IBUS_KEY_SPACE, 0, 0).unwrap();
+    let accepted = b.process_key_event("a", IBUS_KEY_RETURN, 0, 0).unwrap();
+    assert_ne!(accepted.commit_text.as_deref(), Some("橋本"));
+    let entries = b.session.engine.history_entries_snapshot();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "はし");
+    assert_eq!(Some(&entries[0].1), accepted.commit_text.as_ref());
 }

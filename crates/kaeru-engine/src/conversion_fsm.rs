@@ -466,12 +466,9 @@ impl ConversionPipelineFsm {
         ctx: &mut PipelineContext,
     ) -> Result<PipelineStage, String> {
         // Inject compact Kaeru-Duplex user-dict & topic hints into `left_context` (non-private only)
-        if !req.private {
+        if let Some(personal) = engine.lexical.personal_for(req.private) {
             let raw_left_only = req.left_context.split(" ||| ").next().unwrap_or("");
-            let hint = engine
-                .lexical
-                .personal()
-                .build_context_hint_prefix(&ctx.norm, raw_left_only);
+            let hint = personal.build_context_hint_prefix(&ctx.norm, raw_left_only);
             if !hint.is_empty() {
                 ctx.effective_req.left_context = if req.left_context.is_empty() {
                     hint
@@ -694,6 +691,23 @@ impl ConversionPipelineFsm {
             }
         }
 
+        if engine.config.rewriters.number_format {
+            if let Some(word) = Self::mixed_number_word(engine, &norm) {
+                let wide = Self::opposite_digit_width(&word);
+                for text in std::iter::once(word).chain(wide) {
+                    ctx.pool.push(
+                        CandidateLayer::LexiconCommonKanji,
+                        CandidateItem {
+                            text,
+                            source: "lexicon_exact".into(),
+                            score: top_score,
+                            edit_kind: EditKind::Exact,
+                            reading_verified: true,
+                        },
+                    );
+                }
+            }
+        }
         // 2. Opposite-width digit variant for mixed Kanji+digit top candidate
         //    (`だい３しゃ` -> `第3者` + `第３者`, `2026ねん` -> `2026年` + `２０２６年`)
         if let Some(top_text) = ctx.pool.primary_exact().map(|c| c.text.clone()) {
@@ -732,8 +746,7 @@ impl ConversionPipelineFsm {
                 .exact_lookup(&norm, 4)
                 .into_iter()
                 .find(|e| {
-                    e.cost <= 12500
-                        && !crate::candidate_fsm::is_noisy_lexicon_surface(&e.surface, &norm)
+                    e.cost <= 12500 && !crate::lexicon::is_noisy_lexicon_surface(&e.surface, &norm)
                 })
             {
                 ctx.pool.push(
@@ -747,8 +760,9 @@ impl ConversionPipelineFsm {
                     },
                 );
             } else {
-                let lattice_fb = engine.fallback_lattice_candidates(
+                let lattice_fb = engine.lattice_candidates(
                     &norm,
+                    &ctx.effective_req,
                     ctx.effective_req.allow_typos,
                     ctx.effective_req.max_candidates.min(8),
                     base_score,
@@ -862,7 +876,9 @@ impl ConversionPipelineFsm {
         //      (e.g. `たんかんじ` -> `単`+`漢字`=`単漢字`) when neural beam only explored partial splits.
         if !ctx.is_chunked && (3..=12).contains(&norm_chars) {
             let is_kanji = |c: char| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}');
-            for item in engine.fallback_lattice_candidates(&norm, false, 6, base_score - 1.5) {
+            for item in
+                engine.lattice_candidates(&norm, &ctx.effective_req, false, 6, base_score - 1.5)
+            {
                 if item.text.chars().any(is_kanji) {
                     ctx.pool.push(CandidateLayer::LexiconCommonKanji, item);
                 }
@@ -995,11 +1011,11 @@ impl ConversionPipelineFsm {
         req: &ConvertRequest,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
-        if !req.private {
-            let mut p_hits = engine.lexical.personal().exact_matches(&ctx.norm);
+        if let Some(personal) = engine.lexical.personal_for(req.private) {
+            let mut p_hits = personal.exact_matches(&ctx.norm);
             if p_hits.is_empty() {
                 if let Some(ref fb_key) = ctx.personal_fallback_key {
-                    p_hits = engine.lexical.personal().exact_matches(fb_key);
+                    p_hits = personal.exact_matches(fb_key);
                 }
             }
             for hit in p_hits {
@@ -1056,6 +1072,49 @@ impl ConversionPipelineFsm {
             push_uniq(f);
         }
         forms
+    }
+
+    // Numbers in dictionary compounds are indexed by pronunciation, not digit width.
+    fn mixed_number_word<L: LexiconProvider>(
+        engine: &ConversionEngine<L>,
+        reading: &str,
+    ) -> Option<String> {
+        let is_digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+        let start = reading.find(is_digit)?;
+        let end = reading[start..]
+            .find(|c| !is_digit(c))
+            .map_or(reading.len(), |i| start + i);
+        let (before, after) = (&reading[..start], &reading[end..]);
+        if (before.is_empty() && after.is_empty()) || after.contains(is_digit) {
+            return None;
+        }
+        let digits: String = reading[start..end]
+            .chars()
+            .map(crate::reading_cursor::normalize_width)
+            .collect();
+        let n: u32 = digits.parse().ok()?;
+        if digits.len() > 1 && digits.starts_with('0') {
+            return None;
+        }
+        let numeral = crate::rewriters::number_to_kanji_counter(n)?;
+        let spoken = crate::reading_cursor::japanese_number_reading(n.into());
+        let key = format!("{before}{spoken}{after}");
+        let aligner = crate::reading_cursor::ReadingAligner::new(&engine.lexical.kanji, None);
+        engine
+            .lexical
+            .lexicon
+            .exact_lookup(&key, 8)
+            .into_iter()
+            .find_map(|entry| {
+                if entry.cost > 12500 || entry.surface.matches(&numeral).count() != 1 {
+                    return None;
+                }
+                let text = entry.surface.replacen(&numeral, &digits, 1);
+                aligner
+                    .verify_surface(reading, &text, 0)
+                    .complete
+                    .then_some(text)
+            })
     }
 
     fn opposite_digit_width(top_text: &str) -> Option<String> {
@@ -1391,11 +1450,7 @@ impl ConversionPipelineFsm {
         };
         let top_text = top_cand.text;
         let top_score = top_cand.score;
-        let personal = if ctx.effective_req.private {
-            None
-        } else {
-            Some(engine.lexical.personal())
-        };
+        let personal = engine.lexical.personal_for(ctx.effective_req.private);
         let mut segs = crate::segmenter::segment_surface(
             norm,
             &top_text,

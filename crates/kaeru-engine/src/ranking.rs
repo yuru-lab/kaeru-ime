@@ -55,6 +55,10 @@ pub fn rank<'a>(
             unique.push((i, text, e, score));
         } else {
             let (_, _, other, old) = unique[index];
+            // The first explicit choice owns the surface, including commit metadata.
+            if other.protected {
+                continue;
+            }
             if (e.protected, e.anchor, !e.repair, score)
                 > (other.protected, other.anchor, !other.repair, old)
             {
@@ -63,6 +67,10 @@ pub fn rank<'a>(
         }
     }
     unique.sort_unstable_by(|a, b| {
+        // Protected rows arrive in registration order, before calculator delegates.
+        if a.2.protected && b.2.protected {
+            return a.0.cmp(&b.0);
+        }
         b.2.protected
             .cmp(&a.2.protected)
             .then_with(|| b.3.total_cmp(&a.3))

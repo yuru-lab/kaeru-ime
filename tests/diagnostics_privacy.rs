@@ -40,6 +40,7 @@ fn typed_text_never_reaches_the_log() {
         Duration::from_millis(30),
     )));
     let mut candidates = Vec::new();
+    let mut candidate_id = None;
     for key in b"kanaria  " {
         let action = handle_stdio_command_json(
             &mut bridge,
@@ -47,6 +48,7 @@ fn typed_text_never_reaches_the_log() {
         )
         .unwrap()
         .unwrap();
+        candidate_id = action["lookup"]["candidate_id"].as_u64();
         candidates.extend(
             action["lookup"]["candidates"]
                 .as_array()
@@ -61,7 +63,10 @@ fn typed_text_never_reaches_the_log() {
     );
     let commit = handle_stdio_command_json(
         &mut bridge,
-        r#"{"type":"candidate_clicked","context_id":"kanaria","index":0}"#,
+        &json!({"type":"candidate_clicked","context_id":"kanaria","index":0,
+            "candidate_id":candidate_id.expect("visible candidates must identify their view")
+        })
+        .to_string(),
     )
     .unwrap()
     .unwrap();

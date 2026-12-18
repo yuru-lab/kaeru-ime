@@ -357,7 +357,7 @@ fn to_fullwidth_digits_str(n: u32) -> String {
         .collect()
 }
 
-fn number_to_kanji_counter(n: u32) -> Option<String> {
+pub(crate) fn number_to_kanji_counter(n: u32) -> Option<String> {
     const DIG: [&str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
     match n {
         0..=9 => Some(DIG[n as usize].to_string()),

@@ -483,35 +483,20 @@ final class KaeruInputController: IMKInputController {
     private func applyAction(_ action: KaeruAction, client sender: Any!) {
         guard let textInput = sender as? IMKTextInput else { return }
 
-        var committedViaReplace = false
-        if let del = action.delete_surrounding_chars, del > 0 {
+        if (action.delete_surrounding_chars ?? 0) != 0 || action.delete_expected_text != nil {
             clearGhostAnchor(on: textInput)
-            let sel = textInput.selectedRange()
-            if sel.location != NSNotFound,
-               sel.length == 0,
-               sel.location >= del
-            {
-                let replaceRange = NSRange(location: sel.location - del, length: del)
-                let existing = safeReadSubstring(from: textInput, range: replaceRange)
-                let matchesExpected: Bool
-                if let expected = action.delete_expected_text, !expected.isEmpty {
-                    matchesExpected = (existing == expected)
-                } else {
-                    matchesExpected = (existing != nil)
-                }
-                if matchesExpected {
-                    let replacement = action.commit_text ?? ""
-                    textInput.insertText(replacement, replacementRange: replaceRange)
-                    hasMarkedText = false
-                    isGhostAnchor = false
-                }
+            let selection = textInput.selectedRange()
+            if let range = action.replacementRange(at: selection),
+               let expected = action.delete_expected_text,
+               let replacement = action.commit_text,
+               let existing = safeReadSubstring(from: textInput, range: range),
+               existing.utf16.elementsEqual(expected.utf16),
+               textInput.selectedRange() == selection {
+                textInput.insertText(replacement, replacementRange: range)
+                hasMarkedText = false
+                isGhostAnchor = false
             }
-            // Never fall through to unguarded `insertText` when a surrounding-delete action was
-            // aborted for safety (avoids duplicating text).
-            committedViaReplace = true
-        }
-
-        if !committedViaReplace, let commit = action.commit_text, !commit.isEmpty {
+        } else if let commit = action.commit_text, !commit.isEmpty {
             textInput.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
             hasMarkedText = false
             isGhostAnchor = false

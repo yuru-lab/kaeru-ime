@@ -408,7 +408,7 @@ fn selected_segment_repair_is_not_an_exact_history_pair() {
     let text = session.active.as_ref().unwrap().candidates.iter()
         .find(|c| c.text.starts_with("帰社先")).unwrap().text.clone();
     assert!(session.is_repair(&text));
-    session.last_v2_commit_surface = Some("先日".into());
+    session.last_chain_surface = Some("先日".into());
     session.commit(result["revision"].as_u64().unwrap(), &text).unwrap();
     assert_eq!(session.engine.history_len(), 0);
     assert!(session.engine.history_bigrams_snapshot().is_empty());
@@ -461,6 +461,7 @@ fn prepared_space_does_not_wait_for_completion_model() {
         Arc::default(),
         None,
         Delivery {
+            repairs: &mut Vec::new(),
             full,
             demanded: Arc::new(AtomicBool::new(true)),
         },
@@ -498,4 +499,210 @@ fn prepared_space_does_not_wait_for_completion_model() {
             "今日はいい天気",
         );
     });
+}
+
+#[test]
+fn style_matches_original_text_once_and_preserves_preferred_spelling() {
+    let rules = [
+        ("サーバ", "サーバー"),
+        ("猫", "ねこ"),
+        ("ねこ", "ネコ"),
+        ("猫舌", "ねこじた"),
+    ]
+    .map(|(from, to)| crate::config::StyleRule {
+        from: from.into(),
+        to: to.into(),
+        note: None,
+    });
+    assert_eq!(
+        style("サーバーとサーバ、猫と猫舌", &rules),
+        "サーバーとサーバー、ねことねこじた"
+    );
+}
+
+#[test]
+fn registration_owns_duplicate_spelling_only_until_reload() {
+    let mut dict = crate::dictionary::Dictionary::demo();
+    dict.add("ハシ", "箸", "user_dictionary");
+    assert_eq!(dict.lookup("はし")[0].text, "箸");
+    assert_eq!(dict.lookup("はし")[0].source, "user_dictionary");
+    dict.replace_user_entries(&[]);
+    assert_eq!(dict.lookup("はし")[0].text, "橋");
+    assert_eq!(dict.lookup("はし")[1].text, "箸");
+}
+
+#[test]
+fn registration_beats_history_and_style_across_conversion_and_prediction() {
+    let mut session = Session::new(Engine::new(
+        crate::dictionary::Dictionary::demo(),
+        None,
+        Duration::from_millis(30),
+    ));
+    let path = std::env::temp_dir().join(format!("kaeru-dictionary-{}.tsv", std::process::id()));
+    std::fs::write(&path, "はし\t波志\nはしもと\t橋本\n").unwrap();
+    let mut cfg = crate::config::UserConfig {
+        learning_history_enabled: true,
+        user_dictionary: vec![crate::config::UserDictEntry {
+            reading: "ハシ".into(),
+            surface: "箸".into(),
+        }],
+        extra_dictionaries: vec![path.to_string_lossy().into_owned()],
+        style_rules: ["箸", "橋", "波志"]
+            .map(|from| crate::config::StyleRule {
+                from: from.into(),
+                to: "はし表記".into(),
+                note: None,
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    session.apply_user_config(&cfg);
+    std::fs::remove_file(path).unwrap();
+    let mut req = Request {
+        reading: "はし".into(),
+        context: String::new(),
+        private: false,
+        kind: InputKind::Normal,
+    };
+    session.record_word(&req.reading, "はし表記");
+    for prefix in [false, true] {
+        let snap = session.submit_unified(req.clone(), prefix, false).unwrap();
+        assert_eq!(snap["candidates"][0]["text"], "箸");
+        assert_eq!(snap["candidates"][1]["text"], "波志");
+    }
+    let (words, _) = session.predict("はし", "", false, 8);
+    assert_eq!(&words[..3], &["箸", "波志", "橋本"]);
+    assert_eq!(
+        session.prediction_reading("ハシ", "橋本").as_deref(),
+        Some("はしもと")
+    );
+    req.private = true;
+    let snap = session.submit_unified(req.clone(), true, false).unwrap();
+    assert_eq!(snap["candidates"][0]["text"], "はし表記");
+    assert!(snap["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["text"] != "波志"));
+    assert!(session.predict("はし", "", true, 8).0.is_empty());
+    req.private = false;
+    cfg.user_dictionary.clear();
+    cfg.extra_dictionaries.clear();
+    cfg.style_rules.clear();
+    session.apply_user_config(&cfg);
+    assert_eq!(session.submit(req).unwrap()["candidates"][0]["text"], "橋");
+    assert!(session.prediction_reading("はし", "橋本").is_none());
+}
+
+#[test]
+fn private_segments_ignore_registrations_and_ambiguous_prefixes_do_not_teach() {
+    let mut dict = crate::dictionary::Dictionary::demo();
+    dict.add("あああ", "私用", "user_dictionary");
+    dict.add("ああい", "私用", "user_dictionary");
+    assert_eq!(dict.lookup("あああはし")[0].text, "私用橋");
+    assert!(!dict
+        .lookup_for("あああはし", true)
+        .iter()
+        .any(|c| c.text.contains("私用")));
+    let session = Session::new(Engine::new(dict, None, Duration::from_millis(30)));
+    assert!(session.prediction_reading("ああ", "私用").is_none());
+    assert_eq!(
+        session.prediction_reading("あああ", "私用").as_deref(),
+        Some("あああ")
+    );
+    assert!(session.prediction_reading("はし", "橋の上").is_none());
+}
+
+#[test]
+fn whole_span_commit_is_learned_once_even_on_replay() {
+    let mut session = Session::new(Engine::new(
+        crate::dictionary::Dictionary::demo(),
+        None,
+        Duration::from_millis(30),
+    ));
+    session.engine.set_history(true);
+    session.record_word("まえ", "前");
+    let reading = "きしゃのきしゃ";
+    let snap = session
+        .submit(Request {
+            reading: reading.into(),
+            context: String::new(),
+            kind: InputKind::Normal,
+            private: false,
+        })
+        .unwrap();
+    let revision = snap["revision"].as_u64().unwrap();
+    let active = session.active.as_mut().unwrap();
+    assert_eq!(active.segments.len(), 2);
+    let choice = &mut active.candidates[1];
+    let text = choice.text.clone();
+    choice.segment_texts = vec![text.clone(), String::new()];
+    choice.span_overrides = vec![SpanOverride {
+        start_segment: 0,
+        end_segment: 2,
+        reading: reading.into(),
+        text: text.clone(),
+    }];
+    for _ in 0..2 {
+        session.commit(revision, &text).unwrap();
+    }
+    assert!(!session.can_commit(revision));
+    assert!(session.commit(revision, "別の候補").is_err());
+    let pairs = session.engine.history_entries_snapshot();
+    assert_eq!(pairs.len(), 2);
+    assert!(pairs.iter().all(|(_, _, n, _)| *n == 1), "{pairs:?}");
+    let bigrams = session.engine.history_bigrams_snapshot();
+    assert_eq!(bigrams.len(), 1);
+    assert_eq!(bigrams[0].count, 1);
+}
+
+#[test]
+fn demo_correction_never_enters_exact_history_or_prefix_learning() {
+    let mut session = Session::new(Engine::new(
+        crate::dictionary::Dictionary::demo(),
+        None,
+        Duration::from_millis(30),
+    ));
+    session.engine.set_history(true);
+    let snapshot = session
+        .submit(Request {
+            reading: "ふにき".into(),
+            context: String::new(),
+            kind: InputKind::Normal,
+            private: false,
+        })
+        .unwrap();
+    let text = snapshot["candidates"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "雰囲気");
+    assert!(session.prediction_reading("ふにき", text).is_none());
+    session
+        .commit(snapshot["revision"].as_u64().unwrap(), text)
+        .unwrap();
+    assert!(session.engine.history_entries_snapshot().is_empty());
+    assert!(session.is_repair(text));
+}
+
+#[test]
+fn non_exact_lattice_candidates_keep_repair_status_when_projected() {
+    for source in [
+        "lexicon_lattice",
+        "neural_lattice",
+        "lexicon_lattice_timeout",
+    ] {
+        let candidate = kaeru_engine::CandidateItem {
+            text: "雰囲気".into(),
+            source: source.into(),
+            score: 0.,
+            edit_kind: kaeru_engine::EditKind::SingleNOmission,
+            reading_verified: true,
+        };
+        assert!(is_repair_source(
+            &project_neural_candidate(candidate.clone(), &[]).source
+        ));
+        let exact = kaeru_engine::CandidateItem {
+            edit_kind: kaeru_engine::EditKind::Exact,
+            ..candidate
+        };
+        assert_eq!(project_neural_candidate(exact, &[]).source, source);
+    }
 }

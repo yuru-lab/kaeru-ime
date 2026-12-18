@@ -81,6 +81,18 @@ struct TestMacOSBridge {
             fputs("FAIL: missing or truncated 64-bit IDs, check KaeruAction and KaeruLookupView decoding\n", stderr)
             exit(1)
         }
+        let replacement = probe.replacingOccurrences(
+            of: #""handled":false"#,
+            with: #""handled":true,"delete_surrounding_chars":2,"delete_expected_text":"𠮷野","commit_text":"吉野""#
+        )
+        guard let guarded = try? JSONDecoder().decode(KaeruAction.self, from: Data(replacement.utf8)),
+              guarded.replacementRange(at: NSRange(location: 5, length: 0)) == NSRange(location: 2, length: 3),
+              guarded.replacementRange(at: NSRange(location: 5, length: 1)) == nil,
+              guarded.replacementRange(at: NSRange(location: 2, length: 0)) == nil,
+              decoded.replacementRange(at: NSRange(location: 5, length: 0)) == nil else {
+            fputs("FAIL: expected a 3-unit UTF-16 replacement only at an empty selection after 𠮷野. Check KaeruAction.replacementRange.\n", stderr)
+            exit(1)
+        }
         guard let session = bridge.sendAction(["type": "reset", "context_id": "m6"])?.session else {
             fputs("FAIL: reset reply lacks local session, check KaeruBridge.sendAction\n", stderr)
             exit(1)

@@ -3,7 +3,6 @@
 //! Zero hard dependencies on IBus, Tauri, or Mozc. Dynamically loads `llama.cpp`
 //! (`libllama.so` / `libllama.dylib` / `llama.dll`, MIT) and mmap-friendly Apache-2.0
 //! SudachiDict binary lexicons (`KRUKLX01` / `KRUVOC01`).
-pub mod candidate_fsm;
 pub mod candidate_pool;
 mod completion;
 pub mod conversion_fsm;
@@ -27,7 +26,6 @@ pub mod symbols;
 pub mod tankanji;
 pub mod typo;
 
-pub use candidate_fsm::{CandidateAction, CandidateEvent, CandidateMenuFsm, CandidateStage};
 pub use candidate_pool::{CandidateLayer, CandidatePool, NUM_CANDIDATE_LAYERS};
 pub use conversion_fsm::{ConversionPipelineFsm, ConversionTrace, PipelineStage};
 pub use decoder::{
