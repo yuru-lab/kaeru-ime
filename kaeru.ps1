@@ -36,7 +36,7 @@ Commands:
   help                                  Show this help message
 
 Key Locations:
-  Output GUI Setup EXE  : dist\KaeruIME-Setup-0.1.2-x64.exe
+  Output GUI Setup EXE  : dist\KaeruIME-Setup-0.2.0-x64.exe
   Inno Setup Source     : platforms\windows\installer\kaeru-ime.iss
   TSF COM DLL Source    : platforms\windows\kaeru-tsf\
   Installed Directory   : C:\ProgramData\KaeruIME\
@@ -112,7 +112,7 @@ switch ($Command) {
         Invoke-KaeruBuild
         $builder = Join-Path $Root "scripts\release\build-windows-installer.ps1"
         & $builder
-        $setupExe = Join-Path $Root "dist\KaeruIME-Setup-0.1.2-x64.exe"
+        $setupExe = Join-Path $Root "dist\KaeruIME-Setup-0.2.0-x64.exe"
         Write-Host ""
         Write-Host "[kaeru.ps1] Installer ready: $setupExe" -ForegroundColor Green
         if ($Run) {

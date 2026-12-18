@@ -1,10 +1,42 @@
 //! Unified 3-OS IME controller, JSONL stdio transport, and Linux IBus C-FFI adapter.
 mod controller;
 mod linux_ffi;
+mod prediction;
 mod protocol;
 mod stdio;
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(windows, test))]
+pub(crate) struct PipeSession(String);
+
+#[cfg(any(windows, test))]
+impl PipeSession {
+    pub fn new(id: u64) -> Self {
+        Self(format!("{id}:"))
+    }
+
+    pub fn dispatch(
+        &self,
+        bridge: &mut IbusBridge,
+        line: &str,
+    ) -> Result<Option<serde_json::Value>, (Cause, String)> {
+        stdio::dispatch(bridge, line, &self.0)
+    }
+
+    pub fn disconnect(self, bridge: &mut IbusBridge) {
+        let ids: Vec<_> = bridge
+            .contexts
+            .keys()
+            .filter(|id| id.starts_with(&self.0))
+            .cloned()
+            .collect();
+        for id in ids {
+            bridge.focus_out(&id);
+            bridge.contexts.remove(&id);
+        }
+    }
+}
 
 pub use controller::{IbusBridge, ImeController};
 pub use linux_ffi::run_ibus_daemon_component;

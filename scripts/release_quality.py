@@ -69,8 +69,11 @@ def prediction(client, keys):
         if delay is None:
             return action["lookup"]["candidates"] if action["lookup"]["visible"] else []
         require(0 <= delay <= 1500, f"Invalid prediction delay {delay} for {keys}")
+        poll_id = action.get("poll_id")
+        require(type(poll_id) is int,
+                f"{keys}: expected Japanese prediction poll_id, got {poll_id!r}. Check timer registration.")
         time.sleep(delay / 1000)
-        action = client.send("poll")
+        action = client.send("poll", poll_id=poll_id)
     raise RuntimeError(f"Prediction for {keys} did not settle after 12 polls")
 
 
@@ -83,7 +86,7 @@ def run_suite(command, cases, report):
         check_edits(client)
         report["edits_passed"] = True
     # A fresh process keeps the fixture and personal history out of the score.
-    with engine(command, config={"learning_history_enabled": False}, metrics=report["metrics"]) as client:
+    with engine(command, config={"private_enabled": False}, metrics=report["metrics"]) as client:
         # Keep the same resident process for 100 consecutive Space/Enter operations.
         for n in range(10):
             client.focus(f"required-{n}")
@@ -130,8 +133,8 @@ def evaluate(report, baseline):
     if report.get("edits_passed") is not True or "startup_ms" not in report:
         errors.append("Incomplete startup or editing checks. Inspect the engine responses.")
     intents = Counter(m["intent"] for m in report["metrics"])
-    if intents != {"full": 100, "live": 10}:
-        errors.append(f"expected 100 conversions and 10 predictions, got {intents}. Check KAERU_RELEASE_METRICS.")
+    if intents != {"full": 100, "prepared": 10}:
+        errors.append(f"expected 100 explicit and 10 prepared full conversions, got {intents}. Check KAERU_RELEASE_METRICS.")
     if len(report["required"]) != 10 or Counter(r["category"] for r in results) != COUNTS:
         errors.append("Incomplete repeated conversions or quality cases. Inspect the engine log.")
     for i, metric in enumerate(report["metrics"][:10]):

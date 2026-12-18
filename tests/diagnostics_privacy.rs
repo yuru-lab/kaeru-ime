@@ -40,6 +40,7 @@ fn typed_text_never_reaches_the_log() {
         Duration::from_millis(30),
     )));
     let mut candidates = Vec::new();
+    let mut candidate_id = None;
     for key in b"kanaria  " {
         let action = handle_stdio_command_json(
             &mut bridge,
@@ -47,6 +48,7 @@ fn typed_text_never_reaches_the_log() {
         )
         .unwrap()
         .unwrap();
+        candidate_id = action["lookup"]["candidate_id"].as_u64();
         candidates.extend(
             action["lookup"]["candidates"]
                 .as_array()
@@ -61,7 +63,10 @@ fn typed_text_never_reaches_the_log() {
     );
     let commit = handle_stdio_command_json(
         &mut bridge,
-        r#"{"type":"candidate_clicked","context_id":"kanaria","index":0}"#,
+        &json!({"type":"candidate_clicked","context_id":"kanaria","index":0,
+            "candidate_id":candidate_id.expect("visible candidates must identify their view")
+        })
+        .to_string(),
     )
     .unwrap()
     .unwrap();
@@ -83,12 +88,11 @@ fn typed_text_never_reaches_the_log() {
     let blocked = dir.join("kanaria");
     fs::write(&blocked, "").unwrap();
     let path = blocked.join("config.json");
-    kaeru_ime::config::write_config(&path, &Default::default()).unwrap_err();
-    kaeru_ime::history::save_history_file(&path, &Default::default()).unwrap_err();
+    kaeru_ime::config::update_config(&path, &Default::default(), &Default::default()).unwrap_err();
+    kaeru_ime::learning::reset_learning(&path, 0).unwrap_err();
     kaeru_ime::stats::save_stats(&path, &Default::default()).unwrap_err();
-    kaeru_ime::config::record_compound_suggestion(&path, "かなりあ", "カナリア", false);
     let log = logs(&dir);
-    for store in ["config", "history", "stats", "suggestions"] {
+    for store in ["config", "learning", "stats"] {
         assert!(
             log.lines()
                 .any(|line| line.contains(&format!("store_write_failed store={store} cause="))),
@@ -204,7 +208,7 @@ fn startup_failure_names_the_asset_before_ready() {
 
 #[cfg(unix)]
 #[test]
-fn initial_config_write_failure_is_visible_before_ready() {
+fn invalid_bootstrap_path_is_reported_before_ready() {
     let dir = scratch();
     // Exceed NAME_MAX while keeping the parent and its logs/ writable.
     let output = stdio(&dir.join("x".repeat(300)))
@@ -213,11 +217,11 @@ fn initial_config_write_failure_is_visible_before_ready() {
         .unwrap();
     assert!(
         output.status.success(),
-        "a failed config save must not stop input"
+        "a failed bootstrap read must not stop input"
     );
     let log = logs(&dir);
     assert!(
-        log.contains("store_write_failed store=config") && log.contains("ready"),
+        log.contains("config_reload outcome=failed cause=io:invalid_filename") && log.contains("ready"),
         "expected bootstrap failure and successful startup in {log}"
     );
     fs::remove_dir_all(dir).unwrap();

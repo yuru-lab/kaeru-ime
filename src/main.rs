@@ -7,7 +7,7 @@ use kaeru_ime::model::{DemoReranker, Reranker};
 use kaeru_ime::{InputKind, Request};
 use serde_json::json;
 use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 fn emit_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
@@ -20,7 +20,7 @@ fn emit_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 
 fn help() {
     println!(
-        "kaeru-ime 0.1.2 • Local-first Japanese/Bilingual AI IME (Pure Rust FSM core)\n\n\
+        "kaeru-ime 0.2.0 • Local-first Japanese/Bilingual AI IME (Pure Rust FSM core)\n\n\
   kaeru-ime ibus       --model MODEL.gguf --lexicon-dir DIR --llama-dylib LIB\n\
   kaeru-ime tsf-server --model MODEL.gguf --lexicon-dir DIR --llama-dylib LIB\n\
   kaeru-ime ibus-stdio [--model ... | --demo-rules] [--user-config]\n\
@@ -402,10 +402,9 @@ fn make_neural_engine(
             gpt2_pretokenizer_compat: false,
         };
         let rescorer = load_asset(Step::Rescorer, Path::new(rm), || {
-            kaeru_engine::LlamaRuntime::load(dylib, Path::new(rm), rm_cfg.clone())
+            kaeru_engine::LlamaRuntime::load(dylib, Path::new(rm), rm_cfg)
         })?;
-        engine =
-            engine.with_rescorer_spec(rescorer, dylib.to_path_buf(), PathBuf::from(rm), rm_cfg);
+        engine = engine.with_rescorer(rescorer);
     } else {
         skipped(Step::Rescorer);
     }
@@ -478,7 +477,7 @@ fn bench() -> Result<(), String> {
                 .map(str::to_owned)
         });
     let result = json!({
-        "version": "0.1.2",
+        "version": "0.2.0",
         "engine": "demo_dictionary",
         "samples": timings.len(),
         "warmups": 100,
@@ -659,6 +658,13 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
+    // Bound the first OpenMP barrier before we have a CPU scheduling sample.
+    // Set this before starting threads or loading the inference backend.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("GOMP_SPINCOUNT").is_none() && std::env::var_os("OMP_WAIT_POLICY").is_none()
+    {
+        std::env::set_var("GOMP_SPINCOUNT", "1024");
+    }
     if let Err(error) = run() {
         eprintln!("Error: {error}");
         std::process::exit(1);

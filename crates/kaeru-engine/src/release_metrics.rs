@@ -1,5 +1,5 @@
-//! Opt-in evidence for one synchronous conversion, including fallback and rescue passes.
-use crate::{CandidateItem, ConvertIntent, ConvertResult};
+//! Track partial automatic conversions and optionally emit per-request release evidence.
+use crate::{CandidateItem, ConvertResult};
 use serde_json::json;
 use std::cell::Cell;
 use std::io::Write;
@@ -9,6 +9,11 @@ use std::time::Instant;
 #[derive(Clone, Copy, Default)]
 struct Inference {
     decode_calls: usize,
+    decode_ms: f64,
+    max_decode_ms: f64,
+    min_cpu_threads: Option<i32>,
+    first_prefix_tokens: usize,
+    reused_tokens: usize,
     failed: bool,
     deadline_exceeded: bool,
     neural_chunk: bool,
@@ -46,14 +51,35 @@ fn update(record: impl FnOnce(&mut Inference)) {
     }
 }
 
-pub(crate) fn record_decode(rc: i32) {
+// Count only the first prompt. Rescoring within a search is not cross-edit reuse.
+pub(crate) fn record_prefix(tokens: usize, reused: usize) {
     update(|inference| {
+        if inference.first_prefix_tokens == 0 {
+            inference.first_prefix_tokens = tokens;
+            inference.reused_tokens = reused;
+        }
+    });
+}
+
+pub(crate) fn measure_decode(threads: Option<i32>, run: impl FnOnce() -> i32) -> i32 {
+    let start = enabled().then(Instant::now);
+    let rc = run();
+    update(|inference| {
+        if let Some(start) = start {
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            inference.decode_ms += ms;
+            inference.max_decode_ms = inference.max_decode_ms.max(ms);
+            if let Some(n) = threads {
+                inference.min_cpu_threads = Some(inference.min_cpu_threads.unwrap_or(n).min(n));
+            }
+        }
         if rc == 0 {
             inference.decode_calls += 1;
         } else {
             inference.failed = true;
         }
     });
+    rc
 }
 
 pub(crate) fn record_failure() {
@@ -76,19 +102,24 @@ pub(crate) fn record_chunks(chunks: &[Vec<CandidateItem>]) {
 }
 
 pub(crate) fn measure(
-    intent: ConvertIntent,
+    automatic: bool,
     budget_ms: u32,
     convert: impl FnOnce() -> Result<ConvertResult, String>,
 ) -> Result<ConvertResult, String> {
-    if !enabled() {
+    if !enabled() && !automatic {
         return convert();
     }
-    measure_into(std::io::stderr(), intent, budget_ms, convert)
+    measure_into(
+        enabled().then(std::io::stderr),
+        automatic,
+        budget_ms,
+        convert,
+    )
 }
 
 fn measure_into(
-    mut writer: impl Write,
-    intent: ConvertIntent,
+    writer: Option<impl Write>,
+    automatic: bool,
     budget_ms: u32,
     convert: impl FnOnce() -> Result<ConvertResult, String>,
 ) -> Result<ConvertResult, String> {
@@ -97,6 +128,17 @@ fn measure_into(
     let result = convert();
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let inference = CURRENT.replace(previous).unwrap();
+    // The decoder can recover with partial candidates. Never cache those for Space.
+    let result = if automatic
+        && (inference.failed || inference.deadline_exceeded || elapsed_ms > budget_ms as f64)
+    {
+        Err("incomplete automatic conversion; run an explicit conversion on demand".into())
+    } else {
+        result
+    };
+    let Some(mut writer) = writer else {
+        return result;
+    };
     let candidates = result.as_ref().map_or(&[][..], |r| r.candidates.as_slice());
     let neural = candidates
         .iter()
@@ -112,15 +154,17 @@ fn measure_into(
         });
     // Keep typed text, candidates, context and error strings out of release logs.
     let metric = json!({
-        "intent": match intent {
-            ConvertIntent::FullConvert => "full",
-            ConvertIntent::LivePreview => "live",
-        },
+        "intent": if automatic { "prepared" } else { "full" },
         "elapsed_ms": elapsed_ms,
         "budget_ms": budget_ms,
         "deadline_exceeded": inference.deadline_exceeded,
         "inference_failed": inference.failed || result.is_err(),
         "decode_calls": inference.decode_calls,
+        "decode_ms": inference.decode_ms,
+        "max_decode_ms": inference.max_decode_ms,
+        "min_cpu_threads": inference.min_cpu_threads,
+        "first_prefix_tokens": inference.first_prefix_tokens,
+        "reused_tokens": inference.reused_tokens,
         "has_neural_candidate": neural,
         "top_source": candidates.first().map(|c| c.source.as_str()),
         "ok": result.is_ok(),
@@ -152,6 +196,7 @@ mod tests {
             mode: DecoderMode::ReadingCursorBeam,
             elapsed_us: 0,
             hallucination_blocked: 0,
+            confidence: 0.,
             trace: Default::default(),
         }
     }
@@ -166,11 +211,13 @@ mod tests {
     #[test]
     fn partial_success_retains_earlier_failures_and_timeouts() {
         let mut output = Vec::new();
-        let result = measure_into(&mut output, ConvertIntent::FullConvert, 200, || {
-            record_decode(0);
-            record_decode(-1);
+        let result = measure_into(Some(&mut output), false, 200, || {
+            measure_decode(Some(4), || 0);
+            record_prefix(9, 4);
+            record_prefix(12, 11);
+            measure_decode(Some(2), || -1);
             record_deadline(Some(Instant::now()));
-            record_decode(0);
+            measure_decode(Some(4), || 0);
             record_deadline(Some(Instant::now() + Duration::from_secs(60)));
             Ok(conversion(&["lexicon_exact", "cursor_beam"]))
         })
@@ -181,6 +228,8 @@ mod tests {
         assert_eq!(metric["intent"], "full");
         assert_eq!(metric["budget_ms"], 200);
         assert_eq!(metric["decode_calls"], 2);
+        assert_eq!(metric["first_prefix_tokens"], 9);
+        assert_eq!(metric["reused_tokens"], 4);
         assert_eq!(metric["inference_failed"], true);
         assert_eq!(metric["deadline_exceeded"], true);
         assert_eq!(metric["has_neural_candidate"], true);
@@ -189,10 +238,22 @@ mod tests {
     }
 
     #[test]
+    fn automatic_partial_result_is_rejected_even_without_logging() {
+        let result = measure_into(None::<Vec<u8>>, true, 500, || {
+            measure_decode(Some(2), || -1);
+            Ok(conversion(&["literal"]))
+        });
+        assert!(
+            result.is_err(),
+            "partial conversion must not replace full Space candidates"
+        );
+    }
+
+    #[test]
     fn failed_request_does_not_leak_into_next_conversion() {
         let mut output = Vec::new();
-        let result = measure_into(&mut output, ConvertIntent::FullConvert, 100, || {
-            record_decode(0);
+        let result = measure_into(Some(&mut output), false, 100, || {
+            measure_decode(Some(4), || 0);
             record_failure();
             record_deadline(Some(Instant::now()));
             Err("PRIVATE".into())
@@ -205,12 +266,9 @@ mod tests {
         assert_eq!(metric["has_neural_candidate"], false);
 
         let mut output = Vec::new();
-        measure_into(&mut output, ConvertIntent::LivePreview, 50, || {
-            Ok(conversion(&["literal"]))
-        })
-        .unwrap();
+        measure_into(Some(&mut output), true, 50, || Ok(conversion(&["literal"]))).unwrap();
         let metric = parse(output);
-        assert_eq!(metric["intent"], "live");
+        assert_eq!(metric["intent"], "prepared");
         assert_eq!(metric["decode_calls"], 0);
         assert_eq!(metric["inference_failed"], false);
         assert_eq!(metric["deadline_exceeded"], false);
@@ -221,8 +279,8 @@ mod tests {
     fn chunked_fallback_alone_is_not_neural_evidence() {
         for (source, neural) in [("cursor_beam", true), ("lexicon_lattice", false)] {
             let mut output = Vec::new();
-            measure_into(&mut output, ConvertIntent::FullConvert, 100, || {
-                record_decode(0);
+            measure_into(Some(&mut output), false, 100, || {
+                measure_decode(Some(4), || 0);
                 record_chunks(&[
                     conversion(&["literal"]).candidates,
                     conversion(&[source]).candidates,

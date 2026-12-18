@@ -690,3 +690,50 @@ impl LexiconProvider for VocabTrie {
         edges
     }
 }
+
+/// Shared clean filter rejecting corrupted mixed-kana/digit SudachiDict artifacts.
+pub(crate) fn is_noisy_lexicon_surface(surface: &str, reading: &str) -> bool {
+    if surface.is_empty() {
+        return true;
+    }
+    let mut has_kata = false;
+    let mut has_hira = false;
+    let mut has_kanji = false;
+    let mut has_digit = false;
+    for c in surface.chars() {
+        if ('\u{30A1}'..='\u{30F6}').contains(&c) {
+            has_kata = true;
+        } else if ('\u{3041}'..='\u{3096}').contains(&c) {
+            has_hira = true;
+        } else if crate::reading_cursor::is_kanji(c) {
+            has_kanji = true;
+        } else if c.is_ascii_digit() || ('０'..='９').contains(&c) {
+            has_digit = true;
+        }
+    }
+    if has_kata && has_hira && !has_kanji {
+        return true;
+    }
+    if surface.contains('ヰ') || surface.contains('ヱ') || surface.contains('〼') {
+        return true;
+    }
+    if has_digit
+        && !reading
+            .chars()
+            .any(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+    {
+        return true;
+    }
+    false
+}
+
+#[test]
+fn lexicon_filter_rejects_corrupted_kana_and_unrequested_digits() {
+    for surface in ["", "かナ", "ヰ", "3日", "３日"] {
+        assert!(is_noisy_lexicon_surface(surface, "かな"), "{surface:?}");
+    }
+    for (surface, reading) in [("静かな", "しずかな"), ("３日", "３にち"), ("カナ", "かな")]
+    {
+        assert!(!is_noisy_lexicon_surface(surface, reading), "{surface:?}");
+    }
+}

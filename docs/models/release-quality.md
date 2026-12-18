@@ -31,9 +31,15 @@ Pass on all three platforms → Verify release files → Publish
   Completion writes one `KAERU_METRIC` JSON record to stderr for the test client.
   It reports intent, elapsed and budget milliseconds, deadline and inference failures,
   successful decode calls, neural candidate presence, top source and completion status.
+  It records total and maximum elapsed milliseconds in backend decode calls (including
+  failed calls) and the smallest CPU team requested for CPU-only decoding. These
+  times exclude model lock waits, the typing gate and work outside the backend.
+  The first prompt also reports its token count and the number reused from KV.
+  Later rescoring calls do not contribute to those two counts.
   Outside the conversion pipeline, inference errors and expired deadlines (including
   prediction and continuation decoding) emit an additional failure record. These
-  records contain no typed text. Ordinary sessions do not enable these records.
+  records contain no typed text. Ordinary sessions keep the failure counters for
+  automatic searches to prevent reuse of incomplete results, and emit no records.
 - The client measures key response independently of the engine deadline. It never retries a
   failed conversion to improve the result. A rerun starts a new job.
 - Protocol checks cannot establish that a desktop application accepts the committed text.
@@ -57,7 +63,9 @@ Pass on all three platforms → Verify release files → Publish
   the score. All use the IBus private hint to exclude in-memory session hints
   and learned answers. Ten more examples test predictions in normal input contexts
   because private input suppresses predictions. Each case has its own context.
-- Every conversion and live preview must have a successful decode, no inference
+- The main process must report 100 explicit searches (`full`) and ten background
+  searches (`prepared`). Both run the same conversion pipeline. Reusing a search
+  on Space emits no second search record. Each search must have a successful decode, no inference
   errors and no exceeded deadline. Missing records, an unexpected commit or a
   nonzero exit block publication. The 95th percentile of character response must
   be at most 50 ms. For Space on scored inputs of up to 24 keys it is 500 ms.
@@ -88,3 +96,5 @@ In [release run 49858770710](https://github.com/yuru-lab/kaeru-ime/actions/runs/
 the packaged macOS engine started but returned an incorrect conversion twice. An engine
 can return dictionary candidates after a neural search stops. A successful process exit
 or a weighted average alone would miss that regression.
+
+The [CPU contention run](../BENCHMARKS.md#cpu-contention) returned a dictionary answer after just one successful decode. [Per-call timing](https://github.com/yuru-lab/kaeru-ime/blob/65c36422bbc79c5e2765700073441d8352106c55/crates/kaeru-engine/src/release_metrics.rs#L64-L83) separates time in the backend from the rest of the request.

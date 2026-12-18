@@ -7,11 +7,12 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, call
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from engine_probe import EXPECTED, engine
 from release_assets import packages, verify_assets, verify_reports
-from release_quality import DATA, evaluate, grade, load_cases, p95
+from release_quality import DATA, evaluate, grade, load_cases, p95, prediction
 
 
 BASELINE = json.loads((DATA / "quality-baseline.json").read_text(encoding="utf-8"))
@@ -27,7 +28,7 @@ def successful_report():
         required=[dict(text=EXPECTED) for _ in range(10)], errors=[], key_p95_ms=50,
         results=[dict(c, points=100, rank=1, top=c["expected"],
                       ms=None if c["category"] == "prediction" else 500) for c in cases],
-        metrics=[dict(sample, intent="full" if i < 100 else "live") for i in range(110)],
+        metrics=[dict(sample, intent="full" if i < 100 else "prepared") for i in range(110)],
     )
 
 
@@ -44,6 +45,24 @@ class QualityTests(unittest.TestCase):
             self.assertEqual(grade(candidates, ["お早う", "おはよう"]), (pos if score else None, score))
         self.assertEqual(grade(["おは"], ["おはよう"]), (None, 0))
         self.assertEqual(p95([1000] + [50] * 19), 50)
+
+    def test_prediction_echoes_each_reservation_even_on_unhandled_polls(self):
+        client = Mock()
+        client.type_text.return_value = dict(poll_after_ms=0, poll_id=7)
+        client.send.side_effect = [
+            dict(handled=False, poll_after_ms=0, poll_id=9),
+            dict(handled=True, lookup=dict(visible=True, candidates=["ありがとう"])),
+        ]
+        self.assertEqual(prediction(client, "ariga"), ["ありがとう"])
+        self.assertEqual(client.send.call_args_list, [call("poll", poll_id=7), call("poll", poll_id=9)])
+
+    def test_japanese_prediction_rejects_an_untagged_reservation(self):
+        client = Mock()
+        client.type_text.return_value = dict(poll_after_ms=0)
+        client.send.return_value = dict(handled=False, lookup=dict(visible=False))
+        with self.assertRaisesRegex(RuntimeError, "poll_id"):
+            prediction(client, "ariga")
+        client.send.assert_not_called()
 
     def test_total_boundary_and_improvement_goals(self):
         for row in self.report["results"]:
@@ -78,6 +97,7 @@ class QualityTests(unittest.TestCase):
             lambda r: r["startup"][0].update(has_neural_candidate=False),
             lambda r: r["required"][0].update(text="今日配意天気"),
             lambda r: r["metrics"].pop(),
+            lambda r: r["metrics"][-1].update(intent="live"),
             lambda r: r["metrics"][9].update(has_neural_candidate=False),
             lambda r: r["edits"].append(dict(intent="auxiliary", ok=False, deadline_exceeded=True)),
             lambda r: r["results"].pop(),

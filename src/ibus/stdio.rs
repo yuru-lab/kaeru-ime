@@ -33,6 +33,12 @@ enum StdioCommand {
     Poll {
         #[serde(default = "default_context_id")]
         context_id: String,
+        poll_id: Option<u64>,
+    },
+    TimerFailed {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        poll_id: u64,
     },
     FocusIn {
         #[serde(default = "default_context_id")]
@@ -65,6 +71,7 @@ enum StdioCommand {
         #[serde(default = "default_context_id")]
         context_id: String,
         index: usize,
+        candidate_id: Option<u64>,
     },
     PageUp {
         #[serde(default = "default_context_id")]
@@ -87,8 +94,19 @@ enum StdioCommand {
         context_id: String,
         text: String,
     },
-    History {
-        enabled: bool,
+    ValidateEdit {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        privacy_generation: u64,
+        commit_id: Option<u64>,
+    },
+    Applied {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        commit_id: u64,
+        applied: bool,
+        #[serde(default)]
+        replacement_verified: bool,
     },
     Status,
     Shutdown,
@@ -105,20 +123,58 @@ pub fn handle_stdio_command_json(
     bridge: &mut IbusBridge,
     text: &str,
 ) -> Result<Option<Value>, (Cause, String)> {
-    let cmd: StdioCommand = serde_json::from_str(text).map_err(|e| {
+    dispatch(bridge, text, "")
+}
+
+// The resident TSF server multiplexes many connections onto the same controller.
+pub(super) fn dispatch(
+    bridge: &mut IbusBridge,
+    text: &str,
+    namespace: &str,
+) -> Result<Option<Value>, (Cause, String)> {
+    let mut cmd: StdioCommand = serde_json::from_str(text).map_err(|_| {
         (
             request_failed(Op::Parse, Cause::InvalidCommand),
-            format!("invalid ibus-stdio command: {e}"),
+            "invalid input command, check the command type and fields".to_owned(),
         )
     })?;
-    let response = match cmd {
+    use StdioCommand::*;
+    if !namespace.is_empty() {
+        bridge.confirm_delivery = true;
+        match &mut cmd {
+            ImeKeyEvent { context_id, .. }
+            | KeyEvent { context_id, .. }
+            | Poll { context_id, .. }
+            | TimerFailed { context_id, .. }
+            | FocusIn { context_id, .. }
+            | FocusOut { context_id }
+            | Reset { context_id }
+            | SetContentType { context_id, .. }
+            | SetSurroundingText { context_id, .. }
+            | CandidateClicked { context_id, .. }
+            | PageUp { context_id }
+            | PageDown { context_id }
+            | CursorUp { context_id }
+            | CursorDown { context_id }
+            | ValidateEdit { context_id, .. }
+            | Applied { context_id, .. }
+            | Reconvert { context_id, .. } => context_id.insert_str(0, namespace),
+            Status | Shutdown => {
+                return Err((
+                    Cause::InvalidCommand,
+                    "management commands are unavailable on the input pipe".into(),
+                ))
+            }
+        }
+    }
+    let mut response = match cmd {
         StdioCommand::ImeKeyEvent {
             context_id,
             key,
             mods,
         } => serde_json::to_value(
             bridge
-                .process_ime_key(&context_id, key, mods)
+                .input_action(&context_id, |b| b.process_ime_key(&context_id, key, mods))
                 .map_err(bridge_failure(Op::KeyEvent))?,
         )
         .unwrap(),
@@ -129,14 +185,30 @@ pub fn handle_stdio_command_json(
             state,
         } => serde_json::to_value(
             bridge
-                .process_key_event(&context_id, keyval, keycode, state)
+                .input_action(&context_id, |b| {
+                    b.process_key_event(&context_id, keyval, keycode, state)
+                })
                 .map_err(bridge_failure(Op::KeyEvent))?,
         )
         .unwrap(),
-        StdioCommand::Poll { context_id } => {
-            serde_json::to_value(bridge.poll(&context_id).map_err(bridge_failure(Op::Poll))?)
-                .unwrap()
-        }
+        StdioCommand::Poll {
+            context_id,
+            poll_id,
+        } => serde_json::to_value(
+            bridge
+                .poll(&context_id, poll_id)
+                .map_err(bridge_failure(Op::Poll))?,
+        )
+        .unwrap(),
+        StdioCommand::TimerFailed {
+            context_id,
+            poll_id,
+        } => serde_json::to_value(
+            bridge
+                .timer_failed(&context_id, poll_id)
+                .map_err(bridge_failure(Op::Poll))?,
+        )
+        .unwrap(),
         StdioCommand::FocusIn { context_id, app_id } => {
             if let Some(app) = app_id.as_deref() {
                 bridge.set_client_app(&context_id, app);
@@ -153,7 +225,12 @@ pub fn handle_stdio_command_json(
             context_id,
             purpose,
             hints,
-        } => serde_json::to_value(bridge.set_content_type(&context_id, purpose, hints)).unwrap(),
+        } => {
+            let mut view =
+                serde_json::to_value(bridge.set_content_type(&context_id, purpose, hints)).unwrap();
+            view["allow_host_text"] = json!(bridge.allows_host_text(&context_id));
+            view
+        }
         StdioCommand::SetSurroundingText {
             context_id,
             text,
@@ -162,9 +239,13 @@ pub fn handle_stdio_command_json(
             bridge.set_surrounding_text(&context_id, &text, cursor_pos);
             json!({"type": "surrounding_ok"})
         }
-        StdioCommand::CandidateClicked { context_id, index } => serde_json::to_value(
+        StdioCommand::CandidateClicked {
+            context_id,
+            index,
+            candidate_id,
+        } => serde_json::to_value(
             bridge
-                .candidate_clicked(&context_id, index)
+                .native_click(&context_id, index, candidate_id)
                 .map_err(bridge_failure(Op::CandidateClicked))?,
         )
         .unwrap(),
@@ -186,21 +267,35 @@ pub fn handle_stdio_command_json(
                 .map_err(bridge_failure(Op::Reconvert))?,
         )
         .unwrap(),
-        StdioCommand::History { enabled } => {
-            bridge.session.engine.set_history(enabled);
-            json!({
-                "type": "history",
-                "enabled": bridge.session.engine.history_enabled(),
-                "entries": bridge.session.engine.history_len(),
-            })
+        StdioCommand::ValidateEdit { context_id, privacy_generation, commit_id } => {
+            // A TSF edit can run long after the key response. This request must
+            // neither reactivate a background target nor return any input text.
+            let valid = bridge.validate_edit(&context_id, privacy_generation, commit_id);
+            json!({"handled": valid})
+        }
+        StdioCommand::Applied {
+            context_id,
+            commit_id,
+            applied,
+            replacement_verified,
+        } => {
+            json!({"type": "applied", "accepted": bridge.applied(&context_id, commit_id, applied, replacement_verified)})
         }
         StdioCommand::Status => bridge.session.status(),
         StdioCommand::Shutdown => return Ok(None),
     };
+    if !namespace.is_empty() {
+        if let Some(Value::String(id)) = response.get_mut("context_id") {
+            let generation = bridge.contexts.get(id).map_or(0, |ctx| ctx.privacy_generation);
+            id.drain(..namespace.len());
+            response["privacy_generation"] = json!(generation);
+        }
+    }
     Ok(Some(response))
 }
 
 pub fn run_stdio(mut bridge: IbusBridge) -> Result<(), (Cause, String)> {
+    bridge.confirm_delivery = bridge.config.path().is_some();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     let mut send = |response: Value| {
@@ -301,7 +396,7 @@ pub fn component_xml_with_layout(exec_command: &str, layout: &str) -> String {
   <name>org.freedesktop.IBus.KaeruIme</name>
   <description>Kaeru IME</description>
   <exec>{escaped}</exec>
-  <version>0.1.2</version>
+  <version>0.2.0</version>
   <author>Kaeru IME</author>
   <license>BSD-3-Clause</license>
   <homepage>https://github.com/yuru-lab/kaeru-ime</homepage>

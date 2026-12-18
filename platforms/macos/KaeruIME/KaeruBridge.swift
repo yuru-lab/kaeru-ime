@@ -1,4 +1,5 @@
 import Foundation
+import Carbon
 
 // MARK: - Rust `ibus-stdio` Wire Types (100% parity with `src/ibus/protocol.rs` & `kaeru_engine::input_fsm`)
 
@@ -18,6 +19,7 @@ struct KaeruPreeditView: Decodable {
 }
 
 struct KaeruLookupView: Decodable {
+    let candidate_id: UInt64?
     let visible: Bool
     let page_size: UInt32
     let cursor_pos: UInt32
@@ -48,11 +50,26 @@ struct KaeruAction: Decodable {
     let dismiss_ui: Bool?
     let delete_surrounding_chars: Int?
     let delete_expected_text: String?
+    let commit_id: UInt64?
+    let allow_host_text: Bool?
     let commit_text: String?
     let preedit: KaeruPreeditView
     let lookup: KaeruLookupView
     let poll_after_ms: UInt32?
+    let poll_id: UInt64?
+    var session: UUID? // Local process identity, assigned under the bridge lock.
     let state: KaeruStateSync?
+
+    // The daemon counts Unicode scalars. IMK ranges count UTF-16 code units.
+    func replacementRange(at selection: NSRange) -> NSRange? {
+        guard let count = delete_surrounding_chars, (1...256).contains(count),
+              let expected = delete_expected_text, expected.unicodeScalars.count == count,
+              let text = commit_text, !text.isEmpty,
+              selection.location != NSNotFound, selection.length == 0 else { return nil }
+        let length = expected.utf16.count
+        guard selection.location >= length else { return nil }
+        return NSRange(location: selection.location - length, length: length)
+    }
 }
 
 // MARK: - Persistent Child-Process Bridge to `kaeru-ime ibus-stdio --user-config`
@@ -66,20 +83,22 @@ final class KaeruBridge {
     private var stdinHandle: FileHandle?
     private var stdoutHandle: FileHandle?
     private var readBuffer = Data()
-    private var _ready = false
+    private var session: UUID?
     private let readyLock = NSLock()
     private let launcherPathOverride: String?
     private let launcherArgsOverride: [String]?
 
-    var isReady: Bool {
+    var isReady: Bool { currentSession != nil }
+
+    var currentSession: UUID? {
         readyLock.lock()
         defer { readyLock.unlock() }
-        return _ready
+        return session
     }
 
     private func setReady(_ val: Bool) {
         readyLock.lock()
-        _ready = val
+        session = val ? UUID() : nil
         readyLock.unlock()
     }
 
@@ -125,43 +144,41 @@ final class KaeruBridge {
         stopLocked()
     }
 
-    /// Non-blocking fire-and-forget command (never stalls macOS main thread on focus/switch).
-    func sendFireAndForget(_ payload: [String: Any]) {
-        bgQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.lock.lock()
-            _ = self.sendRawLocked(payload)
-            self.lock.unlock()
-        }
-    }
-
     /// Off-main-thread async action (used for debounced typing-pause AI candidate lookup).
-    func sendActionAsync(_ payload: [String: Any], completion: @escaping (KaeruAction?) -> Void) {
+    func sendActionAsync(_ payload: [String: Any], session: UUID, timer: DispatchWorkItem,
+                         completion: @escaping (KaeruAction?) -> Void) {
         bgQueue.async { [weak self] in
             guard let self = self else {
                 completion(nil)
                 return
             }
-            let act = self.sendAction(payload)
+            let act = self.sendAction(payload, session: session, timer: timer)
             DispatchQueue.main.async {
-                completion(act)
+                completion(self.currentSession == session ? act : nil)
             }
         }
     }
 
     /// Sends a JSON command dictionary synchronously and returns the decoded `KaeruAction`.
-    func sendAction(_ payload: [String: Any]) -> KaeruAction? {
+    func sendAction(_ payload: [String: Any], session expected: UUID? = nil,
+                    timer: DispatchWorkItem? = nil) -> KaeruAction? {
         lock.lock()
         defer { lock.unlock() }
-        guard let line = sendRawLocked(payload) else { return nil }
-        return try? JSONDecoder().decode(KaeruAction.self, from: line)
+        // A key can cancel an already queued poll before the poll acquires the lock.
+        if timer?.isCancelled == true { return nil }
+        if let expected = expected, expected != session { return nil }
+        guard let line = sendRawLocked(payload, reconnect: expected == nil),
+              var action = try? JSONDecoder().decode(KaeruAction.self, from: line) else { return nil }
+        action.session = session
+        return action
     }
 
     /// Sends a JSON command whose response is a simple ack (e.g. `set_surrounding_text`).
-    func sendSimple(_ payload: [String: Any]) -> Bool {
+    func sendSimple(_ payload: [String: Any], session expected: UUID? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return sendRawLocked(payload) != nil
+        if let expected = expected, expected != session { return false }
+        return sendRawLocked(payload, reconnect: expected == nil) != nil
     }
 
     private func resolveLauncher() -> (String, [String])? {
@@ -203,22 +220,9 @@ final class KaeruBridge {
 
         let inPipe = Pipe()
         let outPipe = Pipe()
-        let errPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        errPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !text.isEmpty {
-                NSLog("[kaeru-engine] %@", text)
-            }
-        }
+        proc.standardError = FileHandle.nullDevice
 
         do {
             try proc.run()
@@ -232,15 +236,14 @@ final class KaeruBridge {
         self.stdoutHandle = outPipe.fileHandleForReading
         self.readBuffer.removeAll(keepingCapacity: true)
 
-        guard let readyLine = readLineLocked() else {
+        guard let readyLine = readLineLocked(),
+              let ready = try? JSONSerialization.jsonObject(with: readyLine) as? [String: Any],
+              ready["protocol"] as? String == "kaeru-ibus-stdio-v1" else {
             NSLog("[KaeruIME] Engine exited before ready handshake")
             stopLocked()
             return false
         }
         setReady(true)
-        if let readyStr = String(data: readyLine, encoding: .utf8) {
-            NSLog("[KaeruIME] Engine ready: %@", readyStr)
-        }
         return true
     }
 
@@ -262,29 +265,27 @@ final class KaeruBridge {
         readBuffer.removeAll(keepingCapacity: true)
     }
 
-    private func sendRawLocked(_ payload: [String: Any]) -> Data? {
-        for attempt in 0..<2 {
-            if !ensureStartedLocked() {
-                return nil
-            }
-            guard let stdin = stdinHandle,
-                  var jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
-                return nil
-            }
-            jsonData.append(0x0A)
-            do {
-                try stdin.write(contentsOf: jsonData)
-            } catch {
-                NSLog("[KaeruIME] Write error (attempt %d): %@", attempt, error.localizedDescription)
-                stopLocked()
-                continue
-            }
-            if let line = readLineLocked() {
-                return line
-            }
-            NSLog("[KaeruIME] EOF reading engine response (attempt %d); restarting", attempt)
+    private func sendRawLocked(_ payload: [String: Any], reconnect: Bool = true) -> Data? {
+        if reconnect {
+            guard ensureStartedLocked() else { return nil }
+        } else if process?.isRunning != true {
             stopLocked()
+            return nil
         }
+        guard let stdin = stdinHandle,
+              var data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        if IsSecureEventInputEnabled(), payload["type"] as? String != "focus_out" {
+            return nil
+        }
+        data.append(0x0A)
+        do {
+            try stdin.write(contentsOf: data)
+            if let line = readLineLocked() { return line }
+        } catch {
+            NSLog("[KaeruIME] Engine write failed. Reconnect on the next input.")
+        }
+        // The child may already have accepted this event.
+        stopLocked()
         return nil
     }
 

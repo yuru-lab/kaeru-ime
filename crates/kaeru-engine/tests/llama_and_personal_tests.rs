@@ -1,5 +1,5 @@
 use kaeru_engine::llama_ffi::{log_sum_exp, top_k_log_probs, LlamaConfig, LlamaRuntime};
-use kaeru_engine::PersonalIndex;
+use kaeru_engine::{BigramRecord, PersonalIndex};
 use std::path::Path;
 
 #[test]
@@ -34,38 +34,39 @@ fn missing_dylib_returns_clean_error_without_panicking() {
 #[test]
 fn secret_filtering_and_instant_prediction() {
     let mut idx = PersonalIndex::new(500);
-    assert!(!idx.record_commit("ぱす", "P@ssw0rd!", false));
-    assert!(!idx.record_commit("ぴん", "1234", false));
-    assert!(!idx.record_commit("とーくん", "sk-abc12345", false));
-    assert!(!idx.record_commit("はし", "箸", true));
+    for (reading, surface) in [
+        ("ぱす", "P@ssw0rd!"),
+        ("ぴん", "1234"),
+        ("とーくん", "sk-abc12345"),
+    ] {
+        idx.apply_learned_word(reading, surface, 1, 0);
+        assert!(idx.exact_matches(reading).is_empty());
+    }
 
     idx.add_user_entry("かえる", "Kaeru IME");
-    assert!(idx.record_commit("よろしくおねがいします", "よろしくお願いします", false));
+    idx.apply_learned_word("よろしくおねがいします", "よろしくお願いします", 1, 0);
 
     assert!(idx.is_authorized_pair("かえる", "Kaeru IME"));
     let preds = idx.prefix_predictions("よろし", 5);
     assert_eq!(preds.len(), 1);
     assert_eq!(preds[0].surface, "よろしくお願いします");
 
-    assert!(idx.record_commit_with_prev(
-        Some("お疲れ様です"),
-        "かくにんします",
-        "確認します",
-        false
-    ));
-    assert!(idx.record_commit_with_prev(
-        Some("P@ssw0rd!"),
-        "かくにんします",
-        "確認します",
-        false
-    ));
-    let bg = idx.bigram_predictions("いつもお疲れ様です", "か", 4);
+    for prev in ["お疲れ様です", "P@ssw0rd!"] {
+        idx.apply_learned_link(&BigramRecord {
+            prev_surface: prev.into(),
+            reading: "かくにんします".into(),
+            surface: "確認します".into(),
+            count: 1,
+            last_used_unix: 0,
+        });
+    }
+    let bg = idx.context_predictions("いつもお疲れ様です", "か", 4);
     assert_eq!(bg.len(), 1);
     assert_eq!(bg[0].surface, "確認します");
     assert_eq!(bg[0].source, "personal_bigram");
-    assert!(idx.bigram_predictions("P@ssw0rd!", "か", 4).is_empty());
+    assert!(idx.context_predictions("P@ssw0rd!", "か", 4).is_empty());
 
-    assert!(idx.record_commit("せいりゅう", "聖竜の伝説", false));
+    idx.apply_learned_word("せいりゅう", "聖竜の伝説", 1, 0);
     let hint_ud = idx.build_context_hint_prefix("かえるのさいしんばん", "");
     assert!(hint_ud.contains("Kaeru IME"), "got {hint_ud:?}");
     assert!(hint_ud.contains("聖竜"), "got {hint_ud:?}");
@@ -129,16 +130,32 @@ fn zenz_prefill_rescore_real_model_probe() {
 }
 
 #[test]
-fn personal_index_remove_history_entry_erases_history_and_bigrams() {
+fn replacing_personal_snapshot_erases_history_bigrams_and_session_terms() {
     let mut idx = kaeru_engine::PersonalIndex::new(200);
-    idx.record_commit_with_prev(Some("私は"), "かえる", "カエル", false);
-    assert!(idx.exact_matches("かえる").iter().any(|h| h.surface == "カエル"));
-    assert!(!idx.bigram_predictions("私は", "かえる", 4).is_empty());
+    idx.apply_learned_word("かえる", "カエル", 1, 0);
+    idx.apply_learned_link(&BigramRecord {
+        prev_surface: "私は".into(),
+        reading: "かえる".into(),
+        surface: "カエル".into(),
+        count: 1,
+        last_used_unix: 0,
+    });
+    assert!(idx
+        .exact_matches("かえる")
+        .iter()
+        .any(|h| h.surface == "カエル"));
+    assert!(!idx.context_predictions("私は", "かえる", 4).is_empty());
 
-    assert!(idx.remove_history_entry("カエル", "カエル"));
-    assert!(!idx.exact_matches("かえる").iter().any(|h| h.surface == "カエル"));
-    assert!(idx.bigram_predictions("私は", "かえる", 4).is_empty());
-    assert!(!idx.remove_history_entry("かえる", "カエル"));
+    assert!(idx
+        .build_context_hint_prefix("てすとです", "")
+        .contains("カエル"));
+    idx.replace_history_entries(&[], 200);
+    assert!(!idx
+        .exact_matches("かえる")
+        .iter()
+        .any(|h| h.surface == "カエル"));
+    assert!(idx.context_predictions("私は", "かえる", 4).is_empty());
+    assert!(idx.build_context_hint_prefix("てすとです", "").is_empty());
 }
 
 #[test]
@@ -248,11 +265,36 @@ fn kaeru_v2_neural_japanese_english_and_zero_query_predictions_probe() {
     let en_pred = eng_builder.predict_english_neural("I am not ", "huma", &[], 120);
     assert_eq!(en_pred.as_deref(), Some("human"));
 
+    let req = kaeru_engine::ConvertRequest {
+        left_context: "明日の".into(),
+        reading: "よてい".into(),
+        budget_ms: 2000,
+        ..Default::default()
+    };
+    let surfaces = |res: kaeru_engine::ConvertResult| {
+        res.candidates.into_iter().map(|c| c.text).collect::<Vec<_>>()
+    };
+    let expected = surfaces(eng_builder.convert(&req).unwrap());
+    let mut resident = kaeru_engine::decoder::ResidentEngine::Loaded(Box::new(eng_builder));
+    resident.unload();
+    resident.unload();
+    let eng_builder = resident.get().expect("reload both models after idle");
+    assert_eq!(surfaces(eng_builder.convert(&req).unwrap()), expected);
+
     // 2. Contextual Japanese neural prefix prediction (`明日の` + `よて` -> `予定`)
     let jp_preds = eng_builder.predict_japanese_neural("明日の", "よて", 2, 120);
     assert!(
-        jp_preds.iter().any(|p| p.starts_with("予定")),
+        jp_preds
+            .iter()
+            .any(|p| p.text.starts_with("予定") && p.mean_log_prob.is_finite()),
         "expected neural Japanese prefix prediction starting with 予定, got {jp_preds:?}"
+    );
+
+    eng_builder.predict_continuations("明日の", "予定", 2, 120);
+    assert_eq!(
+        surfaces(eng_builder.convert(&req).unwrap()),
+        expected,
+        "prediction changed the Space candidate order for 明日の + よてい"
     );
 
     // 3. Confidence-gated Zero-Query neural next-phrase prediction (`ご確認よろしく` -> `お願いします。`)

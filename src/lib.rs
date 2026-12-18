@@ -3,12 +3,15 @@ pub mod config;
 pub mod diag_log;
 pub mod dictionary;
 pub mod engine;
-pub mod history;
+pub mod learning;
 pub mod ibus;
 pub mod interaction;
 pub mod model;
 pub mod stats;
 pub mod tsf_server;
+mod vault;
+#[cfg(windows)]
+mod windows_security;
 
 use serde::{Deserialize, Serialize};
 

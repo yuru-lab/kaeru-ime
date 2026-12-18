@@ -36,7 +36,7 @@ codes!(Step {
     Rescorer => "rescorer", Options => "options", Ibus => "ibus",
 });
 codes!(Outcome { Ok => "ok", Skipped => "skipped" });
-codes!(Store { Config => "config", History => "history", Stats => "stats", Suggestions => "suggestions" });
+codes!(Store { Config => "config", Learning => "learning", Stats => "stats" });
 codes!(Route {
     Neural => "neural", Dictionary => "dictionary", Mixed => "mixed", Ascii => "ascii", Rescue => "rescue",
 });
@@ -83,6 +83,7 @@ causes! {
     InvalidEnglish => ("invalid_english", "英語補助辞書を読み込めません。", "英語辞書ファイルを確認してください。"),
     UnsupportedPlatform => ("unsupported_platform", "この OS では指定の入力方式を使えません。", "OS に対応したランチャーを使ってください。"),
     InvalidConfig => ("invalid_config", "設定ファイルを解析できません。", "config.json の構文と値を確認してください。"),
+    Vault => ("vault", "保管庫を更新できません。", "鍵と保管庫のアクセス権を確認してください。"),
     Serialization => ("serialization", "保存データを JSON に変換できません。", "失敗した保存先とバージョンを報告してください。"),
     PipeBroken => ("pipe_broken", "通信相手が接続を閉じました。", "繰り返す場合はクライアントと IME を再起動してください。"),
     IbusUnavailable => ("ibus_unavailable", "IBus に接続できません。", "ibus-daemon と D-Bus の起動を確認してください。"),

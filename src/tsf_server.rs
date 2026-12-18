@@ -4,7 +4,7 @@
 //! - `kaeru_tsf.dll` runs ultra-lightweight inside every Windows app (Notepad, Chrome, VS Code, UWP).
 //! - This single resident server holds the 210 MiB neural model (`zenz-v3.2-small`, SudachiDict `.klex`,
 //!   and Micro-GraphRAG `.kgraph`) and shares one `IbusBridge` (with per-window `context_id` isolation!)
-//!   across all connected applications via a Low-Integrity / AppContainer-accessible Named Pipe.
+//!   across all connected applications in the same Windows logon session.
 use crate::diag_log::{log, Cause, IpcOp, LogEvent};
 use crate::ibus::IbusBridge;
 
@@ -19,7 +19,7 @@ fn ipc_failed(op: IpcOp, cause: Cause) -> Cause {
 #[cfg(windows)]
 pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
     use crate::diag_log::Op;
-    use crate::ibus::{handle_stdio_command_json, request_failed};
+    use crate::ibus::{request_failed, PipeSession};
     use std::ffi::c_void;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
@@ -119,12 +119,15 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
 
     let bridge = Arc::new(Mutex::new(bridge));
     let pipe_name = to_wide_nul(r"\\.\pipe\kaeru-ime-v2");
-    // Allow Everyone (WD) + ALL APPLICATION PACKAGES (AC, Notepad/UWP/Edge)
-    // + ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2, LPAC: SearchHost / StartMenuExperienceHost / TextInputHost)
-    // + Low Integrity (LW)
-    let sddl = to_wide_nul("D:(A;;GA;;;WD)(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)");
+    use windows_sys::Win32::{
+        Storage::FileSystem::FILE_FLAG_FIRST_PIPE_INSTANCE, System::Pipes::PIPE_REJECT_REMOTE_CLIENTS,
+    };
+    let logon = crate::windows_security::process_sid(true)
+        .map_err(|e| ipc_failed(IpcOp::Security, Cause::from_io(&e)))?;
+    let sddl = to_wide_nul(&format!("D:P(A;;GA;;;{logon})S:(ML;;NW;;;LW)"));
 
     let mut ready = false;
+    let mut connection = 0;
     loop {
         let mut sd: *mut c_void = std::ptr::null_mut();
         let sd_ok = unsafe {
@@ -136,27 +139,23 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
             )
         };
         if sd_ok == 0 {
-            ipc_failed(IpcOp::Security, Cause::from_io(&io::Error::last_os_error()));
+            return Err(ipc_failed(IpcOp::Security, Cause::from_io(&io::Error::last_os_error())));
         }
         let mut sa = SecurityAttributes {
             n_length: std::mem::size_of::<SecurityAttributes>() as u32,
-            lp_security_descriptor: if sd_ok != 0 { sd } else { std::ptr::null_mut() },
+            lp_security_descriptor: sd,
             b_inherit_handle: 0,
         };
         let handle = unsafe {
             CreateNamedPipeW(
                 pipe_name.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_ACCESS_DUPLEX | if ready { 0 } else { FILE_FLAG_FIRST_PIPE_INSTANCE },
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 65536,
                 65536,
                 0,
-                if sd_ok != 0 {
-                    &mut sa as *mut SecurityAttributes
-                } else {
-                    std::ptr::null_mut()
-                },
+                &mut sa,
             )
         };
         // LocalFree can overwrite the pipe creation error.
@@ -191,6 +190,8 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
         });
 
         let bridge_clone = Arc::clone(&bridge);
+        connection += 1;
+        let session = PipeSession::new(connection);
         std::thread::spawn(move || {
             let mut acc: Vec<u8> = Vec::with_capacity(1024);
             let mut buf = [0u8; 4096];
@@ -230,7 +231,7 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
                             request_failed(Op::Read, Cause::BridgePoisoned);
                             break 'client;
                         };
-                        match handle_stdio_command_json(&mut guard, text) {
+                        match session.dispatch(&mut guard, text) {
                             Ok(Some(val)) => format!("{val}\n"),
                             Ok(None) => {
                                 let _ = write_all_pipe(handle, b"{\"type\":\"shutdown\"}\n");
@@ -249,6 +250,9 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
                     request_failed(Op::Read, Cause::LineTooLong);
                     acc.clear();
                 }
+            }
+            if let Ok(mut guard) = bridge_clone.lock() {
+                session.disconnect(&mut guard);
             }
             let disconnected = unsafe { DisconnectNamedPipe(handle) };
             let cause = (disconnected == 0).then(|| Cause::from_io(&io::Error::last_os_error()));

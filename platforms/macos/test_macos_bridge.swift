@@ -19,7 +19,6 @@ struct TestMacOSBridge {
             fputs("FAIL: bridge failed to start\n", stderr)
             exit(1)
         }
-        _ = bridge.sendSimple(["type": "history", "enabled": false])
 
         let defaultMods: [String: Any] = [
             "shift": false,
@@ -57,6 +56,9 @@ struct TestMacOSBridge {
                 "key": ["kind": "enter"],
                 "mods": defaultMods,
             ])
+            if let commit = commitAct?.commit_id {
+                _ = bridge.sendSimple(["type":"applied", "context_id":id, "commit_id":commit, "applied":false])
+            }
             let committed = commitAct?.commit_text ?? ""
             if !committed.contains(expectedSub) {
                 fputs("FAIL [\(id)]: expected *\(expectedSub)*, got \(committed)\n", stderr)
@@ -75,7 +77,34 @@ struct TestMacOSBridge {
             runCase(id: "m6", before: "", after: "", romaji: "apiwoyobu", expectedSub: "API"),
         ]
 
+        let probe = #"{"handled":false,"poll_id":18446744073709551615,"poll_after_ms":10,"preedit":{"visible":false,"text":"","cursor_chars":0,"spans":[]},"lookup":{"visible":false,"candidate_id":4294967297,"page_size":8,"cursor_pos":0,"candidates":[],"phase":"","detail":""}}"#
+        guard let decoded = try? JSONDecoder().decode(KaeruAction.self, from: Data(probe.utf8)),
+              decoded.poll_id == UInt64.max, decoded.lookup.candidate_id == 4_294_967_297 else {
+            fputs("FAIL: missing or truncated 64-bit IDs, check KaeruAction and KaeruLookupView decoding\n", stderr)
+            exit(1)
+        }
+        let replacement = probe.replacingOccurrences(
+            of: #""handled":false"#,
+            with: #""handled":true,"delete_surrounding_chars":2,"delete_expected_text":"𠮷野","commit_text":"吉野""#
+        )
+        guard let guarded = try? JSONDecoder().decode(KaeruAction.self, from: Data(replacement.utf8)),
+              guarded.replacementRange(at: NSRange(location: 5, length: 0)) == NSRange(location: 2, length: 3),
+              guarded.replacementRange(at: NSRange(location: 5, length: 1)) == nil,
+              guarded.replacementRange(at: NSRange(location: 2, length: 0)) == nil,
+              decoded.replacementRange(at: NSRange(location: 5, length: 0)) == nil else {
+            fputs("FAIL: expected a 3-unit UTF-16 replacement only at an empty selection after 𠮷野. Check KaeruAction.replacementRange.\n", stderr)
+            exit(1)
+        }
+        guard let session = bridge.sendAction(["type": "reset", "context_id": "m6"])?.session else {
+            fputs("FAIL: reset reply lacks local session, check KaeruBridge.sendAction\n", stderr)
+            exit(1)
+        }
         bridge.shutdown()
+        let stale = bridge.sendAction(["type": "poll", "context_id": "m6", "poll_id": 1], session: session)
+        guard stale == nil, !bridge.isReady else {
+            fputs("FAIL: stale poll restarted the engine, check the session guard before reconnect\n", stderr)
+            exit(1)
+        }
         print("[PASS] macOS Swift KaeruBridge E2E -> \(results)")
     }
 }

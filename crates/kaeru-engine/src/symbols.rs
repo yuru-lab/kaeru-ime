@@ -64,7 +64,7 @@ impl SymbolTable {
             .unwrap_or(&[])
     }
 
-    /// Returns matching symbols as `CandidateItem`s ready for `CandidateMenuFsm`.
+    /// Returns matching symbols as `CandidateItem`s for symbol rewriting.
     pub fn candidates(&self, reading: &str, base_score: f32) -> Vec<CandidateItem> {
         self.lookup(reading)
             .iter()

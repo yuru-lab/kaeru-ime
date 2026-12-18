@@ -5,10 +5,9 @@
 //!   2. Loads standard Shinjitai↔Kyujitai/Itaiji propagation rules from `data/itaiji_variants.tsv`
 //!      (embedded default + runtime extensible via `extend_variants_tsv` / `extend_variants_file`)
 //!   3. Automatically propagates EVERY reading of a Shinjitai kanji (`高` -> `たか/こう/...`) to
-//!      all its Kyujitai/Itaiji variants (`髙`), ensuring zero-omission lookup in `CandidateStage::Exhaustive`.
-use crate::decoder::CandidateItem;
+//!      all its Kyujitai/Itaiji variants (`髙`).
 use crate::lexicon::KanjiReadingsTable;
-use crate::typo::{normalize_hiragana, EditKind};
+use crate::typo::normalize_hiragana;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -17,13 +16,12 @@ const DEFAULT_ITAIJI_TSV: &str = include_str!("../../../data/itaiji_variants.tsv
 /// O(1) reverse index mapping normalized hiragana readings to ALL matching single Kanji characters.
 #[derive(Clone, Debug, Default)]
 pub struct TankanjiIndex {
-    by_reading: HashMap<String, Vec<char>>,
     by_reading_ranked: HashMap<String, Vec<(u8, char)>>,
     readings_by_kanji: HashMap<char, Vec<String>>,
 }
 
 impl TankanjiIndex {
-    /// Builds an exhaustive `reading -> Vec<char>` index from `KanjiReadingsTable` plus
+    /// Builds an exhaustive `reading -> Vec<(rank, char)>` index from `KanjiReadingsTable` plus
     /// standard Shinjitai↔Kyujitai/Itaiji propagation from `data/itaiji_variants.tsv`.
     pub fn from_kanji_table(table: &KanjiReadingsTable) -> Self {
         let mut buckets: HashMap<String, Vec<(usize, char)>> = HashMap::new();
@@ -41,25 +39,20 @@ impl TankanjiIndex {
             }
         });
 
-        let mut by_reading: HashMap<String, Vec<char>> = HashMap::with_capacity(buckets.len() + 64);
         let mut by_reading_ranked: HashMap<String, Vec<(u8, char)>> =
             HashMap::with_capacity(buckets.len() + 64);
         for (rd, mut items) in buckets {
             items.sort_unstable_by_key(|&(rank, ch)| (rank, ch as u32));
-            let mut chars = Vec::with_capacity(items.len());
             let mut ranked = Vec::with_capacity(items.len());
             for (rank, ch) in items {
-                if !chars.contains(&ch) {
-                    chars.push(ch);
+                if !ranked.iter().any(|&(_, c)| c == ch) {
                     ranked.push((rank.min(255) as u8, ch));
                 }
             }
-            by_reading.insert(rd.clone(), chars);
             by_reading_ranked.insert(rd, ranked);
         }
 
         let mut idx = Self {
-            by_reading,
             by_reading_ranked,
             readings_by_kanji,
         };
@@ -96,29 +89,25 @@ impl TankanjiIndex {
             if let Some(rd_raw) = key_col.strip_prefix('@') {
                 let rd = normalize_hiragana(rd_raw);
                 if !rd.is_empty() {
-                    let list = self.by_reading.entry(rd.clone()).or_default();
                     let rlist = self.by_reading_ranked.entry(rd).or_default();
                     for ch in variants {
-                        if !list.contains(&ch) {
-                            list.push(ch);
+                        if !rlist.iter().any(|&(_, c)| c == ch) {
                             rlist.push((1, ch));
                         }
                     }
                 }
             } else if let Some(base_ch) = key_col.chars().next() {
-                // Propagate ALL known readings of `base_ch` to every listed variant!
-                if let Some(rds) = self.readings_by_kanji.get(&base_ch).cloned() {
+                if let Some(rds) = self.readings_by_kanji.get(&base_ch) {
                     for rd in rds {
-                        let base_rank = self
-                            .by_reading_ranked
-                            .get(&rd)
-                            .and_then(|v| v.iter().find(|&&(_, c)| c == base_ch).map(|&(r, _)| r))
-                            .unwrap_or(2);
-                        let list = self.by_reading.entry(rd.clone()).or_default();
-                        let rlist = self.by_reading_ranked.entry(rd).or_default();
+                        let Some(rlist) = self.by_reading_ranked.get_mut(rd) else {
+                            continue;
+                        };
+                        let base_rank = rlist
+                            .iter()
+                            .find(|&&(_, c)| c == base_ch)
+                            .map_or(2, |&(r, _)| r);
                         for &ch in &variants {
-                            if !list.contains(&ch) {
-                                list.push(ch);
+                            if !rlist.iter().any(|&(_, c)| c == ch) {
                                 rlist.push((base_rank.saturating_add(1), ch));
                             }
                         }
@@ -138,16 +127,7 @@ impl TankanjiIndex {
 
     /// Number of indexed readings.
     pub fn reading_count(&self) -> usize {
-        self.by_reading.len()
-    }
-
-    /// Returns ALL matching single kanji characters for `reading` in O(1) time.
-    pub fn lookup(&self, reading: &str) -> &[char] {
-        let norm = normalize_hiragana(reading);
-        self.by_reading
-            .get(&norm)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.by_reading_ranked.len()
     }
 
     /// Returns ALL matching single kanji characters for `reading` paired with their
@@ -158,20 +138,5 @@ impl TankanjiIndex {
             .get(&norm)
             .map(Vec::as_slice)
             .unwrap_or(&[])
-    }
-
-    /// Returns single-kanji `CandidateItem`s for exhaustive expansion (`CandidateStage::Exhaustive`).
-    pub fn candidates(&self, reading: &str, base_score: f32) -> Vec<CandidateItem> {
-        self.lookup(reading)
-            .iter()
-            .enumerate()
-            .map(|(i, &ch)| CandidateItem {
-                text: ch.to_string(),
-                source: "tankanji".into(),
-                score: base_score - (i as f32) * 0.01,
-                edit_kind: EditKind::Exact,
-                reading_verified: true,
-            })
-            .collect()
     }
 }

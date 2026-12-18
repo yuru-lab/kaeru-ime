@@ -44,6 +44,7 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookupView {
+    pub candidate_id: Option<u64>,
     pub visible: bool,
     pub page_size: u32,
     pub cursor_pos: u32,
@@ -75,12 +76,18 @@ pub struct IbusAction {
     pub delete_surrounding_chars: usize,
     #[serde(default)]
     pub delete_expected_text: Option<String>,
+    pub commit_id: Option<u64>,
+    #[serde(default)]
+    pub allow_host_text: bool,
+    #[serde(default)]
+    pub privacy_generation: u64,
     pub commit_text: Option<String>,
     #[serde(default)]
     pub preedit: PreeditView,
     #[serde(default)]
     pub lookup: LookupView,
     pub poll_after_ms: Option<u32>,
+    pub poll_id: Option<u64>,
     #[serde(default)]
     pub state: InputStateSync,
 }
@@ -138,24 +145,6 @@ pub fn commit_requires_existing_composition(
 ) -> bool {
     explicit_only_if_composing
         || (has_commit_text && has_active_composition && !async_commit_queued)
-}
-
-/// Computes the updated `async_commit_queued` state right after requesting `KaeruEditSession`.
-///
-/// Arms `true` when a commit for an active non-ghost composition did not execute synchronously
-/// (`!session_ran`) while the composition is still open; clears to `false` once a session runs
-/// synchronously or no composition remains.
-pub fn next_async_commit_queued(
-    was_queued: bool,
-    has_commit_text: bool,
-    has_active_comp_at_schedule: bool,
-    session_ran: bool,
-    still_has_composition: bool,
-) -> bool {
-    if !still_has_composition || session_ran {
-        return false;
-    }
-    was_queued || (has_commit_text && has_active_comp_at_schedule)
 }
 
 /// Computes the updated `pending_reset` flag after attempting a fire-and-forget `reset`
@@ -356,10 +345,14 @@ fn synthesize_local_recovery(
             dismiss_ui: true,
             delete_surrounding_chars: 0,
             delete_expected_text: None,
+            commit_id: None,
+            allow_host_text: false,
+            privacy_generation: 0,
             commit_text,
             preedit: PreeditView::default(),
             lookup: LookupView::default(),
             poll_after_ms: None,
+            poll_id: None,
             state: InputStateSync {
                 mode: InputModeKind::Idle,
                 direct_mode,
@@ -367,6 +360,135 @@ fn synthesize_local_recovery(
         },
         send_reset: true,
     })
+}
+
+#[cfg(any(windows, test))]
+impl IbusAction {
+    pub(crate) fn can_recover_preedit(&self, cached_generation: u64, reply: Option<&Self>) -> bool {
+        cached_generation != 0
+            && self.privacy_generation == cached_generation
+            && reply.is_some_and(|action| action.privacy_generation == cached_generation)
+    }
+
+    /// The wire counts Unicode scalars, while TSF range endpoints use UTF-16 units.
+    pub(crate) fn replacement_guard(&self) -> Option<Vec<u16>> {
+        let expected = self.delete_expected_text.as_deref()?;
+        if !(1..=256).contains(&self.delete_surrounding_chars)
+            || expected.chars().count() != self.delete_surrounding_chars
+            || self.commit_text.as_deref()?.is_empty()
+        {
+            return None;
+        }
+        Some(expected.encode_utf16().collect())
+    }
+}
+
+#[cfg(any(windows, test))]
+impl LookupView {
+    pub(crate) fn accepts_click(
+        &self,
+        row: usize,
+        painted_at: Option<i32>,
+        clicked_at: i32,
+    ) -> bool {
+        let size = (self.page_size as usize).clamp(1, 8);
+        let start = self.cursor_pos as usize / size * size;
+        self.visible
+            && painted_at.is_some_and(|tick| clicked_at.wrapping_sub(tick) > 0)
+            && row < size
+            && start + row < self.candidates.len()
+    }
+}
+
+/// A context can be pushed back onto the stack while its old edit session is queued.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EditGeneration {
+    context: u64,
+    render: u64,
+}
+
+#[cfg(any(windows, test))]
+impl EditGeneration {
+    pub fn change_context(&mut self) {
+        self.context = self.context.wrapping_add(1);
+    }
+
+    pub fn next_render(&mut self) -> Self {
+        self.render = self.render.wrapping_add(1);
+        *self
+    }
+
+    pub fn allows(self, current: Self, target_allowed: bool, commit: bool) -> bool {
+        target_allowed
+            && self.context == current.context
+            && (commit || self.render == current.render)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) struct PendingEdit {
+    pub action: IbusAction,
+    pub generation: EditGeneration,
+    pub only_if_composing: bool,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct EditQueue {
+    owner: Option<EditGeneration>,
+    writes: std::collections::VecDeque<PendingEdit>,
+}
+
+#[cfg(any(windows, test))]
+impl EditQueue {
+    pub fn has_commit(&self) -> bool {
+        self.writes.iter().any(|e| e.action.commit_text.is_some())
+    }
+
+    /// Only the owner requests a write lock. A second sync request could overtake it.
+    pub fn enqueue(&mut self, edit: PendingEdit) -> bool {
+        let request = self.owner.is_none();
+        self.owner.get_or_insert(edit.generation);
+        if self.writes.back().is_some_and(|e| {
+            e.action.commit_text.is_none() && e.action.delete_surrounding_chars == 0
+        }) {
+            self.writes.pop_back();
+        }
+        self.writes.push_back(edit);
+        request
+    }
+
+    pub fn take(&mut self, owner: EditGeneration) -> Option<PendingEdit> {
+        if self.owner != Some(owner) {
+            return None;
+        }
+        let edit = self.writes.pop_front();
+        if edit.is_none() {
+            self.owner = None;
+        }
+        edit
+    }
+
+    pub fn abandon(&mut self, owner: EditGeneration) -> bool {
+        if self.owner != Some(owner) {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
+/// Queued WM_TIMER messages can outlive KillTimer. Only consume the matching registration.
+#[cfg(any(windows, test))]
+pub(crate) fn take_poll(
+    timer: &mut Option<(usize, Option<u64>)>,
+    message_id: usize,
+) -> Option<Option<u64>> {
+    if timer.as_ref()?.0 != message_id {
+        return None;
+    }
+    Some(timer.take()?.1)
 }
 
 /// Reconciles cached `mode_kind` after a pipe command (`poll`, langbar, popup) or unhandled reply.
