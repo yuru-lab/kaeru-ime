@@ -2,7 +2,7 @@
 <html lang="ja">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kaeru IME · Private と履歴の画面案</title>
+<title>Kaeru IME · Private と個人学習の画面案</title>
 <link rel="stylesheet" href="../../apps/kaeru-settings/src/styles.css">
 <style>
 [hidden]{display:none!important}
@@ -14,6 +14,20 @@ main{line-height:1.5}
 dialog{padding:24px;max-width:min(380px,78vw);color:var(--text);background:var(--bg);border:0;border-radius:18px}
 dialog::backdrop{background:#1115}
 dialog h2{margin:0}
+details summary{cursor:pointer;font-weight:600}
+details small{line-height:1.6}
+#personal h1{margin-bottom:6px}
+#personal>p{margin-top:0;margin-bottom:20px}
+#personal th:nth-child(3),#personal td:nth-child(3){text-align:right}
+#personal form{margin:0}
+@media(max-width:670px){
+ #personal table,#personal tbody{display:block}
+ #personal thead{display:none}
+ #personal tr{display:grid;grid-template-columns:1fr auto;gap:2px 8px;padding:12px 0;border-bottom:1px solid var(--line)}
+ #personal td{border:0}
+ #personal td:nth-child(3){text-align:left}
+ #personal td:last-child{width:auto}
+}
 dialog p{line-height:1.7}
 dialog form{justify-content:flex-end}
 #apply{background:var(--danger);color:#fff;border:0}
@@ -30,7 +44,7 @@ dialog form{justify-content:flex-end}
       <button aria-current="page" value="home"><img src="../../apps/kaeru-settings/public/icons/keyboard.png" alt="">入力と変換</button>
       <button disabled><img src="../../apps/kaeru-settings/public/icons/book.png" alt="">ユーザー辞書</button>
       <button disabled><img src="../../apps/kaeru-settings/public/icons/letter-case.png" alt="">表記統一</button>
-      <button value="history"><img src="../../apps/kaeru-settings/public/icons/clock.png" alt="">履歴</button>
+      <button value="personal"><img src="../../apps/kaeru-settings/public/icons/clock.png" alt="">個人学習</button>
       <button disabled><img src="../../apps/kaeru-settings/public/icons/adjustments-horizontal.png" alt="">詳細設定</button>
     </nav>
     <p>画面案<br>サンプル専用です。<br>実データには影響しません。</p>
@@ -39,7 +53,7 @@ dialog form{justify-content:flex-end}
   <main id="home">
     <h1>入力と変換</h1>
     <div class="group">
-      <label class="setting"><span>Private<small>オンにすると、履歴を使わず、新しい入力も記録・学習しません。</small></span>
+      <label class="setting"><span>Private<small>オンにすると、個人学習データを使わず、新しい入力からも学習しません。</small></span>
         <input type="checkbox" role="switch" id="private" aria-label="Private">
       </label>
     </div>
@@ -50,26 +64,23 @@ dialog form{justify-content:flex-end}
       </div>
     </fieldset>
   </main>
-  <main id="history" hidden>
-    <h1>履歴</h1>
-    <section class="group list">
+  <main id="personal" hidden>
+    <h1>個人学習</h1>
+    <p>よく使う単語とそのつながりを、この端末での変換や予測に使います。</p>
+    <section id="data" class="group list">
+      <input id="search" type="search" aria-label="学習した単語を検索" placeholder="よみ・表記で検索">
       <table>
-        <thead><tr><th>よみ</th><th>表記</th><th>学習回数</th></tr></thead>
-        <tbody><tr><td>きせつ</td><td>季節</td><td>12</td></tr>
-        <tr><td>かえる</td><td>蛙</td><td>7</td></tr>
-        <tr><td>みずうみ</td><td>湖</td><td>3</td></tr></tbody>
+        <thead><tr><th>よみ</th><th>表記</th><th>使用回数</th><th>最終使用</th><th></th></tr></thead>
+        <tbody></tbody>
       </table>
-      <p class="empty" hidden>履歴はまだありません</p>
+      <p class="empty" hidden></p>
     </section>
-    <section>
-      <h2>データの管理</h2>
+    <p id="paused" hidden>Private がオンのため、個人学習データを表示しません。</p>
+    <section id="manage">
       <div class="group">
-        <div class="setting"><span>学習<small>候補の優先順位と単語のつながりをリセットします。<br> 履歴の一覧は残ります。</small></span>
-          <button class="danger" id="reset">学習をリセット</button></div>
-        <div class="setting"><span>履歴<small>履歴と、そこから学習したデータをすべて削除します。</small></span>
-          <button class="danger" id="clear">履歴をクリア</button></div>
+        <div class="setting"><span>個人学習のリセット<small>学習したすべての単語とつながりを削除します。<br>ユーザー辞書と設定は残ります。</small></span>
+          <button class="danger" id="reset">すべてリセット</button></div>
       </div>
-      <p>どちらを選んでも、ユーザー辞書と Private の設定は変わりません。</p>
     </section>
   </main>
 </div>
@@ -86,28 +97,70 @@ for (const tab of document.querySelectorAll("nav button:enabled")) {
     for (const page of document.querySelectorAll("main")) page.hidden = page.id !== tab.value;
   };
 }
-for (const button of document.querySelectorAll(".danger")) {
-  button.onclick = () => {
-    const clear = button.id === "clear";
-    document.getElementById("question").textContent = button.textContent + "しますか？";
-    document.getElementById("impact").textContent =
-      button.parentElement.querySelector("small").textContent + "未登録の学習由来の提案も消えます。この操作は取り消せません。";
-    document.getElementById("apply").textContent = button.textContent;
-    dialog.returnValue = "";
-    dialog.onclose = () => {
-      if (dialog.returnValue !== "yes") return;
-      if (clear) {
-        document.querySelector("tbody").replaceChildren();
-        document.querySelector("table").hidden = true;
-        document.querySelector(".empty").hidden = false;
-        button.disabled = true;
-      } else {
-        for (const count of document.querySelectorAll("tbody td:last-child")) count.textContent = "0";
-      }
-      document.getElementById("reset").disabled = true;
-    };
-    dialog.showModal();
-  };
+const element = id => document.getElementById(id);
+const words = [
+  {id:1, reading:"きせつ", text:"季節", count:12, date:"12月18日 09:20", next:2, uses:4},
+  {id:2, reading:"げんてい", text:"限定", count:7, date:"12月18日 09:20"},
+  {id:3, reading:"みずうみ", text:"湖", count:3, date:"12月16日 14:02"}
+];
+function render() {
+  const paused = element("private").checked;
+  const body = document.querySelector("tbody");
+  body.replaceChildren();
+  element("data").hidden = element("manage").hidden = paused;
+  element("paused").hidden = !paused;
+  if (paused) return;
+  for (const word of words) {
+    const filter = element("search").value;
+    if (!word.reading.includes(filter) && !word.text.includes(filter)) continue;
+    const row = body.insertRow();
+    row.insertCell().textContent = word.reading;
+    const entry = row.insertCell();
+    const next = words.find(w => w.id === word.next);
+    if (next) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = word.text;
+      const hint = document.createElement("small");
+      hint.textContent = "次の語　" + next.text + "（" + word.uses + "回）";
+      details.append(summary, hint);
+      entry.append(details);
+    } else entry.textContent = word.text;
+    row.insertCell().textContent = word.count + "回";
+    row.insertCell().textContent = word.date;
+    const remove = document.createElement("button");
+    remove.className = "danger";
+    remove.textContent = "削除";
+    remove.setAttribute("aria-label", word.text + "を削除");
+    remove.onclick = () => confirmDelete(word);
+    row.insertCell().append(remove);
+  }
+  document.querySelector("table").hidden = !body.rows.length;
+  const empty = document.querySelector(".empty");
+  empty.hidden = !!body.rows.length;
+  empty.textContent = words.length ? "一致する単語がありません" : "学習した単語はまだありません";
+  element("reset").disabled = !words.length;
 }
+function confirmDelete(word) {
+  element("question").textContent = word ? "「" + word.text + "」を削除しますか？" : "個人学習をすべてリセットしますか？";
+  element("impact").textContent = (word ? "この単語と前後のつながりを削除します。" :
+    "検索条件にかかわらず、すべての単語とつながりを削除します。") +
+    "関連する登録提案も消えます。ユーザー辞書は残ります。この操作は取り消せません。";
+  element("apply").textContent = word ? "削除" : "すべてリセット";
+  dialog.returnValue = "";
+  dialog.onclose = () => {
+    if (dialog.returnValue !== "yes") return;
+    if (word) {
+      words.splice(words.indexOf(word), 1);
+      for (const w of words) if (w.next === word.id) { delete w.next; delete w.uses; }
+    } else words.length = 0;
+    render();
+  };
+  dialog.showModal();
+}
+element("reset").onclick = () => confirmDelete();
+element("search").oninput = render;
+element("private").onchange = () => { element("search").value = ""; render(); };
+render();
 </script>
 </html>

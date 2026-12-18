@@ -723,3 +723,40 @@ All 490 ordered lists matched, with 6,653 decode calls per build and no inferenc
 The 100-case release check scored 89.7 for both builds in both conditions. With processes pinned to logical CPUs 2, 4, 6 and 8, short-input p95 was 94.85 → 94.55 ms alone and 155.54 → 152.95 ms with two competing CPU workers. Key p95 stayed under 0.16 ms. These are single runs. Normal and live Space also matched immediate conversion with one search per input. In the paced check, Space reused 197 of 223 prompt tokens.
 
 An isolated Linux IBus run exercised 19 scenarios with the real model, including dictionary registration, history reload, live Enter and a guarded replacement after two commits. In a separate context-free probe, the model's first choice for `だい３しゃ` remained `第3社`. Looking up the spoken number and verifying the resulting spelling restored `第3者` and `第３者` at positions two and three. This input is outside the paired 490. Native macOS and Windows behavior remains unverified.
+
+## Personal learning
+
+**Design experiment only.** Keep word counts and the smallest useful link, a count for two consecutive, individually confirmed words. The link restored the next-word suggestion after restart. Space did not show a Top-1 gain in the error-free runs. A Top-3 regression and slower median Space remain open. See the [storage contract](models/personal-vault.md#個人学習の保存単位) and [release gates](plans/security-hardening.md#6-各段階の合格条件と出荷判定).
+
+### Next-word recall
+
+With inline ghost and zero-query prediction enabled, pair consecutive rows from the 90 short inputs below. Both words could be selected on the first page in 43 of 45 pairs. Commit the two words consecutively in one context per pair. Restart, select the first word and compare the immediate suggestion to the second. Evaluate the prototype twice from one saved profile, removing only the links for the control.
+
+| Profile | Word entries | Links | Exact next word |
+|---|---:|---:|---:|
+| Current | 87 | 43 | 43/43 |
+| Prototype, links removed | 87 | 0 | 0/43 |
+| Prototype, links retained | 87 | 43 | 43/43 |
+
+This measures recall of synthetic pairs already seen once. It does not measure suggestions for new contexts, competing continuations, unwanted suggestions, or how often an OS can confirm adjacency. Both linked profiles occupied 17,537 bytes in the existing format. A size reduction is workload dependent.
+
+### Paired Space replay
+
+Compared release binaries from `93e6d8b` and an isolated prototype using Linux i5-12600, logical CPUs 2/4/6/8, four threads, beam setting 1, Kaeru Large Q5_K_M, the same v2 lexicon and libllama, GPU layers 0. Used `ibus-stdio --user-config` with disposable Normal profiles, learning on, hints 0, live conversion, prediction, inline, zero-query and compound suggestions off.
+
+1. Use `complete_2` from `scripts/ranking_{holdout,blind,confirmation}.tsv` and the clean rows from `repair_controls.tsv`. Select the first accepted spelling on the first page of both engines by click and verify the commit. Skip unavailable targets in both arms. Start a new context for each item, so there are no adjacent independent commits.
+2. Restart with each learned profile. Replay the same selected items and 330 additional cases (210 clean, 120 typo) from the remaining controls, `repair_blind.tsv`, `generation_holdout.tsv` and `promotion_holdout.tsv`. Alternate engine order per input and round. Time Space to reply, score the first ten with `release_quality.grade`, cancel and leave the field. Check each inference using `engine_probe.inference_errors`.
+3. Count exact reading and spelling pairs in the saved data. With 89 short and 70 phrase commits, entries fell from 274 to 199, stored whole phrase targets from 70 to 0 and within-commit links from 70 to 0. Serialized size fell from 49,580 to 24,859 bytes (49.9%). These sizes use the old JSON format for comparison. The final encrypted format, on-disk overhead and migration are unmeasured.
+
+| Round | Cases | Top 1 / 3 / 10 current | Top 1 / 3 / 10 prototype | Space p50 ms | Space p95 ms | Key p95 ms | Click p95 ms | Inference errors |
+|---|---:|---|---|---|---|---|---|---|
+| 1 | 489 | 367 / 413 / 426 | 367 / 413 / 426 | 52.38 → 53.29 | 134.72 → 142.75 | 0.050 → 0.050 | 0.421 → 0.407 | 0 → 0 |
+| 2 | 489 | 367 / 413 / 426 | 367 / 412 / 426 | 53.78 → 54.93 | 160.15 → 157.18 | 0.053 → 0.050 | 0.399 → 0.406 | 0 → 0 |
+| 3, memory pressure | 488 | 366 / 410 / 422 | 368 / 411 / 424 | 73.25 → 75.41 | 488.22 → 530.97 | 0.058 → 0.058 | 0.491 → 0.535 | 11 → 11 |
+| 4, repeat | 489 | 367 / 413 / 426 | 367 / 413 / 426 | 56.42 → 56.55 | 147.75 → 141.36 | 0.053 → 0.053 | 0.430 → 0.404 | 0 → 0 |
+
+Rounds 1, 2 and 4 had identical first candidates across builds on every case, with 61/89 short, 67/70 repeated phrase, 196/210 other clean and 43/120 typo Top-1 hits. The ordered top ten changed on 157 inputs per error-free round. Median Space increased by 0.14–1.15 ms in these runs. In round 2, `汽車がホームに入る` moved from third to fourth. The prototype learned both `汽車` and `記者` for the same reading and retained no phrase. The cause of the rank variation is unverified. Round 3 coincided with host memory pressure and full swap. One additional training target was unavailable. Nine deadline flags per arm contributed to the failed checks. Keep this round separate and do not infer a quality gain from its two additional Top-1 hits.
+
+**Scope of the prototype.** Test a word filter before persisting a commit, reuse the existing bigram reader and rebuild the derived index after an accepted update. Accept short dictionary matches and bounded stem or affix combinations for isolated selections. For longer spans, match both reading and spelling across dictionary edges and extract only selected content words from fully aligned spans. Allow a link only between two standalone word commits. The prototype uses the old surface-based link and lacks the proposed host position check. No per-case overrides. Earlier filters on these same fixtures gave 367/412/426 with strict segmentation and 367/411/425 with broader extraction. The selected filter is exploratory. These are development data, including the files named blind.
+
+Before shipping, repeat with unseen inputs and the actual encrypted store, versioned index updates, position checks, large profiles, live input, negative next-word cases and controlled load. Check rank losses per input and repeated latency increases. Do not restore sentence storage to fix an isolated rank change.
