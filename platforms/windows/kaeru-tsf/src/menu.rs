@@ -1,7 +1,7 @@
 //! Shared TSF and Win32 menu actions and Settings helper protocol.
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub const HIRAGANA: u32 = 1;
@@ -64,33 +64,48 @@ pub fn confirmed(target: Option<bool>, exit: Option<i32>) -> Option<bool> {
     }
 }
 
-// A timed-out writer may still commit. Keep the slot until it exits and discard its late reply.
+type Worker = Mutex<Option<JoinHandle<()>>>;
+pub static LAUNCH: Worker = Mutex::new(None);
+pub static PREFERENCE: Worker = Mutex::new(None);
+
+fn exited(worker: &JoinHandle<()>) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        // Rust's is_finished can be true while the thread is still returning through the DLL.
+        unsafe { WaitForSingleObject(HANDLE(worker.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+    }
+    #[cfg(not(windows))]
+    worker.is_finished()
+}
+
+fn available(worker: &Worker) -> Option<MutexGuard<'_, Option<JoinHandle<()>>>> {
+    let mut slot = worker.try_lock().ok()?;
+    if slot.as_ref().is_some_and(|thread| !exited(thread)) {
+        return None;
+    }
+    *slot = None;
+    Some(slot)
+}
+
+pub fn workers_idle() -> bool {
+    available(&LAUNCH).is_some() && available(&PREFERENCE).is_some()
+}
+
 pub fn bounded<T: Send + 'static>(
-    busy: &'static AtomicBool,
+    worker: &Worker,
     timeout: Duration,
     run: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    struct Slot(&'static AtomicBool);
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
-    }
-
-    if busy.swap(true, Ordering::Acquire) {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
-    let slot = Slot(busy);
+    let mut slot = available(worker).ok_or(io::ErrorKind::WouldBlock)?;
     let (tx, rx) = mpsc::channel();
-    #[cfg(windows)]
-    let guard = crate::DllObjectGuard::new();
-    std::thread::Builder::new().spawn(move || {
-        #[cfg(windows)]
-        let _guard = guard;
-        let result = run();
-        drop(slot);
-        let _ = tx.send(result);
-    })?;
+    *slot = Some(std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(run());
+    })?);
+    drop(slot);
     rx.recv_timeout(timeout).map_err(|err| match err {
         mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
         mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
@@ -124,26 +139,56 @@ mod tests {
 
     #[test]
     fn timed_out_worker_cannot_be_retried_or_answer_a_new_request() {
-        static BUSY: AtomicBool = AtomicBool::new(false);
+        struct LateResult(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for LateResult {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv().unwrap();
+            }
+        }
+        let launch = LAUNCH.try_lock().unwrap();
+        assert!(
+            !workers_idle(),
+            "a launch in progress must prevent DLL unload"
+        );
+        drop(launch);
         let (release, wait) = mpsc::channel();
-        let first = bounded(&BUSY, Duration::ZERO, move || {
+        let (dropping, dropped) = mpsc::channel();
+        let (finish, exiting) = mpsc::channel();
+        let first = bounded(&PREFERENCE, Duration::ZERO, move || {
             wait.recv().unwrap();
-            Ok(true)
+            Ok(LateResult(dropping, exiting))
         });
-        assert_eq!(first.unwrap_err().kind(), io::ErrorKind::TimedOut);
-        let second = bounded(&BUSY, Duration::ZERO, || Ok(false));
+        assert_eq!(first.err().unwrap().kind(), io::ErrorKind::TimedOut);
+        let second = bounded(&PREFERENCE, Duration::ZERO, || Ok(false));
         assert_eq!(second.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         release.send(()).unwrap();
+        dropped.recv_timeout(Duration::from_secs(2)).unwrap();
+        #[cfg(windows)]
+        assert_eq!(
+            crate::DllCanUnloadNow(),
+            windows::Win32::Foundation::S_FALSE
+        );
+        let busy = !workers_idle();
+        finish.send(()).unwrap();
+        assert!(
+            busy,
+            "the DLL could unload while the worker was dropping its late reply"
+        );
         let limit = std::time::Instant::now() + Duration::from_secs(2);
-        while BUSY.load(Ordering::Acquire) {
+        while !workers_idle() {
             assert!(
                 std::time::Instant::now() < limit,
-                "worker still busy after release, check the drop guard"
+                "worker still busy after release, check the thread exit signal"
             );
             std::thread::yield_now();
         }
+        assert!(
+            PREFERENCE.try_lock().unwrap().is_none(),
+            "finished thread handle was retained"
+        );
         assert_eq!(
-            bounded(&BUSY, Duration::from_secs(2), || Ok(false)).ok(),
+            bounded(&PREFERENCE, Duration::from_secs(2), || Ok(false)).ok(),
             Some(false)
         );
     }

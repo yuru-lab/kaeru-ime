@@ -16,12 +16,13 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use windows::core::{
     implement, w, IUnknown, Interface, Owned, Result as WinResult, BSTR, GUID, HSTRING, PCWSTR,
 };
-use windows::Win32::Foundation::{BOOL, COLORREF, E_INVALIDARG, E_NOINTERFACE, POINT, RECT};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, E_FAIL, E_INVALIDARG, E_NOINTERFACE, LPARAM, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
     DrawTextW, GdiFlush, SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO,
@@ -41,9 +42,10 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DestroyWindow, GetSystemMetrics, MessageBoxW, SetForegroundWindow, TrackPopupMenu, HICON,
-    ICONINFO, MB_ICONWARNING, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyWindow, GetSystemMetrics, MessageBoxW, PostMessageW, SetForegroundWindow,
+    TrackPopupMenu, HICON, ICONINFO, MB_ICONWARNING, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const SETTINGS_TIMEOUT: Duration = Duration::from_millis(500);
@@ -69,8 +71,7 @@ fn settings_command() -> io::Result<Command> {
 
 pub fn launch_kaeru_settings() -> WinResult<()> {
     // A stuck preference read must not block the shortcut.
-    static LAUNCHING: AtomicBool = AtomicBool::new(false);
-    menu::bounded(&LAUNCHING, SETTINGS_TIMEOUT, || {
+    menu::bounded(&menu::LAUNCH, SETTINGS_TIMEOUT, || {
         settings_command()?.spawn().map(|_| ())
     })
     .map_err(|err| {
@@ -88,8 +89,7 @@ fn warn(message: PCWSTR) {
 }
 
 fn live_conversion(target: Option<bool>) -> io::Result<bool> {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    menu::bounded(&BUSY, SETTINGS_TIMEOUT, move || {
+    menu::bounded(&menu::PREFERENCE, SETTINGS_TIMEOUT, move || {
         let exit = settings_command()?
             .arg(menu::argument(target))
             .status()?
@@ -134,7 +134,10 @@ fn show_popup(pt: &POINT, direct: bool) -> WinResult<u32> {
             crate::dll_hinstance(),
             None,
         )?;
-        let _ = SetForegroundWindow(owner);
+        if !SetForegroundWindow(owner).as_bool() {
+            DestroyWindow(owner)?;
+            return Err(E_FAIL.into());
+        }
         let selected = TrackPopupMenu(
             *menu,
             TPM_NONOTIFY | TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -144,6 +147,8 @@ fn show_popup(pt: &POINT, direct: bool) -> WinResult<u32> {
             owner,
             None,
         );
+        // TrackPopupMenu requires a queued message before the next tray click.
+        let _ = PostMessageW(None, WM_NULL, WPARAM(0), LPARAM(0));
         DestroyWindow(owner)?;
         Ok(selected.0 as u32)
     }
