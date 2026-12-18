@@ -451,7 +451,7 @@ function showPage(next: Page) {
 }
 
 function editing() {
-  return main.querySelector("form:focus-within, input:focus, select:focus") ||
+  return main.querySelector("form:focus-within, input:focus:not([type=radio], [type=checkbox][name]), select:focus") ||
     [...main.querySelectorAll<HTMLInputElement>("form input")].some(el => el.value !== el.defaultValue);
 }
 
