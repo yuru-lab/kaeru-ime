@@ -726,9 +726,32 @@ An isolated Linux IBus run exercised 19 scenarios with the real model, including
 
 ## Personal learning
 
+### Linux refocus and confirmed learning
+
+Compare against `a9bc393` with Kaeru Large Q5_K_M, CPU, four threads, beam setting 1, isolated synthetic profiles and a temporary Secret Service. The old Linux engine lost the first key on refocus. The new one passed all 23 IBus scenarios and the separate unclassified-client check. These include unchanged attributes, default free-form Japanese conversion without learning and protected fields before the first key.
+
+**Immediate blur.** Repeat the restart protocol below with focus loss immediately after a confirmed selection and 60 ms **after** blur before the next field. Of 160 attempts, 158 selections were common to both builds. The original wrote no learning file. The new build wrote 16,603 encrypted bytes. This size does not measure the number of words retained. With a stalled writer the unit tests check that a confirmed update survives ordinary blur once and a subsequent protection request for the same field revokes it. A separate run with no pause between fields stopped when the reference rejected a click and is excluded.
+
+| Restart replay | Top 1 / 3 / 10 | Space p50 / p95 ms | Key p95 ms | Inference errors |
+|---|---|---|---|---|
+| Original, 488 | 368 / 411 / 425 | 61.162 / 172.795 | 0.067 | 0 |
+| Updated, 488 | 368 / 413 / 425 | 59.847 / 177.445 | 0.066 | 0 |
+
+**Correction work.** On 120 Private repair inputs the bounded retry reduced decode calls from 2,004 to 1,944. Candidate lists matched throughout, with 43 / 64 / 64 hits. Mean latency fell from 79.63 to 78.48 ms, but the paired bootstrap interval for the mean change included zero (−4.36 to +1.22 ms).
+
+**Release protocol.** Each run uses 90 Private Space and 10 prediction cases. Linux used CPUs 2/4/6/8 and two competing CPU loops in loaded trials. All eight Linux runs scored 89.7 with 81 / 93 / 94 hits and zero timeouts. Short Space p95 in ms was 97.35 → 101.01 unloaded and 166.81 → 193.94, 318.14 → 174.94 and 198.03 → 245.41 under load. These results do not establish a consistent speedup. The last Linux field-binding change only affects IBus and was rechecked with the native IBus suite.
+
+| Native host, unloaded | Top 1 / 3 / 10 of 100 | Key p95 ms | Short Space p95 ms |
+|---|---|---|---|
+| Linux | 81 / 93 / 94 | 0.044 | 101.01 |
+| macOS | 82 / 93 / 94 | 0.048 | 57.83 |
+| Windows | 81 / 92 / 93 | 0.224 | 113.14 |
+
+Model and lexicon hashes matched. Timings measure protocol responses on different machines. Native integration checks used the Swift bridge and an isolated TSF server pipe. These checks do not measure popup rendering or input in third-party applications.
+
 ### Encrypted implementation
 
-Linux CPU, Kaeru Large Q5_K_M, four threads pinned to CPUs 2/4/6/8, beam setting 1, GPU layers 0. Compare the pre-change binary from `93e6d8b` (same engine and controller as `c17f873`) with the implementation in this change. Use isolated synthetic profiles and a temporary Secret Service. No user records were used.
+Linux CPU, Kaeru Large Q5_K_M, four threads pinned to CPUs 2/4/6/8, beam setting 1, GPU layers 0. Compare the pre-change binary from `93e6d8b` (same engine and controller as `c17f873`) with the implementation at `a9bc393`. Use isolated synthetic profiles and a temporary Secret Service. No user records were used.
 
 **Restart and replay.** Use the paired protocol below with a temporary adaptation of `engine_probe.py` that preserves each synthetic profile across restart. Disable automatic predictions. Of 160 selection attempts, 158 were common to both builds. Add 330 other inputs. Allow 60 ms between selection and focus loss. Each round has 488 Space requests per build. The second includes the queued-write fixes. Neither exercises the later popup timing change.
 
@@ -750,7 +773,7 @@ Both rounds kept 61/89 selected words, 67/69 selected phrases and 43/120 typo co
 | 2 | Reference | 0.0752 → 0.0678 | 177.64 → 169.98 |
 | 2 | Updated | 0.0720 → 0.0729 | 180.57 → 163.00 |
 
-The schedule affects auxiliary prediction only. Private Space clears the KV context at its boundaries. The slower unloaded Space result and the first loaded trial warrant investigation. Three clean loaded runs do not establish that timeouts are eliminated. These timings are headless protocol measurements, not OS display latency. The separate Linux IBus suite passed its 20 scenarios and the unclassified-field check with a dedicated engine and explicit public attributes. Reused engines remain blocked. See [remaining release work](plans/security-hardening.md#実装結果).
+The schedule affects auxiliary prediction only. Private Space clears the KV context at its boundaries. The slower unloaded Space result and the first loaded trial warrant investigation. Three clean loaded runs do not establish that timeouts are eliminated. These timings are headless protocol measurements, not OS display latency. The separate Linux IBus suite passed its 20 scenarios and the unclassified-field check with a dedicated engine and explicit public attributes. At that revision reused engines remained blocked. See [remaining release work](plans/security-hardening.md#実装結果).
 
 ### Prototype
 
