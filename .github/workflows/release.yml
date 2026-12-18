@@ -31,7 +31,7 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build build-essential ibus python3-gi gir1.2-ibus-1.0 dbus-x11 libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y cmake ninja-build build-essential ibus python3-gi gir1.2-ibus-1.0 dbus-x11 gnome-keyring libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
@@ -76,13 +76,13 @@ jobs:
           test -s /usr/share/ibus/component/kaeru-ime.xml
           LIB=/usr/lib/kaeru-ime/lib
           DATA=/usr/share/kaeru-ime
-          LD_LIBRARY_PATH="$LIB" python3 scripts/release_quality.py --report quality-linux.json -- \
+          LD_LIBRARY_PATH="$LIB" bash scripts/release/with-test-keyring.sh python3 scripts/release_quality.py --report quality-linux.json -- \
             /usr/bin/kaeru-ime ibus-stdio --user-config --llama-dylib "$LIB/libllama.so" \
             --model "$DATA/models/kaeru-large-Q5_K_M.gguf" --lexicon-dir "$DATA/lexicon"
 
       - name: Exercise installed IBus component
         timeout-minutes: 5
-        run: dbus-run-session -- /usr/bin/python3 tests/test_ibus_e2e.py --installed
+        run: bash scripts/release/with-test-keyring.sh /usr/bin/python3 tests/test_ibus_e2e.py --installed
 
       - name: Verify Linux tarball installation
         timeout-minutes: 5
@@ -175,6 +175,14 @@ jobs:
           test -s "$APP/Contents/Resources/lexicon/vocab_trie.klex"
           export KAERU_MODEL="$HOME/Library/Application Support/kaeru-ime/models/kaeru-large-Q5_K_M.gguf"
           LAUNCHER="$APP/Contents/MacOS/kaeru-macos-engine.sh"
+          # The headless runner has no guaranteed unlocked login keychain.
+          KEYCHAIN="$SANDBOX/kaeru-test.keychain-db"
+          PASSWORD="$(openssl rand -hex 32)"
+          security create-keychain -p "$PASSWORD" "$KEYCHAIN"
+          trap 'security delete-keychain "$KEYCHAIN"' EXIT
+          security default-keychain -d user -s "$KEYCHAIN"
+          security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
+          unset PASSWORD
           python3 scripts/release_quality.py --report quality-macos.json -- "$LAUNCHER"
           swiftc -O platforms/macos/KaeruIME/KaeruBridge.swift platforms/macos/test_macos_bridge.swift -o "$SANDBOX/test_macos_bridge"
           "$SANDBOX/test_macos_bridge" "$LAUNCHER"

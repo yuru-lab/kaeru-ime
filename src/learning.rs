@@ -805,7 +805,8 @@ impl Learning {
             .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
         {
             self.set_enabled(true);
-            return self.enabled;
+            // Reopening an empty store changes no candidates or pending delivery.
+            return self.enabled && !self.is_empty();
         }
         let update = self.writer.as_ref().and_then(|w| {
             let mut state = w.updates.lock().unwrap();
