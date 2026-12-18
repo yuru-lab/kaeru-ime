@@ -123,6 +123,8 @@ The configured inference thread count is an upper bound. Both batch and single
 token decoding respect the available CPU count. On a three-CPU system, two
 workers leave a CPU for input and system activity. CPU-only contexts compare process CPU time with elapsed time inside each model call. A step of at least 16 ms receiving less than two thirds of the requested CPU time halves the worker count. After one second, a successful first prefill batch on sequence zero without contention permits doubling up to the configured limit. Token generation and secondary sequences cannot trigger recovery. The Linux executable defaults GNU OpenMP to 1,024 spin iterations before sleeping unless the user sets a wait policy or spin count. These are empirical scheduling controls. Search width, KV ownership and deadlines stay unchanged.
 
+At full CPU parallelism a single surviving beam can evaluate up to three trailing kana tokens with the current token. Each row becomes usable only if normal alignment and pruning select that exact token as the sole continuation. A fork or mismatch discards unverified KV. The [preedit model](../models/japanese-preedit.md) defines eligibility, including capacity reserved for the previous beam bank.
+
 Japanese prediction, continuation and post-commit suggestions each batch their active branches by token position. Sequence IDs stay fixed until completion, and filtering preserves the original seed order. Aborted batches contribute no suggestions.
 
 The [release verification model](../models/release-quality.md) describes the additional

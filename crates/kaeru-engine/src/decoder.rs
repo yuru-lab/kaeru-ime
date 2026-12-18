@@ -251,6 +251,36 @@ impl DerefMut for PersonalUpdate<'_> {
     }
 }
 
+fn kana_tail<'a>(reading: &'a [char], cursor: &CursorState, text: &str) -> Option<&'a [char]> {
+    let pos = cursor
+        .points
+        .iter()
+        .filter(|p| p.pending.is_empty() && p.typo_edits == 0)
+        .map(|p| p.pos)
+        .max()?;
+    let tail = reading.get(pos..)?;
+    let last = text.chars().next_back()?;
+    (pos > 0
+        && (1..=3).contains(&tail.len())
+        && matches!(last, 'ぁ'..='ん')
+        && last == reading[pos - 1]
+        && tail.iter().all(|c| matches!(c, 'ぁ'..='ん')))
+    .then_some(tail)
+}
+
+#[test]
+fn lookahead_requires_aligned_kana() {
+    let r = ['も', 'み', 'じ', 'の'];
+    let mut c = CursorState::initial();
+    c.points[0].pos = 1;
+    assert_eq!(kana_tail(&r, &c, "も"), Some(&r[1..]));
+    assert_eq!(kana_tail(&r, &c, "藻"), None);
+    c.points[0].pos = 2;
+    assert_eq!(kana_tail(&r, &c, "もみ"), Some(&r[2..]));
+    c.points[0].pending = "も".into();
+    assert_eq!(kana_tail(&r, &c, "もみ"), None);
+}
+
 // Only EOS completions have log probabilities. An active beam rescued at the
 // reading boundary has a synthetic score and must never affect confidence.
 fn record_beam_evidence(
@@ -2416,7 +2446,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         }
 
         let mut active: Vec<Beam> = Vec::with_capacity(beam_w);
-        let mut step_items: Vec<(i32, i32, i32)> = Vec::with_capacity(beam_w);
+        let mut step_items: Vec<(i32, i32, i32)> = Vec::with_capacity(beam_w.max(4));
         for (bi, (_, tok, pos, txt, lp, cur)) in next_proposals.into_iter().enumerate() {
             let seq_id = (bi + 1) as i32;
             self.llama.cp_seq(0, seq_id, 0, prefix_len);
@@ -2435,15 +2465,33 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         // between two banks if `n_seq_max >= 2*beam_w + 1`, otherwise copy in topological order.
         let use_two_banks = beam_w > 1 && (self.llama.n_seq_max() as usize) > 2 * beam_w;
         let mut cur_bank = 0usize;
+        let mut rows = Vec::new();
+        let mut row = 0;
 
         for _step in 1..max_steps {
             if active.is_empty() || self.llama.is_aborted() {
                 break;
             }
-            let logit_idxs = match self.llama.decode_step_multi(&step_items) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
+            if row == 0 {
+                if let [beam] = active.as_slice() {
+                    let cap = self.llama.draft_capacity(beam.pos, beam_w).min(3);
+                    if let Some(tail) =
+                        kana_tail(&rchars, &beam.cursor, &beam.text).filter(|_| cap > 0)
+                    {
+                        let draft =
+                            self.llama
+                                .tokenize(&tail.iter().collect::<String>(), false, false)?;
+                        for (i, tok) in draft.into_iter().take(cap).enumerate() {
+                            step_items.push((beam.seq_id, tok, beam.pos + i as i32));
+                        }
+                    }
+                }
+                rows = match self.llama.decode_step_multi(&step_items) {
+                    Ok(rows) => rows,
+                    Err(_) => break,
+                };
+            }
+            let logit_idxs = &rows[row..];
 
             // Collect top-K expansions for all active beams
             struct Proposal {
@@ -2569,6 +2617,22 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     break;
                 }
             }
+
+            // A draft row is valid only along the sole surviving causal path.
+            if active.len() == 1 && row + 1 < rows.len() {
+                let parent = &mut active[0];
+                if proposals.len() == 1 && proposals[0].tok == step_items[row + 1].1 {
+                    let prop = proposals.pop().unwrap();
+                    parent.text = prop.text;
+                    parent.cursor = prop.cursor;
+                    parent.log_prob = prop.log_prob;
+                    parent.pos += 1;
+                    row += 1;
+                    continue;
+                }
+                self.llama.rm_seq(parent.seq_id, parent.pos, -1);
+            }
+            row = 0;
 
             let next_bank = if use_two_banks { 1 - cur_bank } else { 0 };
             let next_base_seq = (1 + next_bank * beam_w) as i32;

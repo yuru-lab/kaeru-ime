@@ -741,6 +741,19 @@ impl LlamaRuntime {
     }
 
     #[inline]
+    pub(crate) fn draft_capacity(&self, pos: i32, beam_width: usize) -> usize {
+        if self.parallelism.width() <= 1 || self.parallelism.width() < self.config.n_threads {
+            return 0;
+        }
+        // The previous bank can still own KV cells after a beam collapses.
+        let reserved = (pos as usize).saturating_mul(beam_width);
+        (self.n_ctx as usize)
+            .saturating_sub(reserved)
+            .min(self.n_batch as usize)
+            .saturating_sub(1)
+    }
+
+    #[inline]
     pub fn n_seq_max(&self) -> u32 {
         self.n_seq_max
     }
@@ -1336,25 +1349,88 @@ fn greedy_token_matches_first_rank_even_on_ties() {
     }
 }
 
-#[test]
+#[cfg(test)]
 #[cfg(target_os = "linux")]
-fn greedy_draft_preserves_output_and_conversion_cache() {
+fn test_runtime() -> Option<LlamaRuntime> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let model = root.join("models/kaeru-large-Q5_K_M.gguf");
     let lib = root.join(".experiments/llama-build-v2/bin/libllama.so");
     if !model.is_file() || !lib.is_file() {
-        eprintln!("skipping greedy draft check: install Kaeru Large and libllama.so");
+        eprintln!("skipping draft check: install Kaeru Large and libllama.so");
+        return None;
+    }
+    Some(
+        LlamaRuntime::load(
+            &lib,
+            &model,
+            LlamaConfig {
+                gpt2_pretokenizer_compat: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn verified_tail_matches_serial_decode_after_a_mismatch() {
+    use crate::{
+        ConversionEngine, ConvertRequest, EngineConfig, KanjiReadingsTable, PersonalIndex,
+        VocabTrie,
+    };
+    let lex = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.experiments/v2-assets/lexicon");
+    if !lex.is_dir() {
+        eprintln!("skipping tail verification: install the lexicon");
         return;
     }
-    let mut rt = LlamaRuntime::load(
-        &lib,
-        &model,
-        LlamaConfig {
-            gpt2_pretokenizer_compat: true,
+    let Some(rt) = test_runtime() else { return };
+    let mut engine = ConversionEngine::new(
+        rt,
+        KanjiReadingsTable::open(&lex.join("kanji_readings.klex")).unwrap(),
+        VocabTrie::open(&lex.join("vocab_trie.klex")).unwrap(),
+        PersonalIndex::new(100),
+        EngineConfig {
+            beam_width: 1,
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
+    let batch = engine.llama.n_batch;
+    let limit = engine.llama.n_ctx() as i32 / 2;
+    assert_eq!(engine.llama.draft_capacity(limit, 2), 0);
+    assert_eq!(engine.llama.draft_capacity(limit - 1, 2), 1);
+    // Limit only the Rust batch builder. llama.cpp needs room for all sequence IDs.
+    for (reading, expected) in [
+        ("きょうもはれました", "今日も晴れました"),
+        ("きょうもいいてんき", "今日もいい天気"),
+        ("きょうもはれました", "今日も晴れました"),
+    ] {
+        let req = ConvertRequest {
+            reading: reading.into(),
+            allow_typos: false,
+            budget_ms: 5000,
+            ..Default::default()
+        };
+        let mut run = |cap| {
+            engine.llama.n_batch = cap;
+            let result = engine.convert(&req).unwrap();
+            assert_eq!(result.candidates[0].source, "cursor_beam");
+            result
+                .candidates
+                .into_iter()
+                .map(|c| c.text)
+                .collect::<Vec<_>>()
+        };
+        let serial = run(1);
+        assert_eq!(serial[0], expected);
+        assert_eq!(run(batch), serial, "check unverified KV after {reading}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn greedy_draft_preserves_output_and_conversion_cache() {
+    let Some(mut rt) = test_runtime() else { return };
     let normal = rt
         .tokenize_prompt_str("\u{ee00}レンラククダササイ\u{ee01}")
         .unwrap();
