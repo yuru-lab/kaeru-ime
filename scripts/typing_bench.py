@@ -144,6 +144,23 @@ def paced_latency(command):
             print("immediate Space reused prompt tokens", reused, "/", tokens)
 
 
+def verify_trailing_n(command):
+    with engine(command, config={"private_enabled": False}) as client:
+        reset(client, "")
+        pending = client.type_text("nihok")
+        require(pending["poll_after_ms"] > 1, f"Unfinished k started a search early: {pending}")
+        reset(client, "")
+        n = client.type_text("nihon")
+        require(n["poll_after_ms"] == 1, f"Expected prefill for trailing n on the next tick: {n}")
+        sleep(.002)
+        work = client.send("poll", poll_id=n["poll_id"])
+        require(work.get("poll_id"), f"Missing trailing n job: {work}")
+        edited = client.type_text("i")
+        stale = client.send("poll", poll_id=work["poll_id"])
+        require(edited["preedit"]["text"] == "にほに" and not stale["handled"] and not stale["commit_text"],
+                f"Obsolete trailing n job survived a vowel: {edited}, {stale}")
+
+
 def verify_reuse(command):
     # Two kana avoid triggering speculative work on an earlier live boundary.
     for live in (False, True):
@@ -200,5 +217,6 @@ if __name__ == "__main__":
         sys.exit("Usage: python3 scripts/typing_bench.py -- <kaeru-ime> ibus-stdio --user-config <model options>")
     latency(sys.argv[2:])
     early_tab(sys.argv[2:])
+    verify_trailing_n(sys.argv[2:])
     verify_reuse(sys.argv[2:])
     paced_latency(sys.argv[2:])

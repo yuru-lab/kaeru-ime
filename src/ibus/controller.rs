@@ -940,10 +940,9 @@ impl IbusBridge {
             );
             return;
         }
-        let mut kana = comp
-            .buf
-            .kana_for_lookup(self.session.is_v2() && !comp.buf.kana_prefix().is_empty());
-        if self.session.is_v2() && comp.buf.has_interior_ascii() {
+        let finish_n = v2 && !comp.buf.kana_prefix().is_empty();
+        let mut kana = comp.buf.kana_for_lookup(finish_n);
+        if v2 && comp.buf.has_interior_ascii() {
             // For English words inside Romaji mode (e.g. `typo` -> `tyぽ`, `typowotyekku` -> `tyぽをちぇっく`),
             // pass the display text minus any trailing unfinished romaji letters so Live Conversion
             // recovers `typo` / `typoをチェック` smoothly without swallowing unfinished trailing keys!
@@ -997,7 +996,8 @@ impl IbusBridge {
                 (!words.is_empty()).then_some(Kind::Local)
             }
         };
-        let complete = comp.buf.pending_ascii_tail(false).is_empty();
+        // Normal Space can consume a trailing ん while live display must keep the editable n.
+        let complete = comp.buf.pending_ascii_tail(finish_n && !live).is_empty();
         comp.prediction.step(
             Event::Edit {
                 reading: kana,

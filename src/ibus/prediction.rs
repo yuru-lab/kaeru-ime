@@ -250,7 +250,7 @@ impl Prediction {
             .saturating_duration_since(now)
             .saturating_sub(Duration::from_millis(120));
         let job = Job {
-            generate_at: now + lead.min(Duration::from_millis(80)),
+            generate_at: now + lead.min(Duration::from_millis(64)),
             id: fresh(),
             kind,
             show_at,
@@ -797,7 +797,7 @@ mod tests {
                 match delay {
                     60 => 1,
                     150 => 30,
-                    _ => 81,
+                    _ => 65,
                 },
                 "prefill must leave room for generation before the {delay} ms popup"
             );

@@ -11,10 +11,10 @@
 | 入力と確定 | [既存コントローラ](../../src/ibus/controller.rs)に統合。OS 要求と手動指定を合成し、確定 ID の消費を一回に限定。フォーカス変更・拒否・遅延・重複・校正の試験を追加 |
 | 設定・学習 | ホームの Private と学習画面を実装。単語と連接の集計から個人索引と提案を導出。旧履歴ストアと提案の平文書込、独立した学習スイッチを削除。[保存形式](../models/personal-vault.md#実装中の保存形式)と[測定](../BENCHMARKS.md#personal-learning)を参照 |
 | 独立レビュー | OS・引渡し、UI・設定、保管庫の 3 観点。古い設定による上書き、初回保存中の失効、移行後の再開、遅延応答による再表示を修正し再確認。再フォーカス時の古い許可と TSF での連続確定の追い越しを修正。再レビューで該当経路を確認。TSF の[状態モデル](../models/windows-tsf-composition.md)に反映 |
-| Linux 検証 | Rust 240 件、隔離した Secret Service で設定 4 件、TSF 状態 18 件が成功。実 IBus の 23 シナリオと識別不能なクライアントの拒否を確認。再フォーカス・学習保存・補正推論を独立レビューし、同一エンジンでの失効範囲、未保存語の参照、補正候補の一致を再確認 |
+| Linux 検証 | Rust 242 件、隔離した Secret Service で設定 4 件、TSF 状態 18 件が成功。実 IBus の 24 シナリオと識別不能なクライアントの拒否を確認。再フォーカス・学習保存・補正推論を独立レビューし、同一エンジンでの失効範囲、未保存語の参照、補正候補の一致を再確認 |
 | 実機検証 | macOS は Rust 185 件と Swift ブリッジ 6 例。Windows は Rust 179 件、TSF 20 件と専用パイプで変換・確定を確認 |
-| 精度と応答 | [即時移動と再入力](../BENCHMARKS.md#linux-refocus-and-confirmed-learning)で確定済み学習を保存。Top-1 は 368 / 488、Top-3 は 411 → 413。補正の推論呼出しは 3% 減少。高負荷でも期限超過は観測せず、Space の p95 は一部で悪化 |
-| 出荷保留 | Linux は保護指定と同じパスの再利用時に制限が残る。実アプリの GUI、ネイティブ鍵管理、ロック中の即時消去、ホストの連続位置確認、実プロセス強制終了での復旧は未検証。全プロセスへの同期失効、管理接続、起動証明、90 日の自動削除は未採用 |
+| 精度と応答 | [即時移動と再入力](../BENCHMARKS.md#linux-refocus-and-confirmed-learning)で確定済み学習を保存。Top-1 は 368 / 488、Top-3 は 411 → 413。補正の推論呼出しは 3% 減少。[同一入力欄への復帰と先読み](../BENCHMARKS.md#protected-field-reuse-and-normal-space)では通常の Space 108 件の候補順が一致。中央値が短縮し、p95 は悪化。変更後の高負荷 2 回では期限超過なし |
+| 出荷保留 | Linux の機密欄と同じパスでの復帰は[明示属性の照合](../models/input-privacy.md#実装した遷移)後の Private 入力に限る。実アプリの GUI、ネイティブ鍵管理、ロック中の即時消去、ホストの連続位置確認、実プロセス強制終了での復旧は未検証。全プロセスへの同期失効、管理接続、起動証明、90 日の自動削除は未採用 |
 
 下記のチェックリストは元の受入基準を残している。部分実装や OS 実機での未検証を含む項目は完了扱いにしていない。
 
@@ -42,7 +42,7 @@
 
 - [ ] Windows `platforms/windows/kaeru-tsf/src/{text_service,client_state,keys,popup,pipe_client}.rs`。既存の Win32 Edit・RichEdit 保護、TSF の secure フラグと全 InputScope を併合。現在選択の照会失敗時には文書先頭で代用しない。[Microsoft の定義](https://learn.microsoft.com/en-us/windows/win32/api/inputscope/ne-inputscope-inputscope)の IS_PASSWORD、IS_NUMERIC_PASSWORD、IS_NUMERIC_PIN、IS_ALPHANUMERIC_PIN、IS_ALPHANUMERIC_PIN_SET を Sensitive にする。IS_PRIVATE 単独は Private とし、パスワード・PIN 等との複合指定は Sensitive を優先。IS_TEXT・一般数値欄を誤遮断しない。照会の HRESULT と実行結果、未実行、空スコープを区別。現在の欄の正常な「指定なし」だけを通常扱い。同一コンテキスト内の移動時もテストキー・実キー・周辺文・確定・遅延処理で再判定。
 - [ ] macOS `platforms/macos/KaeruIME/{KaeruInputController,KaeruBridge,KaeruCandidateWindow,KaeruGhostOverlay}.swift`。[Secure Event Input](https://developer.apple.com/library/archive/technotes/tn2150/_index.html) をイベントの文字取得前、起動・切替・解除、IME 外からの確定要求、候補操作、周辺文、再変換、ポーリング、応答適用、復旧の各入口で検査。Secure 中に Enter を合成しない。
-- [ ] Linux `src/ibus/{linux_ffi,protocol}.rs`。[IBus の定義](https://github.com/ibus/ibus/blob/main/src/ibustypes.h)と導入版の PASSWORD・PIN・PRIVATE、複合属性、通知順を照合。この環境の GI 列挙値は順に 8、9、2048。`focus_in_id` のオブジェクトパス、接続、フォーカス世代を組にし、エンジンポインタだけで以前の許可を使わない。HIDDEN_TEXT も遮断し、[専用エンジンでの帰属条件](../architecture/input-security.md#本文取得前の判定)を満たして初めて処理する。旧値と区別できない既定値、通知なし、遅延中、順序不明なら先頭キーからパススルーし、周辺文も要求しない。通知しないクライアントで日本語入力できなくなる互換性リスクを実機評価し、例外を暗黙に入れない。受動通知は本文参照前に破棄。機密遷移時はフォーカス喪失による未確定文字の自動確定も抑止。
+- [ ] Linux `src/ibus/{linux_ffi,protocol}.rs`。[IBus の定義](https://github.com/ibus/ibus/blob/main/src/ibustypes.h)と導入版の PASSWORD・PIN・PRIVATE、複合属性、通知順を照合。この環境の GI 列挙値は順に 8、9、2048。`focus_in_id` のオブジェクトパス、接続、フォーカス世代を組にし、エンジンポインタだけで以前の許可を使わない。HIDDEN_TEXT も遮断し、[入力欄の帰属条件](../architecture/input-security.md#本文取得前の判定)を満たして初めて処理する。初回の実欄で既定値 (0,0) は Private に限定する。識別不能・順序不明の場合と、保護解除の根拠がない機密欄では最初のキーから素通しし、周辺文も要求しない。受動通知は本文参照前に破棄。機密遷移時はフォーカス喪失による未確定文字の自動確定も抑止。
 - [ ] Rust `src/ibus/{controller,stdio}.rs` でも判定。標準入力・パイプに来た旧要求は処理せず、UI の古い表示を消す。秘密らしさの文字列判定を主防御にしない。通知は固定文だけに変更。Private は既定 OFF とし、旧学習設定を反転して移行する。
 
 ### 2　状態・IPC・推論を分離する

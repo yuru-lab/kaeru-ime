@@ -726,6 +726,25 @@ An isolated Linux IBus run exercised 19 scenarios with the real model, including
 
 ## Personal learning
 
+### Protected field reuse and normal Space
+
+Baseline `7977209`, Linux CPU, four threads on CPUs 2/4/6/8, Kaeru Large Q5_K_M, beam setting 1, synthetic profiles. On a private IBus daemon the new test 24 failed on the baseline and passed after the change. The test keeps the stale public event in case 21 blocked, then commits 日本 once on the matching return with no learning write. Renewed password, PIN and hidden-text requests block the next key. Focus changes without a key and replacing the engine for the same field each failed before their respective review corrections and passed afterwards.
+
+**Typing.** Three runs of the 12 normal inputs and left context from [the paced probe](../scripts/typing_bench.py). Poll between keys at 60 ms intervals and vary the last interval from the last key dispatch to Space. Zero means immediately on reply. Alternate the binaries for each input. The candidate popup retains its 500 ms setting. The first run preceded the final Linux-only engine handoff fix. This protocol uses stdio and bypasses the IBus frontend.
+
+| Last interval | Pairs | Space median ms | Space p95 ms | Key p95 ms |
+|---|---|---|---|---|
+| Immediate | 36 | 50.52 → 48.50 | 129.94 → 153.95 | 3.67 → 3.53 |
+| 80 ms | 36 | 49.45 → 36.89 | 84.11 → 119.75 | 4.97 → 5.27 |
+| 110 ms | 36 | 23.19 → 1.90 | 62.20 → 73.25 | 3.34 → 3.44 |
+| All | 108 | 42.08 → 33.55 | 99.05 → 121.82 | 3.73 → 3.70 |
+
+Ordered Space lists matched in all 108 pairs. Earlier generation helped the median, particularly after a pause, while p95 worsened. Mean Space latency fell from 44.30 to 39.57 ms. CPU time in the two instrumented passes was 8.86 → 9.70 and 8.92 → 8.90 seconds. The last pass reported 143 → 162 unsuccessful speculative requests and 2 → 8 unsuccessful auxiliary requests during edits. Metrics include cancellations and cannot separate them from other errors. All explicit full requests succeeded and no deadline exceeded in that pass. The [typing checks](../scripts/typing_bench.py) also confirm that a vowel invalidates the trailing n job and that Space can take over one matching search in both modes.
+
+**Release cases.** The 90 Private Space cases cannot use automatic prefill. Their ordered top ten matched across builds. Including the ten prediction cases, the new build scored 89.7 with 81 / 93 / 94 hits and no reported timeouts on all three runs. The reference matched except on the second loaded run, where auxiliary prediction exceeded its deadline and Top-3 fell to 92. Two competing CPU loops ran in each loaded trial. Short Space p95 in ms was 102.59 → 100.75 unloaded, 177.60 → 255.64 with the update first under load and 304.14 → 189.79 with the reference first. Other build activity overlapped part of the first loaded run. These timings do not establish a consistent change in inference speed.
+
+A separate experiment extended lookahead after kanji. It saved 25 of 3,352 decode calls on 280 ordinary inputs, with identical candidate lists but no reliable speedup. That change was discarded.
+
 ### Linux refocus and confirmed learning
 
 Compare against `a9bc393` with Kaeru Large Q5_K_M, CPU, four threads, beam setting 1, isolated synthetic profiles and a temporary Secret Service. The old Linux engine lost the first key on refocus. The new one passed all 23 IBus scenarios and the separate unclassified-client check. These include unchanged attributes, default free-form Japanese conversion without learning and protected fields before the first key.
