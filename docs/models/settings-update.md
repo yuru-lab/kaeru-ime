@@ -4,6 +4,9 @@ Settings checks GitHub once on launch by default. A newer stable release adds a 
 with both versions and a link. On macOS the notice also gives the Homebrew command.
 The check never blocks editing or installs anything.
 
+See the [notice](../images/settings-update.png) and [preference](../images/settings-update-preference.png)
+captured in Chromium with a simulated macOS reply and example versions.
+
 ## Where the state lives
 
 | Fact | Owner | Written by | Read by |
