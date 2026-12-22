@@ -15,6 +15,8 @@ mod windows_security;
 
 use serde::{Deserialize, Serialize};
 
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EditKind {

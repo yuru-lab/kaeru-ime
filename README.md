@@ -9,7 +9,8 @@
 | :---: | :---: |
 | <img src="docs/images/settings-light.png" alt="Kaeru IME 設定（ライトテーマ）" width="420" /> | <img src="docs/images/settings-dark.png" alt="Kaeru IME 設定（ダークテーマ）" width="420" /> |
 
-- **完全ローカル・通信ゼロ**: 変換・予測・学習はすべて端末内で完結（クラウド送信・テレメトリなし）。
+- **入力処理は完全ローカル**: 変換・予測・学習はすべて端末内で完結（クラウド送信・テレメトリなし）。
+- **本体の更新確認**　設定アプリは起動時に 1 回、GitHub で安定版を確認します。入力内容・辞書・学習履歴・設定値は送信しません。「詳細設定」の「起動時に GitHub で更新を確認する」でオフにできます。
 - **左右文脈＋日英対応**: カーソル前後の文脈から同音異義語を判別し、日本語中の英単語・スペル修正にも対応。
 - **3 OS ネイティブ動作**: macOS（InputMethodKit）・Windows 11（TSF）・Linux（IBus）を単一の Rust コアでサポート。
 - **選べる 3 階層 AI モデル**: `Kaeru Large`（標準）・`Kaeru Medium`・`Kaeru Small` を設定画面から切り替え可能。

@@ -74,6 +74,7 @@ interface UserConfig {
   v2_threads: number;
   toggle_ascii_key: boolean;
   theme: string;
+  check_for_updates: boolean;
   auto_update_dicts: boolean;
   dict_packs: DictPackSource[];
   suggest_compounds: boolean;
@@ -124,6 +125,7 @@ let generation = 0;
 let learning: Learning | undefined;
 let suggestions: UserDictEntry[] = [];
 let loadError = "";
+let releaseNotice = "";
 
 function esc(value: string) {
   return value.replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]!);
@@ -378,6 +380,7 @@ function settingsPage(s: AppState) {
   return `
     <div class="group">
       ${select("テーマ", "theme", c.theme, { system: "システムに合わせる", light: "ライト", dark: "ダーク" })}
+      ${toggle("起動時に GitHub で更新を確認する", "check_for_updates", c.check_for_updates)}
     </div>
     <div class="group">
       ${toggle("半角／全角キーでかな・英数を切り替え", "toggle_ascii_key", c.toggle_ascii_key)}
@@ -421,7 +424,9 @@ function render(navigate = false) {
     learning: () => learningPage(c),
     settings: () => settingsPage(current),
   };
-  main.innerHTML = `<h1>${pages[page][0]}</h1>${content[page]()}`;
+  if (!c.check_for_updates) releaseNotice = "";
+  main.innerHTML = `<h1>${pages[page][0]}</h1>
+    <div id="update" role="status">${releaseNotice}</div>${content[page]()}`;
   main.scrollTop = position;
   if (!navigate && (focus instanceof HTMLInputElement || focus instanceof HTMLSelectElement) && focus.name) {
     const selected = focus.type === "radio" ? ":checked" : "";
@@ -697,6 +702,7 @@ app.addEventListener("click", event => {
   const button = (event.target as Element).closest("button");
   if (!state || !button || (button.form && button.type === "submit")) return;
   if (button.closest("nav")) return showPage(button.value as Page);
+  if (button.id === "releases") return void invoke("open_releases").catch(error => notify(String(error), true));
   void run(() => click(button));
 });
 main.addEventListener("submit", event => {
@@ -718,6 +724,19 @@ main.addEventListener("input", event => {
   }
 });
 
+async function checkForUpdates() {
+  type Update = { current: string; latest: string; macos: boolean };
+  const update = await invoke<Update | null>("check_for_updates");
+  if (!update || !state?.config.check_for_updates) return;
+  releaseNotice = `<div class="group">
+    <div class="tools"><strong>Kaeru IME ${esc(update.latest)} が利用できます
+      <small>現在のバージョン　${esc(update.current)}</small></strong>
+      <button id="releases" role="link">公式リリースページを開く</button></div>
+    ${update.macos ? "<p>Homebrew でインストールした場合は <code>brew upgrade --cask kaeru-ime</code></p>" : ""}
+  </div>`;
+  document.getElementById("update")!.innerHTML = releaseNotice;
+}
+
 async function start() {
   state = await invoke<AppState>("get_state");
   document.querySelector("nav")!.innerHTML = Object.entries(pages).map(([key, [label, icon]]) =>
@@ -734,6 +753,7 @@ async function start() {
   });
   window.setInterval(refresh, 3000);
   const c = state.config;
+  if (c.check_for_updates) void checkForUpdates().catch(error => console.warn("更新を確認できません。", error));
   if (c.auto_update_dicts && c.dict_packs.some(pack => pack.enabled)) {
     notify("オンライン辞書を更新しています…");
     await run(async () => {
