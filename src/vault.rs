@@ -18,11 +18,11 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(all(unix, not(test)))]
-use unix::os_key;
+use unix::{delete_os_key, os_key};
 #[cfg(unix)]
 use unix::Directory;
 #[cfg(all(windows, not(test)))]
-use windows::os_key;
+use windows::{delete_os_key, os_key};
 #[cfg(windows)]
 use windows::Directory;
 #[cfg(test)]
@@ -32,10 +32,13 @@ mod tests;
 const SERVICE: &str = "org.kaeru-ime.vault";
 const KEY_ERROR: &str =
     "Vault key unavailable or changed. Unlock the original OS key store and retry.";
+const FOREIGN_KEY: &str = "Vault key belongs to another version of the app and cannot be read. Recreate the vault.";
 const INCOMPLETE: &str = "Vault file, lock and OS key do not match. Preserve the files and restore the complete profile.";
 const INVALID: &str =
     "Vault format or authentication failed. Restore the original file and key before retrying.";
 pub const REVOKED: &str = "Save authorization expired. Reload the current profile before retrying.";
+const READABLE: &str = "Vault can be read, so it was not recreated. Reopen the screen.";
+const CHANGED: &str = "Vault state changed before it was recreated. Reopen the screen.";
 const LIMIT: usize = 64 * 1024 * 1024;
 const HEADER: usize = 95;
 const TAG: usize = 16;
@@ -84,6 +87,12 @@ struct Snapshot {
 
 impl Snapshot {
     fn load(path: &Path) -> Result<Self, String> {
+        let mut snapshot = Self::lock(path)?;
+        snapshot.open()?;
+        Ok(snapshot)
+    }
+
+    fn lock(path: &Path) -> Result<Self, String> {
         let (name, purpose) = match path.file_name().and_then(|x| x.to_str()) {
             Some("settings") => ("settings", 1),
             Some("learning") => ("learning", 2),
@@ -107,7 +116,7 @@ impl Snapshot {
                 Err(std::fs::TryLockError::Error(e)) => return Err(io_error(e)),
             }
         }
-        let mut snapshot = Self {
+        Ok(Self {
             dir,
             name,
             purpose,
@@ -117,29 +126,43 @@ impl Snapshot {
             generation: 0,
             data: None,
             secret: None,
-        };
-        let marker = snapshot.lock.metadata().map_err(io_error)?.len();
-        let file = match snapshot.dir.open(name, Open::Read) {
+        })
+    }
+
+    fn open(&mut self) -> Result<(), String> {
+        let marker = self.lock.metadata().map_err(io_error)?.len();
+        let file = match self.dir.open(self.name, Open::Read) {
             Ok(file) if marker == 32 => file,
             Ok(_) => return Err(INCOMPLETE.into()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if marker != 0 {
                     return Err(INCOMPLETE.into());
                 }
-                return Ok(snapshot);
+                return Ok(());
             }
             Err(e) => return Err(io_error(e)),
         };
-        snapshot
-            .lock
-            .read_exact(&mut snapshot.ids)
-            .map_err(io_error)?;
-        let secret = Zeroizing::new(os_key(&snapshot.dir, &snapshot.slot, None)?.ok_or(KEY_ERROR)?);
-        let (generation, data) = snapshot.decrypt(file, &secret)?;
-        snapshot.secret = Some(secret);
-        snapshot.generation = generation;
-        snapshot.data = Some(data);
-        Ok(snapshot)
+        self.lock.read_exact(&mut self.ids).map_err(io_error)?;
+        let secret = Zeroizing::new(os_key(&self.dir, &self.slot, None)?.ok_or(KEY_ERROR)?);
+        let (generation, data) = self.decrypt(file, &secret)?;
+        self.secret = Some(secret);
+        self.generation = generation;
+        self.data = Some(data);
+        Ok(())
+    }
+
+    /// A locked key store, a busy lock or failed I/O may recover, so they return their own error.
+    fn damage(&mut self) -> Result<Damage, String> {
+        match self.open() {
+            // An interrupted recreation leaves an empty store that must be finished.
+            Ok(()) if self.generation == 0 => Ok(Damage::Unreadable),
+            Ok(()) => Err(READABLE.into()),
+            Err(e) if e == FOREIGN_KEY => Ok(Damage::Lost),
+            Err(e) if [KEY_ERROR, INCOMPLETE, INVALID].contains(&e.as_str()) => {
+                Ok(Damage::Unreadable)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn for_write(path: &Path) -> Result<Self, String> {
@@ -278,6 +301,45 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     Ok(Snapshot::load(path)?.data)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Damage {
+    /// The key belongs to another version of the app. Nothing the user can do restores it.
+    Lost,
+    /// The files or key do not match. A backup might still restore them, so ask first.
+    Unreadable,
+}
+
+/// `None` if the vault is readable or may recover by itself.
+pub(crate) fn damage(path: &Path) -> Option<Damage> {
+    Snapshot::lock(path).and_then(|mut s| s.damage()).ok()
+}
+
+/// Permanently discard an unreadable vault, then store `initial` under a new key.
+/// Every step can be interrupted: the store stays unreadable or empty, and a retry finishes it.
+/// `Lost` is recreated without a question, so it must still be `Lost` under the lock.
+pub(crate) fn recreate(path: &Path, expected: Damage, initial: &[u8]) -> Result<(), String> {
+    let mut snapshot = Snapshot::lock(path)?;
+    if snapshot.damage()? != Damage::Lost && expected == Damage::Lost {
+        return Err(CHANGED.into());
+    }
+    // The key goes first. If the key store refuses, the files are still intact.
+    delete_os_key(&snapshot.dir, &snapshot.slot)?;
+    match snapshot.dir.remove(snapshot.name) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_error(e)),
+        _ => {}
+    }
+    snapshot
+        .lock
+        .set_len(0)
+        .and_then(|_| snapshot.lock.rewind())
+        .and_then(|_| snapshot.lock.sync_all())
+        .map_err(io_error)?;
+    #[cfg(unix)]
+    snapshot.dir.sync().map_err(io_error)?;
+    snapshot.publish(initial, || true)
+}
+
 #[cfg(test)]
 fn write(path: &Path, data: &[u8]) -> Result<(), String> {
     Snapshot::for_write(path)?.publish(data, || true)
@@ -336,5 +398,19 @@ fn os_key(_: &Directory, slot: &str, create: Option<&[u8]>) -> Result<Option<Vec
         keys.insert(slot.to_string(), key.to_vec());
         return Ok(None);
     }
-    Ok(keys.get(slot).cloned())
+    match keys.get(slot) {
+        Some(key) if key == b"foreign" => Err(FOREIGN_KEY.into()),
+        Some(key) if key == b"locked" => Err("locked".into()),
+        key => Ok(key.cloned()),
+    }
+}
+
+#[cfg(test)]
+fn delete_os_key(_: &Directory, slot: &str) -> Result<(), String> {
+    let mut keys = KEYS.lock().unwrap();
+    if keys.get(slot).is_some_and(|key| key == b"undeletable") {
+        return Err("refused".into());
+    }
+    keys.remove(slot);
+    Ok(())
 }

@@ -15,12 +15,14 @@ Pass on all three platforms → Verify release files → Publish
 | State | Event and guard | Next | Work and cleanup |
 |---|---|---|---|
 | Dispatch | Manual run with a version and dictionary URL | Build | Start independent Linux, Windows and macOS jobs |
+| Build | macOS app built | Build | Load the certificate from Actions secrets into a temporary keychain, sign, [notarize and staple](../../scripts/release/notarize-macos.sh). Remove the keychain, also on failure |
 | Build | Package created | Install or extract | Use a clean location and the distributed files |
 | Install or extract | Required files present | Check basic functions | Start the packaged engine with the release model |
 | Check basic functions | Ready, known conversion, edits and direct typing succeed | Measure | Send fixed test inputs in independent contexts |
 | Measure | All samples received and limits met | Pass | Finish the child and save the report |
 | Any active check | Missing input, timeout, failed assertion, unexpected exit or missing evidence | Fail | Stop the child, retain diagnostics, block publication |
-| Pass | All three jobs successful | Verify release files | Collect the three sets of artifacts |
+| Pass | All three jobs successful, `publish` on | Verify release files | Collect the three sets of artifacts |
+| Pass | `publish` off | End | Keep the workflow artifacts. Do not create a release |
 | Verify release files | All expected files and checksums match | Publish | Publish from the tested revision |
 | Verify release files | Any failure | Fail | Do not create a release |
 
@@ -51,8 +53,9 @@ Pass on all three platforms → Verify release files → Publish
   archive, the Kaeru Large model and the [100 cases](../../scripts/release/quality-cases.md).
 - On disposable runners install the Debian package, the macOS archive using its
   installer, and Windows Setup. Test the installed components through IBus, the Swift
-  bridge and the Windows server pipe respectively. Check the macOS signature and minimum
-  deployment version and the Windows TSF DLL registration. The Linux tarball and Windows
+  bridge and the Windows server pipe respectively. Check the macOS signature,
+  notarization ticket, Gatekeeper assessment and minimum deployment version, and the
+  Windows TSF DLL registration. The Linux tarball and Windows
   ZIP each have a separate exact conversion and inference check.
 - On Linux, run the installed engine and IBus tests in separate disposable D-Bus
   sessions with an unlocked [test keyring](../../scripts/release/with-test-keyring.sh).

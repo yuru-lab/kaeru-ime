@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "repository": "yuru-lab/kaeru-ime",
+  "tag": "v0.2.10",
+  "expires_unix": 2000000000,
+  "artifacts": [
+    {
+      "os": "linux",
+      "arch": "x86_64",
+      "channel": "archive",
+      "name": "kaeru-ime-linux-x64.tar.gz",
+      "size": 26,
+      "sha256": "8085dfdef36e8815df36e11e781decc26923d7acf57dedc374afa46efc734b0f"
+    },
+    {
+      "os": "linux",
+      "arch": "x86_64",
+      "channel": "deb",
+      "name": "kaeru-ime_0.2.10_amd64.deb",
+      "size": 26,
+      "sha256": "9d74ffbe8eaca79e4f8ce8bc835abb24b21233273e90f050911e569a118bf706"
+    },
+    {
+      "os": "macos",
+      "arch": "aarch64",
+      "channel": "archive",
+      "name": "kaeru-ime-macos-arm64.tar.gz",
+      "size": 28,
+      "sha256": "89f984add10d05a159188560501bcdd308abfe239d695a69d2917f478e76e02e"
+    },
+    {
+      "os": "windows",
+      "arch": "x86_64",
+      "channel": "zip",
+      "name": "kaeru-ime-windows-x64.zip",
+      "size": 25,
+      "sha256": "cafbda4aa9fd0f7cd367847d689b38d14103883de44cf14cc0b9bbfeca7f5c0e"
+    },
+    {
+      "os": "windows",
+      "arch": "x86_64",
+      "channel": "setup",
+      "name": "KaeruIME-Setup-0.2.10-x64.exe",
+      "size": 29,
+      "sha256": "64a0802b09fd4dafb0870886ab89665c8177f1736fbf93019dab5acc8d73c0ae"
+    },
+    {
+      "os": "macos",
+      "arch": "aarch64",
+      "channel": "homebrew",
+      "name": "kaeru-ime.rb",
+      "size": 1067,
+      "sha256": "9c4c897328517697ffc7a0864d00e87ec37b40cbc16985c838df77d97c72cb9a"
+    }
+  ]
+}
