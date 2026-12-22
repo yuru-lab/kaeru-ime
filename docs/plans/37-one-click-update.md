@@ -52,8 +52,8 @@ Do not run the remote one-line installer, or update the Tauri shell in isolation
 At discovery use only the existing release metadata. On click bind the signed
 index to the exact stable tag shown, repository, OS, architecture, channel,
 asset name, byte count and SHA-256. Limit metadata, download size and time.
-Reject duplicate entries, mismatched or expired metadata and non-increasing
-versions. Construct only versioned official asset URLs. Restrict HTTPS redirects
+For new offers reject duplicate entries, mismatched or expired metadata and
+non-increasing versions. Construct only versioned official asset URLs. Restrict HTTPS redirects
 to approved GitHub asset hosts. Send no user data or local settings. Verify
 before unpacking. Reject traversal, escaping links and special files. Bound
 expanded size. Revalidate from protected staging before any privileged change.
@@ -73,6 +73,20 @@ For privileged methods use a protected, preinstalled updater with fixed operatio
 OS-controlled elevation and private staging. Recheck ownership, version, signature
 and bytes at that boundary. Do not run code from a writable user directory as admin.
 Keep the original desktop user for per-user data and restarts.
+
+Before mutation the updater binds the installed version, channel, package digest
+and any cask recipe digest to the protected transaction. For recovery only, accept
+exactly that prior version even if the old offer has expired. Authenticate its
+signed index and match the installation, recipe and bytes again at the privilege
+boundary. Never accept a different signed downgrade or take a recovery target
+from the UI. Consume this authority on commit or verified restoration.
+
+Require stable entry points on every channel to [hold new launches](../models/ime-update.md)
+while draining existing input and recovering interrupted changes. Probe the new
+Settings and IME using isolated profiles before allowing normal startup. Installer
+hooks must defer normal launches, data migrations and model downloads. In
+particular, adapt the Windows post-install actions, the Debian postinst and
+the Homebrew install and uninstall hooks before enabling those channels.
 
 ## Evidence and limits
 
