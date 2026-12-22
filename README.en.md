@@ -9,7 +9,8 @@
 | :---: | :---: |
 | <img src="docs/images/settings-light.png" alt="Kaeru IME Settings (Light Theme)" width="420" /> | <img src="docs/images/settings-dark.png" alt="Kaeru IME Settings (Dark Theme)" width="420" /> |
 
-- **100% Local & Private**: Zero cloud calls, zero telemetry; conversion, prediction, and learning run entirely on-device.
+- **Local input processing** — Conversion, prediction, and learning run entirely on-device without telemetry.
+- **Update checks** — Settings checks GitHub once on launch for a stable release. It sends no input, dictionaries, learning history or settings. Turn this off under 詳細設定 → 起動時に GitHub で更新を確認する.
 - **Bidirectional Context + Bilingual**: Uses both left and right surrounding text for homophones, plus native English completion and typo repair.
 - **Native on 3 OSes**: Single shared Rust core powering macOS (InputMethodKit), Windows 11 (TSF), and Linux (IBus).
 - **3-Tier Custom Models**: Switch between `Kaeru Large` (default), `Kaeru Medium`, and `Kaeru Small` directly in Settings.

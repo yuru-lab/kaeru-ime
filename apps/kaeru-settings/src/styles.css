@@ -51,8 +51,10 @@ h2, legend { font-size: 1.125rem; font-weight: 650; margin: 0 0 10px var(--inset
 p, small, th, .pager { color: var(--muted); font-size: .9rem; font-weight: 400 }
 small { display: block; margin-top: 2px }
 fieldset, legend { padding: 0; border: 0; min-width: 0 }
-main > section, main > .group { margin-block: 0 22px }
+main > section, main > .group, #update:not(:empty) { margin-block: 0 22px }
 main > section:not(.group) { margin-top: 28px }
+#update code { display: inline-block }
+#update strong { overflow-wrap: anywhere }
 :where(.group) { background: var(--group); padding-inline: var(--inset); border-radius: 16px; display: flow-root }
 .group.list, form.group { padding-block: 16px }
 input[type=radio] { width: 21px; height: 21px; flex: none; cursor: pointer; padding: 0 }
@@ -101,7 +103,7 @@ td button { padding: 6px 10px; border-color: transparent }
   main { padding-block: 20px }
   h1 { font-size: 1.5rem; margin-bottom: 14px }
   h2, legend { font-size: 1.04rem; margin-bottom: 7px }
-  main > section, main > .group { margin-bottom: 14px }
+  main > section, main > .group, #update:not(:empty) { margin-bottom: 14px }
   main > section:not(.group) { margin-top: 16px }
   .setting { min-height: 46px; padding: 7px 0; font-size: 1rem }
   .group { border-radius: 13px }

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<!-- npm run dev, then open /tests/updates.html. Each iframe starts fresh with synthetic IPC. -->
+<output></output>
+<script type="module">
+const check = (ok, message) => { if (!ok) throw Error(message) };
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const release = { current: "0.2.9", latest: "0.2.10", macos: true };
+let config = { private_enabled: false, check_for_updates: true, dict_packs: [], rewriters: {} };
+let checks, opens;
+async function launch(response) {
+  document.querySelector("iframe")?.remove();
+  const frame = document.createElement("iframe");
+  document.body.append(frame);
+  const win = frame.contentWindow;
+  checks = opens = 0;
+  win.ipc = (cmd, args) => {
+    if (cmd === "check_for_updates") { checks++; return response() }
+    if (cmd === "open_releases") { opens++; return }
+    if (cmd === "save_config") config = args.config;
+    if (cmd === "get_state" || cmd === "save_config") return { config, plaintext: [], stats: {} };
+    throw Error("Unexpected Settings IPC " + cmd);
+  };
+  win.document.body.innerHTML = '<div id="app"><nav></nav><main></main></div><div id="toast"></div>';
+  const script = win.document.createElement("script");
+  script.type = "module";
+  script.textContent = `
+    import { mockIPC } from "/node_modules/@tauri-apps/api/mocks.js";
+    mockIPC(window.ipc);
+    await import("/src/main.ts");
+    window.ready();`;
+  await new Promise(resolve => { win.ready = resolve; win.document.body.append(script) });
+  await tick();
+  win.dispatchEvent(new Event("focus"));
+  await tick();
+  return selector => win.document.querySelector(selector);
+}
+try {
+  let $ = await launch(() => release);
+  check(checks === 1, "Launch plus focus should check once, got " + checks);
+  check(opens === 0, "Startup opened a browser without user activation");
+  const notice = $("main").textContent;
+  for (const text of ["0.2.9", "0.2.10", "brew upgrade --cask kaeru-ime"]) {
+    check(notice.includes(text), "macOS update notice missing " + text);
+  }
+  $("#releases").click();
+  await tick();
+  check(opens === 1, "One release click must open the official page once, got " + opens);
+
+  let finish;
+  $ = await launch(() => new Promise(resolve => { finish = resolve }));
+  check(checks === 1, "Relaunch must start a fresh check, got " + checks);
+  $("nav [value=settings]").click();
+  await tick();
+  $("[name=check_for_updates]").click();
+  await tick();
+  check(config.check_for_updates === false, "Settings must save off even during the request");
+  finish(release);
+  await tick();
+  check(!$("#releases"), "Discard a late notice after switching off");
+  config.auto_update_dicts = true;
+  $ = await launch(() => release);
+  check(checks === 0, "Off must survive restart independently of dictionary updates, got " + checks);
+
+  config.check_for_updates = true;
+  for (const result of ["offline", "timeout", "invalid"]) {
+    $ = await launch(() => { if (result === "invalid") return null; throw Error(result) });
+    check(!$("#releases") && !$("main").textContent.includes("最新版"), result + " must make no version claim");
+    const before = $("input[name=private_enabled]").checked;
+    $("input[name=private_enabled]").click();
+    await tick();
+    check(config.private_enabled === !before, result + " blocked settings changes");
+  }
+  document.querySelector("output").textContent = "PASS";
+} catch (error) {
+  document.querySelector("output").textContent = "FAIL " + error;
+  throw error;
+}
+</script>
+</html>

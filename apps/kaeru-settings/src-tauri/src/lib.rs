@@ -1,4 +1,5 @@
 pub mod update_index;
+mod updates;
 
 use kaeru_ime::config::{
     default_config_path, parse_dictionary_text, update_config, CompoundSuggestion, StyleRule,
@@ -654,6 +655,8 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_state,
+            updates::check_for_updates,
+            updates::open_releases,
             save_config,
             get_suggestions,
             approve_suggestion,
@@ -682,6 +685,17 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn missing_update_preference_defaults_on_independently_of_dictionary_updates() {
+        for json in ["{}", r#"{"auto_update_dicts":true}"#] {
+            let config: UserConfig = serde_json::from_str(json).unwrap();
+            assert!(
+                config.check_for_updates,
+                "Expected update checks for {json}"
+            );
+        }
+    }
 
     #[test]
     fn custom_protocol_embeds_frontend_assets() {
@@ -881,6 +895,11 @@ mod tests {
         );
         let initial = get_state().unwrap();
         let mut cfg = initial.config.clone();
+        assert!(
+            cfg.check_for_updates,
+            "A new profile should check on launch"
+        );
+        cfg.check_for_updates = false;
         cfg.live_conversion_enabled = true;
         cfg.show_candidates_on_second_space = false;
         cfg.zero_query_prediction_enabled = false;
@@ -898,6 +917,10 @@ mod tests {
         }
         let saved = result.unwrap();
         assert!(saved.encrypted_settings);
+        assert!(
+            !get_state().unwrap().config.check_for_updates,
+            "Keep the saved opt-out on reload"
+        );
         assert!(!saved.plaintext.iter().any(|p| p == "config.json"));
         let bootstrap = fs::read(&cfg_file).unwrap();
         fs::write(&cfg_file, b"{}").unwrap();

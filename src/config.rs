@@ -100,6 +100,8 @@ pub struct UserConfig {
     pub toggle_ascii_key: bool,
     /// UI theme preference ("system", "light", "dark").
     pub theme: String,
+    /// Check for a stable Kaeru release when Settings opens.
+    pub check_for_updates: bool,
     /// Automatically check & download enabled external dictionary packs on settings launch.
     pub auto_update_dicts: bool,
     /// Configured external TSV/CSV dictionary pack URLs (opt-in auto-update).
@@ -153,6 +155,7 @@ impl Default for UserConfig {
             v2_threads: 4,
             toggle_ascii_key: true,
             theme: "system".to_string(),
+            check_for_updates: true,
             auto_update_dicts: false,
             dict_packs: Vec::new(),
             suggest_compounds: true,
