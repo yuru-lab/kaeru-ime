@@ -705,18 +705,13 @@ impl UserConfigHandle {
     }
 
     /// Discard settings that can no longer be decrypted and store the defaults.
-    /// The lost settings may have had Private on, so it starts on.
     pub fn recreate_settings(&self) -> Result<(), String> {
         let path = self.path().ok_or(INVALID_SETTINGS)?;
         if self.last_reload_error != Some(Cause::Vault) {
             return Err("設定は読み込めます。画面を開き直してください。".into());
         }
         preserve_original(path)?;
-        let initial = UserConfig {
-            private_enabled: true,
-            ..Default::default()
-        }
-        .sanitized();
+        let initial = UserConfig::default().sanitized();
         let raw = serde_json::to_vec(&initial).map_err(|_| INVALID_SETTINGS)?;
         crate::vault::recreate(&settings_path(path), Some(&raw))
             .and_then(|_| write_bootstrap(path, &initial))
@@ -1125,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_settings_are_recreated_private_and_other_errors_are_not() {
+    fn unreadable_settings_are_recreated_with_defaults_and_other_errors_are_not() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let load = || UserConfigHandle::load(Some(path.clone()), None);
@@ -1154,8 +1149,7 @@ mod tests {
             handle.recreate_settings().unwrap();
             let fresh = load();
             assert!(fresh.storage_error().is_none());
-            assert!(fresh.get().private_enabled, "a lost Private choice must not turn learning on");
-            assert_ne!(fresh.get().theme, "dark");
+            assert_eq!(*fresh.get(), UserConfig::default().sanitized());
         }
     }
 }

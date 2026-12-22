@@ -320,7 +320,7 @@ function confirmLearning(command: "delete_word" | "reset_learning" | "import_leg
 
 type Store = "settings" | "learning";
 const recreated = {
-  settings: "以前の設定を読めないため、初期設定に戻しました。Private はオンです",
+  settings: "以前の設定を読めないため、初期設定に戻しました",
   learning: "以前の学習を読めないため、作り直しました",
 };
 
@@ -351,7 +351,7 @@ function confirmRecreate(store: Store, accept: () => void) {
       "これまでの学習は消え、元に戻せません。ユーザー辞書と設定は残ります。", "作り直す", "danger", accept);
   }
   ask("設定を作り直しますか？",
-    "ユーザー辞書や校閲ルールを含むすべての設定が消え、元に戻せません。作り直した後は Private がオンになります。",
+    "ユーザー辞書や校閲ルールを含むすべての設定が消え、元に戻せません。",
     "作り直す", "danger", accept);
 }
 
