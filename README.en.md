@@ -51,7 +51,7 @@
 1. Download **`KaeruIME-Setup-0.2.0-x64.exe`** from [GitHub Releases](https://github.com/yuru-lab/kaeru-ime/releases).
 2. Double-click to run the setup wizard (registers TSF, downloads `kaeru-large`, and starts the resident engine).
 3. Press `Win + Space` and select **Kaeru IME**.
-   If only apps that were running during an upgrade show the old menu, save your work and reopen those apps. They may still have the previous DLL loaded.
+   If right-clicking the taskbar **あ** or **A** shows no menu or the old menu in apps that were running during an upgrade, save your work and reopen those apps. They may still have the previous DLL loaded.
 4. Right-click the taskbar **あ** or **A** to toggle live conversion (ライブ変換) or open Kaeru Settings (Kaeru IME 設定...).
    <details>
    <summary>Portable ZIP install</summary>
