@@ -1,4 +1,5 @@
 use crate::diag_log::{self, log, Cause, LogEvent, LogInit, Mode, Store};
+pub use crate::vault::Damage as VaultDamage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -698,6 +699,30 @@ impl UserConfigHandle {
         self.last_reload_error.map(|cause| cause.meaning())
     }
 
+    pub fn damage(&self) -> Option<VaultDamage> {
+        self.last_reload_error.filter(|e| *e == Cause::Vault)?;
+        crate::vault::damage(&settings_path(self.path()?))
+    }
+
+    /// Discard settings that can no longer be decrypted and store the defaults.
+    /// The lost settings may have had Private on, so it starts on.
+    pub fn recreate_settings(&self) -> Result<(), String> {
+        let path = self.path().ok_or(INVALID_SETTINGS)?;
+        if self.last_reload_error != Some(Cause::Vault) {
+            return Err("設定は読み込めます。画面を開き直してください。".into());
+        }
+        preserve_original(path)?;
+        let initial = UserConfig {
+            private_enabled: true,
+            ..Default::default()
+        }
+        .sanitized();
+        let raw = serde_json::to_vec(&initial).map_err(|_| INVALID_SETTINGS)?;
+        crate::vault::recreate(&settings_path(path), Some(&raw))
+            .and_then(|_| write_bootstrap(path, &initial))
+            .inspect_err(|_| Store::Config.write_failed(Cause::Vault))
+    }
+
     pub fn get(&self) -> &UserConfig {
         &self.config
     }
@@ -1097,5 +1122,40 @@ mod tests {
         assert!(handle.get().private_enabled);
         assert!(handle.get().user_dictionary.is_empty());
         assert!(handle.storage_error().is_some());
+    }
+
+    #[test]
+    fn unreadable_settings_are_recreated_private_and_other_errors_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let load = || UserConfigHandle::load(Some(path.clone()), None);
+        fs::write(&path, "broken").unwrap();
+        assert!(load().damage().is_none(), "a broken plaintext file can be repaired");
+        assert!(load().recreate_settings().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
+        fs::remove_file(&path).unwrap();
+
+        let cfg = UserConfig {
+            theme: "dark".into(),
+            ..Default::default()
+        };
+        update_config(&path, &UserConfig::default().sanitized(), &cfg).unwrap();
+        assert!(load().recreate_settings().is_err(), "readable settings must stay");
+        assert_eq!(load().get().theme, "dark");
+
+        // Losing the file, or stopping between deletion and publication.
+        for marker in [None, Some("")] {
+            fs::remove_file(settings_path(&path)).unwrap();
+            if let Some(text) = marker {
+                fs::write(settings_path(&path).with_extension("lock"), text).unwrap();
+            }
+            let handle = load();
+            assert_eq!(handle.damage(), Some(VaultDamage::Unreadable));
+            handle.recreate_settings().unwrap();
+            let fresh = load();
+            assert!(fresh.storage_error().is_none());
+            assert!(fresh.get().private_enabled, "a lost Private choice must not turn learning on");
+            assert_ne!(fresh.get().theme, "dark");
+        }
     }
 }

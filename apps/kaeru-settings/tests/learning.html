@@ -25,9 +25,13 @@ let words = Array.from({ length: 11 }, (_, i) => ({
 }));
 let loads = 0, late, reset = 0, deletion, legacy = false, imported, locked = false;
 let pauseSave, pausePreview, failSave = false;
+let broken, damage = null, recreated = [];
 const preview = [7, 3, 5, "opaque"];
 mockIPC((cmd, args) => {
+  if (cmd === "vault_damage") return damage;
+  if (cmd === "recreate") { recreated.push(args.store); broken = undefined; words = []; return }
   if (locked) throw Error("保管庫の鍵を利用できません");
+  if (cmd === "load_learning" && broken) throw Error(broken);
   if (cmd === "save_config") {
     if (pauseSave) return new Promise(resolve => { pauseSave = () => resolve({ config, installed_assets: [] }) });
     config = args.config;
@@ -129,6 +133,35 @@ try {
     "Show aggregate and excluded counts before accepting an import");
   await closeDialog($("dialog button:last-child"));
   check(imported.fingerprint === "opaque" && !$("#preview"), "Only import the source the user confirmed");
+  broken = "鍵がロックされています";
+  await visit("learning");
+  check($("#retry") && !$("#recreate"), "A store that may recover must offer retry only");
+  damage = "unreadable";
+  for (const page of ["dict", "learning"]) {
+    await visit(page);
+    check($("#recreate"), "An unreadable store must offer recreation on " + page);
+  }
+  $("#recreate").click();
+  await tick();
+  check(document.activeElement.textContent === "キャンセル", "Recreation must default to cancel");
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  check($("dialog"), "A repeated load failure must not close the confirmation");
+  await closeDialog(document.activeElement);
+  check(!recreated.length && $("#recreate"), "Cancel must not recreate the store");
+  $("#recreate").click();
+  await tick();
+  await closeDialog($("dialog button:last-child"));
+  await tick();
+  check(recreated.join() === "learning" && !$("#recreate") && $("#reset-learning"),
+    "Expected one learning recreation and a working page, got: " + recreated);
+  broken = "鍵が別の版のもの";
+  damage = "lost";
+  await visit("learning");
+  await tick();
+  check(recreated.length === 2 && $("#reset-learning") && !$("dialog") && $("#toast").textContent.includes("作り直しました"),
+    "A key lost for good must be replaced without a question and reported");
+  damage = null;
   legacy = true;
   await visit("learning");
   for (const reason of ["private", "lock"]) {
@@ -152,6 +185,7 @@ try {
   await tick();
   check(!$("input") && !$("table") && !$("nav button") && $("main").textContent.includes("再試行"),
     "Locking the vault must remove private contents and offer retry");
+  check(!$("#recreate"), "Locked settings must not offer recreation");
   $("output").textContent = "PASS";
 } catch (error) {
   $("output").textContent = "FAIL " + error;

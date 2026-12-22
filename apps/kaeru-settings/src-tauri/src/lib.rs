@@ -1,6 +1,6 @@
 use kaeru_ime::config::{
     default_config_path, parse_dictionary_text, update_config, CompoundSuggestion, StyleRule,
-    UserConfig, UserConfigHandle, UserDictEntry,
+    UserConfig, UserConfigHandle, UserDictEntry, VaultDamage,
 };
 use kaeru_ime::learning::{self, WordView};
 use kaeru_ime::stats::{load_stats, reset_stats_file, stats_path_for, LocalStats};
@@ -526,6 +526,33 @@ fn reset_learning(version: String) -> Result<(), String> {
         .with_learning(|p| learning::reset_learning(p, version.parse().map_err(|_| CHANGED)?))
 }
 
+#[derive(serde::Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Store {
+    Settings,
+    Learning,
+}
+
+/// None while the store is readable or may recover, such as a locked key store.
+#[tauri::command]
+fn vault_damage(store: Store) -> Option<VaultDamage> {
+    match store {
+        Store::Settings => UserConfigHandle::load_default_or_create().damage(),
+        Store::Learning => config_handle()
+            .and_then(|h| h.with_learning(|p| Ok(learning::damage(p))))
+            .ok()
+            .flatten(),
+    }
+}
+
+#[tauri::command]
+fn recreate(store: Store) -> Result<(), String> {
+    match store {
+        Store::Settings => UserConfigHandle::load_default_or_create().recreate_settings(),
+        Store::Learning => config_handle()?.with_learning(learning::recreate),
+    }
+}
+
 #[tauri::command]
 fn reset_stats() -> Result<AppState, String> {
     let cfg_path = default_config_path().ok_or(NO_CONFIG)?;
@@ -638,6 +665,8 @@ pub fn run() {
             import_legacy,
             delete_word,
             reset_learning,
+            vault_damage,
+            recreate,
             reset_stats,
             restart_ibus_engine,
         ])

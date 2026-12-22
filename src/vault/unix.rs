@@ -91,6 +91,33 @@ impl Directory {
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
+const UNAVAILABLE: &str = "Secret Service unavailable. Start the session keyring and retry.";
+#[cfg(all(target_os = "linux", not(test)))]
+const LOCKED: &str = "Secret Service is locked. Unlock the keyring and retry.";
+#[cfg(all(target_os = "macos", not(test)))]
+const LOCKED: &str = "Keychain is locked. Unlock the login keychain and retry.";
+#[cfg(not(test))]
+const NOT_DELETED: &str =
+    "The old vault key could not be deleted, so nothing was changed. Unlock the OS key store and retry.";
+
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn delete_os_key(_: &Directory, id: &str) -> Result<(), String> {
+    use dbus_secret_service::{EncryptionType, SecretService};
+    let service = SecretService::connect_with_max_prompt_timeout(EncryptionType::Dh, 0)
+        .map_err(|_| UNAVAILABLE)?;
+    let found = service
+        .search_items([("application", SERVICE), ("id", id)].into())
+        .map_err(|_| NOT_DELETED)?;
+    if !found.locked.is_empty() {
+        return Err(LOCKED.into());
+    }
+    for item in found.unlocked {
+        item.delete().map_err(|_| NOT_DELETED)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
 pub(super) fn os_key(
     _: &Directory,
     id: &str,
@@ -100,7 +127,7 @@ pub(super) fn os_key(
     use std::collections::HashMap;
 
     let service = SecretService::connect_with_max_prompt_timeout(EncryptionType::Dh, 0)
-        .map_err(|_| "Secret Service unavailable. Start the session keyring and retry.")?;
+        .map_err(|_| UNAVAILABLE)?;
     let attributes = HashMap::from([("application", SERVICE), ("id", id)]);
     let found = service
         .search_items(attributes.clone())
@@ -108,9 +135,8 @@ pub(super) fn os_key(
     if found.locked.len() + found.unlocked.len() > 1 {
         return Err("Multiple vault keys found. Resolve the duplicate Secret Service entries before retrying.".into());
     }
-    let locked = "Secret Service is locked. Unlock the keyring and retry.";
     if !found.locked.is_empty() {
-        return Err(locked.into());
+        return Err(LOCKED.into());
     }
     if let Some(item) = found.unlocked.first() {
         if create.is_some() {
@@ -121,7 +147,7 @@ pub(super) fn os_key(
     if let Some(key) = create {
         let collection = service.get_default_collection().map_err(|_| KEY_ERROR)?;
         if collection.is_locked().map_err(|_| KEY_ERROR)? {
-            return Err(locked.into());
+            return Err(LOCKED.into());
         }
         collection
             .create_item(
@@ -136,6 +162,57 @@ pub(super) fn os_key(
     Ok(None)
 }
 
+// The interaction setting is process-wide.
+#[cfg(all(target_os = "macos", not(test)))]
+static ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A locked keychain and a key owned by another app return the same error. Only the first recovers.
+#[cfg(all(target_os = "macos", not(test)))]
+fn keychain_unlocked() -> bool {
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        fn SecKeychainGetStatus(keychain: *const std::ffi::c_void, status: *mut u32) -> i32;
+    }
+    let mut status = 0;
+    // SAFETY: null selects the default keychain, and `status` outlives the call.
+    let result = unsafe { SecKeychainGetStatus(std::ptr::null(), &mut status) };
+    result == 0 && status & 1 != 0 // kSecUnlockStateStatus
+}
+
+/// Works on a key created by another app. `SecItemDelete` refuses those with errSecInvalidOwnerEdit.
+#[cfg(all(target_os = "macos", not(test)))]
+pub(super) fn delete_os_key(_: &Directory, id: &str) -> Result<(), String> {
+    use security_framework::item::{ItemClass, ItemSearchOptions, Reference, SearchResult};
+    use security_framework::os::macos::keychain::SecKeychain;
+    let _access = ACCESS.lock().map_err(|_| NOT_DELETED)?;
+    let _interaction = SecKeychain::disable_user_interaction().map_err(|_| NOT_DELETED)?;
+    if !keychain_unlocked() {
+        return Err(LOCKED.into());
+    }
+    let found = ItemSearchOptions::new()
+        .class(ItemClass::generic_password())
+        .service(SERVICE)
+        .account(id)
+        .load_refs(true)
+        .search();
+    match found {
+        Err(e) if e.code() == -25300 => return Ok(()), // errSecItemNotFound
+        Err(_) => return Err(NOT_DELETED.into()),
+        Ok(items) => {
+            for item in items {
+                if let SearchResult::Ref(Reference::KeychainItem(item)) = item {
+                    item.delete();
+                }
+            }
+        }
+    }
+    // `delete` reports nothing, so confirm that the key is gone.
+    match SecKeychain::default().and_then(|k| k.find_generic_password(SERVICE, id).map(|_| ())) {
+        Err(e) if e.code() == -25300 => Ok(()),
+        _ => Err(NOT_DELETED.into()),
+    }
+}
+
 #[cfg(all(target_os = "macos", not(test)))]
 pub(super) fn os_key(
     _: &Directory,
@@ -143,8 +220,6 @@ pub(super) fn os_key(
     create: Option<&[u8]>,
 ) -> Result<Option<Vec<u8>>, String> {
     use security_framework::os::macos::keychain::SecKeychain;
-    // The interaction setting is process-wide.
-    static ACCESS: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _access = ACCESS.lock().map_err(|_| KEY_ERROR)?;
     let _interaction = SecKeychain::disable_user_interaction().map_err(|_| KEY_ERROR)?;
     let keychain = SecKeychain::default().map_err(|_| KEY_ERROR)?;
@@ -157,6 +232,8 @@ pub(super) fn os_key(
     match keychain.find_generic_password(SERVICE, id) {
         Ok((key, _)) => Ok(Some(key.to_vec())),
         Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
+        Err(_) if !keychain_unlocked() => Err(LOCKED.into()),
+        Err(e) if e.code() == -25293 => Err(FOREIGN_KEY.into()), // errSecAuthFailed
         Err(_) => Err(KEY_ERROR.into()),
     }
 }
