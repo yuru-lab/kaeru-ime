@@ -8,6 +8,13 @@ installer wizard or browser on the successful path.
 
 ## User experience
 
+Open [the interactive preview](37-update.html) in a browser from a checkout.
+Choose an installation channel and scenario in the footer, then press
+**アップデート**. Try **再試行** after a simulated failure. **最初から** resets
+the demo. The versions, 128 MB download, release notes, timing and end of
+composition are simulated. The preview controls are outside the proposed app.
+No installer, personal data, network or OS authorization is involved.
+
 Extend [the Settings notice](https://github.com/yuru-lab/kaeru-ime/pull/33).
 For example, show **Kaeru IME 0.2.10 が利用できます** with the installed version
 and **アップデート**. Keep release notes as a separate link. Report the package size
@@ -120,7 +127,7 @@ A channel ships only after both the upgrade and recovery tests pass.
    TSF registration, a loaded old DLL and a fresh client after upgrade and recovery.
 4. **macOS direct and Homebrew.** Reuse the transaction from 2 independently of 3.
    Test tap lag, signing policy, input sources and recovery. The last platform PR
-   removes this plan and keeps the model and usage docs current.
+   removes this plan, its preview and captures, and keeps the model and usage docs current.
 
 ## Open decision
 
