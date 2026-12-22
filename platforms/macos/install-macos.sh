@@ -62,9 +62,6 @@ elif [[ -d "$(dirname "$APP_SRC")/Kaeru Settings.app" ]]; then
 fi
 if [[ -d "$HOME/Applications/Kaeru Settings.app" ]]; then
   xattr -dr com.apple.quarantine "$HOME/Applications/Kaeru Settings.app" >/dev/null 2>&1 || true
-  if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "$HOME/Applications/Kaeru Settings.app" >/dev/null 2>&1 || true
-  fi
 fi
 [[ -f "$DL_SCRIPT" ]] && cp -f "$DL_SCRIPT" "$APP_SUPPORT/download-model.sh" && chmod +x "$APP_SUPPORT/download-model.sh"
 

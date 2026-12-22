@@ -1,3 +1,4 @@
+pub mod update_index;
 mod updates;
 
 use kaeru_ime::config::{

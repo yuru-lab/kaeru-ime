@@ -6,6 +6,8 @@
 
 [共通ストア](../../src/vault.rs)が `vault/settings` と `vault/learning` を用途別に管理する。XChaCha20-Poly1305 の認証対象に版、用途、各 ID、世代、長さ、nonce を含める。Unix の新規保管庫は 0700、ファイルは 0600。OS の鍵管理は [Secret Service・Keychain](../../src/vault/unix.rs) と [ユーザー単位 DPAPI](../../src/vault/windows.rs)。Windows の保護済み鍵ファイルは保管庫内に置く。鍵不明・認証失敗時の平文保存と再発行は禁止。
 
+macOS の Keychain は、鍵を作成したアプリの署名要件に合うアプリだけに読み取りを許す。[ビルド](../../platforms/macos/build-macos.sh)は、`KAERU_SIGN_IDENTITY` に Developer ID を指定した場合に、エンジンと設定アプリへ同じ要件（Developer ID、同じ Team ID、2 つの識別子のどちらか）を付ける。このため相手が作成した鍵も、更新後の鍵も読める。指定がなければ自己署名になる。自己署名は中身が変わるたびに別のアプリとみなされるため、設定アプリが保存した設定をエンジンが読めず、Private に切り替わる。自己署名の版が作成した鍵は、Developer ID の版からも読めない見込み（未確認）。
+
 | イベント | 実装の処理 |
 |---|---|
 | 新規・初回書込 | 用途別ロックで既存鍵とマーカーを確認。失効可能な学習の初回は空の集計を登録し、実データは別に検証。中途半端な登録は停止 |

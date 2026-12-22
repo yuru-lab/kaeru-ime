@@ -1951,7 +1951,9 @@ dependencies = [
 name = "kaeru-settings"
 version = "0.2.0"
 dependencies = [
+ "hex",
  "kaeru-ime",
+ "ring",
  "semver",
  "serde",
  "serde_json",

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 
 from engine_probe import require
 from release_quality import DATA, evaluate, grade, load_cases
@@ -34,14 +35,19 @@ def prepare(url, root, baseline):
         print(f"KAERU_LEXICON_DIR={lex}", file=env)
 
 
-def packages(version):
+def targets(version):
     return {
-        "kaeru-ime-linux-x64.tar.gz": "kaeru-ime-linux-x64.sha256",
-        f"kaeru-ime_{version}_amd64.deb": f"kaeru-ime_{version}_amd64.deb.sha256",
-        "kaeru-ime-macos-arm64.tar.gz": "kaeru-ime-macos-arm64.sha256",
-        "kaeru-ime-windows-x64.zip": "kaeru-ime-windows-x64.sha256",
-        f"KaeruIME-Setup-{version}-x64.exe": f"KaeruIME-Setup-{version}-x64.exe.sha256",
+        "kaeru-ime-linux-x64.tar.gz": ("linux", "x86_64", "archive"),
+        f"kaeru-ime_{version}_amd64.deb": ("linux", "x86_64", "deb"),
+        "kaeru-ime-macos-arm64.tar.gz": ("macos", "aarch64", "archive"),
+        "kaeru-ime-windows-x64.zip": ("windows", "x86_64", "zip"),
+        f"KaeruIME-Setup-{version}-x64.exe": ("windows", "x86_64", "setup"),
     }
+
+
+def packages(version):
+    return {name: name.removesuffix(".tar.gz").removesuffix(".zip") + ".sha256"
+            for name in targets(version)}
 
 
 def verify_assets(root, version):
@@ -49,11 +55,46 @@ def verify_assets(root, version):
     expected = set(files) | set(files.values())
     actual = {p.name for p in root.iterdir()}
     require(actual == expected, f"Release file mismatch. Missing {expected - actual}, unexpected {actual - expected}. Rebuild archives.")
+    verified = {}
     for name, checksum in files.items():
         path = root / name
-        require(path.is_file() and path.stat().st_size, f"Empty package {name}. Rebuild it.")
-        line = (root / checksum).read_text(encoding="utf-8-sig").strip()
-        require(line.split() == [digest(path), name], f"Checksum or filename mismatch for {name}. Check {checksum}.")
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size,
+                f"Missing, linked or empty package {name}. Rebuild it.")
+        sidecar = root / checksum
+        require(not sidecar.is_symlink() and sidecar.is_file() and sidecar.stat().st_size <= 1024,
+                f"Expected a regular checksum file up to 1 KiB at {sidecar}. Regenerate it.")
+        line = sidecar.read_text(encoding="utf-8-sig").strip()
+        actual_hash = digest(path)
+        require(line.split() == [actual_hash, name], f"Checksum or filename mismatch for {name}. Check {checksum}.")
+        verified[name] = actual_hash
+    return verified
+
+
+def write_index(root, version, expiry):
+    require(re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version)
+            and all(int(n) < 2**64 for n in version.split(".")),
+            f"Expected a stable MAJOR.MINOR.PATCH, got {version!r}. Check Cargo.toml.")
+    require(expiry is not None and time.time() < expiry < 2**64,
+            f"Expected a future --expires-unix in seconds, got {expiry!r}. Check the expiry and clock.")
+    hashes = verify_assets(root, version)
+    artifacts = []
+    for name, (system, arch, channel) in targets(version).items():
+        size = (root / name).stat().st_size
+        require(0 < size <= 4 * 1024**3, f"{name} is {size} bytes. Rebuild within the 4 GiB update limit.")
+        artifacts.append(dict(os=system, arch=arch, channel=channel, name=name, size=size, sha256=hashes[name]))
+
+    repo = "yuru-lab/kaeru-ime"
+    out = Path("update-assets")
+    out.mkdir()
+    cask = out / "kaeru-ime.rb"
+    generator = Path(__file__).resolve().parent / "release" / "generate-homebrew-cask.sh"
+    subprocess.run(["bash", generator, version, repo, cask, hashes["kaeru-ime-macos-arm64.tar.gz"]], check=True)
+    size = cask.stat().st_size
+    require(0 < size <= 1024**2, f"Cask is {size} bytes. Check the generator and the 1 MiB limit.")
+    artifacts.append(dict(os="macos", arch="aarch64", channel="homebrew", name=cask.name,
+                          size=size, sha256=digest(cask)))
+    index = dict(schema=1, repository=repo, tag=f"v{version}", expires_unix=expiry, artifacts=artifacts)
+    (out / "update-index.json").write_bytes((json.dumps(index, indent=2) + "\n").encode())
 
 
 def verify_reports(root, revision, baseline):
@@ -75,12 +116,21 @@ def verify_reports(root, revision, baseline):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["prepare", "verify"])
+    parser.add_argument("stage", choices=["prepare", "verify", "index"])
+    parser.add_argument("--expires-unix", type=int, help="index expiry, UTC seconds since the Unix epoch")
     args = parser.parse_args()
-    version = os.environ["VERSION"]
+    if args.stage != "index" and args.expires_unix is not None:
+        parser.error("--expires-unix applies only to the index stage. Check the release command.")
+    version = os.environ.get("VERSION")
     manifest = Path("Cargo.toml").read_text(encoding="utf-8")
     declared = re.search(r'^version = "([^"]+)"', manifest, re.MULTILINE).group(1)
     require(version == declared, f"Requested version {version!r} must match Cargo.toml {declared!r}. Check release inputs.")
+    if args.stage == "index":
+        try:
+            write_index(Path("release-assets"), version, args.expires_unix)
+        except (RuntimeError, ValueError, OSError, subprocess.CalledProcessError) as error:
+            parser.error(f"Cannot build update index: {error}. Check inputs and use a fresh output directory.")
+        return
     baseline = json.loads((DATA / "quality-baseline.json").read_text(encoding="utf-8"))
     if args.stage == "prepare":
         prepare(os.environ["LEXICON_URL"], Path(os.environ["RUNNER_TEMP"]), baseline)
