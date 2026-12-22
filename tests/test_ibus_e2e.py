@@ -3,6 +3,7 @@
 
 Runs on a completely isolated `ibus-daemon` socket so it NEVER touches the live desktop session.
 """
+import argparse
 import json
 import os
 import pathlib
@@ -14,8 +15,8 @@ import time
 import warnings
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BIN = ROOT / "target/release/kaeru-ime"
-LAUNCHER = ROOT / "platforms/linux/kaeru-ibus.sh"
+BIN = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "release/kaeru-ime"
+LAUNCHER = pathlib.Path(os.environ.get("KAERU_TEST_LAUNCHER", ROOT / "platforms/linux/kaeru-ibus.sh"))
 
 
 def find_kaeru_and_mozc_pids(daemon_pid: int) -> tuple[list[int], list[int]]:
@@ -50,7 +51,7 @@ def read_rss_mib(pid: int) -> float:
     return 0.0
 
 
-def run_ibus_e2e():
+def run_ibus_e2e(installed=False, unclassified=False):
     import gi
 
     gi.require_version("IBus", "1.0")
@@ -64,20 +65,20 @@ def run_ibus_e2e():
         comp_dir.mkdir()
         cfg_path = td_path / "config.json"
 
+        data = pathlib.Path("/usr/share/kaeru-ime/data") if installed else ROOT / "data"
         cfg = {
             "prediction_enabled": True,
             "prediction_ai_rerank": False,
             "prediction_limit": 8,
             "prediction_debounce_ms": 60,
-            "learning_history_enabled": True,
+            "private_enabled": False,
             "ai_rerank_enabled": True,
             "active_model": "kaeru_large",
             "show_candidates_on_second_space": True,
             "toggle_ascii_key": True,
             "theme": "system",
             "suggest_compounds": False,
-            "notify_compound_suggestions": False,
-            "extra_dictionaries": [str(ROOT / "data/extra_dict.tsv")],
+            "extra_dictionaries": [str(data / "extra_dict.tsv")],
             "active_style_preset": "none",
             "style_rules": [],
             "max_candidates": 16,
@@ -85,10 +86,13 @@ def run_ibus_e2e():
         }
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        xml = subprocess.check_output(
-            [str(BIN), "ibus-xml", "--exec", f"{LAUNCHER} --ibus"],
-            text=True,
-        )
+        if installed:
+            xml = pathlib.Path("/usr/share/ibus/component/kaeru-ime.xml").read_text(encoding="utf-8")
+        else:
+            xml = subprocess.check_output(
+                [str(BIN), "ibus-xml", "--exec", f"{LAUNCHER} --ibus"],
+                text=True,
+            )
         (comp_dir / "kaeru-ime.xml").write_text(xml, encoding="utf-8")
 
         env = os.environ.copy()
@@ -133,7 +137,7 @@ def run_ibus_e2e():
                 | IBus.Capabilite.FOCUS
                 | IBus.Capabilite.SURROUNDING_TEXT
             )
-            ctx = bus.create_input_context("kaeru-v2-e2e")
+            ctx = bus.create_input_context("dummy" if unclassified else "kaeru-v2-e2e")
             ctx.set_capabilities(caps)
 
             state = {"preedit": "", "candidates": [], "lookup_vis": False, "commits": [], "deletes": []}
@@ -179,6 +183,15 @@ def run_ibus_e2e():
             assert bus.set_global_engine("kaeru-ime"), "failed to set kaeru-ime engine"
             # Wait for v2 GGUF models to finish loading
             pump(1200)
+            if unclassified:
+                # An unclassified key permanently blocks this field's host-text access.
+                assert not ctx.process_key_event(ord("x"), 0, 0), "unclassified key reached the IME"
+                pump(50)
+                assert not state["commits"] and not state["preedit"] and not (td_path / "vault" / "learning").exists()
+                print("  [PASS] Unclassified field rejects the first key")
+                return
+            ctx.set_content_type(0, 2)  # non-default public hint after engine focus
+            pump(40)
 
             passed = []
 
@@ -312,7 +325,6 @@ def run_ibus_e2e():
             cfg["prediction_ai_rerank"] = True
             cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
             ctx.focus_out()
-            pump(30)
             ctx.focus_in()
             pump(40)
             type_str("kyouhatennkigaii")
@@ -359,7 +371,6 @@ def run_ibus_e2e():
             cfg["prediction_ai_rerank"] = True
             cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
             ctx.focus_out()
-            pump(30)
             ctx.focus_in()
             pump(40)
             for romaji, expected_any in [
@@ -408,29 +419,16 @@ def run_ibus_e2e():
             assert state["commits"][-1].startswith("変換機能"), state["commits"][-1]
             passed.append(f"12. Context isolation & clean candidate list ({state['commits'][-1]})")
 
-            # 13. Context-aware & persistent history compound prediction (`ライブ変換は...` + `このへ` -> `この変換` / `この変換機能`)!
-            # Seed persistent history.json entry and verify hot-reload into Kaeru v2 PersonalIndex
-            hist_path = td_path / "history.json"
-            hist_path.write_text(
-                json.dumps(
-                    {
-                        "version": 1,
-                        "entries": [
-                            {
-                                "reading": "へんかんきのう",
-                                "surface": "変換機能",
-                                "count": 5,
-                                "last_used_unix": 1795430000,
-                            }
-                        ],
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
-            ctx.focus_out()
-            pump(30)
-            ctx.focus_in()
+            # 13. Use real acknowledged conversions and require the encrypted store.
+            deadline = time.monotonic() + 3
+            store = td_path / "vault" / "learning"
+            while not store.is_file() and time.monotonic() < deadline:
+                pump(50)
+            assert store.is_file(), "No encrypted learning file. Run with an unlocked disposable Secret Service."
+            blob = store.read_bytes()
+            assert blob.startswith(b"KIME") and "変換機能".encode() not in blob
+            assert not (td_path / "history.json").exists()
+            ctx.reset()  # Deliver surrounding text within the verified focus.
             pump(40)
             ctx.set_surrounding_text(
                 IBus.Text.new_from_string("ライブ変換はまだ微妙なところかな。まぁいっか。"),
@@ -441,11 +439,11 @@ def run_ibus_e2e():
             type_str("konohe")
             pump(400)
             assert any(c in ("この変換", "この変換機能") for c in state["candidates"][:8]), (
-                f"context/history compound prediction failed for このへ: {state['candidates'][:8]}"
+                f"context/learning compound prediction failed for このへ: {state['candidates'][:8]}"
             )
             ctx_preds_found = [c for c in state["candidates"][:8] if c in ("この変換", "この変換機能")]
             clear_esc()
-            passed.append(f"13. Context & history.json compound prediction (このへ -> {ctx_preds_found})")
+            passed.append(f"13. Context & encrypted learning compound prediction (このへ -> {ctx_preds_found})")
 
             # 14. Extended romaji (`zye` -> `じぇ`), fullwidth digits (`2026` -> `２０２６` / `2026` / `令和8年`),
             # mixed digit+kana (`8gatsu1nichi` -> `8月1日`), and symbols (`(tesuto)` -> `（テスト）`)!
@@ -491,7 +489,7 @@ def run_ibus_e2e():
             assert 50.0 < rss_mib < 500.0, f"unexpected Kaeru IME RSS: {rss_mib:.1f} MiB"
             passed.append(f"15. Mozc-free Kaeru IME live RSS = {rss_mib:.1f} MiB")
 
-            # 16. Personal Bigram (2-word chain) <0.1ms prediction (`お疲れ様です` -> `確認します`)
+            # 16. Contextual completion from a learned stem (`お疲れ様です` -> `確認します`)
             ctx.process_key_event(0xFF0D, 0, 0)  # idle Enter clears prior context
             pump(30)
             type_str("otsukaresamadesu")
@@ -515,14 +513,16 @@ def run_ibus_e2e():
             type_str("ka")
             pump(80)
             assert "確認します" in state["candidates"][:2], (
-                f"personal bigram prediction failed after お疲れ様です + か: {state['candidates'][:6]}"
+                f"contextual completion failed after お疲れ様です + か: {state['candidates'][:6]}"
             )
             bg_cands = list(state["candidates"][:3])
             clear_esc()
-            passed.append(f"16. Personal bigram 2-word chain prediction (お疲れ様です + か -> {bg_cands})")
+            passed.append(f"16. Contextual stem prediction (お疲れ様です + か -> {bg_cands})")
 
             # 17. Post-commit Retroactive Context Correction (`箸` + `を渡る` -> Ctrl+Shift+R -> `橋を渡る`!)
             ctx.process_key_event(0xFF0D, 0, 0)
+            pump(30)
+            ctx.set_surrounding_text(IBus.Text.new_from_string(""), 0, 0)
             pump(30)
             type_str("hashi")
             ctx.process_key_event(0x0020, 0, 0)
@@ -543,6 +543,10 @@ def run_ibus_e2e():
                 ctx.process_key_event(0xFF0D, 0, 0)
                 pump(300)
                 assert state["commits"][-1] == "を渡る", state["commits"][-1]
+                # Model an editor that has applied both commits with a collapsed selection.
+                applied = "".join(state["commits"][-2:])
+                ctx.set_surrounding_text(IBus.Text.new_from_string(applied), len(applied), len(applied))
+                pump(30)
                 deletes_before = len(state["deletes"])
                 # Press Ctrl+Shift+R (0x0052, state = IBUS_SHIFT_MASK | IBUS_CONTROL_MASK = 5)
                 handled_retro = ctx.process_key_event(0x0052, 0, 5)
@@ -551,6 +555,9 @@ def run_ibus_e2e():
                 assert len(state["deletes"]) == deletes_before + 1, f"expected delete_surrounding_text, got {state['deletes']}"
                 assert state["deletes"][-1] == (-4, 4), f"unexpected delete range: {state['deletes'][-1]}"
                 assert state["commits"][-1] == "橋を渡る", f"retroactive fix failed: {state['commits'][-1]!r}"
+                corrected = state["commits"][-1]
+                ctx.set_surrounding_text(IBus.Text.new_from_string(corrected), len(corrected), len(corrected))
+                pump(30)
                 passed.append("17. Post-commit retroactive context correction (箸 + を渡る -> Ctrl+Shift+R -> 橋を渡る)")
             else:
                 raise AssertionError(f"expected both 橋 and 箸 in candidates for はし: {hashi_cands}")
@@ -611,6 +618,83 @@ def run_ibus_e2e():
             clear_esc()
             passed.append(f"19. ConversionRouteFsm mixed sentences (`typoをチェック`, `FSMでモデル化すべきですね`), Rank-2+ typo & no-refocus hot-reload E2E")
 
+            # IBus suppresses duplicate ContentType notifications, including on refocus.
+            def refocus(target):
+                ctx.focus_out()
+                pump(20)
+                target.focus_in()
+                assert target.process_key_event(ord("k"), 0, 0), "first key lost on refocus"
+                assert target.process_key_event(ord("a"), 0, 0), "second key lost on refocus"
+                pump(30)
+                if target == ctx:
+                    assert state["preedit"] == "か", f"refocus lost kana: {state['preedit']!r}"
+                target.reset()
+                pump(20)
+
+            refocus(ctx)
+            assert not state["preedit"], "reset left a stale preedit after refocus"
+            other = bus.create_input_context("kaeru-other")
+            other.set_capabilities(caps)
+            other.set_content_type(0, 2)
+            refocus(other)
+            other.focus_out()
+            ctx.focus_in()
+            pump(20)
+            passed.append("20. Same field and another field accept unchanged content types")
+
+            # 21. A delayed public signal must never unlock a reused engine.
+            pump(200)
+            before = store.read_bytes()
+            commits = len(state["commits"])
+            for purpose in (8, 9):
+                ctx.set_content_type(purpose, 0)
+                pump(30)
+                assert not ctx.process_key_event(ord("x"), 0, 0), f"protected purpose {purpose} handled input"
+            ctx.focus_out()
+            pump(30)
+            ctx.focus_in()
+            ctx.set_content_type(0, 1)
+            pump(40)
+            assert not ctx.process_key_event(ord("x"), 0, 0), "stale scope reopened a reused engine"
+            pump(100)
+            assert len(state["commits"]) == commits and store.read_bytes() == before
+            passed.append("21. Password, PIN and stale public notifications pass through")
+            ctx.focus_out()
+            fresh = bus.create_input_context("kaeru-default")
+            fresh.set_capabilities(caps)
+            seen = []
+            fresh.connect("commit-text", lambda _c, t: seen.append(t.get_text()))
+            fresh.focus_in()
+            for k in [*map(ord, "nihon"), 0x20, 0xFF0D]:
+                assert fresh.process_key_event(k, 0, 0), "default free-form field lost input"
+            pump(150)
+            assert seen == ["日本"], f"expected one Japanese commit in default field, got {seen}"
+            assert store.read_bytes() == before, "default free-form field learned personal input"
+            passed.append("22. Default free-form accepts Japanese with no learning")
+            for purpose, hints in [(8, 0), (9, 0), (0, 1 << 12), (9, 1 << 11)]:
+                fresh.focus_out()
+                fresh = bus.create_input_context("kaeru-protected")
+                fresh.set_capabilities(caps)
+                fresh.set_content_type(purpose, hints)
+                fresh.focus_in()
+                assert not fresh.process_key_event(ord("x"), 0, 0), f"protected initial key consumed: {purpose}, {hints}"
+            passed.append("23. Pre-focused password, PIN and hidden fields reject first key")
+            # 24. Case 21 saw a weaker declaration and then a matching FocusOutId.
+            # Returning to that same real context must allow manual conversion only.
+            fresh.focus_out()
+            ctx.focus_in()
+            for k in [*map(ord, "nihon"), 0x20, 0xFF0D]:
+                assert ctx.process_key_event(k, 0, 0), "same context stayed blocked after a confirmed return"
+            pump(200)
+            assert state["commits"][commits:] == ["日本"], "expected one fresh commit after PIN"
+            assert store.read_bytes() == before, "reused context learned after PIN"
+            for purpose, hints in [(8, 0), (9, 0), (0, 1 << 12)]:
+                ctx.set_content_type(purpose, hints)
+                assert not ctx.process_key_event(ord("x"), 0, 0), "new protection failed after return"
+                ctx.set_content_type(0, 2)
+                assert not ctx.process_key_event(ord("x"), 0, 0), "same-focus public event reopened input"
+                refocus(ctx)
+            passed.append("24. Same ID recovers in Private across blur and blocks renewed protection")
             print("KAERU IME MOZC-FREE IBUS E2E PASSED:")
             for p in passed:
                 print(f"  [PASS] {p}")
@@ -626,4 +710,10 @@ def run_ibus_e2e():
 
 
 if __name__ == "__main__":
-    run_ibus_e2e()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--installed", action="store_true", help="Use the installed Debian package and its IBus component")
+    parser.add_argument("--unclassified", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not args.unclassified:
+        subprocess.run([sys.executable, *sys.argv, "--unclassified"], check=True)
+    run_ibus_e2e(installed=args.installed, unclassified=args.unclassified)

@@ -1,8 +1,10 @@
+use crate::diag_log::{self, log, Cause, LogEvent, LogInit, Mode, Store};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct UserDictEntry {
@@ -41,6 +43,8 @@ pub struct DictPackSource {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
+    pub entries: Vec<UserDictEntry>,
+    #[serde(default)]
     pub entry_count: usize,
     #[serde(default)]
     pub last_updated_unix: u64,
@@ -57,10 +61,10 @@ pub struct UserConfig {
     pub prediction_limit: usize,
     /// Debounce delay in milliseconds after typing pauses before showing predictive candidates (60..=1500).
     pub prediction_debounce_ms: u32,
-    /// Enable persistent local input learning history (`history.json`, sensitive inputs always excluded).
-    pub learning_history_enabled: bool,
-    /// Maximum number of persistent learning history entries to retain (100..=5000).
-    pub history_limit: usize,
+    /// Manual protection. Input fields can only strengthen it.
+    pub private_enabled: bool,
+    /// Maximum number of learned words to retain (100..=5000).
+    pub learning_limit: usize,
     /// Enable AI contextual reranking during Space conversion.
     pub ai_rerank_enabled: bool,
     /// Active AI model tier: `"kaeru_large"` (flagship 97.7M), `"kaeru_medium"` (balanced 55.9M),
@@ -89,7 +93,7 @@ pub struct UserConfig {
     pub show_candidates_on_second_space: bool,
     /// Enable optional GPU layer offloading for Kaeru v2 (`llama.cpp` CUDA/Vulkan backend when installed).
     pub gpu_offload: bool,
-    /// CPU thread count for Kaeru v2 inference (1 = power-saving single-core, 2 = balanced, 4 = fastest).
+    /// Maximum CPU workers for IME inference. Small hosts can use fewer workers.
     pub v2_threads: u8,
     /// Enable Zenkaku/Hankaku key to toggle direct ASCII input inside Kaeru IME.
     pub toggle_ascii_key: bool,
@@ -103,8 +107,6 @@ pub struct UserConfig {
     pub suggest_compounds: bool,
     /// Maximum number of pending compound dictionary suggestions to retain (1..=50).
     pub suggestion_limit: usize,
-    /// Show a desktop notification (notify-send) when a new compound dictionary candidate is detected.
-    pub notify_compound_suggestions: bool,
     /// Additional user TSV/CSV dictionaries (Mozc export, SudachiDict CSV, or reading<TAB>surface format).
     pub extra_dictionaries: Vec<String>,
     /// Active proofreading/style profile ID ("none" or any ID in `style_profiles`).
@@ -135,8 +137,8 @@ impl Default for UserConfig {
             prediction_ai_rerank: true,
             prediction_limit: 8,
             prediction_debounce_ms: 500,
-            learning_history_enabled: true,
-            history_limit: 1000,
+            private_enabled: false,
+            learning_limit: 1000,
             ai_rerank_enabled: true,
             active_model: "kaeru_large".to_string(),
             live_conversion_enabled: false,
@@ -154,7 +156,6 @@ impl Default for UserConfig {
             dict_packs: Vec::new(),
             suggest_compounds: true,
             suggestion_limit: 20,
-            notify_compound_suggestions: true,
             extra_dictionaries: Vec::new(),
             active_style_preset: "none".to_string(),
             style_profiles: default_style_profiles(),
@@ -188,7 +189,7 @@ impl UserConfig {
         self.prediction_debounce_ms = self.prediction_debounce_ms.clamp(60, 1500);
         self.max_candidates = self.max_candidates.clamp(4, 64);
         self.suggestion_limit = self.suggestion_limit.clamp(1, 50);
-        self.history_limit = self.history_limit.clamp(100, 5000);
+        self.learning_limit = self.learning_limit.clamp(100, 5000);
         self.v2_threads = match self.v2_threads {
             0 | 1 => 1,
             2 | 3 => 2,
@@ -270,18 +271,22 @@ impl UserConfig {
         rules
     }
 
-    pub fn active_dictionary_set(&self) -> HashSet<(String, String)> {
-        let mut set: HashSet<(String, String)> = self
-            .user_dictionary
-            .iter()
-            .map(|e| (e.reading.clone(), e.surface.clone()))
-            .collect();
-        for path in &self.extra_dictionaries {
-            for e in load_extra_tsv_entries(Path::new(path)) {
-                set.insert((e.reading, e.surface));
-            }
+    pub(crate) fn dictionary_entries(&self) -> Vec<UserDictEntry> {
+        let mut entries = self.user_dictionary.clone();
+        for pack in self.dict_packs.iter().filter(|p| p.enabled) {
+            entries.extend(pack.entries.iter().cloned());
         }
-        set
+        for path in &self.extra_dictionaries {
+            entries.extend(load_extra_tsv_entries(Path::new(path)));
+        }
+        entries
+    }
+
+    pub fn active_dictionary_set(&self) -> HashSet<(String, String)> {
+        self.dictionary_entries()
+            .into_iter()
+            .map(|e| (e.reading, e.surface))
+            .collect()
     }
 }
 
@@ -561,119 +566,6 @@ pub fn default_config_path() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".config/kaeru-ime/config.json"))
 }
 
-pub fn suggestions_path_for(config_path: &Path) -> PathBuf {
-    config_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("suggestions.json")
-}
-
-pub fn load_pruned_suggestions(config_path: &Path, config: &UserConfig) -> Vec<CompoundSuggestion> {
-    let path = suggestions_path_for(config_path);
-    let orig: Vec<CompoundSuggestion> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if orig.is_empty() {
-        return orig;
-    }
-    let active_dict = config.active_dictionary_set();
-    let limit = config.suggestion_limit.clamp(1, 50);
-    let mut seen = HashSet::new();
-    let mut pruned: Vec<CompoundSuggestion> = Vec::with_capacity(orig.len().min(limit));
-    for item in &orig {
-        let key = (item.reading.clone(), item.surface.clone());
-        if active_dict.contains(&key) || !seen.insert(key) {
-            continue;
-        }
-        pruned.push(item.clone());
-        if pruned.len() >= limit {
-            break;
-        }
-    }
-    if pruned.len() != orig.len() {
-        if let Ok(body) = serde_json::to_string_pretty(&pruned) {
-            let _ = fs::write(&path, format!("{body}\n"));
-        }
-    }
-    pruned
-}
-
-pub fn record_compound_suggestion_with_limit(
-    config_path: &Path,
-    reading: &str,
-    surface: &str,
-    notify: bool,
-    max_suggestions: usize,
-) {
-    let path = suggestions_path_for(config_path);
-    let mut items: Vec<CompoundSuggestion> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let limit = max_suggestions.clamp(1, 50);
-    let is_new = if let Some(found) = items
-        .iter_mut()
-        .find(|x| x.reading == reading && x.surface == surface)
-    {
-        found.count = found.count.saturating_add(1);
-        found.last_seen_unix = now;
-        false
-    } else {
-        items.insert(
-            0,
-            CompoundSuggestion {
-                reading: reading.to_string(),
-                surface: surface.to_string(),
-                count: 1,
-                last_seen_unix: now,
-            },
-        );
-        true
-    };
-    items.truncate(limit);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(body) = serde_json::to_string_pretty(&items) {
-        let _ = fs::write(&path, format!("{body}\n"));
-    }
-    if notify && is_new {
-        let msg = format!("「{reading} → {surface}」\nクリックして読みを微調整・登録");
-        std::thread::spawn(move || {
-            let Ok(output) = std::process::Command::new("notify-send")
-                .args([
-                    "-a",
-                    "Kaeru IME",
-                    "-i",
-                    "kaeru-settings",
-                    "-A",
-                    "default=設定画面を開く",
-                    "辞書登録の候補があります",
-                    &msg,
-                ])
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-            else {
-                return;
-            };
-            let action = String::from_utf8_lossy(&output.stdout);
-            if action.trim() == "default" {
-                launch_settings_app();
-            }
-        });
-    }
-}
-
-pub fn record_compound_suggestion(config_path: &Path, reading: &str, surface: &str, notify: bool) {
-    record_compound_suggestion_with_limit(config_path, reading, surface, notify, 20);
-}
-
 pub fn launch_settings_app() {
     let bin = resolve_settings_app_binary().unwrap_or_else(|| PathBuf::from("kaeru-settings"));
     std::thread::spawn(move || {
@@ -703,36 +595,75 @@ fn resolve_settings_app_binary() -> Option<PathBuf> {
 pub struct UserConfigHandle {
     path: Option<PathBuf>,
     last_sig: Option<(SystemTime, u64)>,
-    config: UserConfig,
+    pub(crate) generation: u64,
+    key_check: Option<Arc<std::sync::atomic::AtomicBool>>,
+    extra_signatures: Vec<Option<(SystemTime, u64)>>,
+    last_reload_error: Option<Cause>,
+    config: Arc<UserConfig>,
 }
 
 impl UserConfigHandle {
     pub fn in_memory(config: UserConfig) -> Self {
+        let config = config.sanitized();
         Self {
             path: None,
             last_sig: None,
-            config: config.sanitized(),
+            generation: 0,
+            key_check: None,
+            extra_signatures: config
+                .extra_dictionaries
+                .iter()
+                .map(|p| Self::signature(p))
+                .collect(),
+            last_reload_error: None,
+            config: Arc::new(config),
         }
+    }
+
+    fn signature(path: &str) -> Option<(SystemTime, u64)> {
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
     }
 
     pub fn load_default_or_create() -> Self {
-        match default_config_path() {
-            Some(path) => Self::load_or_create(path),
-            None => Self::in_memory(UserConfig::default()),
-        }
+        Self::load(default_config_path(), None)
     }
 
-    /// Loads `path`, first writing the default config there when the file does not exist.
-    pub fn load_or_create(path: PathBuf) -> Self {
-        if !path.exists() {
-            let _ = write_config(&path, &UserConfig::default());
-        }
-        let mut handle = Self {
-            path: Some(path),
-            last_sig: None,
-            config: UserConfig::default(),
+    pub fn for_resident(mode: Mode) -> Self {
+        Self::load(default_config_path(), Some(mode))
+    }
+
+    pub(crate) fn load(path: Option<PathBuf>, mode: Option<Mode>) -> Self {
+        let mut handle = Self::in_memory(UserConfig::default());
+        handle.path = path;
+        let Some(path) = handle.path() else {
+            return handle;
         };
+        // A custom config named "logs" must not be replaced by the log directory.
+        let can_log = path
+            .file_name()
+            .is_some_and(|name| !name.eq_ignore_ascii_case(std::ffi::OsStr::new("logs")));
+        if let Some(mode) = mode.filter(|_| can_log) {
+            diag_log::init(LogInit {
+                dir: path.with_file_name("logs"),
+                slow_conversion_ms: 100,
+            });
+            log(LogEvent::ProcessStart { mode });
+        }
         handle.reload_if_changed();
+        if mode.is_some() {
+            let path = settings_path(handle.path().unwrap());
+            let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watch = Arc::downgrade(&failed);
+            handle.key_check = Some(failed);
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let Some(failed) = watch.upgrade() else { break };
+                if path.try_exists().unwrap_or(true) && crate::vault::read(&path).is_err() {
+                    failed.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+        }
         handle
     }
 
@@ -740,87 +671,236 @@ impl UserConfigHandle {
         self.path.as_deref()
     }
 
+    pub(crate) fn snapshot(&self) -> Arc<UserConfig> {
+        Arc::clone(&self.config)
+    }
+
+    pub fn with_learning<T>(
+        &self,
+        action: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let path = self.path().ok_or(INVALID_SETTINGS)?;
+        if self.config.private_enabled || self.last_reload_error.is_some() {
+            return Err(
+                "Private または保管庫のロック中は学習を利用できません。設定を確認してください。"
+                    .into(),
+            );
+        }
+        crate::vault::with_snapshot(&settings_path(path), |_, generation| {
+            if generation != self.generation {
+                return Err("設定が変更されました。開き直してから再試行してください。".into());
+            }
+            action(path)
+        })
+    }
+
+    pub fn storage_error(&self) -> Option<&'static str> {
+        self.last_reload_error.map(|cause| cause.meaning())
+    }
+
     pub fn get(&self) -> &UserConfig {
         &self.config
     }
 
     pub fn reload_if_changed(&mut self) -> bool {
-        let Some(path) = &self.path else {
-            return false;
-        };
-        let Ok(meta) = fs::metadata(path) else {
-            return false;
-        };
-        let sig = meta.modified().ok().map(|m| (m, meta.len()));
-        if sig.is_some() && sig == self.last_sig {
-            return false;
+        let result = self.try_reload();
+        let paths = &self.config.extra_dictionaries;
+        let mut changed = result == Ok(true);
+        if changed {
+            self.extra_signatures = paths.iter().map(|p| Self::signature(p)).collect();
+        } else {
+            for (path, previous) in paths.iter().zip(&mut self.extra_signatures) {
+                let current = Self::signature(path);
+                changed |= *previous != current;
+                *previous = current;
+            }
         }
-        let Ok(raw) = fs::read_to_string(path) else {
-            return false;
-        };
-        if let Ok(parsed) = serde_json::from_str::<UserConfig>(&raw) {
-            self.config = parsed.sanitized();
-            self.last_sig = sig;
-            return true;
+        if result == Ok(false) {
+            return changed;
         }
-        false
+        // Keystrokes retry an unreadable config. Do not log their timing.
+        let cause = result.err();
+        if cause.is_some() && (!self.config.private_enabled || self.last_reload_error.is_none()) {
+            self.config = Arc::new(UserConfig {
+                private_enabled: true,
+                ..UserConfig::default()
+            });
+            self.last_sig = None;
+            changed = true;
+        }
+        if cause.is_none() || self.last_reload_error != cause {
+            log(LogEvent::ConfigReload { cause });
+            self.last_reload_error = cause;
+        }
+        changed
     }
 
-    /// Sets `live_conversion_enabled` in `config.json` by read-modify-write: the file is
-    /// re-read first so a newer write by the settings app is kept, and only this key changes.
-    /// On success the in-memory config follows the file; its mtime/size signature is left as it
-    /// was, so the next `reload_if_changed` reads the file once more and picks up a settings-app
-    /// write that landed right after ours. On any error nothing in memory changes.
-    pub fn set_live_conversion(&mut self, enabled: bool) -> Result<(), String> {
-        const WHAT: &str = "set live_conversion_enabled";
+    fn try_reload(&mut self) -> Result<bool, Cause> {
         let Some(path) = &self.path else {
-            return Err(format!(
-                "{WHAT}: this kaeru-ime has no config.json to save to (it was started without \
-                 --user-config); start it as `kaeru-ime ibus-stdio --user-config`, as \
-                 kaeru-macos-engine.sh does"
-            ));
+            return Ok(false);
         };
-        let raw = fs::read_to_string(path).map_err(|e| {
-            format!(
-                "{WHAT}: cannot read {}: {e}; nothing was changed. Check that the file exists \
-                 and is readable, or save any setting in Kaeru Settings to recreate it",
-                path.display()
-            )
-        })?;
-        let mut on_disk: UserConfig = serde_json::from_str(&raw).map_err(|e| {
-            format!(
-                "{WHAT}: {} is not a valid Kaeru config ({e}); nothing was changed. Fix the \
-                 JSON, or save any setting in Kaeru Settings to rewrite the file",
-                path.display()
-            )
-        })?;
-        on_disk.live_conversion_enabled = enabled;
-        write_config(path, &on_disk).map_err(|e| {
-            format!(
-                "{WHAT}: cannot write {}: {e}; nothing was changed in memory. Check that the \
-                 folder is writable",
-                path.display()
-            )
-        })?;
-        self.config = on_disk.sanitized();
-        Ok(())
+        let settings = settings_path(path);
+        let encrypted = settings.try_exists().map_err(|e| Cause::from_io(&e))?;
+        if self
+            .key_check
+            .as_ref()
+            .is_some_and(|f| f.swap(false, std::sync::atomic::Ordering::AcqRel))
+        {
+            return Err(Cause::Vault);
+        }
+        if !encrypted {
+            match fs::metadata(settings.with_extension("lock")) {
+                Ok(m) if m.len() != 0 => return Err(Cause::Vault),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(Cause::from_io(&e))
+                }
+                _ => {}
+            }
+        }
+        let source = if encrypted { &settings } else { path };
+        if !encrypted && !source.try_exists().map_err(|e| Cause::from_io(&e))? {
+            if self.last_sig.is_some() || self.generation != 0 {
+                return Err(Cause::InvalidConfig);
+            }
+            return Ok(false);
+        }
+        let meta = fs::metadata(source).map_err(|e| Cause::from_io(&e))?;
+        let sig = meta.modified().ok().map(|m| (m, meta.len()));
+        if sig.is_some() && sig == self.last_sig && encrypted == (self.generation != 0) {
+            return Ok(false);
+        }
+        let parsed = if encrypted {
+            let (parsed, generation) = crate::vault::with_snapshot(&settings, |raw, generation| {
+                let cfg: UserConfig =
+                    serde_json::from_slice(raw.ok_or("missing")?).map_err(|_| "invalid")?;
+                Ok((cfg, generation))
+            })
+            .map_err(|_| Cause::Vault)?;
+            self.generation = generation;
+            parsed
+        } else {
+            let raw = fs::read(path).map_err(|e| Cause::from_io(&e))?;
+            decode_legacy(&raw)?
+        };
+        self.config = Arc::new(parsed.sanitized());
+        self.last_sig = sig;
+        Ok(true)
     }
 }
 
-pub fn write_config(path: &Path, config: &UserConfig) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("failed to create config dir: {e}"))?;
+fn settings_path(config: &Path) -> PathBuf {
+    config.with_file_name("vault").join("settings")
+}
+
+fn decode_legacy(raw: &[u8]) -> Result<UserConfig, Cause> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| Cause::InvalidConfig)?;
+    let map = value.as_object_mut().ok_or(Cause::InvalidConfig)?;
+    if map.contains_key("encrypted_settings") {
+        return Err(Cause::Vault);
     }
-    let body = serde_json::to_string_pretty(config)
-        .map_err(|e| format!("failed to serialize config: {e}"))?;
-    let payload = format!("{body}\n");
-    // Atomic write-then-rename so a running IME daemon never reads a half-written config.json.
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    if fs::write(&tmp_path, &payload).is_ok() && fs::rename(&tmp_path, path).is_ok() {
-        return Ok(());
+    if let Some(enabled) = map.remove("learning_history_enabled") {
+        let old_off = !enabled.as_bool().ok_or(Cause::InvalidConfig)?;
+        let manual = map
+            .get("private_enabled")
+            .map(|v| v.as_bool().ok_or(Cause::InvalidConfig))
+            .transpose()?
+            .unwrap_or(false);
+        map.insert("private_enabled".into(), (old_off || manual).into());
     }
-    let _ = fs::remove_file(&tmp_path);
-    fs::write(path, payload).map_err(|e| format!("failed to write config: {e}"))
+    if let Some(limit) = map.remove("history_limit") {
+        map.entry("learning_limit").or_insert(limit);
+    }
+    serde_json::from_value(value).map_err(|_| Cause::InvalidConfig)
+}
+
+const INVALID_SETTINGS: &str = "設定を確認できません。旧設定と保管庫を確認してください。";
+fn preserve_original(path: &Path) -> Result<Option<UserConfig>, String> {
+    if !path.try_exists().map_err(|_| INVALID_SETTINGS)? {
+        return Ok(None);
+    }
+    let fail = "旧設定を保全できません。元のファイルと退避先を確認してください。";
+    if !path.symlink_metadata().map_err(|_| fail)?.is_file() {
+        return Err(fail.into());
+    }
+    let raw = fs::read(path).map_err(|_| fail)?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| INVALID_SETTINGS)?;
+    if value.get("encrypted_settings") == Some(&serde_json::Value::Bool(true)) {
+        return Ok(None);
+    }
+    let old = decode_legacy(&raw)
+        .map_err(|_| INVALID_SETTINGS)?
+        .sanitized();
+    let backup = path.with_extension("before-vault.json");
+    match fs::hard_link(path, &backup) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && backup.symlink_metadata().is_ok_and(|m| m.is_file())
+                && fs::read(&backup).is_ok_and(|bytes| bytes == raw) => {}
+        Err(_) => return Err(fail.into()),
+    }
+    #[cfg(unix)]
+    {
+        fs::File::open(&backup)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| fail)?;
+        fs::File::open(path.parent().ok_or(fail)?)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| fail)?;
+    }
+    Ok(Some(old))
+}
+
+pub fn update_config(
+    path: &Path,
+    previous: &UserConfig,
+    config: &UserConfig,
+) -> Result<(), String> {
+    let safe = config.clone().sanitized();
+    crate::vault::update_then(
+        &settings_path(path),
+        |bytes| {
+            let legacy = preserve_original(path)?;
+            let current = match bytes {
+                Some(raw) => serde_json::from_slice::<UserConfig>(raw)
+                    .map_err(|_| INVALID_SETTINGS)?
+                    .sanitized(),
+                None if legacy.is_none() && path.exists() => return Err(INVALID_SETTINGS.into()),
+                None => legacy.unwrap_or_default().sanitized(),
+            };
+            if current != *previous {
+                return Err(
+                    "設定が変更されました。最新の設定を確認して再試行してください。".into(),
+                );
+            }
+            Ok((serde_json::to_vec(&safe).map_err(|_| INVALID_SETTINGS)?, ()))
+        },
+        || write_bootstrap(path, &safe),
+    )
+    .inspect_err(|_| Store::Config.write_failed(Cause::Vault))
+}
+
+fn write_bootstrap(path: &Path, safe: &UserConfig) -> Result<(), String> {
+    // Launchers only need these non-personal values. Never serialize a whole UserConfig here.
+    let bootstrap = serde_json::json!({"encrypted_settings":true,"active_model":safe.active_model,"gpu_offload":safe.gpu_offload,"v2_threads":safe.v2_threads});
+    let tmp = path.with_extension(format!("bootstrap.{}.tmp", std::process::id()));
+    let publish = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bootstrap.to_string().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    };
+    publish().map_err(|_|"設定は暗号化されましたが起動情報を更新できません。保存先の権限と旧設定を確認してください。".into())
 }
 
 #[cfg(test)]
@@ -852,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn model_migration_editable_styles_and_suggestion_pruning() {
+    fn model_migration_and_editable_styles() {
         let mut cfg = UserConfig {
             active_model: "v23_50m".into(),
             suggestion_limit: 2,
@@ -945,35 +1025,77 @@ mod tests {
         );
         assert_eq!(cfg.effective_style_rules().len(), 1);
         assert_eq!(cfg.effective_style_rules()[0].to, "聖竜");
+    }
 
-        // Suggestion pruning against user_dictionary + extra_dictionaries + suggestion_limit
-        let dir = std::env::temp_dir().join(format!("kaeru_cfg_prune_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("config.json");
-        let extra_path = dir.join("pack.tsv");
-        fs::write(&extra_path, "あおねこ\t青猫\n").unwrap();
+    #[test]
+    fn legacy_opt_out_remains_private() {
+        assert!(
+            decode_legacy(br#"{"learning_history_enabled":false}"#)
+                .unwrap()
+                .private_enabled
+        );
+        assert!(
+            decode_legacy(br#"{"learning_history_enabled":true,"private_enabled":true}"#)
+                .unwrap()
+                .private_enabled
+        );
+        assert!(decode_legacy(br#"{"learning_history_enabled":0}"#).is_err());
+        assert!(!UserConfig::default().private_enabled);
+    }
+    #[test]
+    fn stale_settings_cannot_disable_private_and_legacy_is_preserved_before_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, "{}").unwrap();
+        let settings = settings_path(&path);
+        assert!(crate::vault::read(&settings).unwrap().is_none());
+        let handle = UserConfigHandle::load(Some(path.clone()), None);
+        assert!(handle.storage_error().is_none());
+        let private = UserConfig {
+            private_enabled: true,
+            ..handle.get().clone()
+        };
+        let backup = path.with_extension("before-vault.json");
+        fs::write(&backup, "conflict").unwrap();
+        assert!(update_config(&path, handle.get(), &private).is_err());
+        assert!(!settings.exists());
+        fs::write(&backup, "{}").unwrap();
+        update_config(&path, handle.get(), &private).unwrap();
+        assert!(update_config(&path, handle.get(), handle.get()).is_err());
+        assert!(handle
+            .with_learning::<()>(|_| panic!("stale view read after Private"))
+            .is_err());
+        assert_eq!(fs::read_to_string(backup).unwrap(), "{}");
+        assert!(
+            UserConfigHandle::load(Some(path), None)
+                .get()
+                .private_enabled
+        );
+    }
 
-        let mut cfg2 = cfg;
-        cfg2.user_dictionary.push(UserDictEntry {
-            reading: "くろねこ".into(),
-            surface: "黒猫".into(),
-        });
-        cfg2.extra_dictionaries
-            .push(extra_path.to_string_lossy().into_owned());
-
-        record_compound_suggestion_with_limit(&cfg_path, "くろねこ", "黒猫", false, 10);
-        record_compound_suggestion_with_limit(&cfg_path, "あおねこ", "青猫", false, 10);
-        record_compound_suggestion_with_limit(&cfg_path, "しろねこ", "白猫", false, 10);
-        record_compound_suggestion_with_limit(&cfg_path, "あかねこ", "赤猫", false, 10);
-        record_compound_suggestion_with_limit(&cfg_path, "きねこ", "黄猫", false, 10);
-
-        let pruned = load_pruned_suggestions(&cfg_path, &cfg2);
-        // くろねこ (in user_dict) and あおねこ (in extra_dict) removed, and capped to suggestion_limit=2!
-        assert_eq!(pruned.len(), 2);
-        assert!(pruned
-            .iter()
-            .all(|s| s.surface != "黒猫" && s.surface != "青猫"));
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn bootstrap_contains_no_personal_fields_and_missing_ciphertext_blocks_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = UserConfig {
+            user_dictionary: vec![UserDictEntry {
+                reading: "ひみつ".into(),
+                surface: "合成秘密語".into(),
+            }],
+            conversion_profile: "合成秘密語".into(),
+            ..Default::default()
+        };
+        update_config(&path, &UserConfig::default().sanitized(), &cfg).unwrap();
+        let bootstrap = fs::read_to_string(&path).unwrap();
+        assert!(!bootstrap.contains("合成秘密語"));
+        assert!(!bootstrap.contains("private_enabled"));
+        let mut handle = UserConfigHandle::load(Some(path.clone()), None);
+        assert_eq!(handle.get().user_dictionary[0].surface, "合成秘密語");
+        fs::remove_file(settings_path(&path)).unwrap();
+        fs::write(&path, "{}").unwrap();
+        assert!(handle.reload_if_changed());
+        assert!(handle.get().private_enabled);
+        assert!(handle.get().user_dictionary.is_empty());
+        assert!(handle.storage_error().is_some());
     }
 }

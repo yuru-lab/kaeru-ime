@@ -6,6 +6,7 @@ use crate::pipe_client::LookupView;
 use std::cell::RefCell;
 use std::os::windows::ffi::OsStrExt;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::{HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -17,8 +18,9 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetMessageTime, GetWindowLongPtrW, KillTimer,
     RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DROPSHADOW,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, MA_NOACTIVATE, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
@@ -27,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const POPUP_CLASS_NAME: &str = "KaeruImeCandidatePopupV2";
-const TIMER_POLL_ID: usize = 1;
+static NEXT_TIMER: AtomicUsize = AtomicUsize::new(1);
 const ROW_HEIGHT: i32 = 30;
 const CHIP_ROW_HEIGHT: i32 = 28;
 const PAD_X: i32 = 10;
@@ -37,21 +39,11 @@ const FOOTER_HEIGHT: i32 = 22;
 struct PopupState {
     lookup: LookupView,
     dpi: i32,
-    on_poll: Option<Rc<dyn Fn()>>,
-    on_click: Option<Rc<dyn Fn(usize)>>,
-    on_page: Option<Rc<dyn Fn(isize)>>,
-}
-
-impl Default for PopupState {
-    fn default() -> Self {
-        Self {
-            lookup: LookupView::default(),
-            dpi: 96,
-            on_poll: None,
-            on_click: None,
-            on_page: None,
-        }
-    }
+    timer: Option<(usize, Option<u64>)>,
+    painted_at: Option<i32>,
+    on_poll: Rc<dyn Fn(Option<u64>)>,
+    on_click: Rc<dyn Fn(usize, Option<u64>)>,
+    on_page: Rc<dyn Fn(isize)>,
 }
 
 pub struct CandidatePopup {
@@ -63,7 +55,7 @@ impl Drop for CandidatePopup {
     fn drop(&mut self) {
         if !self.hwnd.0.is_null() {
             unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_POLL_ID);
+                self.cancel_poll();
                 let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
@@ -137,8 +129,8 @@ fn resolve_dpi(mon: Option<HMONITOR>, hwnd: HWND) -> i32 {
 
 impl CandidatePopup {
     pub fn create(
-        on_poll: Box<dyn Fn()>,
-        on_click: Box<dyn Fn(usize)>,
+        on_poll: Box<dyn Fn(Option<u64>)>,
+        on_click: Box<dyn Fn(usize, Option<u64>)>,
         on_page: Box<dyn Fn(isize)>,
     ) -> Option<Self> {
         let hinst = crate::dll_hinstance();
@@ -173,9 +165,11 @@ impl CandidatePopup {
             let state = Rc::new(RefCell::new(PopupState {
                 lookup: LookupView::default(),
                 dpi: 96,
-                on_poll: Some(Rc::from(on_poll)),
-                on_click: Some(Rc::from(on_click)),
-                on_page: Some(Rc::from(on_page)),
+                timer: None,
+                painted_at: None,
+                on_poll: Rc::from(on_poll),
+                on_click: Rc::from(on_click),
+                on_page: Rc::from(on_page),
             }));
             let raw = Rc::into_raw(Rc::clone(&state));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -184,16 +178,32 @@ impl CandidatePopup {
         }
     }
 
-    pub fn set_poll_timer(&self, ms: Option<u32>) {
-        if self.hwnd.0.is_null() {
-            return;
-        }
-        unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_POLL_ID);
-            if let Some(delay) = ms {
-                let _ = SetTimer(self.hwnd, TIMER_POLL_ID, delay.max(15), None);
+    pub fn cancel_poll(&self) {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            if let Some((id, _)) = st.timer.take() {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, id);
+                }
             }
         }
+    }
+
+    pub fn set_poll_timer(&self, ms: Option<u32>, poll_id: Option<u64>) -> bool {
+        self.cancel_poll();
+        let Some(delay) = ms else { return true };
+        let Ok(mut st) = self.state.try_borrow_mut() else {
+            return false;
+        };
+        let id = NEXT_TIMER.fetch_add(1, Ordering::Relaxed);
+        if unsafe { SetTimer(self.hwnd, id, delay.max(15), None) } == 0 {
+            return false;
+        }
+        st.timer = Some((id, poll_id));
+        true
+    }
+
+    pub fn has_completion(&self) -> bool {
+        self.state.try_borrow().is_ok_and(|st| st.lookup.visible && st.lookup.compact_chip)
     }
 
     pub fn hide(&self) {
@@ -234,6 +244,7 @@ impl CandidatePopup {
                     MonitorFromPoint(POINT { x: probe_x, y: probe_y }, MONITOR_DEFAULTTONEAREST);
                 let dpi = resolve_dpi(Some(mon), self.hwnd);
                 if let Ok(mut st) = self.state.try_borrow_mut() {
+                    st.painted_at = None;
                     st.lookup = lookup.clone();
                     st.dpi = dpi;
                 }
@@ -309,6 +320,7 @@ impl CandidatePopup {
             let mon = MonitorFromPoint(POINT { x: probe_x, y: probe_y }, MONITOR_DEFAULTTONEAREST);
             let dpi = resolve_dpi(Some(mon), self.hwnd);
             if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.painted_at = None;
                 st.lookup = lookup.clone();
                 st.dpi = dpi;
             }
@@ -400,17 +412,15 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
-            if wparam.0 == TIMER_POLL_ID {
-                let _ = KillTimer(hwnd, TIMER_POLL_ID);
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
-                if !ptr.is_null() {
-                    let cb = (*ptr)
-                        .try_borrow()
-                        .ok()
-                        .and_then(|st| st.on_poll.as_ref().map(Rc::clone));
-                    if let Some(f) = cb {
-                        f();
-                    }
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
+            if !ptr.is_null() {
+                let callback = (*ptr).try_borrow_mut().ok().and_then(|mut st| {
+                    let poll_id = crate::client_state::take_poll(&mut st.timer, wparam.0)?;
+                    Some((Rc::clone(&st.on_poll), poll_id))
+                });
+                if let Some((callback, poll_id)) = callback {
+                    let _ = KillTimer(hwnd, wparam.0);
+                    callback(poll_id);
                 }
             }
             LRESULT(0)
@@ -419,30 +429,23 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
             if !ptr.is_null() {
-                let (dpi, compact_chip, cb) = (*ptr)
-                    .try_borrow()
-                    .ok()
-                    .map(|st| {
-                        (
-                            st.dpi,
-                            st.lookup.compact_chip,
-                            st.on_click.as_ref().map(Rc::clone),
-                        )
-                    })
-                    .unwrap_or((96, false, None));
-                if compact_chip {
-                    if let Some(f) = cb {
-                        f(0);
-                    }
-                } else {
-                    let pad_y = scale_px(PAD_Y, dpi);
-                    let row_h = scale_px(ROW_HEIGHT, dpi).max(1);
-                    if y >= pad_y {
-                        let row = ((y - pad_y) / row_h) as usize;
-                        if let Some(f) = cb {
-                            f(row);
+                let callback = (*ptr).try_borrow().ok().and_then(|st| {
+                    let lookup = &st.lookup;
+                    let row = if lookup.compact_chip {
+                        0
+                    } else {
+                        let offset = y - scale_px(PAD_Y, st.dpi);
+                        if offset < 0 {
+                            return None;
                         }
-                    }
+                        (offset / scale_px(ROW_HEIGHT, st.dpi).max(1)) as usize
+                    };
+                    lookup
+                        .accepts_click(row, st.painted_at, GetMessageTime())
+                        .then(|| (Rc::clone(&st.on_click), row, lookup.candidate_id))
+                });
+                if let Some((callback, row, candidate_id)) = callback {
+                    callback(row, candidate_id);
                 }
             }
             LRESULT(0)
@@ -452,10 +455,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let page_delta: isize = if delta < 0 { 1 } else { -1 };
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
             if !ptr.is_null() {
-                let cb = (*ptr)
-                    .try_borrow()
-                    .ok()
-                    .and_then(|st| st.on_page.as_ref().map(Rc::clone));
+                let cb = (*ptr).try_borrow().ok().map(|st| Rc::clone(&st.on_page));
                 if let Some(f) = cb {
                     f(page_delta);
                 }
@@ -534,7 +534,8 @@ unsafe extern "system" fn popup_wnd_proc(
             let old_font = SelectObject(hdc, main_font);
 
             if !ptr.is_null() {
-                if let Ok(st) = (*ptr).try_borrow() {
+                if let Ok(mut st) = (*ptr).try_borrow_mut() {
+                    st.painted_at.get_or_insert_with(|| GetTickCount() as i32);
                     let lk = &st.lookup;
                     if lk.compact_chip && !lk.candidates.is_empty() {
                         let cand = &lk.candidates[0];

@@ -1,11 +1,8 @@
 use kaeru_ime::config::{
-    default_config_path, load_pruned_suggestions, parse_dictionary_text, suggestions_path_for,
-    write_config, CompoundSuggestion, StyleRule, UserConfig, UserConfigHandle, UserDictEntry,
+    default_config_path, parse_dictionary_text, update_config, CompoundSuggestion, StyleRule,
+    UserConfig, UserConfigHandle, UserDictEntry,
 };
-use kaeru_ime::history::{
-    clear_history_file, delete_history_entry_file, history_path_for, load_history_entries,
-    prune_history_file, HistoryEntry,
-};
+use kaeru_ime::learning::{self, WordView};
 use kaeru_ime::stats::{load_stats, reset_stats_file, stats_path_for, LocalStats};
 use serde::Serialize;
 use std::fs;
@@ -21,12 +18,10 @@ struct InstalledAssetInfo {
 
 #[derive(Serialize)]
 struct AppState {
-    config_path: String,
+    encrypted_settings: bool,
+    plaintext: Vec<String>,
     config: UserConfig,
-    suggestions: Vec<CompoundSuggestion>,
     preset_rules: Vec<StyleRule>,
-    history_count: usize,
-    history_entries: Vec<HistoryEntry>,
     stats: LocalStats,
     avg_response_ms: f64,
     avg_ai_ms: f64,
@@ -191,144 +186,190 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
     out
 }
 
-fn load_suggestions() -> Vec<CompoundSuggestion> {
-    let Some(cfg_path) = default_config_path() else {
-        return Vec::new();
-    };
-    let handle = UserConfigHandle::load_default_or_create();
-    load_pruned_suggestions(&cfg_path, handle.get())
-}
+const NO_CONFIG: &str =
+    "設定の保存場所が見つかりません。ホームディレクトリを確認して再試行してください。";
+const CHANGED: &str = "内容が変更されました。画面を開き直して再試行してください。";
 
-fn save_suggestions(items: &[CompoundSuggestion]) -> Result<(), String> {
-    let Some(cfg_path) = default_config_path() else {
-        return Err("config path unavailable".into());
-    };
-    let path = suggestions_path_for(&cfg_path);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+fn config_handle() -> Result<UserConfigHandle, String> {
+    let handle = UserConfigHandle::load_default_or_create();
+    if let Some(error) = handle.storage_error() {
+        return Err(error.into());
     }
-    let body = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
-    fs::write(path, format!("{body}\n")).map_err(|e| e.to_string())
+    Ok(handle)
 }
 
-fn build_state() -> AppState {
-    let handle = UserConfigHandle::load_default_or_create();
-    let cfg = handle.get().clone();
+fn learning_profile() -> Result<(PathBuf, UserConfigHandle), String> {
+    let handle = config_handle()?;
+    Ok((handle.path().ok_or(NO_CONFIG)?.to_owned(), handle))
+}
+
+#[tauri::command]
+fn get_state() -> Result<AppState, String> {
+    let handle = config_handle()?;
+    let cfg = visible_config(handle.get());
     let preset_rules = cfg.active_profile_rules();
-    let suggestions = handle
-        .path()
-        .map(|p| load_pruned_suggestions(p, &cfg))
-        .unwrap_or_default();
-    let history_entries = handle
-        .path()
-        .map(|p| load_history_entries(&history_path_for(p)))
-        .unwrap_or_default();
-    let history_count = history_entries.len();
-    let stats = handle
-        .path()
-        .map(|p| load_stats(&stats_path_for(p)))
-        .unwrap_or_default();
+    let path = handle.path().ok_or(NO_CONFIG)?;
+    let encrypted_settings = path.with_file_name("vault").join("settings").is_file();
+    let mut plaintext: Vec<String> = [
+        path.with_extension("before-vault.json"),
+        path.with_file_name("history.json"),
+        path.with_file_name("suggestions.json"),
+    ]
+    .iter()
+    .filter(|p| p.is_file())
+    .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
+    .collect();
+    if path.is_file()
+        && !fs::read(path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .is_some_and(|json| json["encrypted_settings"] == true)
+    {
+        plaintext.push("config.json".into());
+    }
+    if fs::read_dir(path.with_file_name("packs")).is_ok_and(|mut files| {
+        files.any(|entry| {
+            entry.is_ok_and(|e| {
+                let name = e.file_name();
+                let file = name.to_string_lossy();
+                file.starts_with("pack_") && file.ends_with(".tsv")
+            })
+        })
+    }) {
+        plaintext.push("packs/（旧版の辞書）".into());
+    }
+    let stats = load_stats(&stats_path_for(path));
     let avg_response_ms = stats.avg_response_ms();
     let avg_ai_ms = stats.avg_ai_ms();
-    AppState {
-        config_path: handle
-            .path()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "<in-memory>".into()),
+    Ok(AppState {
+        encrypted_settings,
+        plaintext,
         config: cfg,
-        suggestions,
         preset_rules,
-        history_count,
-        history_entries,
         stats,
         avg_response_ms,
         avg_ai_ms,
         installed_assets: discover_installed_assets(),
+    })
+}
+
+fn visible_config(config: &UserConfig) -> UserConfig {
+    let mut visible = config.clone();
+    for pack in &mut visible.dict_packs {
+        pack.entries.clear();
     }
+    visible
 }
 
 #[tauri::command]
-fn get_state() -> AppState {
-    build_state()
+fn save_config(mut config: UserConfig, previous: UserConfig) -> Result<AppState, String> {
+    let current = config_handle()?;
+    if visible_config(current.get()) != previous {
+        return Err(CHANGED.into());
+    }
+    let path = current.path().ok_or(NO_CONFIG)?;
+    for pack in &mut config.dict_packs {
+        pack.entries = current
+            .get()
+            .dict_packs
+            .iter()
+            .find(|p| {
+                p.url == pack.url
+                    && p.name == pack.name
+                    && p.last_updated_unix == pack.last_updated_unix
+            })
+            .map(|p| p.entries.clone())
+            .unwrap_or_default();
+    }
+    sync_existing_packs(path, current.get(), &mut config);
+    update_config(path, current.get(), &config)?;
+    get_state()
 }
 
-fn sync_pack_paths(cfg_path: &std::path::Path, cfg: &mut UserConfig) {
-    let packs_dir = cfg_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("packs");
-    let packs_prefix = packs_dir.display().to_string();
-    cfg.extra_dictionaries
-        .retain(|p| !p.starts_with(&packs_prefix));
-    for (idx, pack) in cfg.dict_packs.iter().enumerate() {
-        if pack.enabled {
-            let file = packs_dir.join(format!("pack_{idx}.tsv"));
-            if file.is_file() {
-                cfg.extra_dictionaries.push(file.display().to_string());
-            }
+fn sync_existing_packs(path: &std::path::Path, previous: &UserConfig, config: &mut UserConfig) {
+    for (index, pack) in previous.dict_packs.iter().enumerate() {
+        if pack.entry_count == 0 || !pack.entries.is_empty() {
+            continue;
+        }
+        let enabled = config
+            .dict_packs
+            .iter()
+            .any(|p| p.enabled && p.name == pack.name && p.url == pack.url);
+        if pack.enabled == enabled {
+            continue;
+        }
+        let file = path
+            .with_file_name("packs")
+            .join(format!("pack_{index}.tsv"));
+        if !enabled {
+            config
+                .extra_dictionaries
+                .retain(|p| std::path::Path::new(p) != file);
+        } else if file.is_file() {
+            config.extra_dictionaries.push(file.display().to_string());
         }
     }
 }
 
 #[tauri::command]
-fn save_config(mut config: UserConfig) -> Result<AppState, String> {
-    let path = default_config_path().ok_or("config path unavailable")?;
-    sync_pack_paths(&path, &mut config);
-    let sanitized = config.sanitized();
-    write_config(&path, &sanitized)?;
-    let _ = prune_history_file(&history_path_for(&path), sanitized.history_limit);
-    Ok(build_state())
+fn get_suggestions() -> Result<Vec<CompoundSuggestion>, String> {
+    let config = config_handle()?;
+    config.with_learning(|path| learning::suggestions(path, config.get()))
 }
 
 #[tauri::command]
-fn approve_suggestion(index: usize, reading: String, surface: String) -> Result<AppState, String> {
-    let r = reading.trim().to_string();
-    let s = surface.trim().to_string();
-    if r.is_empty() || s.is_empty() {
-        return Err("reading and surface must be non-empty".into());
-    }
-    let handle = UserConfigHandle::load_default_or_create();
+fn approve_suggestion(
+    original: UserDictEntry,
+    reading: String,
+    surface: String,
+) -> Result<AppState, String> {
+    let (path, handle) = learning_profile()?;
     let mut cfg = handle.get().clone();
-    if !cfg
-        .user_dictionary
+    let item = UserDictEntry {
+        reading: reading.trim().to_string(),
+        surface: surface.trim().to_string(),
+    };
+    if item.reading.is_empty() || item.surface.is_empty() {
+        return Err("単語を登録できません。よみと表記を入力してください。".into());
+    }
+    if !handle
+        .with_learning(|p| learning::suggestions(p, &cfg))?
         .iter()
-        .any(|e| e.reading == r && e.surface == s)
+        .any(|s| s.reading == original.reading && s.surface == original.surface)
     {
-        cfg.user_dictionary.insert(
-            0,
-            UserDictEntry {
-                reading: r,
-                surface: s,
-            },
-        );
+        return Err(CHANGED.into());
     }
-    if let Some(path) = handle.path() {
-        write_config(path, &cfg.sanitized())?;
+    if !cfg.user_dictionary.contains(&item) {
+        cfg.user_dictionary.insert(0, item);
+        update_config(&path, handle.get(), &cfg)?;
     }
-    let mut sugs = load_suggestions();
-    if index < sugs.len() {
-        sugs.remove(index);
-        save_suggestions(&sugs)?;
-    }
-    Ok(build_state())
+    config_handle()?
+        .with_learning(|p| learning::dismiss_suggestion(p, &original.reading, &original.surface))
+        .map_err(|e| {
+            format!("辞書に登録しましたが、登録候補が残っています。再試行してください。 {e}")
+        })?;
+    get_state()
 }
 
 #[tauri::command]
-fn dismiss_suggestion(index: usize) -> Result<AppState, String> {
-    let mut sugs = load_suggestions();
-    if index < sugs.len() {
-        sugs.remove(index);
-        save_suggestions(&sugs)?;
-    }
-    Ok(build_state())
+fn dismiss_suggestion(original: UserDictEntry) -> Result<AppState, String> {
+    config_handle()?
+        .with_learning(|p| learning::dismiss_suggestion(p, &original.reading, &original.surface))?;
+    get_state()
 }
 
 #[tauri::command]
 fn import_tsv(tsv: String) -> Result<usize, String> {
-    let handle = UserConfigHandle::load_default_or_create();
+    let handle = config_handle()?;
     let mut cfg = handle.get().clone();
+    let added = add_entries(&mut cfg, &tsv);
+    update_config(handle.path().ok_or(NO_CONFIG)?, handle.get(), &cfg)?;
+    Ok(added)
+}
+
+fn add_entries(cfg: &mut UserConfig, tsv: &str) -> usize {
     let mut added = 0usize;
-    for entry in parse_dictionary_text(&tsv) {
+    for entry in parse_dictionary_text(tsv) {
         if !cfg
             .user_dictionary
             .iter()
@@ -338,17 +379,17 @@ fn import_tsv(tsv: String) -> Result<usize, String> {
             added += 1;
         }
     }
-    if let Some(path) = handle.path() {
-        write_config(path, &cfg.sanitized())?;
-    }
-    Ok(added)
+    added
 }
 
 #[tauri::command]
-fn export_tsv() -> String {
-    let handle = UserConfigHandle::load_default_or_create();
-    handle
-        .get()
+fn export_tsv() -> Result<String, String> {
+    let handle = config_handle()?;
+    Ok(dictionary_tsv(handle.get()))
+}
+
+fn dictionary_tsv(config: &UserConfig) -> String {
+    config
         .user_dictionary
         .iter()
         .map(|e| format!("{}\t{}\t名詞", e.reading, e.surface))
@@ -356,76 +397,68 @@ fn export_tsv() -> String {
         .join("\n")
 }
 
-fn fetch_and_save_pack(
-    cfg_path: &std::path::Path,
-    cfg: &mut UserConfig,
-    index: usize,
-) -> Result<(), String> {
-    let pack = cfg
-        .dict_packs
-        .get_mut(index)
-        .ok_or("invalid dictionary pack index")?;
-    let url = pack.url.trim().to_string();
-    if !url.starts_with("https://") {
-        return Err("セキュリティのため https:// の URL のみ取得できます".into());
-    }
-    let output = std::process::Command::new("curl")
-        .args(["-fsSL", "--max-time", "15", &url])
-        .output()
-        .map_err(|e| format!("辞書のダウンロードに失敗しました: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "辞書の取得に失敗しました (HTTP/curl status: {})",
-            output.status
-        ));
-    }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|_| "取得した辞書ファイルが UTF-8 ではありません".to_string())?;
-    let entries = parse_dictionary_text(&text);
+fn download_pack(url: &str) -> Result<Vec<UserDictEntry>, String> {
+    let mut response = ureq::get(url.trim())
+        .config()
+        .https_only(true)
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .build()
+        .call()
+        .map_err(|_| {
+            "辞書を取得できません。https:// の URL と接続を確認して再試行してください。"
+        })?;
+    let bytes = response
+        .body_mut()
+        .with_config()
+        .limit(10 * 1024 * 1024)
+        .read_to_vec()
+        .map_err(|_| {
+            "辞書を読み込めません。接続を確認し、10 MiB 以内の辞書で再試行してください。"
+        })?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| "辞書の文字コードを UTF-8 にして再試行してください。")?;
+    let entries = parse_dictionary_text(text);
     if entries.is_empty() {
-        return Err("有効な TSV / CSV 辞書エントリが見つかりませんでした".into());
+        return Err(
+            "辞書の項目がありません。よみと表記を含む TSV または CSV を指定してください。".into(),
+        );
     }
-    let packs_dir = cfg_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("packs");
-    fs::create_dir_all(&packs_dir).map_err(|e| e.to_string())?;
-    let normalized = entries
-        .iter()
-        .map(|e| format!("{}\t{}", e.reading, e.surface))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let out_file = packs_dir.join(format!("pack_{index}.tsv"));
-    fs::write(&out_file, format!("{normalized}\n")).map_err(|e| e.to_string())?;
-    pack.entry_count = entries.len();
+    Ok(entries)
+}
+
+fn refresh_pack(path: &std::path::Path, cfg: &mut UserConfig, index: usize) -> Result<(), String> {
+    let pack = cfg.dict_packs.get_mut(index).ok_or(CHANGED)?;
+    let was_managed_tsv = pack.entry_count > 0 && pack.entries.is_empty();
+    pack.entries = download_pack(&pack.url)?;
+    pack.entry_count = pack.entries.len();
     pack.last_updated_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    if was_managed_tsv {
+        let old = path
+            .with_file_name("packs")
+            .join(format!("pack_{index}.tsv"));
+        cfg.extra_dictionaries
+            .retain(|p| std::path::Path::new(p) != old);
+    }
     Ok(())
 }
 
 #[tauri::command]
 fn update_dict_pack(index: usize) -> Result<AppState, String> {
-    let handle = UserConfigHandle::load_default_or_create();
-    let cfg_path = handle
-        .path()
-        .ok_or("config path unavailable")?
-        .to_path_buf();
+    let handle = config_handle()?;
+    let cfg_path = handle.path().ok_or(NO_CONFIG)?.to_path_buf();
     let mut cfg = handle.get().clone();
-    fetch_and_save_pack(&cfg_path, &mut cfg, index)?;
-    sync_pack_paths(&cfg_path, &mut cfg);
-    write_config(&cfg_path, &cfg.sanitized())?;
-    Ok(build_state())
+    refresh_pack(&cfg_path, &mut cfg, index)?;
+    update_config(&cfg_path, handle.get(), &cfg)?;
+    get_state()
 }
 
 #[tauri::command]
 fn update_all_dict_packs() -> Result<AppState, String> {
-    let handle = UserConfigHandle::load_default_or_create();
-    let cfg_path = handle
-        .path()
-        .ok_or("config path unavailable")?
-        .to_path_buf();
+    let handle = config_handle()?;
+    let cfg_path = handle.path().ok_or(NO_CONFIG)?.to_path_buf();
     let mut cfg = handle.get().clone();
     let count = cfg.dict_packs.len();
     let mut last_err = None;
@@ -434,40 +467,70 @@ fn update_all_dict_packs() -> Result<AppState, String> {
         if !cfg.dict_packs[i].enabled {
             continue;
         }
-        match fetch_and_save_pack(&cfg_path, &mut cfg, i) {
+        match refresh_pack(&cfg_path, &mut cfg, i) {
             Ok(()) => succeeded += 1,
             Err(e) => last_err = Some(e),
         }
     }
-    sync_pack_paths(&cfg_path, &mut cfg);
-    write_config(&cfg_path, &cfg.sanitized())?;
     if succeeded == 0 {
         if let Some(err) = last_err {
             return Err(err);
         }
     }
-    Ok(build_state())
+    update_config(&cfg_path, handle.get(), &cfg)?;
+    get_state()
+}
+
+#[derive(Serialize)]
+struct Learning {
+    // JSON numbers lose precision above 2^53 in the WebView.
+    version: String,
+    words: Vec<WordView>,
+    legacy: bool,
+    can_import: bool,
 }
 
 #[tauri::command]
-fn delete_history_entry(reading: String, surface: String) -> Result<AppState, String> {
-    let cfg_path = default_config_path().ok_or("config path unavailable")?;
-    delete_history_entry_file(&history_path_for(&cfg_path), &reading, &surface)?;
-    Ok(build_state())
+fn load_learning() -> Result<Learning, String> {
+    let (path, handle) = learning_profile()?;
+    let view = handle.with_learning(learning::load_learning)?;
+    let legacy = path.with_file_name("history.json").is_file();
+    Ok(Learning {
+        version: view.version.to_string(),
+        words: view.words,
+        legacy,
+        can_import: legacy && !learning::learning_path_for(&path).exists(),
+    })
 }
 
 #[tauri::command]
-fn clear_history() -> Result<AppState, String> {
-    let cfg_path = default_config_path().ok_or("config path unavailable")?;
-    clear_history_file(&history_path_for(&cfg_path))?;
-    Ok(build_state())
+fn preview_import() -> Result<Option<learning::ImportPreview>, String> {
+    config_handle()?.with_learning(learning::preview_import)
+}
+
+#[tauri::command]
+fn import_legacy(fingerprint: String) -> Result<(), String> {
+    config_handle()?.with_learning(|p| learning::import_legacy(p, &fingerprint))
+}
+
+#[tauri::command]
+fn delete_word(version: String, reading: String, surface: String) -> Result<(), String> {
+    config_handle()?.with_learning(|p| {
+        learning::delete_word(p, version.parse().map_err(|_| CHANGED)?, &reading, &surface)
+    })
+}
+
+#[tauri::command]
+fn reset_learning(version: String) -> Result<(), String> {
+    config_handle()?
+        .with_learning(|p| learning::reset_learning(p, version.parse().map_err(|_| CHANGED)?))
 }
 
 #[tauri::command]
 fn reset_stats() -> Result<AppState, String> {
-    let cfg_path = default_config_path().ok_or("config path unavailable")?;
+    let cfg_path = default_config_path().ok_or(NO_CONFIG)?;
     reset_stats_file(&stats_path_for(&cfg_path))?;
-    Ok(build_state())
+    get_state()
 }
 
 #[tauri::command]
@@ -522,20 +585,62 @@ fn restart_ibus_engine() -> bool {
     }
 }
 
+#[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
+fn live_conversion_exit(args: &[std::ffi::OsString]) -> Option<i32> {
+    let target = match args {
+        [] => return None,
+        // Finder may supply a process serial number on a normal app launch.
+        #[cfg(target_os = "macos")]
+        [arg] if arg.to_string_lossy().starts_with("-psn_") => return None,
+        [arg] if arg == "--live-conversion-read" => None,
+        [arg] if arg == "--live-conversion-on" => Some(true),
+        [arg] if arg == "--live-conversion-off" => Some(false),
+        _ => return Some(1),
+    };
+    let Ok(handle) = config_handle() else {
+        return Some(1);
+    };
+    let Some(path) = handle.path() else {
+        return Some(1);
+    };
+    let current = handle.get();
+    if let Some(enabled) = target {
+        // The menu requested the opposite of what it displayed. Reject a stale click.
+        if current.live_conversion_enabled == enabled {
+            return Some(1);
+        }
+        let mut next = current.clone();
+        next.live_conversion_enabled = enabled;
+        if update_config(path, current, &next).is_err() {
+            return Some(1);
+        }
+    }
+    let enabled = target.unwrap_or(current.live_conversion_enabled);
+    Some(if enabled { 11 } else { 10 })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(code) = live_conversion_exit(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_state,
             save_config,
+            get_suggestions,
             approve_suggestion,
             dismiss_suggestion,
             import_tsv,
             export_tsv,
             update_dict_pack,
             update_all_dict_packs,
-            delete_history_entry,
-            clear_history,
+            load_learning,
+            preview_import,
+            import_legacy,
+            delete_word,
+            reset_learning,
             reset_stats,
             restart_ibus_engine,
         ])
@@ -585,89 +690,62 @@ mod tests {
     }
 
     #[test]
-    fn settings_commands_roundtrip_config_suggestions_and_tsv() {
+    fn private_denies_learning_commands_and_keeps_personal_data_out_of_app_state() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let dir = std::env::temp_dir().join(format!("kaeru_settings_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("kaeru_settings_private_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
         let cfg_file = dir.join("config.json");
+        fs::write(&cfg_file, r#"{"private_enabled":true}"#).unwrap();
         std::env::set_var("KAERU_IME_CONFIG", &cfg_file);
-
-        let initial = get_state();
+        let initial = get_state().unwrap();
         assert_eq!(initial.config.active_model, "kaeru_large");
         assert!(initial
             .installed_assets
             .iter()
             .all(|asset| !asset.name.contains("モデル")));
         assert!(!initial.config.style_profiles.is_empty());
+        let state = serde_json::to_value(&initial).unwrap();
+        for field in ["words", "history_entries", "suggestions"] {
+            assert!(
+                state.get(field).is_none(),
+                "get_state must omit {field} outside its management tab"
+            );
+        }
+        assert!(load_learning().is_err());
+        assert!(preview_import().is_err());
+        assert!(import_legacy("unapproved".into()).is_err());
+        assert!(get_suggestions().is_err());
+        assert!(delete_word("0".into(), "かえる".into(), "蛙".into()).is_err());
+        assert!(reset_learning("0".into()).is_err());
+        assert!(
+            !dir.join("vault").exists(),
+            "Private must not open the learning store"
+        );
 
-        // Save updated config
         let mut cfg = initial.config;
+        cfg.active_style_preset = "tech".into();
+        cfg.theme = "dark".into();
         cfg.live_conversion_enabled = true;
         cfg.show_candidates_on_second_space = false;
         cfg.zero_query_prediction_enabled = false;
-        cfg.active_style_preset = "tech".into();
-        cfg.theme = "dark".into();
-        let saved = save_config(cfg).unwrap();
-        assert!(saved.config.live_conversion_enabled);
-        assert!(!saved.config.show_candidates_on_second_space);
-        assert!(!saved.config.zero_query_prediction_enabled);
-        assert_eq!(saved.config.active_style_preset, "tech");
-        assert_eq!(saved.config.theme, "dark");
-        assert!(!saved.preset_rules.is_empty());
-
-        // Compound suggestion -> inline-edited approve -> user_dictionary
-        kaeru_ime::config::record_compound_suggestion(&cfg_file, "ゆうゆう", "悠佑", false);
-        let with_sug = get_state();
-        assert_eq!(with_sug.suggestions.len(), 1);
-        let approved = approve_suggestion(0, "ゆう".into(), "悠佑".into()).unwrap();
-        assert!(approved.suggestions.is_empty());
-        assert!(approved
-            .config
-            .user_dictionary
-            .iter()
-            .any(|e| e.reading == "ゆう" && e.surface == "悠佑"));
-
-        // Import & Export TSV + CSV
-        let added = import_tsv("せいりゅう\t聖竜\t名詞\nゆう\t悠佑\t名詞\n".into()).unwrap();
-        assert_eq!(added, 1); // duplicate ゆう->悠佑 skipped
-        let added_csv = import_tsv("よみ,表記\nかえる,Kaeru IME\n".into()).unwrap();
-        assert_eq!(added_csv, 1);
-        let exported = export_tsv();
+        cfg.user_dictionary.push(UserDictEntry {
+            reading: "ゆう".into(),
+            surface: "悠佑".into(),
+        });
+        assert_eq!(
+            add_entries(&mut cfg, "せいりゅう\t聖竜\t名詞\nゆう\t悠佑\t名詞\n"),
+            1
+        );
+        assert_eq!(add_entries(&mut cfg, "よみ,表記\nかえる,Kaeru IME\n"), 1);
+        let roundtrip: UserConfig =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert_eq!(roundtrip, cfg);
+        assert!(!roundtrip.active_profile_rules().is_empty());
+        let exported = dictionary_tsv(&roundtrip);
         assert!(exported.contains("せいりゅう\t聖竜"));
         assert!(exported.contains("ゆう\t悠佑"));
         assert!(exported.contains("かえる\tKaeru IME"));
-
-        // History entries + delete_history_entry + clear_history commands
-        let hist_path = history_path_for(&cfg_file);
-        kaeru_ime::history::save_history_file(
-            &hist_path,
-            &kaeru_ime::history::HistoryFile {
-                version: 1,
-                entries: vec![
-                    kaeru_ime::history::HistoryEntry {
-                        reading: "はし".into(),
-                        surface: "箸".into(),
-                        count: 2,
-                        last_used_unix: 1_700_000_000,
-                    },
-                    kaeru_ime::history::HistoryEntry {
-                        reading: "あめ".into(),
-                        surface: "飴".into(),
-                        count: 1,
-                        last_used_unix: 1_700_000_001,
-                    },
-                ],
-                bigrams: Vec::new(),
-            },
-        )
-        .unwrap();
-        assert_eq!(get_state().history_count, 2);
-        let after_del = delete_history_entry("あめ".into(), "飴".into()).unwrap();
-        assert_eq!(after_del.history_count, 1);
-        assert_eq!(after_del.history_entries[0].surface, "箸");
-        let cleared = clear_history().unwrap();
-        assert_eq!(cleared.history_count, 0);
 
         // Stats + reset_stats command
         let st_path = stats_path_for(&cfg_file);
@@ -686,7 +764,7 @@ mod tests {
             },
         )
         .unwrap();
-        let with_stats = get_state();
+        let with_stats = get_state().unwrap();
         assert_eq!(with_stats.stats.conversions, 5);
         assert!((with_stats.avg_response_ms - 50.0).abs() < 1e-6);
         let reset = reset_stats().unwrap();
@@ -694,6 +772,185 @@ mod tests {
         assert_eq!(reset.stats.commits, 0);
 
         std::env::remove_var("KAERU_IME_CONFIG");
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reject_plain_http_and_keep_pack_contents_out_of_webview() {
+        let error = download_pack("http://127.0.0.1/private-query").unwrap_err();
+        assert!(error.contains("https://"));
+        assert!(!error.contains("private-query"));
+        let mut config = UserConfig::default();
+        config.dict_packs.push(kaeru_ime::config::DictPackSource {
+            entries: vec![UserDictEntry {
+                reading: "かえる".into(),
+                surface: "蛙".into(),
+            }],
+            ..Default::default()
+        });
+        assert!(visible_config(&config).dict_packs[0].entries.is_empty());
+        assert_eq!(config.dict_packs[0].entries.len(), 1);
+        let source = &mut config.dict_packs[0];
+        source.entries.clear();
+        source.enabled = true;
+        source.entry_count = 1;
+        config.extra_dictionaries = vec!["packs/pack_0.tsv".into(), "packs/user.tsv".into()];
+        let mut disabled = config.clone();
+        disabled.dict_packs[0].enabled = false;
+        sync_existing_packs(std::path::Path::new("config.json"), &config, &mut disabled);
+        assert_eq!(disabled.extra_dictionaries, ["packs/user.tsv"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_commands_roundtrip_config_suggestions_and_tsv() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::process::Command;
+        let _guard = ENV_LOCK.lock().unwrap();
+        if std::env::var("KAERU_TEST_PID").ok().as_deref() != Some(&std::process::id().to_string())
+        {
+            let dir =
+                std::env::temp_dir().join(format!("kaeru_settings_keyring_{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let status = Command::new("dbus-run-session")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", &dir)
+                .env("XDG_RUNTIME_DIR", &dir)
+                .env("KAERU_IME_CONFIG", dir.join("config.json"))
+                .arg("--").args(["sh", "-ec", r#"
+                    export KAERU_TEST_PID=$$ KAERU_TEST_KEYRING=missing
+                    if command -v gnome-keyring-daemon >/dev/null; then
+                        printf 'synthetic' | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+                        export KAERU_TEST_KEYRING=ready
+                    fi
+                    exec "$1" --exact tests::settings_commands_roundtrip_config_suggestions_and_tsv
+                "#, "sh"]).arg(std::env::current_exe().unwrap())
+                .status().expect("Start a disposable Secret Service with dbus-run-session for settings tests");
+            fs::remove_dir_all(dir).unwrap();
+            assert!(status.success(), "Isolated settings test exited with {status}. Check dbus-run-session and gnome-keyring-daemon.");
+            return;
+        }
+        let cfg_file = default_config_path().unwrap();
+        let read = ["--live-conversion-read".into()];
+        let on = ["--live-conversion-on".into()];
+        let off = ["--live-conversion-off".into()];
+        assert_eq!(
+            live_conversion_exit(&[]),
+            None,
+            "plain launch opens Settings"
+        );
+        assert_eq!(live_conversion_exit(&read), Some(10), "default is off");
+        assert_eq!(live_conversion_exit(&["--unknown".into()]), Some(1));
+        assert_eq!(
+            live_conversion_exit(&["--live-conversion-on".into(), "other.json".into()]),
+            Some(1),
+            "reject extra arguments before accessing settings"
+        );
+        assert!(
+            !cfg_file.exists(),
+            "reading defaults must not save settings"
+        );
+        let initial = get_state().unwrap();
+        let mut cfg = initial.config.clone();
+        cfg.live_conversion_enabled = true;
+        cfg.show_candidates_on_second_space = false;
+        cfg.zero_query_prediction_enabled = false;
+        cfg.active_style_preset = "tech".into();
+        cfg.theme = "dark".into();
+        let result = save_config(cfg.clone(), initial.config.clone());
+        if std::env::var("KAERU_TEST_KEYRING").unwrap() == "missing" {
+            assert!(
+                result.is_err(),
+                "Missing Secret Service must prevent saving settings"
+            );
+            assert_eq!(live_conversion_exit(&on), Some(1));
+            assert!(!cfg_file.exists(), "Must not fall back to plaintext");
+            return;
+        }
+        let saved = result.unwrap();
+        assert!(saved.encrypted_settings);
+        assert!(!saved.plaintext.iter().any(|p| p == "config.json"));
+        let bootstrap = fs::read(&cfg_file).unwrap();
+        fs::write(&cfg_file, b"{}").unwrap();
+        assert!(get_state()
+            .unwrap()
+            .plaintext
+            .iter()
+            .any(|p| p == "config.json"));
+        fs::write(&cfg_file, bootstrap).unwrap();
+        assert_eq!(saved.config, cfg.sanitized());
+        assert!(!saved.preset_rules.is_empty());
+        assert!(save_config(initial.config.clone(), initial.config).is_err());
+
+        let old = cfg_file.with_file_name("history.json");
+        fs::write(&old, r#"{"version":2,"entries":[{"reading":"かえる","surface":"蛙","count":2},{"reading":"えき","surface":"駅","count":3}],"bigrams":[{"prev_surface":"蛙","reading":"えき","surface":"駅","count":2,"last_used_unix":1}]}"#).unwrap();
+        assert!(load_learning().unwrap().can_import);
+        let (kept, excluded, links, fingerprint) = preview_import().unwrap().unwrap();
+        assert_eq!((kept, excluded, links), (2, 0, 1));
+        assert!(import_legacy("stale".into()).is_err());
+        import_legacy(fingerprint).unwrap();
+        assert!(old.is_file());
+        let view = load_learning().unwrap();
+        assert_eq!(view.words.len(), 2);
+        assert_eq!(view.words[1].next[0].count, 2);
+        let suggestions = get_suggestions().unwrap();
+        assert_eq!(suggestions.len(), 1);
+        let original = UserDictEntry {
+            reading: suggestions[0].reading.clone(),
+            surface: suggestions[0].surface.clone(),
+        };
+        let approved = approve_suggestion(original, "ゆう".into(), "悠佑".into()).unwrap();
+        assert!(get_suggestions().unwrap().is_empty());
+        assert!(approved
+            .config
+            .user_dictionary
+            .iter()
+            .any(|e| e.reading == "ゆう" && e.surface == "悠佑"));
+        assert_eq!(
+            import_tsv("せいりゅう\t聖竜\t名詞\nゆう\t悠佑\t名詞\n".into()).unwrap(),
+            1
+        );
+        assert_eq!(
+            import_tsv("よみ,表記\nかえる,Kaeru IME\n".into()).unwrap(),
+            1
+        );
+        let exported = export_tsv().unwrap();
+        assert!(exported.contains("せいりゅう\t聖竜"));
+        assert!(exported.contains("ゆう\t悠佑"));
+        assert!(exported.contains("かえる\tKaeru IME"));
+        assert!(reset_learning(view.version).is_err());
+        delete_word(load_learning().unwrap().version, "えき".into(), "駅".into()).unwrap();
+        let view = load_learning().unwrap();
+        assert_eq!(view.words.len(), 1);
+        assert_eq!(view.words[0].surface, "蛙");
+        assert!(view.words[0].next.is_empty());
+        reset_learning(view.version).unwrap();
+        let empty = load_learning().unwrap();
+        assert!(empty.words.is_empty());
+        assert!(!empty.can_import);
+        assert_eq!(export_tsv().unwrap(), exported);
+
+        let mut reader = config_handle().unwrap();
+        let previous = get_state().unwrap().config;
+        assert_eq!(live_conversion_exit(&read), Some(11), "Settings saved on");
+        assert_eq!(live_conversion_exit(&off), Some(10));
+        assert!(reader.reload_if_changed(), "reload without a restart");
+        let mut expected = previous.clone();
+        expected.live_conversion_enabled = false;
+        assert_eq!(reader.get(), &expected, "change only live conversion");
+        assert_eq!(get_state().unwrap().config, expected);
+        assert_eq!(live_conversion_exit(&off), Some(1), "reject a stale click");
+        assert!(save_config(previous.clone(), previous.clone()).is_err());
+        assert_eq!(live_conversion_exit(&read), Some(10));
+        assert_eq!(live_conversion_exit(&on), Some(11));
+        assert_eq!(get_state().unwrap().config, previous);
+
+        fs::write(&cfg_file, b"invalid bootstrap").unwrap();
+        assert_eq!(live_conversion_exit(&off), Some(1), "save failed");
+        assert_eq!(live_conversion_exit(&read), Some(11), "keep saved value");
+        fs::write(cfg_file.with_file_name("vault/settings"), b"corrupt").unwrap();
+        assert_eq!(live_conversion_exit(&read), Some(1), "unreadable vault");
+        assert_eq!(live_conversion_exit(&on), Some(1), "never write defaults");
     }
 }

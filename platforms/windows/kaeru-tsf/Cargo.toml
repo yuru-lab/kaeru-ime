@@ -2,7 +2,7 @@
 
 [package]
 name = "kaeru-tsf"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Lightweight Windows Text Services Framework (TSF) COM DLL frontend for Kaeru IME"
@@ -29,6 +29,7 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Variant",

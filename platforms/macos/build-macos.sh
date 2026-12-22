@@ -231,9 +231,9 @@ if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.1</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>10</string>
     <key>CFBundleIconFile</key>
     <string>icon.icns</string>
     <key>NSHighResolutionCapable</key>

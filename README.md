@@ -48,9 +48,11 @@
 
 ### Windows 11（x64）
 
-1. [GitHub Releases](https://github.com/yuru-lab/kaeru-ime/releases) から **`KaeruIME-Setup-0.1.1-x64.exe`** をダウンロードします。
-2. ダブルクリックしてウィザードを進めます（再起動不要で導入・モデル取得・常駐起動まで完了します）。
+1. [GitHub Releases](https://github.com/yuru-lab/kaeru-ime/releases) から **`KaeruIME-Setup-0.2.0-x64.exe`** をダウンロードします。
+2. ダブルクリックしてウィザードを進めます。モデルの取得と常駐プロセスの起動も行います。
 3. `Win + Space` で **Kaeru IME** を選択して使い始めます。
+   更新前から開いていたアプリだけで旧メニューが出る場合は、作業を保存してそのアプリを終了し、開き直してください。読み込み済みの DLL が残ることがあります。
+4. タスクバーの「あ」または「A」を右クリックすると、「ライブ変換」を切り替えたり「Kaeru IME 設定...」を開いたりできます。変換方式は設定画面の「入力と変換」でも変更できます。
    <details>
    <summary>ZIP 版（ポータブル）を使う場合</summary>
 
@@ -70,7 +72,7 @@
 
    ```bash
    # .deb パッケージ
-   sudo apt install ./kaeru-ime_0.1.1_amd64.deb
+   sudo apt install ./kaeru-ime_0.2.0_amd64.deb
    ```
    ```bash
    # tar.gz アーカイブ
@@ -136,8 +138,8 @@ Hugging Face（[`Yurup/kaeru-models`](https://huggingface.co/Yurup/kaeru-models)
 | 対象 OS | コマンド | 出力（`dist/`） |
 | :--- | :--- | :--- |
 | macOS | `./kaeru.sh package` | `kaeru-ime-macos-<arch>.tar.gz` |
-| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.1.1-x64.exe` |
-| Linux | `./kaeru.sh package` | `kaeru-ime_0.1.1_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
+| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.2.0-x64.exe` |
+| Linux | `./kaeru.sh package` | `kaeru-ime_0.2.0_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
 
 ### 追加モデルの取得（`medium` / `small`）
 

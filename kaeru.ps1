@@ -24,9 +24,8 @@ Usage:
   .\kaeru.ps1 <command> [options]
 
 Commands:
-  build [-WithSettings]                 Build release kaeru-ime.exe & kaeru_tsf.dll
-                                        (auto-reuses C:\ProgramData\KaeruIME\kaeru-settings.exe
-                                         unless missing or -WithSettings is passed)
+  build [-WithSettings]                 Build the engine, TSF DLL and Settings together
+                                        (-WithSettings also reinstalls frontend dependencies)
   install [-SkipModelDownload]          Build & hot-swap into C:\ProgramData\KaeruIME (no reboot)
   installer [-WithSettings] [-Run]      Build single-file GUI Setup EXE in dist\ (runs if -Run)
   uninstall                             Uninstall Kaeru IME TSF & services
@@ -36,7 +35,7 @@ Commands:
   help                                  Show this help message
 
 Key Locations:
-  Output GUI Setup EXE  : dist\KaeruIME-Setup-0.1.1-x64.exe
+  Output GUI Setup EXE  : dist\KaeruIME-Setup-0.2.0-x64.exe
   Inno Setup Source     : platforms\windows\installer\kaeru-ime.iss
   TSF COM DLL Source    : platforms\windows\kaeru-tsf\
   Installed Directory   : C:\ProgramData\KaeruIME\
@@ -45,18 +44,17 @@ Key Locations:
 }
 
 function Invoke-KaeruSettingsBuild {
-    $distIndex = Join-Path $Root "apps\kaeru-settings\dist\index.html"
-    if (-not (Test-Path $distIndex) -or $WithSettings) {
-        Write-Host "[kaeru.ps1] Building Kaeru Settings frontend (apps\kaeru-settings)..." -ForegroundColor Cyan
-        Push-Location (Join-Path $Root "apps\kaeru-settings")
-        try {
-            & npm install
-            if ($LASTEXITCODE -ne 0) { throw "npm install failed with exit code $LASTEXITCODE" }
-            & npm run build
-            if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
-        } finally {
-            Pop-Location
+    Write-Host "[kaeru.ps1] Building Kaeru Settings frontend..." -ForegroundColor Cyan
+    Push-Location (Join-Path $Root "apps\kaeru-settings")
+    try {
+        if ($WithSettings -or -not (Test-Path "node_modules")) {
+            & npm ci
+            if ($LASTEXITCODE -ne 0) { throw "npm ci failed ($LASTEXITCODE). Check the npm output and retry the Settings build." }
         }
+        & npm run build
+        if ($LASTEXITCODE -ne 0) { throw "Settings frontend build failed ($LASTEXITCODE). Fix the npm errors before packaging." }
+    } finally {
+        Pop-Location
     }
     Write-Host "[kaeru.ps1] Building kaeru-settings.exe..." -ForegroundColor Cyan
     & cargo build --release -p kaeru-settings
@@ -74,19 +72,8 @@ function Invoke-KaeruBuild {
         & cargo build --release --manifest-path "platforms\windows\kaeru-tsf\Cargo.toml"
         if ($LASTEXITCODE -ne 0) { throw "cargo build kaeru-tsf failed with exit code $LASTEXITCODE" }
 
-        $settingsExe = Join-Path $Root "target\release\kaeru-settings.exe"
-        $installedSettings = "C:\ProgramData\KaeruIME\kaeru-settings.exe"
-        if ($WithSettings) {
-            Invoke-KaeruSettingsBuild
-        } elseif (-not (Test-Path $settingsExe)) {
-            if (Test-Path $installedSettings) {
-                New-Item -ItemType Directory -Force -Path (Split-Path $settingsExe) | Out-Null
-                Copy-Item -Force $installedSettings $settingsExe
-                Write-Host "[kaeru.ps1] Reused existing $installedSettings -> $settingsExe" -ForegroundColor DarkGray
-            } else {
-                Invoke-KaeruSettingsBuild
-            }
-        }
+        # The taskbar menu and Settings share the live conversion command protocol.
+        Invoke-KaeruSettingsBuild
     } finally {
         Pop-Location
     }
@@ -112,7 +99,7 @@ switch ($Command) {
         Invoke-KaeruBuild
         $builder = Join-Path $Root "scripts\release\build-windows-installer.ps1"
         & $builder
-        $setupExe = Join-Path $Root "dist\KaeruIME-Setup-0.1.1-x64.exe"
+        $setupExe = Join-Path $Root "dist\KaeruIME-Setup-0.2.0-x64.exe"
         Write-Host ""
         Write-Host "[kaeru.ps1] Installer ready: $setupExe" -ForegroundColor Green
         if ($Run) {

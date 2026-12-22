@@ -26,8 +26,17 @@ interface DictPackSource {
   last_updated_unix: number;
 }
 
-interface HistoryEntry extends UserDictEntry {
+interface Word extends UserDictEntry {
   count: number;
+  last_used_unix: number;
+  next: { surface: string; count: number }[];
+}
+
+interface Learning {
+  version: string;
+  words: Word[];
+  legacy: boolean;
+  can_import: boolean;
 }
 
 interface LocalStats {
@@ -52,8 +61,8 @@ interface UserConfig {
   prediction_enabled: boolean;
   prediction_ai_rerank: boolean;
   prediction_debounce_ms: number;
-  learning_history_enabled: boolean;
-  history_limit: number;
+  private_enabled: boolean;
+  learning_limit: number;
   ai_rerank_enabled: boolean;
   active_model: string;
   live_conversion_enabled: boolean;
@@ -69,7 +78,6 @@ interface UserConfig {
   dict_packs: DictPackSource[];
   suggest_compounds: boolean;
   suggestion_limit: number;
-  notify_compound_suggestions: boolean;
   active_style_preset: string;
   style_profiles: StyleProfile[];
   max_candidates: number;
@@ -84,9 +92,9 @@ interface InstalledAssetInfo {
 }
 
 interface AppState {
+  encrypted_settings: boolean;
+  plaintext: string[];
   config: UserConfig;
-  suggestions: UserDictEntry[];
-  history_entries: HistoryEntry[];
   stats: LocalStats;
   avg_response_ms: number;
   installed_assets: InstalledAssetInfo[];
@@ -96,7 +104,7 @@ const pages = {
   input: ["入力と変換", "keyboard"],
   dict: ["ユーザー辞書", "book"],
   style: ["表記統一", "letter-case"],
-  history: ["学習履歴", "clock"],
+  learning: ["学習", "clock"],
   settings: ["詳細設定", "adjustments-horizontal"],
 };
 type Page = keyof typeof pages;
@@ -104,7 +112,7 @@ type Page = keyof typeof pages;
 const app = document.querySelector<HTMLElement>("#app")!;
 const main = document.querySelector("main")!;
 const toast = document.querySelector<HTMLElement>("#toast")!;
-let state: AppState;
+let state: AppState | undefined;
 let page: Page = "input";
 const darkMode = matchMedia("(prefers-color-scheme: dark)");
 let busy = false;
@@ -112,6 +120,10 @@ let toastTimer: number;
 let ruleIndex = -1;
 let search = "";
 let offset = 0;
+let generation = 0;
+let learning: Learning | undefined;
+let suggestions: UserDictEntry[] = [];
+let loadError = "";
 
 function esc(value: string) {
   return value.replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]!);
@@ -138,13 +150,16 @@ function select(label: string, name: string, value: string | number | boolean, c
 
 function numberField(label: string, key: keyof UserConfig, min: number, max: number) {
   return `<label class="setting">${label}
-    <input type="number" name="${key}" required min="${min}" max="${max}" value="${state.config[key]}"></label>`;
+    <input type="number" name="${key}" required min="${min}" max="${max}" value="${state!.config[key]}"></label>`;
 }
 
 function inputPage(c: UserConfig) {
   const live = c.live_conversion_enabled;
   const ai = c.ai_rerank_enabled && c.active_model !== "none";
   return `
+    <div class="group">
+      ${toggle("<span>Private<small>オンにすると、学習データを使わず、新しい入力からも学習しません。</small></span>", "private_enabled", c.private_enabled)}
+    </div>
     <fieldset><legend>変換方式</legend>
       <div class="group">
         <label class="setting"><span>通常変換<small>スペースキーで変換</small></span>
@@ -168,7 +183,7 @@ function inputPage(c: UserConfig) {
         ${select("優先するモデル", "active_model", c.active_model,
           { kaeru_large: "Kaeru Large", kaeru_medium: "Kaeru Medium", kaeru_small: "Kaeru Small" })}
         ${numberField("変換候補の上限", "max_candidates", 4, 64)}
-        ${select("CPUスレッド数", "v2_threads", c.v2_threads, { 1: "1", 2: "2", 4: "4" })}
+        ${select("CPUスレッド数の上限", "v2_threads", c.v2_threads, { 1: "1", 2: "2", 4: "4" })}
         ${toggle("GPUを使う（対応環境のみ）", "gpu_offload", c.gpu_offload)}
         <p>モデルやCPU・GPUの変更は、変換エンジンの再起動後に反映されます。</p>` : ""}
     </div></section>`;
@@ -186,8 +201,9 @@ function dictionaryPage(s: AppState) {
       <button class="primary">登録</button>
     </form>
     ${listSection("辞書")}
-    ${s.suggestions.length ? `<section><h2>登録候補</h2><div class="group">
-      ${s.suggestions.map((item, i) => `
+    ${loadError}
+    ${suggestions.length ? `<section><h2>登録候補</h2><div class="group">
+      ${suggestions.map((item, i) => `
         <form data-suggestion="${i}">
           ${textField("reading", "よみ", item.reading)}${textField("surface", "表記", item.surface)}
           <button class="primary">登録</button><button type="button" data-dismiss="${i}">見送る</button>
@@ -198,8 +214,7 @@ function dictionaryPage(s: AppState) {
         <button id="import">TSV・CSVを読み込む</button><button id="copy">TSVをコピー</button>
       </div>
       ${toggle("単語の登録を提案", "suggest_compounds", c.suggest_compounds)}
-      ${c.suggest_compounds ? numberField("登録候補の上限", "suggestion_limit", 1, 50)
-        + toggle("登録候補を通知", "notify_compound_suggestions", c.notify_compound_suggestions) : ""}
+      ${c.suggest_compounds ? numberField("登録候補の上限", "suggestion_limit", 1, 50) : ""}
     </div></section>
     <section><h2>オンライン辞書</h2><div class="group">
       <form id="pack">
@@ -223,23 +238,21 @@ function dictionaryPage(s: AppState) {
 }
 
 function listSection(title: string) {
-  return `<section class="group list"><input type="search" placeholder="よみ・表記で検索" aria-label="${title}を検索" value="${esc(search)}">
+  return `<section class="group list"><input type="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="よみ・表記で検索" aria-label="${title}を検索" value="${esc(search)}">
     <div id="entries">${entries()}</div></section>`;
 }
 
 function entries() {
-  const history = page === "history";
-  const items = history ? state.history_entries : state.config.user_dictionary;
+  const items: (Word | UserDictEntry)[] = learning?.words ?? state!.config.user_dictionary;
   const results = items.map((item, index) => ({ item, index }))
     .filter(({ item }) => item.reading.includes(search) || item.surface.includes(search));
   const size = 10;
   const total = results.length;
-  if (!total) return `<p class="empty">${search ? "一致する単語がありません" : history ? "学習履歴はまだありません" : "登録した単語がここに表示されます"}</p>`;
+  if (!total) return `<p class="empty">${search ? "一致する単語がありません" : learning ? "学習した単語はまだありません" : "登録した単語がここに表示されます"}</p>`;
   offset = Math.min(offset, Math.floor((total - 1) / size) * size);
-  return `<table><thead><tr><th>よみ</th><th>表記</th>${history ? "<th>回数</th>" : ""}<th>${total} 件</th></tr></thead>
+  return `<table><thead><tr><th>よみ</th><th>表記</th>${learning ? "<th>使用回数</th><th>最終使用</th>" : ""}<th>${total} 件</th></tr></thead>
     <tbody>${results.slice(offset, offset + size).map(({ item, index }) => `
-      <tr><td>${esc(item.reading)}</td><td><b>${esc(item.surface)}</b></td>
-      ${"count" in item ? `<td>${item.count}</td>` : ""}
+      <tr><td>${esc(item.reading)}</td>${"next" in item ? wordCells(item) : `<td><b>${esc(item.surface)}</b></td>`}
       <td><button class="danger" data-delete="${index}" aria-label="${esc(item.surface)}を削除">削除</button></td></tr>`).join("")}</tbody>
     </table>${total > size ? `<div class="pager">
       <button data-offset="${offset - size}" ${!offset ? "disabled" : ""}>前へ</button>
@@ -247,15 +260,82 @@ function entries() {
       <button data-offset="${offset + size}" ${offset + size >= total ? "disabled" : ""}>次へ</button></div>` : ""}`;
 }
 
-function historyPage(s: AppState) {
-  const c = s.config;
+const dateFormat = new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium", timeStyle: "short" });
+
+function wordCells(item: Word) {
+  const surface = esc(item.surface);
+  const last = new Date(item.last_used_unix * 1000);
+  const when = item.last_used_unix && Number.isFinite(last.getTime()) ? dateFormat.format(last) : "不明";
+  return `<td>${item.next.length ? `<details><summary>${surface}</summary>
+    ${item.next.map(n => `<small>次の語　${esc(n.surface)}（${n.count}回）</small>`).join("")}</details>` : surface}</td>
+    <td>${item.count}回</td><td>${when}</td>`;
+}
+
+function learningPage(c: UserConfig) {
+  if (c.private_enabled) return "<p>Private がオンのため、学習データを表示しません。</p>";
+  if (!learning) return loadError || "<p>読み込み中…</p>";
   return `
-    <div class="group">
-      ${toggle("変換履歴を学習する", "learning_history_enabled", c.learning_history_enabled)}
-      ${numberField("保存する履歴の上限", "history_limit", 100, 5000)}
-    </div>
-    ${listSection("学習履歴")}
-    ${s.history_entries.length ? '<button class="danger" id="clear">履歴をすべて削除</button>' : ""}`;
+    <p>よく使う単語とそのつながりを、この端末での変換や予測に使います。</p>
+    ${learning.legacy ? `<div class="group"><div class="setting">旧版の履歴が平文で残っています。
+      ${learning.can_import ? '<button id="preview">移行内容を確認</button>' : ""}</div></div>` : ""}
+    ${listSection("学習した単語")}
+    <section><div class="group"><div class="setting"><span>学習のリセット</span>
+      <button id="reset-learning" class="danger" ${learning.words.length ? "" : "disabled"}>すべてリセット</button>
+    </div></div></section>`;
+}
+
+function confirmLearning(command: "delete_word" | "reset_learning" | "import_legacy", args: Record<string, unknown>,
+                         question: string, impact: string, action: string) {
+  const dialog = document.createElement("dialog");
+  dialog.setAttribute("aria-labelledby", "question");
+  dialog.setAttribute("aria-describedby", "impact");
+  dialog.innerHTML = `<h2 id="question">${esc(question)}</h2><p id="impact">${esc(impact)}</p>
+    <form method="dialog"><button autofocus>キャンセル</button>
+      <button value="yes" class="${command === "import_legacy" ? "primary" : "danger"}">${action}</button></form>`;
+  document.body.append(dialog);
+  const view = learning;
+  dialog.onclose = () => {
+    dialog.remove();
+    if (dialog.returnValue !== "yes" || !view || view !== learning) return;
+    void run(async () => {
+      try {
+        await invoke(command, args);
+      } catch (error) {
+        if (learning === view) notify(`操作は未完了です。一覧を確認して再試行してください。 ${error}`, true);
+      }
+      if (learning === view) {
+        clearPersonal();
+        render();
+      }
+    });
+  };
+  dialog.showModal();
+}
+
+async function manageLearning(button: HTMLButtonElement) {
+  if (!learning) return;
+  const { words, version } = learning;
+  if (button.id === "preview") {
+    const view = learning;
+    const preview = await invoke<[number, number, number, string] | null>("preview_import");
+    if (view !== learning) return;
+    await refresh();
+    if (view !== learning) return;
+    if (!preview) return notify("移行元が変わりました。学習を開き直して再試行してください。", true);
+    const [kept, excluded, links, fingerprint] = preview;
+    return confirmLearning("import_legacy", { fingerprint }, "旧版の履歴を移行しますか？",
+      `重複をまとめた ${kept} 語と、つながり ${links} 件を移行します。使用回数がない行、単語として確認できない行や機密情報の疑いがある行は除外します（${excluded} 件）。旧版の平文ファイルは削除しません。`, "移行する");
+  }
+  const impact = "関連する登録提案も消えます。ユーザー辞書は残ります。この操作は取り消せません。";
+  if (button.id === "reset-learning" && words.length) {
+    return confirmLearning("reset_learning", { version }, "学習をすべてリセットしますか？",
+      "検索条件にかかわらず、すべての単語とつながりを削除します。" + impact, "すべてリセット");
+  }
+  const word = words[Number(button.dataset.delete)];
+  if (!word) return;
+  const { reading, surface } = word;
+  confirmLearning("delete_word", { version, reading, surface }, `「${surface}」（${reading}）を削除しますか？`,
+    "この単語と前後のつながりを削除します。" + impact, "削除");
 }
 
 function profile(c: UserConfig) {
@@ -309,6 +389,10 @@ function settingsPage(s: AppState) {
       ${(Object.keys(plugins) as (keyof RewriterConfig)[]).map(key =>
         toggle(plugins[key], key, c.rewriters[key])).join("")}
     </div></section>
+    <section><h2>個人データの保護</h2><div class="group">
+      <p>${s.encrypted_settings ? "設定は暗号化されています。" : "設定は次の保存時に暗号化されます。"}学習データは暗号化して保存します。</p>
+      ${s.plaintext.length ? `<p>旧版の平文ファイルが残っています。自動で削除しません。<br>${s.plaintext.map(esc).join("、")}</p>` : ""}
+    </div></section>
     <section><h2>この端末の統計</h2><div class="group">
       <p>変換 ${s.stats.conversions} 回　確定 ${s.stats.commits} 回　AI変換 ${s.stats.ai_reranks} 回</p>
       ${s.stats.response_samples ? `<p>平均応答時間 ${s.avg_response_ms.toFixed(1)} ms</p>` : ""}
@@ -317,68 +401,130 @@ function settingsPage(s: AppState) {
 }
 
 function applyTheme() {
+  if (!state) return;
   const theme = state.config.theme;
   document.documentElement.dataset.theme = theme === "system" ? (darkMode.matches ? "dark" : "light") : theme;
 }
 
 function render(navigate = false) {
-  const c = state.config;
+  if (!state) return;
+  const current = state;
+  const c = current.config;
+  if (c.private_enabled && (learning || suggestions.length)) clearPersonal();
   applyTheme();
   const focus = document.activeElement;
   const position = navigate ? 0 : main.scrollTop;
   const content = {
     input: () => inputPage(c),
-    dict: () => dictionaryPage(state),
+    dict: () => dictionaryPage(current),
     style: () => stylePage(c),
-    history: () => historyPage(state),
-    settings: () => settingsPage(state),
+    learning: () => learningPage(c),
+    settings: () => settingsPage(current),
   };
   main.innerHTML = `<h1>${pages[page][0]}</h1>${content[page]()}`;
   main.scrollTop = position;
   if (!navigate && (focus instanceof HTMLInputElement || focus instanceof HTMLSelectElement) && focus.name) {
     const selected = focus.type === "radio" ? ":checked" : "";
-    main.querySelector<HTMLElement>(`[name="${focus.name}"]${selected}`)?.focus({ preventScroll: true });
+    const target = main.querySelector<HTMLElement>(`[name="${focus.name}"]${selected}`)
+      ?? main.querySelector<HTMLElement>("[name=live_conversion_enabled]:checked");
+    target?.focus({ preventScroll: true });
   }
   for (const button of app.querySelectorAll<HTMLButtonElement>("nav button")) {
     button.setAttribute("aria-current", button.value === page ? "page" : "false");
   }
 }
 
-function showPage(next: Page) {
-  page = next;
+function clearPersonal() {
+  generation++;
+  document.querySelector("dialog")?.remove();
+  learning = undefined;
+  suggestions = [];
+  loadError = "";
   offset = 0;
   search = "";
+}
+
+function showPage(next: Page) {
+  clearPersonal();
+  page = next;
   ruleIndex = -1;
   render(true);
   if (page !== "input") void refresh();
 }
 
-function editing() {
+function editing(fresh: UserConfig) {
+  if (page === "input" && fresh.live_conversion_enabled !== state?.config.live_conversion_enabled) {
+    // Only a number field can have an unfinished edit on this page.
+    const number = main.querySelector<HTMLInputElement>("input[type=number]:focus");
+    return number && (number.validity.badInput || number.value !== number.defaultValue);
+  }
   return main.querySelector("form:focus-within, input:focus, select:focus") ||
     [...main.querySelectorAll<HTMLInputElement>("form input")].some(el => el.value !== el.defaultValue);
 }
 
 async function refresh() {
-  if (!state || busy || document.hidden || editing()) return;
-  const previous = state;
+  if (!state || document.hidden) return;
+  let request = ++generation;
+  let gotState = false;
   try {
     const fresh = await invoke<AppState>("get_state");
-    if (busy || previous !== state || editing()) return;
-    if (JSON.stringify(fresh) === JSON.stringify(state)) return;
-    state = fresh;
+    if (request !== generation) return;
+    const privacyChanged = fresh.config.private_enabled !== state.config.private_enabled;
+    gotState = true;
+    if (privacyChanged) {
+      clearPersonal();
+      request = generation;
+    }
+    if (privacyChanged || (!busy && !editing(fresh.config) && JSON.stringify(fresh) !== JSON.stringify(state))) {
+      state = fresh;
+      render();
+    }
+    if (busy || state.config.private_enabled || document.hidden) return;
+    if (page === "learning") {
+      const result = await invoke<Learning>("load_learning");
+      if (request !== generation || (learning?.version === result.version && learning.legacy === result.legacy)) return;
+      document.querySelector("dialog")?.remove();
+      if (learning && document.activeElement?.matches("input[type=search]")) {
+        learning = result;
+        document.getElementById("entries")!.innerHTML = entries();
+        main.querySelector<HTMLButtonElement>("#reset-learning")!.disabled = !result.words.length;
+        return;
+      }
+      learning = result;
+    } else if (page === "dict") {
+      const result = await invoke<UserDictEntry[]>("get_suggestions");
+      if (request !== generation || (JSON.stringify(suggestions) === JSON.stringify(result) && !loadError)) return;
+      suggestions = result;
+    } else return;
+    loadError = "";
     render();
   } catch (error) {
-    notify(String(error), true);
+    if (request !== generation) return;
+    if (!gotState) return lockSettings(error);
+    clearPersonal();
+    loadError = `<p role="alert">読み込みは未完了です。 ${esc(String(error))} <button id="retry">再試行</button></p>`;
+    if (page === "learning" || page === "dict") render();
+    else notify(String(error), true);
   }
 }
 
-async function save(config: UserConfig, message = "保存しました") {
-  state = await invoke<AppState>("save_config", { config });
+async function updateState(command: string, args?: Record<string, unknown>) {
+  const previous = state;
+  const result = await invoke<AppState>(command, args);
+  if (!state || state !== previous) return false;
+  generation++;
+  state = result;
   render();
-  notify(message);
+  return true;
+}
+
+async function save(config: UserConfig, message = "保存しました") {
+  if (!state) return;
+  if (await updateState("save_config", { config, previous: state.config })) notify(message);
 }
 
 async function change(control: HTMLInputElement | HTMLSelectElement) {
+  if (!state) return;
   const c = structuredClone(state.config);
   const key = control.name;
   const value = control.value;
@@ -386,8 +532,7 @@ async function change(control: HTMLInputElement | HTMLSelectElement) {
     const file = control.files?.[0];
     if (!file) return;
     const added = await invoke<number>("import_tsv", { tsv: await file.text() });
-    state = await invoke<AppState>("get_state");
-    render();
+    if (!await updateState("get_state")) return;
     return notify(`${added} 語を読み込みました`);
   }
   if (control instanceof HTMLInputElement && control.type === "checkbox") {
@@ -408,13 +553,8 @@ async function change(control: HTMLInputElement | HTMLSelectElement) {
       control.value = String(c[key as keyof UserConfig]);
       return;
     }
-    if (key === "history_limit" && Number(value) < state.history_entries.length &&
-        !confirm("上限を超えた古い履歴は削除されます。変更しますか？")) {
-      control.value = String(c.history_limit);
-      return;
-    }
-    if (key === "suggestion_limit" && Number(value) < state.suggestions.length &&
-        !confirm("上限を超えた登録候補は削除されます。変更しますか？")) {
+    if (key === "suggestion_limit" && Number(value) < suggestions.length &&
+        !confirm("上限を超えた登録候補は表示されなくなります。変更しますか？")) {
       control.value = String(c.suggestion_limit);
       return;
     }
@@ -431,6 +571,7 @@ async function change(control: HTMLInputElement | HTMLSelectElement) {
 }
 
 async function submit(form: HTMLFormElement) {
+  if (!state) return;
   const c = structuredClone(state.config);
   const data = new FormData(form);
   const field = (name: string) => String(data.get(name) ?? "").trim();
@@ -439,8 +580,7 @@ async function submit(form: HTMLFormElement) {
   if (form.dataset.suggestion !== undefined || form.id === "word") {
     if (!reading || !surface) return notify("よみと表記を入力してください", true);
     if (form.dataset.suggestion !== undefined) {
-      state = await invoke<AppState>("approve_suggestion", { index: Number(form.dataset.suggestion), reading, surface });
-      render();
+      if (!await updateState("approve_suggestion", { original: suggestions[Number(form.dataset.suggestion)], reading, surface })) return;
       return notify("単語を登録しました");
     }
     if (c.user_dictionary.some(e => e.reading === reading && e.surface === surface)) {
@@ -477,6 +617,7 @@ async function submit(form: HTMLFormElement) {
 }
 
 async function click(button: HTMLButtonElement) {
+  if (!state) return;
   const d = button.dataset;
   const id = button.id;
   if (d.offset !== undefined) {
@@ -484,6 +625,8 @@ async function click(button: HTMLButtonElement) {
     render();
     return main.querySelector("table")?.scrollIntoView({ block: "start" });
   }
+  if (id === "retry") return showPage(page);
+  if (page === "learning") return manageLearning(button);
   if (id === "import") return document.getElementById("file")!.click();
   if (id === "copy") {
     await navigator.clipboard.writeText(await invoke<string>("export_tsv"));
@@ -517,42 +660,42 @@ async function click(button: HTMLButtonElement) {
     ruleIndex = -1;
     return save(c);
   }
-  if (d.delete !== undefined && page === "history") {
-    const { reading, surface } = state.history_entries[Number(d.delete)];
-    state = await invoke<AppState>("delete_history_entry", { reading, surface });
-  } else if (id === "clear") {
-    if (!confirm("学習履歴をすべて削除しますか？ この操作は取り消せません。")) return;
-    state = await invoke<AppState>("clear_history");
-  } else if (id === "reset") {
+  if (id === "reset") {
     if (!confirm("この端末の統計をリセットしますか？")) return;
-    state = await invoke<AppState>("reset_stats");
+    await updateState("reset_stats");
   } else if (d.dismiss !== undefined) {
-    state = await invoke<AppState>("dismiss_suggestion", { index: Number(d.dismiss) });
+    await updateState("dismiss_suggestion", { original: suggestions[Number(d.dismiss)] });
   } else if (id === "updateAll" || d.update !== undefined) {
     notify("辞書を更新しています…");
-    state = id === "updateAll" ? await invoke<AppState>("update_all_dict_packs")
-      : await invoke<AppState>("update_dict_pack", { index: Number(d.update) });
-    notify("辞書を更新しました");
-  } else return;
-  render();
+    const updated = id === "updateAll" ? await updateState("update_all_dict_packs")
+      : await updateState("update_dict_pack", { index: Number(d.update) });
+    if (updated) notify("辞書を更新しました");
+  }
 }
 
 async function run(action: () => Promise<void>, restore = false) {
-  if (busy) return notify("処理中です。完了後にもう一度お試しください");
+  if (busy) {
+    if (restore) render();
+    return notify("処理中です。完了後にもう一度お試しください");
+  }
+  generation++;
   busy = true;
+  let failed = false;
   try {
     await action();
   } catch (error) {
-    notify(String(error), true);
+    failed = true;
+    if (state) notify(String(error), true);
     if (restore) render();
   } finally {
     busy = false;
+    if (failed || !loadError && (page === "dict" || (page === "learning" && !learning))) void refresh();
   }
 }
 
 app.addEventListener("click", event => {
   const button = (event.target as Element).closest("button");
-  if (!button || (button.form && button.type === "submit")) return;
+  if (!state || !button || (button.form && button.type === "submit")) return;
   if (button.closest("nav")) return showPage(button.value as Page);
   void run(() => click(button));
 });
@@ -580,20 +723,32 @@ async function start() {
   document.querySelector("nav")!.innerHTML = Object.entries(pages).map(([key, [label, icon]]) =>
     `<button value="${key}"><img src="/icons/${icon}.png" alt="">${label}</button>`).join("");
   render();
+  darkMode.addEventListener("change", applyTheme);
+  window.addEventListener("focus", refresh);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) return void refresh();
+    if (page === "learning" || page === "dict") {
+      clearPersonal();
+      render();
+    }
+  });
+  window.setInterval(refresh, 3000);
   const c = state.config;
   if (c.auto_update_dicts && c.dict_packs.some(pack => pack.enabled)) {
     notify("オンライン辞書を更新しています…");
     await run(async () => {
-      state = await invoke<AppState>("update_all_dict_packs");
-      render();
-      notify("辞書を更新しました");
+      if (await updateState("update_all_dict_packs")) notify("辞書を更新しました");
     });
   }
-  darkMode.addEventListener("change", applyTheme);
-  window.addEventListener("focus", refresh);
-  window.setInterval(() => {
-    if (page === "history" || page === "dict") void refresh();
-  }, 3000);
 }
 
-void start().catch(error => main.textContent = `設定を読み込めませんでした。 ${error}`);
+function lockSettings(error: unknown) {
+  clearPersonal();
+  state = undefined;
+  document.querySelector("nav")!.replaceChildren();
+  main.innerHTML = `<p role="alert">設定を読み込めないため、個人データの利用を停止しました。 ${esc(String(error))}
+    保存先と鍵のロックを確認してください。</p><button>再試行</button>`;
+  main.querySelector("button")!.onclick = () => window.location.reload();
+}
+
+void start().catch(lockSettings);

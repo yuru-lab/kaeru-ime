@@ -8,10 +8,14 @@ fn sample_action(handled: bool, mode: InputModeKind, commit: Option<&str>) -> Ib
         dismiss_ui: false,
         delete_surrounding_chars: 0,
         delete_expected_text: None,
+        commit_id: None,
+        allow_host_text: false,
+        privacy_generation: 1,
         commit_text: commit.map(str::to_string),
         preedit: PreeditView::default(),
         lookup: LookupView::default(),
         poll_after_ms: None,
+        poll_id: None,
         state: InputStateSync {
             mode,
             direct_mode: false,
@@ -557,25 +561,25 @@ fn commit_requires_existing_composition_prevents_async_server_duplicate_without_
 {
     // 1. Server commit scheduled while a non-ghost composition is active MUST require existing
     //    composition so OnCompositionTerminated/OnSetFocus/Deactivate before async DoEditSession
-    //    never falls through to InsertTextAtSelection and duplicates committed text.
+    //    never falls through to insertion at the selection and duplicates committed text.
     assert!(
         commit_requires_existing_composition(false, true, true, false),
         "Server commit against an active non-ghost composition MUST set only_if_composing=true \
-         to prevent duplicate InsertTextAtSelection if deferred asynchronously (invariant #5)"
+         to prevent duplicate insertion at the selection if deferred asynchronously (invariant #5)"
     );
 
     // 2. Rapid subsequent Idle literal commit (e.g. Shift+Space -> "　") queued behind an already
-    //    queued async composition commit MUST still insert via InsertTextAtSelection.
+    //    queued async composition commit MUST still insert via insertion at the selection.
     assert!(
         !commit_requires_existing_composition(false, true, true, true),
         "Subsequent Idle literal commit while async_commit_queued=true must NOT be suppressed"
     );
 
     // 3. Normal Idle literal commit / ZeroQueryAccept / Direct English Tab suffix with no active
-    //    composition MUST insert via InsertTextAtSelection.
+    //    composition MUST insert via insertion at the selection.
     assert!(
         !commit_requires_existing_composition(false, true, false, false),
-        "Idle literal commit without active composition must allow InsertTextAtSelection"
+        "Idle literal commit without active composition must allow insertion at the selection"
     );
 
     // 4. Explicit local recovery ALWAYS requires existing composition even if async_commit_queued.
@@ -594,22 +598,166 @@ fn commit_requires_existing_composition_prevents_async_server_duplicate_without_
         "Preedit-only updates without commit_text do not require existing composition"
     );
 
-    // 6. next_async_commit_queued arms ONLY when a composition commit was deferred (!session_ran)
-    //    and clears on sync execution (including sync ConvertingPartialCommit) or empty composition.
+    // Derive pending status from the queue, including after a synchronous partial commit.
+    let mut edits = EditQueue::default();
+    let mut generation = EditGeneration::default();
+    let mut edit = |text| PendingEdit {
+        action: sample_action(true, InputModeKind::Idle, text),
+        generation: generation.next_render(),
+        only_if_composing: false,
+    };
+    let a = edit(Some("甲"));
+    let owner = a.generation;
+    assert!(edits.enqueue(a));
+    assert!(edits.has_commit());
+    assert!(!edits.enqueue(edit(None)));
+    assert!(!edits.enqueue(edit(Some("乙"))), "B must not request a sync lock ahead of deferred A");
+    for expected in ["甲", "乙"] {
+        let write = edits.take(owner).unwrap();
+        assert!(!write.only_if_composing);
+        assert_eq!(write.action.commit_text.as_deref(), Some(expected));
+    }
+    assert!(edits.take(owner).is_none());
+    assert!(!edits.has_commit());
+    let next = edit(Some("丙"));
+    let next_owner = next.generation;
+    assert!(edits.enqueue(next));
+    assert!(edits.take(owner).is_none());
+    assert!(!edits.abandon(owner));
+    assert!(edits.abandon(next_owner));
+    assert!(!edits.has_commit());
+    assert!(edits.take(next_owner).is_none());
+}
+
+#[test]
+fn direct_typing_stays_native_while_tab_can_accept_consecutive_predictions() {
+    for can_io in [false, true] {
+        for key in [ImeKey::Char('a'), ImeKey::Char('Z'), ImeKey::DigitSelect(0, '1'),
+                    ImeKey::Space, ImeKey::Backspace, ImeKey::Enter] {
+            let mods = ImeModifiers { shift: key == ImeKey::Char('Z'), ..Default::default() };
+            assert!(observe_direct_key(key, mods));
+            assert!(!decide_test_key_down(InputModeKind::Idle, true, false, false, can_io, key, mods).eat_key);
+            assert!(!observe_direct_key(key, ImeModifiers { ctrl: true, ..mods }));
+        }
+    }
+    for (mode, direct) in [(InputModeKind::Idle, true), (InputModeKind::ZeroQuery { expanded: false }, false)] {
+        let mods = ImeModifiers::default();
+        assert!(decide_test_key_down(mode, direct, false, false, true, ImeKey::Tab, mods).eat_key);
+        assert!(!observe_direct_key(ImeKey::Tab, mods));
+        assert!(!commit_requires_existing_composition(false, true, false, false));
+    }
+}
+
+#[test]
+fn poll_and_lookup_ids_survive_wire_decode_without_truncation() {
+    let line = r#"{"handled":false,"poll_after_ms":10,"poll_id":18446744073709551615,"lookup":{"visible":true,"page_size":8,"cursor_pos":0,"candidate_id":4294967297}}"#;
+    let action = parse_action_response(line).unwrap();
+    let wire = serde_json::to_value(action).unwrap();
+    assert_eq!(wire["poll_id"], u64::MAX);
+    assert_eq!(wire["lookup"]["candidate_id"], 4_294_967_297_u64);
+}
+
+#[test]
+fn stale_timer_does_not_take_the_current_poll() {
+    let mut timer = Some((23, Some(4_294_967_297)));
+    assert_eq!(take_poll(&mut timer, 22), None);
+    assert_eq!(take_poll(&mut timer, 23), Some(Some(4_294_967_297)));
+    assert_eq!(take_poll(&mut timer, 23), None);
+    assert_eq!(take_poll(&mut Some((24, None)), 24), Some(None));
+}
+
+#[test]
+fn popup_click_requires_a_painted_page_and_a_real_row() {
+    let page = LookupView {
+        visible: true,
+        page_size: 2,
+        cursor_pos: 2,
+        candidates: vec!["a".into(), "b".into(), "c".into()],
+        ..LookupView::default()
+    };
+    assert!(!page.accepts_click(0, None, 21), "page is awaiting paint");
     assert!(
-        next_async_commit_queued(false, true, true, false, true),
-        "Deferred commit against an active composition MUST set async_commit_queued=true"
+        !page.accepts_click(0, Some(20), 19),
+        "queued for the previous page"
     );
     assert!(
-        !next_async_commit_queued(false, true, true, true, true),
-        "Synchronous commit (including partial commit that opens a new composition) MUST NOT set async_commit_queued"
+        !page.accepts_click(0, Some(20), 20),
+        "same tick is ambiguous"
     );
     assert!(
-        !next_async_commit_queued(true, true, false, false, false),
-        "async_commit_queued clears when no composition remains"
+        !page.accepts_click(1, Some(20), 21),
+        "footer on the last page"
     );
     assert!(
-        next_async_commit_queued(true, true, true, false, true),
-        "Subsequent deferred literal preserves async_commit_queued while original commit is pending"
+        page.accepts_click(0, Some(20), 21),
+        "first row on the last page"
     );
+    assert!(page.accepts_click(0, Some(i32::MAX), i32::MIN), "tick wrap");
+}
+
+#[test]
+fn deferred_poll_cannot_overwrite_newer_text_but_a_queued_commit_survives() {
+    let mut current = EditGeneration::default();
+    let poll = current.next_render();
+    assert!(poll.allows(current, true, false));
+    current.next_render();
+    assert!(
+        !poll.allows(current, true, false),
+        "a new render supersedes the poll"
+    );
+    assert!(
+        poll.allows(current, true, true),
+        "same-field commits must run in order"
+    );
+}
+
+#[test]
+fn blocked_fields_and_context_round_trips_reject_every_deferred_edit() {
+    let mut current = EditGeneration::default();
+    let queued = current.next_render();
+    for commit in [false, true] {
+        assert!(
+            !queued.allows(current, false, commit),
+            "disabled or sensitive target"
+        );
+    }
+    current.change_context();
+    current.change_context();
+    for commit in [false, true] {
+        assert!(
+            !queued.allows(current, true, commit),
+            "A to B to A must invalidate old work"
+        );
+    }
+}
+
+#[test]
+fn guarded_replacement_checks_scalar_count_before_using_utf16_range() {
+    let mut action = sample_action(true, InputModeKind::Idle, Some("新しい文"));
+    action.delete_surrounding_chars = 2;
+    assert!(action.replacement_guard().is_none());
+    action.delete_expected_text = Some("𠮷野".into());
+    assert_eq!(
+        action.replacement_guard(),
+        Some(vec![0xd842, 0xdfb7, 0x91ce])
+    );
+    action.delete_surrounding_chars = 3;
+    assert!(action.replacement_guard().is_none());
+    action.delete_expected_text = Some("か\u{3099}き".into());
+    assert_eq!(action.replacement_guard().unwrap().len(), 3);
+    action.commit_text = None;
+    assert!(action.replacement_guard().is_none());
+}
+
+
+#[test]
+fn enter_recovery_requires_the_same_authorization_for_preedit_permission_and_key() {
+    let permission = sample_action(true, InputModeKind::Idle, None);
+    let mut reply = sample_action(false, InputModeKind::Idle, None);
+    assert!(permission.can_recover_preedit(1, Some(&reply)));
+    assert!(!permission.can_recover_preedit(0, Some(&reply)));
+    assert!(!permission.can_recover_preedit(2, Some(&reply)));
+    assert!(!permission.can_recover_preedit(1, None));
+    reply.privacy_generation = 2;
+    assert!(!permission.can_recover_preedit(1, Some(&reply)));
 }

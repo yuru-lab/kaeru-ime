@@ -278,7 +278,7 @@ pub fn qwerty_key_distance(a: char, b: char) -> Option<f32> {
 }
 
 /// Decomposes a basic hiragana mora into canonical `(consonant, vowel)` romaji keystrokes.
-fn hiragana_to_cv(ch: char) -> Option<(Option<char>, char)> {
+pub(crate) fn hiragana_to_cv(ch: char) -> Option<(Option<char>, char)> {
     Some(match ch {
         'あ' => (None, 'a'),
         'い' => (None, 'i'),

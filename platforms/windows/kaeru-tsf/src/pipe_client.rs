@@ -34,6 +34,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::WaitNamedPipeW;
@@ -50,7 +51,22 @@ fn monotonic_ms() -> u64 {
     Instant::now().saturating_duration_since(origin).as_millis() as u64
 }
 
+pub fn host_app_id() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        std::env::current_exe().ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default()
+    })
+}
+
 enum WorkerCmd {
+    Observe {
+        context_id: String,
+        refresh: bool,
+        json_line: String,
+        reply: mpsc::SyncSender<Option<IbusAction>>,
+    },
     Request {
         json_line: String,
         timeout_ms: u32,
@@ -153,7 +169,7 @@ impl WorkerState {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     HANDLE::default(),
                 )
             };
@@ -287,37 +303,22 @@ impl WorkerState {
         connect_if_needed: bool,
     ) -> Option<String> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(20) as u64);
-        for attempt in 0..2 {
-            let was_connected = self.is_handle_valid();
-            if !was_connected && !connect_if_needed {
-                return None;
-            }
-            if !self.ensure_connected() {
-                return None;
-            }
-            let mut payload = Vec::with_capacity(json_line.len() + 1);
-            payload.extend_from_slice(json_line.as_bytes());
-            payload.push(b'\n');
-
-            if !self.write_all(&payload, deadline) {
-                self.disconnect();
-                if !was_connected || attempt == 1 || Instant::now() >= deadline {
-                    return None;
-                }
-                continue;
-            }
-            if let Some(line) = self.read_line(deadline) {
-                if is_shutdown_envelope(&line) {
-                    self.disconnect();
-                    return None;
-                }
+        if (!self.is_handle_valid() && !connect_if_needed) || !self.ensure_connected() {
+            return None;
+        }
+        let mut payload = Vec::with_capacity(json_line.len() + 1);
+        payload.extend_from_slice(json_line.as_bytes());
+        payload.push(b'\n');
+        // A failed read may follow a successful commit. Never replay it on a new connection.
+        if self.write_all(&payload, deadline) {
+            if let Some(line) = self
+                .read_line(deadline)
+                .filter(|s| !is_shutdown_envelope(s))
+            {
                 return Some(line);
             }
-            self.disconnect();
-            if !was_connected || Instant::now() >= deadline {
-                return None;
-            }
         }
+        self.disconnect();
         None
     }
 
@@ -331,8 +332,31 @@ impl WorkerState {
         parse_action_response(&line).ok()
     }
 
+    fn observe(&mut self, cid: &str, refresh: bool, line: &str) -> Option<IbusAction> {
+        use serde_json::json;
+        if refresh || !self.connected.load(Ordering::Acquire) {
+            let focus = json!({"type":"focus_in", "context_id":cid, "app_id":host_app_id()});
+            self.execute(&focus.to_string(), FAST_IO_TIMEOUT_MS, true)?;
+            let reset = json!({"type":"reset", "context_id":cid});
+            let state = self.execute(&reset.to_string(), FAST_IO_TIMEOUT_MS, false)?;
+            if !state.state.direct_mode {
+                let direct = json!({"type":"ime_key_event", "context_id":cid,
+                    "key":{"kind":"switch_direct_mode"}, "mods":{}});
+                if !self.execute(&direct.to_string(), FAST_IO_TIMEOUT_MS, false)?.state.direct_mode {
+                    return None;
+                }
+            }
+        }
+        let scope = json!({"type":"set_content_type", "context_id":cid, "purpose":0});
+        let permission = self.execute(&scope.to_string(), FAST_IO_TIMEOUT_MS, false)?;
+        if !permission.handled || permission.privacy_generation == 0 {
+            return None;
+        }
+        self.execute(line, FAST_IO_TIMEOUT_MS, false)
+    }
+
     fn execute_ack(&mut self, json_line: &str, timeout_ms: u32) -> bool {
-        self.execute_line(json_line, timeout_ms, true)
+        self.execute_line(json_line, timeout_ms, false)
             .is_some_and(|line| is_ack_response(&line))
     }
 }
@@ -387,6 +411,10 @@ impl PipeClient {
                     let mut st = WorkerState::new(connected, cooldown);
                     while let Ok(cmd) = rx.recv() {
                         match cmd {
+                            WorkerCmd::Observe { context_id, refresh, json_line, reply } => {
+                                let result = st.observe(&context_id, refresh, &json_line);
+                                let _ = reply.try_send(result);
+                            }
                             WorkerCmd::Request {
                                 json_line,
                                 timeout_ms,
@@ -430,11 +458,11 @@ impl PipeClient {
     }
 
     pub fn send_request(&mut self, json_line: &str) -> Option<IbusAction> {
-        self.send_request_with_timeout(json_line, DEFAULT_IO_TIMEOUT_MS)
+        self.send_request_with_timeout(json_line, DEFAULT_IO_TIMEOUT_MS, false)
     }
 
     pub fn send_request_fast(&mut self, json_line: &str) -> Option<IbusAction> {
-        self.send_request_with_timeout(json_line, FAST_IO_TIMEOUT_MS)
+        self.send_request_with_timeout(json_line, FAST_IO_TIMEOUT_MS, true)
     }
 
     /// Sends a lightweight request expecting a non-action ack envelope (e.g. `set_surrounding_text`
@@ -482,10 +510,25 @@ impl PipeClient {
         }
     }
 
+    /// The worker owns reconnection and prediction. Native typing never waits for either.
+    pub fn observe_key(
+        &self, cid: &str, refresh: bool, json_line: String,
+    ) -> Option<mpsc::Receiver<Option<IbusAction>>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.tx.as_ref()?.try_send(WorkerCmd::Observe {
+            context_id: cid.to_owned(),
+            refresh,
+            json_line,
+            reply: tx,
+        }).ok()?;
+        Some(rx)
+    }
+
     pub fn send_request_with_timeout(
         &mut self,
         json_line: &str,
         timeout_ms: u32,
+        connect_if_needed: bool,
     ) -> Option<IbusAction> {
         if !self.can_attempt_io() {
             return None;
@@ -496,7 +539,7 @@ impl PipeClient {
             .try_send(WorkerCmd::Request {
                 json_line: json_line.to_string(),
                 timeout_ms,
-                connect_if_needed: true,
+                connect_if_needed,
                 reply: Some(rep_tx),
             })
             .is_err()

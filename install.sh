@@ -104,7 +104,7 @@ case "$OS" in
       else
         DEB_VER="${VERSION#v}"
       fi
-      DEB_VER="${DEB_VER:-0.1.1}"
+      DEB_VER="${DEB_VER:-0.2.0}"
       ASSET="kaeru-ime_${DEB_VER}_amd64.deb"
       SHA_ASSET="${ASSET}.sha256"
       echo "[Kaeru IME] Downloading ${ASSET}..."

@@ -9,8 +9,8 @@
 use crate::lexicon::KanjiReadingsTable;
 use crate::personal::PersonalIndex;
 use crate::typo::{
-    is_dakuten_pair, is_particle_or_slip_pair, is_small_kana_pair, normalize_hiragana,
-    rendaku_variants, EditKind,
+    hiragana_to_cv, is_dakuten_pair, is_particle_or_slip_pair, is_small_kana_pair,
+    normalize_hiragana, qwerty_kana_distance, rendaku_variants, EditKind,
 };
 use std::collections::HashMap;
 
@@ -24,6 +24,12 @@ pub fn is_kanji(c: char) -> bool {
 fn is_hiragana(c: char) -> bool {
     let o = c as u32;
     (0x3041..=0x3096).contains(&o)
+}
+
+#[inline]
+fn dropped_consonant(typed: char, intended: char) -> bool {
+    matches!((hiragana_to_cv(typed), hiragana_to_cv(intended)),
+        (Some((None, a)), Some((Some(_), b))) if a == b)
 }
 
 #[inline]
@@ -43,7 +49,7 @@ fn kana_to_hira(c: char) -> char {
 }
 
 #[inline]
-fn normalize_width(c: char) -> char {
+pub(crate) fn normalize_width(c: char) -> char {
     let o = c as u32;
     // Fullwidth ASCII !..~ -> halfwidth
     if (0xFF01..=0xFF5E).contains(&o) {
@@ -386,7 +392,10 @@ impl CursorState {
         vals.sort_by(|a, b| {
             a.penalty
                 .total_cmp(&b.penalty)
+                // A pending Latin fragment cannot consume the next Japanese particle.
+                .then_with(|| b.pending.is_empty().cmp(&a.pending.is_empty()))
                 .then_with(|| b.pos.cmp(&a.pos))
+                .then_with(|| a.pending.cmp(&b.pending))
         });
         vals.truncate(24);
         self.points = vals;
@@ -410,6 +419,134 @@ pub struct ReadingAligner<'a> {
 impl<'a> ReadingAligner<'a> {
     pub fn new(kanji: &'a KanjiReadingsTable, personal: Option<&'a PersonalIndex>) -> Self {
         Self { kanji, personal }
+    }
+
+    pub(crate) fn correction_eligible(reading: &str) -> bool {
+        (5..=24).contains(&reading.chars().count())
+            && reading
+                .chars()
+                .all(|c| ('ぁ'..='ゖ').contains(&c) || c == 'ー')
+    }
+
+    /// A runner-up is evidence for a local edit only. Its suffix was not decoded
+    /// on that branch, so this can never certify an automatic correction.
+    pub(crate) fn local_alternative(
+        &self,
+        reading: &str,
+        surface: &str,
+        at: usize,
+        alternative: &str,
+    ) -> Option<String> {
+        let (prefix, tail) = surface.split_at_checked(at)?;
+        let current = tail.chars().next()?;
+        let rest = &tail[current.len_utf8()..];
+        let candidate = if alternative.is_empty() {
+            if !rest.is_empty() {
+                return None;
+            }
+            // An actual end token can close a complete reading early.
+            prefix.to_owned()
+        } else if (current == 'っ' || prefix.ends_with(current))
+            && is_hiragana(current)
+            && rest.starts_with(alternative)
+        {
+            format!("{prefix}{rest}")
+        } else if (alternative == "っ"
+            && !prefix.ends_with('っ')
+            && matches!(
+                hiragana_to_cv(current),
+                Some((Some('k' | 's' | 't' | 'p'), _))
+            ))
+            || (alternative == "ー"
+                && is_katakana(current)
+                && prefix.ends_with(is_katakana)
+                && !rest.starts_with('ー'))
+        {
+            format!("{prefix}{alternative}{tail}")
+        } else {
+            let c = alternative.chars().next()?;
+            if c.len_utf8() != alternative.len()
+                || rest.starts_with(c)
+                || prefix.ends_with(c)
+                || prefix.ends_with(|prev| is_dakuten_pair(prev, c))
+                || !dropped_consonant(current, c)
+            {
+                return None;
+            }
+            format!("{prefix}{c}{rest}")
+        };
+        // A substitution or insertion cannot fix an independent error elsewhere.
+        if !alternative.is_empty() && self.verify_surface(reading, surface, 0).penalty != 0. {
+            return None;
+        }
+        self.verifies_repair(reading, &candidate)
+            .then_some(candidate)
+    }
+
+    /// Require an exact alignment after one local edit. An unconstrained
+    /// rewrite can otherwise delete a word or silently change a proper name.
+    pub(crate) fn verifies_repair(&self, reading: &str, surface: &str) -> bool {
+        if !Self::correction_eligible(reading) || reading == surface {
+            return false;
+        }
+        // Single-kanji readings can accept the typo too. Require a distinct
+        // edited path, even when the unedited path happens to reach the end.
+        let mut chars: Vec<_> = reading.chars().collect();
+        let matches = |edited: &[char], surface: &str| {
+            self.advance(edited, &CursorState::initial(), surface, 0)
+                .complete_penalty(edited.len())
+                == Some((0, 0.))
+        };
+        for i in 1..chars.len() {
+            let repeated_vowel = matches!(
+                (hiragana_to_cv(chars[i]), chars.get(i+1).copied().and_then(hiragana_to_cv)),
+                (Some((None, a)), Some((Some(_), b))) if a == b
+            );
+            if chars[i - 1] == chars[i] || chars[i] == 'っ' || repeated_vowel {
+                let c = chars.remove(i);
+                if matches(&chars, surface) {
+                    return true;
+                }
+                chars.insert(i, c);
+            }
+            if chars[i - 1] != chars[i] {
+                chars.swap(i - 1, i);
+                if matches(&chars, surface) {
+                    return true;
+                }
+                chars.swap(i - 1, i);
+            }
+            for c in ['ん', 'っ', 'う'] {
+                chars.insert(i, c);
+                if matches(&chars, surface) {
+                    return true;
+                }
+                chars.remove(i);
+            }
+            // The changed kana must occur at the edit, not elsewhere in the sentence.
+            let typed = chars[i];
+            for (j, c) in surface.char_indices() {
+                let skip = if c == 'ー' {
+                    0
+                } else if is_hiragana(c) && c != typed {
+                    if !dropped_consonant(typed, c)
+                        && !is_dakuten_pair(typed, c)
+                        && qwerty_kana_distance(typed, c).is_none()
+                    {
+                        continue;
+                    }
+                    1
+                } else {
+                    continue;
+                };
+                if matches(&chars[..i], &surface[..j])
+                    && matches(&chars[i + skip..], &surface[j + c.len_utf8()..])
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Verifies a complete candidate surface against `reading`.
@@ -1214,4 +1351,73 @@ pub fn japanese_number_reading(val: u64) -> String {
         });
     }
     s
+}
+
+#[test]
+fn prune_breaks_ties_before_the_24_state_cutoff() {
+    let mut state = CursorState::initial();
+    let start = state.points[0].clone();
+    state.points.extend(('A'..='X').rev().map(|ch| CursorPoint {
+        pending: ch.to_string(),
+        ..start.clone()
+    }));
+
+    state.prune();
+
+    assert_eq!(state.points.len(), 24);
+    assert!(state.points[0].pending.is_empty(), "lost the completed path");
+    for (point, ch) in state.points[1..].iter().zip('A'..='W') {
+        assert_eq!(point.pending, ch.to_string(), "unexpected tied path at cutoff");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_requires_a_single_kana_edit_and_no_approximate_word_match() {
+        let mut bytes = b"KRUKLX01".to_vec();
+        bytes.resize(24, 0);
+        let table = KanjiReadingsTable::from_bytes(bytes).unwrap();
+        let a = ReadingAligner::new(&table, None);
+        assert_eq!(
+            a.local_alternative("すぐかえっった", "すぐかえっった", "すぐかえ".len(), "っ")
+                .as_deref(),
+            Some("すぐかえった")
+        );
+        for (text, prefix, next) in [
+            ("もうすぐかえるよ", "も", "す"),
+            ("かたたたきをする", "かた", "だ"),
+            ("いってらっしゃい", "いって", "っ"),
+            ("いってらっしゃい", "いっ", "っ"),
+            ("きょうはいかない", "きょうはいか", ""),
+            ("すぐかえっった", "すぐかえ", ""),
+            ("なにかあったの", "なにか", "が"),
+        ] {
+            assert_eq!(
+                a.local_alternative(text, text, prefix.len(), next),
+                None,
+                "unrelated branch in {text}"
+            );
+        }
+        assert!(a.verifies_repair("おねががいします", "おねがいします"));
+        assert!(a.verifies_repair("おねがいしすま", "おねがいします"));
+        assert!(a.verifies_repair("かたんです", "かんたんです"));
+        assert!(a.verifies_repair("おまちくださっい", "おまちください"));
+        assert!(a.verifies_repair("やぱりそうです", "やっぱりそうです"));
+        assert!(a.verifies_repair("きょはあめ", "きょうはあめ"));
+        assert!(a.verifies_repair("おくりあます", "おくります"));
+        assert!(a.verifies_repair("いってきあす", "いってきます"));
+        assert!(!a.verifies_repair("こせんちゅう", "ごぜんちゅう"));
+        assert!(a.verifies_repair("いまいそかしい", "いまいそがしい"));
+        assert!(!a.verifies_repair("あのからすがきになる", "あのガラスがきになる"));
+        assert!(!a.verifies_repair("あのからすはきになる", "あのガラスはきになる"));
+        assert!(!a.verifies_repair("ここにいます", "ここにいます"));
+        assert!(!a.verifies_repair("おくりまおす", "おくります"));
+        assert!(!a.verifies_repair("やぱりそです", "やっぱりそうです"));
+        assert!(!a.verifies_repair("１０００です", "100です"));
+        assert!(!a.verifies_repair("かえるですす", "KZです"));
+        assert!(!a.verifies_repair("そのままです", "そのままです"));
+    }
 }

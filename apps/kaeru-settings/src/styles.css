@@ -121,3 +121,18 @@ td button { padding: 6px 10px; border-color: transparent }
   input[type=checkbox]::before { display: none }
   nav button[aria-current=page] { border: 2px solid Highlight }
 }
+
+.setting button { flex: none }
+details summary { cursor: pointer; font-weight: 600 }
+details small { line-height: 1.6 }
+dialog { padding: 24px; max-width: min(380px,78vw); color: var(--text); background: var(--bg); border: 0; border-radius: 18px; overflow-wrap: anywhere }
+dialog::backdrop { background: #1115 }
+dialog h2 { margin: 0 }
+dialog p { line-height: 1.7 }
+dialog form { justify-content: flex-end }
+dialog .danger { background: #bd2330; color: white; border: 0 }
+dialog .danger:hover:not(:disabled) { background: #a51d28 }
+main:has(#reset-learning) h1 { margin-bottom: 6px }
+main:has(#reset-learning) > p { margin-block: 0 20px }
+main:has(#reset-learning) :is(th, td):nth-child(3) { text-align: right; white-space: nowrap }
+main:has(#reset-learning) :is(th, td):nth-child(4) { min-width: 7em }

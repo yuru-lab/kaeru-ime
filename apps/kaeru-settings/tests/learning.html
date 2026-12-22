@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<!-- npm run dev, then open /tests/learning.html. Uses only synthetic IPC replies. -->
+<div id="app"><nav></nav><main></main></div>
+<div id="toast"></div>
+<output></output>
+<script type="module">
+import { mockIPC } from "@tauri-apps/api/mocks";
+const $ = selector => document.querySelector(selector);
+const check = (ok, message) => { if (!ok) throw Error(message) };
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+async function closeDialog(button) {
+  const closed = new Promise(resolve => $("dialog").addEventListener("close", resolve, { once: true }));
+  button.click();
+  await closed;
+  await tick();
+}
+const visit = async page => { $(`nav [value="${page}"]`).click(); await tick() };
+const version = "18446744073709551614";
+let config = { private_enabled: true, user_dictionary: [], dict_packs: [] };
+let words = Array.from({ length: 11 }, (_, i) => ({
+  reading: "もじ" + i, surface: "文字" + i, count: 3, last_used_unix: 1700000000,
+  next: [{ surface: "<合成>", count: 2 }]
+}));
+let loads = 0, late, reset = 0, deletion, legacy = false, imported, locked = false;
+let pauseSave, pausePreview, failSave = false;
+const preview = [7, 3, 5, "opaque"];
+mockIPC((cmd, args) => {
+  if (locked) throw Error("保管庫の鍵を利用できません");
+  if (cmd === "save_config") {
+    if (pauseSave) return new Promise(resolve => { pauseSave = () => resolve({ config, installed_assets: [] }) });
+    config = args.config;
+    if (failSave) throw Error("書込後の読み込みに失敗");
+  }
+  if (cmd === "preview_import") return pausePreview
+    ? new Promise(resolve => { pausePreview = () => resolve(preview) }) : preview;
+  if (cmd === "import_legacy") { imported = args; legacy = false; return }
+  if (cmd === "get_state" || cmd === "save_config") return { config, installed_assets: [] };
+  if (cmd === "load_learning") {
+    if (++loads === 1) return new Promise(resolve => { late = resolve });
+    return { version, words, legacy, can_import: legacy };
+  }
+  if (cmd === "delete_word") { deletion = args; throw Error("更新競合") }
+  if (cmd === "reset_learning") { reset++; words = []; return }
+  throw Error("Unexpected command " + cmd);
+});
+try {
+  await import("../src/main.ts");
+  await tick();
+  check($('[name=private_enabled]')?.checked, "Private ON must be visible on the home screen");
+  await visit("learning");
+  check(!loads && !$("table") && !$("input"), "Private must suppress the list and its IPC");
+  await visit("input");
+  for (const live of [true, false]) {
+    $('[name=live_conversion_enabled]:checked').focus();
+    config = { ...config, live_conversion_enabled: live };
+    window.dispatchEvent(new Event("focus"));
+    await tick();
+    check(document.activeElement === $(`[name=live_conversion_enabled][value=${live}]:checked`),
+      "Returning from the taskbar must focus the saved conversion choice, expected live=" + live);
+  }
+  $('[name=show_candidates_on_second_space]').focus();
+  config = { ...config, live_conversion_enabled: true };
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  check(document.activeElement === $('[name=live_conversion_enabled][value=true]:checked') && !$('[name=show_candidates_on_second_space]'),
+    "A focused timing dropdown must not keep the old conversion mode visible");
+  pauseSave = true;
+  $('[name=live_conversion_enabled][value=false]').click();
+  $('[name=private_enabled]').click();
+  check($('[name=private_enabled]').checked === config.private_enabled,
+    "A busy save must not leave a rejected Private switch in the wrong position");
+  pauseSave();
+  pauseSave = undefined;
+  await tick();
+  failSave = true;
+  $('[name=private_enabled]').click();
+  await tick();
+  check(!config.private_enabled && !$('[name=private_enabled]').checked,
+    "A failed save must reconcile Private with the authoritative config");
+  failSave = false;
+  await tick();
+  await visit("learning");
+  await visit("input");
+  await visit("learning");
+  late({ version: "1", words: [] });
+  await tick();
+  check(document.querySelectorAll("tbody tr").length === 10, "Late replies must not replace the first page of 10 words");
+  check($("details").textContent.includes("<合成>（2回）"), "Expected escaped next word and its own count");
+  $('[data-offset="10"]').click();
+  await tick();
+  check($("tbody").textContent.includes("文字10"), "Expected the last item on page two");
+  const search = $('input[type=search]');
+  search.value = "もじ7";
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  $("[data-delete]").click();
+  await tick();
+  check(document.activeElement.textContent === "キャンセル", "Confirmation must default to cancel");
+  await closeDialog(document.activeElement);
+  check(!deletion && !$("dialog"), "Cancel must discard the confirmation without a write");
+  $("[data-delete]").click();
+  await tick();
+  await closeDialog($("dialog button:last-child"));
+  check(deletion?.reading === "もじ7" && deletion.surface === "文字7" && deletion.version === version,
+    "Filtered deletion must submit the exact reading, surface and lossless version");
+  check(document.body.textContent.includes("再試行"), "Failed deletion needs retry guidance");
+  await visit("learning");
+  $('input[type=search]').value = "存在しない";
+  $('input[type=search]').dispatchEvent(new Event("input", { bubbles: true }));
+  $("#reset-learning").click();
+  await tick();
+  await closeDialog($("dialog button:last-child"));
+  check(reset === 1 && $("#reset-learning").disabled && !$("table"), "Filtered reset must clear every page and disable empty reset");
+  words = [{ reading: "かな", surface: "仮名", count: 2, last_used_unix: 0, next: [] }];
+  await visit("learning");
+  $("[data-delete]").click();
+  await tick();
+  config = { ...config, private_enabled: true };
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  check(!$("dialog") && !$("input") && !document.body.textContent.includes("仮名"), "Revocation must clear even an open confirmation");
+  config = { ...config, private_enabled: false };
+  legacy = true;
+  await visit("learning");
+  $("#preview").click();
+  await tick();
+  check(!imported && ["7 語", "3 件", "5 件"].every(t => $("#impact").textContent.includes(t)),
+    "Show aggregate and excluded counts before accepting an import");
+  await closeDialog($("dialog button:last-child"));
+  check(imported.fingerprint === "opaque" && !$("#preview"), "Only import the source the user confirmed");
+  legacy = true;
+  await visit("learning");
+  for (const reason of ["private", "lock"]) {
+    pausePreview = true;
+    $("#preview").click();
+    await tick();
+    if (reason === "private") config = { ...config, private_enabled: true };
+    else locked = true;
+    window.dispatchEvent(new Event("focus"));
+    await tick();
+    check(!$("table") && !$("input"), "Revoke during pending preview immediately on " + reason);
+    pausePreview();
+    await tick();
+    check(!$("dialog") && !$("table"), "A delayed preview must stay discarded after " + reason);
+    if (!locked) {
+      config = { ...config, private_enabled: false };
+      await visit("learning");
+    }
+  }
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  check(!$("input") && !$("table") && !$("nav button") && $("main").textContent.includes("再試行"),
+    "Locking the vault must remove private contents and offer retry");
+  $("output").textContent = "PASS";
+} catch (error) {
+  $("output").textContent = "FAIL " + error;
+  throw error;
+}
+</script>
+</html>

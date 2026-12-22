@@ -1,6 +1,7 @@
 # Architecture
 
 - [overview.md](overview.md) — **as-built, for review**: parts, 3-OS boundaries, local data ownership, failure modes, and current grounds.
+- [input-security.md](input-security.md) — Current and planned process ownership, trust boundaries, input protocol and commit acceptance.
 
 Each architecture doc covers:
 

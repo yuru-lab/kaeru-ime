@@ -23,9 +23,7 @@ New-Item -ItemType Directory -Force -Path $Stage, (Join-Path $Stage "data"), (Jo
 
 Copy-Item -Force (Join-Path $Root "target\release\kaeru-ime.exe") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\kaeru-tsf\target\release\kaeru_tsf.dll") $Stage
-if (Test-Path (Join-Path $Root "target\release\kaeru-settings.exe")) {
-    Copy-Item -Force (Join-Path $Root "target\release\kaeru-settings.exe") $Stage
-}
+Copy-Item -Force (Join-Path $Root "target\release\kaeru-settings.exe") $Stage
 Copy-Item -Force (Join-Path $LlamaDir "llama.dll") $Stage
 Copy-Item -Force (Join-Path $LlamaDir "ggml*.dll") $Stage
 
