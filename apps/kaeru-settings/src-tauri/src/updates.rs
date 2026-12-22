@@ -37,6 +37,10 @@ fn newer_release(current: &str, mut response: ureq::http::Response<ureq::Body>) 
         .limit(1024 * 1024)
         .read_to_vec()
         .ok()?;
+    // Serde also accepts positional arrays for structs. GitHub returns an object.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return None;
+    }
     let release: Release = serde_json::from_slice(&bytes).ok()?;
     let latest = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
     let installed = Version::parse(current).ok()?;

@@ -76,7 +76,13 @@ fn only_a_newer_stable_github_release_produces_a_notice() {
         let result = newer_release("0.2.9", response(200, &json.to_string()));
         assert_eq!(result.as_deref(), expected, "Unexpected notice for {json}");
     }
-    for invalid in ["", "null", r#"{"tag_name":"v0.2.10"}"#] {
+    for invalid in [
+        "",
+        "null",
+        r#"{"tag_name":"v0.2.10"}"#,
+        r#"["v0.2.10",false,false]"#,
+        r#"{"tag_name":"v0.2.10","draft":true,"draft":false,"prerelease":false}"#,
+    ] {
         assert_eq!(
             newer_release("0.2.9", response(200, invalid)),
             None,
