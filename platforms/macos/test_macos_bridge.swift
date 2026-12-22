@@ -19,6 +19,7 @@ struct TestMacOSBridge {
             }
         }
         guard let stub = Bundle.main.executableURL,
+              LiveConversionSetting.request(executable: stub.appendingPathComponent("missing")) == nil,
               LiveConversionSetting.request(executable: stub) == false,
               LiveConversionSetting.request(true, executable: stub) == true,
               LiveConversionSetting.request(false, executable: stub) == false,

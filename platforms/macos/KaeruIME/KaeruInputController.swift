@@ -429,8 +429,8 @@ final class KaeruInputController: IMKInputController {
     }
 
     private func updateLiveConversion(_ target: Bool? = nil) {
-        guard let executable = Bundle.main.executableURL?.deletingLastPathComponent()
-                .appendingPathComponent("kaeru-settings"),
+        let helper = "Kaeru Settings.app/Contents/MacOS/kaeru-settings"
+        guard let executable = Bundle.main.resourceURL?.appendingPathComponent(helper),
               let enabled = LiveConversionSetting.request(target, executable: executable) else {
             liveConversionItem.isEnabled = false
             liveConversionItem.state = .off

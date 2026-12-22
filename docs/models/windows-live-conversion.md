@@ -72,13 +72,14 @@ opened app after an upgrade. Verify the separate Windows Options entry opens Set
 ## macOS input menu
 
 The [InputMethodKit menu](../../platforms/macos/KaeruIME/KaeruInputController.swift)
-uses the same Settings arguments, exit codes and 500 ms deadline with the bundled
-`kaeru-settings` executable. One request can run at a time across controllers.
+uses the same Settings arguments, exit codes and 500 ms deadline with the executable
+inside the bundled `Kaeru Settings.app`. The deadline includes launch time.
+One request can run at a time across controllers.
 Opening the menu reads the preference. An unavailable read disables the item.
 A click requests the opposite of the displayed checkmark. Only a confirmed save
-changes the checkmark. On failure the item shows an unavailable hint and no checkmark until the
-next successful read. A timeout leaves the helper free to finish. Its result cannot update another
-menu. The engine picks up the saved value on subsequent input.
+changes the checkmark. On failure the item shows an unavailable hint and no
+checkmark until the next successful read. A timeout leaves the helper free to
+finish. Its result cannot update another menu. The engine picks up the saved value on subsequent input.
 
 ## Why this shape
 
