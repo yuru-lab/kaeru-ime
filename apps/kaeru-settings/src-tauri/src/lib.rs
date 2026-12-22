@@ -1,3 +1,5 @@
+pub mod update_index;
+
 use kaeru_ime::config::{
     default_config_path, parse_dictionary_text, update_config, CompoundSuggestion, StyleRule,
     UserConfig, UserConfigHandle, UserDictEntry,

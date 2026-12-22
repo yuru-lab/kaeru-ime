@@ -10,7 +10,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_FILE="${3:-$ROOT/release/kaeru-ime.rb}"
 
 ARM_SHA="REPLACE_WITH_ARM64_SHA256"
-if [[ -f "$ROOT/release/kaeru-ime-macos-arm64.sha256" ]]; then
+if [[ $# -ge 4 ]]; then
+  ARM_SHA="$4"
+  if [[ ! "$ARM_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Expected 64 lowercase hex digits for the macOS archive SHA-256. Verify the release assets." >&2
+    exit 1
+  fi
+elif [[ -f "$ROOT/release/kaeru-ime-macos-arm64.sha256" ]]; then
   ARM_SHA="$(awk '{print $1}' "$ROOT/release/kaeru-ime-macos-arm64.sha256" | tr -d '\r\n')"
 elif [[ -f "$ROOT/dist/kaeru-ime-macos-arm64.sha256" ]]; then
   ARM_SHA="$(awk '{print $1}' "$ROOT/dist/kaeru-ime-macos-arm64.sha256" | tr -d '\r\n')"
