@@ -203,6 +203,14 @@ impl Directory {
 }
 
 #[cfg(not(test))]
+pub(super) fn delete_os_key(dir: &Directory, id: &str) -> Result<(), String> {
+    match dir.remove(&format!("{id}.dpapi")) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io_error(e)),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(not(test))]
 pub(super) fn os_key(
     dir: &Directory,
     id: &str,

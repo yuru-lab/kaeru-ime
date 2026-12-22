@@ -313,3 +313,72 @@ fn first_authorized_update_replaces_the_baseline_under_the_same_lock() {
     })
     .unwrap();
 }
+
+#[test]
+fn recreates_only_a_vault_that_can_never_be_read_again() {
+    let (_root, path) = profile();
+    let lock = path.with_extension("lock");
+    write(&path, b"original").unwrap();
+    let id = slot(&path).unwrap();
+    assert!(damage(&path).is_none(), "a readable vault must stay");
+    assert_eq!(recreate(&path, Damage::Unreadable, b"new").unwrap_err(), READABLE);
+    assert_eq!(read(&path).unwrap().unwrap(), b"original");
+    {
+        let _open = Snapshot::load(&path).unwrap();
+        assert!(damage(&path).is_none(), "a busy vault may recover");
+        assert!(recreate(&path, Damage::Unreadable, b"new").is_err());
+    }
+    // Each case is one loss, or a recreation interrupted after that step.
+    let losses: [(&str, Damage, &dyn Fn()); 5] = [
+        ("another version's key", Damage::Lost, &|| {
+            KEYS.lock().unwrap().insert(id.clone(), b"foreign".to_vec());
+        }),
+        ("wrong key", Damage::Unreadable, &|| {
+            KEYS.lock().unwrap().insert(id.clone(), vec![7; 32]);
+        }),
+        ("missing key", Damage::Unreadable, &|| {
+            KEYS.lock().unwrap().remove(&id);
+        }),
+        ("missing key and file", Damage::Unreadable, &|| {
+            KEYS.lock().unwrap().remove(&id);
+            std::fs::remove_file(&path).unwrap();
+        }),
+        ("empty marker with an old key", Damage::Unreadable, &|| {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&lock, []).unwrap();
+        }),
+    ];
+    for (case, expected, lose) in losses {
+        lose();
+        assert!(write(&path, b"new").is_err(), "{case} must block writes");
+        assert_eq!(damage(&path), Some(expected), "{case}");
+        if expected == Damage::Unreadable {
+            let error = recreate(&path, Damage::Lost, b"").unwrap_err();
+            assert_eq!(error, CHANGED, "{case} needs a question first");
+        }
+        recreate(&path, expected, b"initial").unwrap();
+        assert_eq!(read(&path).unwrap().unwrap(), b"initial", "{case}");
+        write(&path, b"new").unwrap();
+        assert_eq!(read(&path).unwrap().unwrap(), b"new");
+    }
+}
+
+#[test]
+fn a_locked_or_refusing_key_store_leaves_every_file_unchanged() {
+    let (_root, path) = profile();
+    write(&path, b"original").unwrap();
+    let id = slot(&path).unwrap();
+    let key = KEYS.lock().unwrap()[&id].clone();
+    let files = || (std::fs::read(&path).unwrap(), std::fs::read(path.with_extension("lock")).unwrap());
+    let before = files();
+    for (state, expected) in [("locked", None), ("undeletable", Some(Damage::Unreadable))] {
+        KEYS.lock().unwrap().insert(id.clone(), state.into());
+        assert_eq!(damage(&path), expected, "{state}");
+        for kind in [Damage::Lost, Damage::Unreadable] {
+            assert!(recreate(&path, kind, b"new").is_err(), "{state}");
+        }
+        assert_eq!(files(), before, "{state} must not change any file");
+    }
+    KEYS.lock().unwrap().insert(id, key);
+    assert_eq!(read(&path).unwrap().unwrap(), b"original");
+}

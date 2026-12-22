@@ -284,19 +284,26 @@ function learningPage(c: UserConfig) {
     </div></div></section>`;
 }
 
-function confirmLearning(command: "delete_word" | "reset_learning" | "import_legacy", args: Record<string, unknown>,
-                         question: string, impact: string, action: string) {
+function ask(question: string, impact: string, action: string, style: "primary" | "danger", accept: () => void) {
   const dialog = document.createElement("dialog");
   dialog.setAttribute("aria-labelledby", "question");
   dialog.setAttribute("aria-describedby", "impact");
   dialog.innerHTML = `<h2 id="question">${esc(question)}</h2><p id="impact">${esc(impact)}</p>
     <form method="dialog"><button autofocus>キャンセル</button>
-      <button value="yes" class="${command === "import_legacy" ? "primary" : "danger"}">${action}</button></form>`;
+      <button value="yes" class="${style}">${action}</button></form>`;
   document.body.append(dialog);
-  const view = learning;
   dialog.onclose = () => {
     dialog.remove();
-    if (dialog.returnValue !== "yes" || !view || view !== learning) return;
+    if (dialog.returnValue === "yes") accept();
+  };
+  dialog.showModal();
+}
+
+function confirmLearning(command: "delete_word" | "reset_learning" | "import_legacy", args: Record<string, unknown>,
+                         question: string, impact: string, action: string) {
+  const view = learning;
+  ask(question, impact, action, command === "import_legacy" ? "primary" : "danger", () => {
+    if (!view || view !== learning) return;
     void run(async () => {
       try {
         await invoke(command, args);
@@ -308,8 +315,45 @@ function confirmLearning(command: "delete_word" | "reset_learning" | "import_leg
         render();
       }
     });
-  };
-  dialog.showModal();
+  });
+}
+
+type Store = "settings" | "learning";
+const recreated = {
+  settings: "以前の設定を読めないため、初期設定に戻しました",
+  learning: "以前の学習を読めないため、作り直しました",
+};
+
+/** Explains a failed load, or returns nothing after replacing a store whose key is lost for good. */
+async function explain(store: Store, error: unknown) {
+  let damage = await invoke<"lost" | "unreadable" | null>("vault_damage", { store }).catch(() => null);
+  if (damage === "lost") {
+    try {
+      await invoke("recreate", { store, expected: damage });
+      return;
+    } catch (failure) {
+      error = failure;
+      damage = null;
+    }
+  }
+  const name = store === "settings" ? "設定" : "学習";
+  const [reason, action] = damage
+    ? [`保存した${name}が壊れているか、鍵と一致しません。バックアップがなければ、作り直せます。${
+       navigator.userAgent.includes("Windows") ? "Windows のパスワードを再設定した場合は、元のパスワードに戻すと直ることがあります。" : ""}`,
+       `<button id="recreate" class="danger">${name}を作り直す</button>`]
+    : [esc(String(error)), ""];
+  return `<div class="group" role="alert"><p>${name}を読み込めません。${reason}</p>
+    <div class="tools"><button id="retry">再試行</button>${action}</div></div>`;
+}
+
+function confirmRecreate(store: Store, accept: () => void) {
+  if (store === "learning") {
+    return ask("学習を作り直しますか？",
+      "これまでの学習は消え、元に戻せません。ユーザー辞書と設定は残ります。", "作り直す", "danger", accept);
+  }
+  ask("設定を作り直しますか？",
+    "ユーザー辞書や校閲ルールを含むすべての設定が消え、元に戻せません。",
+    "作り直す", "danger", accept);
 }
 
 async function manageLearning(button: HTMLButtonElement) {
@@ -501,9 +545,19 @@ async function refresh() {
   } catch (error) {
     if (request !== generation) return;
     if (!gotState) return lockSettings(error);
+    const personal = page === "learning" || page === "dict";
+    const message = personal ? await explain("learning", error) : "";
+    if (message === undefined) {
+      notify(recreated.learning);
+      if (request === generation) showPage(page);
+      return;
+    }
+    if (request !== generation) return;
+    // The periodic retry must not close an open confirmation.
+    if (message && message === loadError) return;
     clearPersonal();
-    loadError = `<p role="alert">読み込みは未完了です。 ${esc(String(error))} <button id="retry">再試行</button></p>`;
-    if (page === "learning" || page === "dict") render();
+    loadError = message;
+    if (personal) render();
     else notify(String(error), true);
   }
 }
@@ -626,6 +680,13 @@ async function click(button: HTMLButtonElement) {
     return main.querySelector("table")?.scrollIntoView({ block: "start" });
   }
   if (id === "retry") return showPage(page);
+  if (id === "recreate") {
+    return confirmRecreate("learning", () => void run(async () => {
+      await invoke("recreate", { store: "learning", expected: "unreadable" });
+      showPage(page);
+      notify(recreated.learning);
+    }));
+  }
   if (page === "learning") return manageLearning(button);
   if (id === "import") return document.getElementById("file")!.click();
   if (id === "copy") {
@@ -733,6 +794,9 @@ async function start() {
     }
   });
   window.setInterval(refresh, 3000);
+  const notice = sessionStorage.getItem("notice");
+  sessionStorage.removeItem("notice");
+  if (notice) notify(notice);
   const c = state.config;
   if (c.auto_update_dicts && c.dict_packs.some(pack => pack.enabled)) {
     notify("オンライン辞書を更新しています…");
@@ -742,13 +806,22 @@ async function start() {
   }
 }
 
-function lockSettings(error: unknown) {
+async function lockSettings(error: unknown) {
   clearPersonal();
   state = undefined;
   document.querySelector("nav")!.replaceChildren();
-  main.innerHTML = `<p role="alert">設定を読み込めないため、個人データの利用を停止しました。 ${esc(String(error))}
-    保存先と鍵のロックを確認してください。</p><button>再試行</button>`;
-  main.querySelector("button")!.onclick = () => window.location.reload();
+  main.textContent = "読み込み中…";
+  const reload = () => {
+    sessionStorage.setItem("notice", recreated.settings);
+    window.location.reload();
+  };
+  const message = await explain("settings", error);
+  if (message === undefined) return reload();
+  main.innerHTML = message;
+  main.querySelector<HTMLButtonElement>("#retry")!.onclick = () => window.location.reload();
+  const recreate = main.querySelector<HTMLButtonElement>("#recreate");
+  if (recreate) recreate.onclick = () => confirmRecreate("settings", () =>
+    void invoke("recreate", { store: "settings", expected: "unreadable" }).then(reload, e => notify(String(e), true)));
 }
 
 void start().catch(lockSettings);
