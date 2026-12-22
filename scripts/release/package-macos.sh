@@ -14,6 +14,11 @@ trap 'rm -rf "$STAGE"' EXIT
 # dist/KaeruIME.app is never packaged unchecked (docs/rules/macos-minimum-version.md).
 "$ROOT/platforms/macos/build-macos.sh" "$OUT_DIR"
 
+# Apple notarizes only Developer ID builds. An ad-hoc package is for local testing.
+if [[ "${KAERU_SIGN_IDENTITY:--}" != "-" ]]; then
+  "$ROOT/scripts/release/notarize-macos.sh" "$OUT_DIR/KaeruIME.app"
+fi
+
 PACK_DIR="$STAGE/$PKG_NAME"
 mkdir -p "$PACK_DIR/licenses" "$OUT_DIR"
 
