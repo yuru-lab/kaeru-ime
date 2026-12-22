@@ -124,12 +124,9 @@ const symbols = {
   done: "m11 20 6 6 12-12",
   error: "M20 11v11m0 6v1"
 };
-let timer;
+let timer, needsCurrent;
 if (location.hash === "#linux-deb") platform.selectedIndex = 4;
 if (location.hash === "#linux-archive") platform.selectedIndex = 5;
-function firstUpdate() {
-  return platform.selectedIndex >= 4 && $("#first").checked;
-}
 function show(state, title, detail, label = "") {
   $("#update").dataset.state = state;
   for (const section of document.querySelectorAll("main > :not(#update, h1)")) {
@@ -148,8 +145,12 @@ function offer() {
   clearTimeout(timer);
   $("#update").hidden = false;
   $("#bootstrap").hidden = platform.selectedIndex < 4;
+  needsCurrent = !$("#bootstrap").hidden && $("#first").checked;
   show("offer", "Kaeru IME 0.2.10 が利用できます", "現在のバージョン 0.2.9　·　新版 128 MB", "アップデート");
-  if (firstUpdate()) {
+  explainDownload();
+}
+function explainDownload() {
+  if (needsCurrent) {
     $("#detail").append(document.createElement("br"),
       "初回は復旧用に 0.2.9 もダウンロードします。追加の通信が発生し、GitHub に現在のバージョンが伝わります。");
   }
@@ -157,12 +158,20 @@ function offer() {
     $("#detail").append(document.createElement("br"), "更新時に管理者の許可を求められます。");
   }
 }
+function retryOffer(title, detail) {
+  show("error", title, detail, "再試行");
+  $("#detail").append(document.createElement("br"), "更新先 0.2.10　·　新版 128 MB");
+  explainDownload();
+}
 function install() {
   show("switching", "Kaeru IME を更新中…", "新しい版に切り替えて、変換を確認しています。");
   timer = setTimeout(() => {
     if (example.value === "restore") {
       show("switching", "以前の版に戻しています…", "新しい版で変換を確認できませんでした。");
-      timer = setTimeout(() => show("error", "0.2.9 に戻しました", "設定と学習データはそのままです。後でもう一度お試しください。", "再試行"), 1600);
+      timer = setTimeout(() => {
+        needsCurrent = false;
+        retryOffer("0.2.9 に戻しました", "設定と学習データはそのままです。後でもう一度お試しください。");
+      }, 1600);
       return;
     }
     show("done", "Kaeru IME 0.2.10 に更新しました", platform.selectedIndex < 2
@@ -184,7 +193,7 @@ function start() {
     $("#reset").focus();
     return;
   }
-  download(firstUpdate());
+  download(needsCurrent);
 }
 function download(recovery) {
   const size = recovery ? 120 : 128;
@@ -203,7 +212,8 @@ function download(recovery) {
       return;
     }
     if (example.value === "offline" && percent === 40) {
-      return show("error", recovery ? "復旧用のファイルを取得できませんでした" : "ダウンロードできませんでした", "0.2.9 を引き続き使えます。接続を確認して再試行してください。", "再試行");
+      return retryOffer(recovery ? "復旧用のファイルを取得できませんでした" : "ダウンロードできませんでした",
+        "0.2.9 を引き続き使えます。接続を確認して再試行してください。");
     }
     percent += 2;
     timer = setTimeout(tick, 80);

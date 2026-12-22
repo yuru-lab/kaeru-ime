@@ -107,6 +107,7 @@ and model contents before and after. No production keys or publication.
 | Off, on, ineligible, repeated clicks | Zero requests when off. One metadata request on launch when on. Zero package requests before activation. No transaction for an invalid offer, one for two racing clicks. |
 | First and subsequent updates | One click plus OS consent if required. First fetches N and N+1, next fetches only N+2. Confirm package, running engine and Settings versions, and conversion in a fresh IBus client. |
 | Missing, expired or substituted bytes, downgrade, interrupted download, low space | No mutation. No expiry exception for first acquisition. No arbitrary recovery target. |
+| Retry after interrupted first download or verified restoration | Issue a fresh single-use offer before enabling retry. Repeat the disclosure if the current version needs downloading. After verified restoration reuse the retained package and fetch only the target. |
 | Composition, unsaved edits, pending writes, late client, lost lease | Wait or stop before mutation. No lost input. No entry while admission is closed. |
 | Close Settings, interrupt at each journal or package boundary, reboot | Independent progress, single writer, safe stop before mutation or verified restoration after it. |
 | New startup or conversion fails, old startup also fails | Test both successful restoration and Repair. Never claim success or reopen admission until a verified terminal result. |

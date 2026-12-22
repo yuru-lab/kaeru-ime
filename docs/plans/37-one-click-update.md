@@ -11,7 +11,7 @@ installer wizard or browser on the successful path.
 Open [the interactive preview](37-update.html) in a browser from a checkout.
 Choose an installation channel and scenario in the footer, then press
 **アップデート**. Try **再試行** after a simulated failure. **最初から** resets
-the demo. The versions, 128 MB download, release notes, timing and end of
+the demo. The versions, file sizes, release notes, timing and end of
 composition are simulated. The preview controls are outside the proposed app.
 No installer, personal data, network or OS authorization is involved.
 
@@ -65,8 +65,7 @@ For new offers reject duplicate entries, mismatched or expired metadata and
 non-increasing versions. Construct only versioned official asset URLs. Restrict HTTPS redirects
 to approved GitHub asset hosts. Send no user data or local settings. On Linux,
 the first update also requests the installed release by version after disclosure
-and activation. Verify
-before unpacking. Reject traversal, escaping links and special files. Bound
+and activation. Verify before unpacking. Reject traversal, escaping links and special files. Bound
 expanded size. Revalidate from protected staging before any privileged change.
 
 | Existing installation | Identification and replacement boundary |
@@ -101,9 +100,9 @@ the Homebrew install and uninstall hooks before enabling those channels.
 
 ## Evidence and limits
 
-At `d554b95`, [publication](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/.github/workflows/release.yml#L324-L334)
+At `dfc9e11`, [publication](https://github.com/yuru-lab/kaeru-ime/blob/dfc9e1174347ccdb3f88693c71b0bc5471629647/.github/workflows/release.yml#L384-L394)
 checks five packages and checksums. The public v0.2.0 release lists five packages
-and five checksum files. [Homebrew](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/scripts/release/generate-homebrew-cask.sh#L21-L43)
+and five checksum files. [Homebrew](https://github.com/yuru-lab/kaeru-ime/blob/dfc9e1174347ccdb3f88693c71b0bc5471629647/scripts/release/generate-homebrew-cask.sh#L27-L48)
 delegates to the [macOS installer](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/macos/install-macos.sh#L42-L61).
 [Setup](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/windows/installer/kaeru-ime.iss#L19-L43)
 and [ZIP](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/windows/scripts/install-tsf.ps1#L8-L14)
