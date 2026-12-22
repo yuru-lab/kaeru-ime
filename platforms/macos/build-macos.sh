@@ -287,12 +287,18 @@ if [[ "$SIGN_IDENTITY" == "-" ]]; then
   echo "[macos] WARNING: ad-hoc signature. The engine cannot read settings saved by Kaeru Settings. Set KAERU_SIGN_IDENTITY to a Developer ID Application certificate to fix this." >&2
 else
   SIGN_OPTS+=(--options runtime --timestamp)
-  VAULT_OPTS=("-r=designated => anchor apple generic and certificate leaf[subject.OU] = \"$SIGN_TEAM\" and (identifier \"dev.kaeru.ime.engine\" or identifier \"dev.kaeru.ime.settings\")")
+  # The two fields are Apple's markers for Developer ID, so a development certificate does not match.
+  VAULT_OPTS=("-r=designated => anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$SIGN_TEAM\" and (identifier \"dev.kaeru.ime.engine\" or identifier \"dev.kaeru.ime.settings\")")
 fi
+# `kaeru.sh install` installs whatever dist/ holds, so never leave a partly signed bundle there.
+discard() {
+  rm -rf "$APP_DIR" "$SETTINGS_APP"
+  exit 1
+}
 sign() {
   codesign "${SIGN_OPTS[@]}" "$@" || {
     echo "[macos] codesign failed for ${*: -1} with identity '$SIGN_IDENTITY'. See its message above. errSecInternalComponent means the login keychain is locked or denied access: run this in Terminal on the Mac's desktop, not over SSH." >&2
-    exit 1
+    discard
   }
 }
 echo "[macos] Signing with identity '$SIGN_IDENTITY'..."
@@ -307,6 +313,9 @@ if [[ -d "$APP_DIR/Contents/Resources/Kaeru Settings.app" ]]; then
   done
 fi
 sign "$APP_DIR"
-codesign --verify --deep --strict "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR" || {
+  echo "[macos] The signed bundle did not verify (expected a valid signature on every nested file). See the message above, then rebuild." >&2
+  discard
+}
 
 echo "[OK] Built $APP_DIR"
