@@ -16,6 +16,15 @@ LEX_DIR="${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}"
 # `depends_on macos: :sonoma` in scripts/release/generate-homebrew-cask.sh
 # (rule: docs/rules/macos-minimum-version.md).
 MACOS_MIN="14.0"
+# Example: "Developer ID Application: Name (TEAMID1234)". "-" is an ad-hoc signature.
+SIGN_IDENTITY="${KAERU_SIGN_IDENTITY:--}"
+SIGN_TEAM=""
+if [[ "$SIGN_IDENTITY" =~ ^Developer\ ID\ Application:\ .*\(([A-Z0-9]{10})\)$ ]]; then
+  SIGN_TEAM="${BASH_REMATCH[1]}"
+elif [[ "$SIGN_IDENTITY" != "-" ]]; then
+  echo "KAERU_SIGN_IDENTITY is '$SIGN_IDENTITY'; expected 'Developer ID Application: Name (TEAMID1234)'. Copy the name from: security find-identity -v -p codesigning" >&2
+  exit 1
+fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "build-macos.sh must run on macOS (Darwin)." >&2
@@ -240,9 +249,6 @@ if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
 </dict>
 </plist>
 EOF
-  if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "$SETTINGS_APP" >/dev/null 2>&1 || true
-  fi
   cp -R "$SETTINGS_APP" "$APP_DIR/Contents/Resources/Kaeru Settings.app"
   cp -f "$ROOT/target/release/kaeru-settings" "$APP_DIR/Contents/MacOS/kaeru-settings"
   chmod +x "$APP_DIR/Contents/MacOS/kaeru-settings"
@@ -272,9 +278,35 @@ EOF
   exit 1
 fi
 
-# Ad-hoc sign so macOS InputMethodKit accepts the bundle locally without Gatekeeper errors
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+# 7. Sign from the inside out. The Keychain identifies an app by its designated requirement, so the
+#    engine and Settings share one: either can use the vault key the other created, also after an
+#    upgrade (docs/models/personal-vault.md). An ad-hoc signature cannot express that.
+SIGN_OPTS=(--force --sign "$SIGN_IDENTITY")
+VAULT_OPTS=()
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "[macos] WARNING: ad-hoc signature. The engine cannot read settings saved by Kaeru Settings. Set KAERU_SIGN_IDENTITY to a Developer ID Application certificate to fix this." >&2
+else
+  SIGN_OPTS+=(--options runtime --timestamp)
+  VAULT_OPTS=("-r=designated => anchor apple generic and certificate leaf[subject.OU] = \"$SIGN_TEAM\" and (identifier \"dev.kaeru.ime.engine\" or identifier \"dev.kaeru.ime.settings\")")
 fi
+sign() {
+  codesign "${SIGN_OPTS[@]}" "$@" || {
+    echo "[macos] codesign failed for ${*: -1} with identity '$SIGN_IDENTITY'. See its message above. errSecInternalComponent means the login keychain is locked or denied access: run this in Terminal on the Mac's desktop, not over SSH." >&2
+    exit 1
+  }
+}
+echo "[macos] Signing with identity '$SIGN_IDENTITY'..."
+for f in "$APP_DIR/Contents/Frameworks/"*.dylib; do
+  [[ -f "$f" && ! -L "$f" ]] && sign "$f"
+done
+sign "$APP_DIR/Contents/MacOS/kaeru-macos-engine.sh"
+sign -i dev.kaeru.ime.engine ${VAULT_OPTS[@]+"${VAULT_OPTS[@]}"} "$APP_DIR/Contents/MacOS/kaeru-ime"
+if [[ -d "$APP_DIR/Contents/Resources/Kaeru Settings.app" ]]; then
+  for f in "$APP_DIR/Contents/MacOS/kaeru-settings" "$APP_DIR/Contents/Resources/Kaeru Settings.app" "$SETTINGS_APP"; do
+    sign -i dev.kaeru.ime.settings ${VAULT_OPTS[@]+"${VAULT_OPTS[@]}"} "$f"
+  done
+fi
+sign "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 
 echo "[OK] Built $APP_DIR"
