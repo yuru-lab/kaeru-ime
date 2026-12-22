@@ -29,7 +29,13 @@ let broken, damage = null, recreated = [];
 const preview = [7, 3, 5, "opaque"];
 mockIPC((cmd, args) => {
   if (cmd === "vault_damage") return damage;
-  if (cmd === "recreate") { recreated.push(args.store); broken = undefined; words = []; return }
+  if (cmd === "recreate") {
+    recreated.push(args.store + ":" + args.expected);
+    if (args.store === "settings") sessionStorage.setItem("settings-lost", recreated.at(-1));
+    broken = undefined;
+    words = [];
+    return;
+  }
   if (locked) throw Error("保管庫の鍵を利用できません");
   if (cmd === "load_learning" && broken) throw Error(broken);
   if (cmd === "save_config") {
@@ -49,9 +55,19 @@ mockIPC((cmd, args) => {
   if (cmd === "reset_learning") { reset++; words = []; return }
   throw Error("Unexpected command " + cmd);
 });
+const second = sessionStorage.getItem("settings-lost");
+if (second === "pending") { locked = true; damage = "lost" }
 try {
   await import("../src/main.ts");
   await tick();
+  if (second === "pending") await new Promise(() => {}); // Recreated, now reloading.
+  if (second) {
+    check(second === "settings:lost" && $("#toast").textContent.includes("初期設定に戻しました"),
+      "Lost settings must be replaced once and reported after the reload, got: " + second);
+    sessionStorage.removeItem("settings-lost");
+    $("output").textContent = "PASS";
+    await new Promise(() => {});
+  }
   check($('[name=private_enabled]')?.checked, "Private ON must be visible on the home screen");
   await visit("learning");
   check(!loads && !$("table") && !$("input"), "Private must suppress the list and its IPC");
@@ -153,13 +169,13 @@ try {
   await tick();
   await closeDialog($("dialog button:last-child"));
   await tick();
-  check(recreated.join() === "learning" && !$("#recreate") && $("#reset-learning"),
+  check(recreated.join() === "learning:unreadable" && !$("#recreate") && $("#reset-learning"),
     "Expected one learning recreation and a working page, got: " + recreated);
   broken = "鍵が別の版のもの";
   damage = "lost";
   await visit("learning");
   await tick();
-  check(recreated.length === 2 && $("#reset-learning") && !$("dialog") && $("#toast").textContent.includes("作り直しました"),
+  check(recreated[1] === "learning:lost" && $("#reset-learning") && !$("dialog") && $("#toast").textContent.includes("作り直しました"),
     "A key lost for good must be replaced without a question and reported");
   damage = null;
   legacy = true;
@@ -186,7 +202,8 @@ try {
   check(!$("input") && !$("table") && !$("nav button") && $("main").textContent.includes("再試行"),
     "Locking the vault must remove private contents and offer retry");
   check(!$("#recreate"), "Locked settings must not offer recreation");
-  $("output").textContent = "PASS";
+  sessionStorage.setItem("settings-lost", "pending");
+  location.reload();
 } catch (error) {
   $("output").textContent = "FAIL " + error;
   throw error;

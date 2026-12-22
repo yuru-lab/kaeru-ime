@@ -323,9 +323,11 @@ pub fn reset_learning(config: &Path, version: u64) -> Result<(), String> {
 pub fn damage(config: &Path) -> Option<vault::Damage> {
     vault::damage(&learning_path_for(config))
 }
-/// Discard learning that can no longer be decrypted. The next learned word creates a new key.
-pub fn recreate(config: &Path) -> Result<(), String> {
-    vault::recreate(&learning_path_for(config), None)
+/// Discard learning that can no longer be decrypted.
+/// Store an empty snapshot: a missing file would stop learning until old history is imported again.
+pub fn recreate(config: &Path, expected: vault::Damage) -> Result<(), String> {
+    let empty = serde_json::to_vec(&Data::default()).map_err(|_| INVALID)?;
+    vault::recreate(&learning_path_for(config), expected, &empty)
         .inspect_err(|_| crate::diag_log::Store::Learning.write_failed(crate::diag_log::Cause::Vault))
 }
 fn compound(d: &Data, l: &Link) -> Option<CompoundSuggestion> {

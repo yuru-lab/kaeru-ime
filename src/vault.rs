@@ -38,6 +38,7 @@ const INVALID: &str =
     "Vault format or authentication failed. Restore the original file and key before retrying.";
 pub const REVOKED: &str = "Save authorization expired. Reload the current profile before retrying.";
 const READABLE: &str = "Vault can be read, so it was not recreated. Reopen the screen.";
+const CHANGED: &str = "Vault state changed before it was recreated. Reopen the screen.";
 const LIMIT: usize = 64 * 1024 * 1024;
 const HEADER: usize = 95;
 const TAG: usize = 16;
@@ -300,7 +301,7 @@ pub fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     Ok(Snapshot::load(path)?.data)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Damage {
     /// The key belongs to another version of the app. Nothing the user can do restores it.
@@ -316,9 +317,12 @@ pub(crate) fn damage(path: &Path) -> Option<Damage> {
 
 /// Permanently discard an unreadable vault, then store `initial` under a new key.
 /// Every step can be interrupted: the store stays unreadable or empty, and a retry finishes it.
-pub(crate) fn recreate(path: &Path, initial: Option<&[u8]>) -> Result<(), String> {
+/// `Lost` is recreated without a question, so it must still be `Lost` under the lock.
+pub(crate) fn recreate(path: &Path, expected: Damage, initial: &[u8]) -> Result<(), String> {
     let mut snapshot = Snapshot::lock(path)?;
-    snapshot.damage()?;
+    if snapshot.damage()? != Damage::Lost && expected == Damage::Lost {
+        return Err(CHANGED.into());
+    }
     // The key goes first. If the key store refuses, the files are still intact.
     delete_os_key(&snapshot.dir, &snapshot.slot)?;
     match snapshot.dir.remove(snapshot.name) {
@@ -333,10 +337,7 @@ pub(crate) fn recreate(path: &Path, initial: Option<&[u8]>) -> Result<(), String
         .map_err(io_error)?;
     #[cfg(unix)]
     snapshot.dir.sync().map_err(io_error)?;
-    match initial {
-        Some(data) => snapshot.publish(data, || true),
-        None => Ok(()),
-    }
+    snapshot.publish(initial, || true)
 }
 
 #[cfg(test)]
@@ -399,12 +400,17 @@ fn os_key(_: &Directory, slot: &str, create: Option<&[u8]>) -> Result<Option<Vec
     }
     match keys.get(slot) {
         Some(key) if key == b"foreign" => Err(FOREIGN_KEY.into()),
+        Some(key) if key == b"locked" => Err("locked".into()),
         key => Ok(key.cloned()),
     }
 }
 
 #[cfg(test)]
 fn delete_os_key(_: &Directory, slot: &str) -> Result<(), String> {
-    KEYS.lock().unwrap().remove(slot);
+    let mut keys = KEYS.lock().unwrap();
+    if keys.get(slot).is_some_and(|key| key == b"undeletable") {
+        return Err("refused".into());
+    }
+    keys.remove(slot);
     Ok(())
 }

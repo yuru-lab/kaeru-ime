@@ -546,10 +546,10 @@ fn vault_damage(store: Store) -> Option<VaultDamage> {
 }
 
 #[tauri::command]
-fn recreate(store: Store) -> Result<(), String> {
+fn recreate(store: Store, expected: VaultDamage) -> Result<(), String> {
     match store {
-        Store::Settings => UserConfigHandle::load_default_or_create().recreate_settings(),
-        Store::Learning => config_handle()?.with_learning(learning::recreate),
+        Store::Settings => UserConfigHandle::load_default_or_create().recreate_settings(expected),
+        Store::Learning => config_handle()?.with_learning(|p| learning::recreate(p, expected)),
     }
 }
 

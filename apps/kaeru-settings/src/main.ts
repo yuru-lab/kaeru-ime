@@ -329,7 +329,7 @@ async function explain(store: Store, error: unknown) {
   let damage = await invoke<"lost" | "unreadable" | null>("vault_damage", { store }).catch(() => null);
   if (damage === "lost") {
     try {
-      await invoke("recreate", { store });
+      await invoke("recreate", { store, expected: damage });
       return;
     } catch (failure) {
       error = failure;
@@ -338,7 +338,8 @@ async function explain(store: Store, error: unknown) {
   }
   const name = store === "settings" ? "設定" : "学習";
   const [reason, action] = damage
-    ? [`保存した${name}が壊れているか、鍵と一致しません。バックアップがなければ、作り直せます。`,
+    ? [`保存した${name}が壊れているか、鍵と一致しません。バックアップがなければ、作り直せます。${
+       navigator.userAgent.includes("Windows") ? "Windows のパスワードを再設定した場合は、元のパスワードに戻すと直ることがあります。" : ""}`,
        `<button id="recreate" class="danger">${name}を作り直す</button>`]
     : [esc(String(error)), ""];
   return `<div class="group" role="alert"><p>${name}を読み込めません。${reason}</p>
@@ -681,7 +682,7 @@ async function click(button: HTMLButtonElement) {
   if (id === "retry") return showPage(page);
   if (id === "recreate") {
     return confirmRecreate("learning", () => void run(async () => {
-      await invoke("recreate", { store: "learning" });
+      await invoke("recreate", { store: "learning", expected: "unreadable" });
       showPage(page);
       notify(recreated.learning);
     }));
@@ -820,7 +821,7 @@ async function lockSettings(error: unknown) {
   main.querySelector<HTMLButtonElement>("#retry")!.onclick = () => window.location.reload();
   const recreate = main.querySelector<HTMLButtonElement>("#recreate");
   if (recreate) recreate.onclick = () => confirmRecreate("settings", () =>
-    void invoke("recreate", { store: "settings" }).then(reload, e => notify(String(e), true)));
+    void invoke("recreate", { store: "settings", expected: "unreadable" }).then(reload, e => notify(String(e), true)));
 }
 
 void start().catch(lockSettings);

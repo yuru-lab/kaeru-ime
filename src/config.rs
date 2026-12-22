@@ -705,7 +705,7 @@ impl UserConfigHandle {
     }
 
     /// Discard settings that can no longer be decrypted and store the defaults.
-    pub fn recreate_settings(&self) -> Result<(), String> {
+    pub fn recreate_settings(&self, expected: VaultDamage) -> Result<(), String> {
         let path = self.path().ok_or(INVALID_SETTINGS)?;
         if self.last_reload_error != Some(Cause::Vault) {
             return Err("設定は読み込めます。画面を開き直してください。".into());
@@ -713,7 +713,7 @@ impl UserConfigHandle {
         preserve_original(path)?;
         let initial = UserConfig::default().sanitized();
         let raw = serde_json::to_vec(&initial).map_err(|_| INVALID_SETTINGS)?;
-        crate::vault::recreate(&settings_path(path), Some(&raw))
+        crate::vault::recreate(&settings_path(path), expected, &raw)
             .and_then(|_| write_bootstrap(path, &initial))
             .inspect_err(|_| Store::Config.write_failed(Cause::Vault))
     }
@@ -1126,7 +1126,7 @@ mod tests {
         let load = || UserConfigHandle::load(Some(path.clone()), None);
         fs::write(&path, "broken").unwrap();
         assert!(load().damage().is_none(), "a broken plaintext file can be repaired");
-        assert!(load().recreate_settings().is_err());
+        assert!(load().recreate_settings(VaultDamage::Unreadable).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
         fs::remove_file(&path).unwrap();
 
@@ -1135,7 +1135,7 @@ mod tests {
             ..Default::default()
         };
         update_config(&path, &UserConfig::default().sanitized(), &cfg).unwrap();
-        assert!(load().recreate_settings().is_err(), "readable settings must stay");
+        assert!(load().recreate_settings(VaultDamage::Unreadable).is_err(), "readable settings must stay");
         assert_eq!(load().get().theme, "dark");
 
         // Losing the file, or stopping between deletion and publication.
@@ -1146,7 +1146,7 @@ mod tests {
             }
             let handle = load();
             assert_eq!(handle.damage(), Some(VaultDamage::Unreadable));
-            handle.recreate_settings().unwrap();
+            handle.recreate_settings(VaultDamage::Unreadable).unwrap();
             let fresh = load();
             assert!(fresh.storage_error().is_none());
             assert_eq!(*fresh.get(), UserConfig::default().sanitized());
