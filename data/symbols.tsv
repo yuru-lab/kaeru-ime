@@ -64,7 +64,7 @@
 ．．	.. ‥ ・・	punct
 ..	‥ ・・ ．．	punct
 ‥	.. ・・ ．．	punct
-・	/ ／ ·	punct
+・	/ ／ · ÷	punct
 。	. ．	punct
 、	, ，	punct
 ？	? ❓	punct
@@ -73,6 +73,148 @@
 ！！	!! ‼	punct
 ！？	!? ⁉	punct
 ？！	?! ⁈	punct
+
+# === 記号の直接入力：句読点・ダッシュ・引用符 ===
+??	？？ ⁇	punct
+!!	！！ ‼	punct
+!?	！？ ⁉	punct
+?!	？！ ⁈	punct
+：	:	punct
+；	;	punct
+＠	@	punct
+＃	# ♯	punct
+＆	&	punct
+＿	_	punct
+｜	| │ ┃	punct
+｀	`	punct
+ー	- － − ‐ – — ―	punct
+－	- ー − ‐ – — ―	punct
+ーー	-- ― ―― — –	punct
+ーーー	--- ――― —	punct
+--	― ―― — –	punct
+---	――― —	punct
+〜	~ ～ ∼	punct
+～	~ 〜 ∼	punct
+〜〜	~~ ～～	punct
+〜〜〜	~~~ ～～～	punct
+~~	〜〜 ～～	punct
+~~~	〜〜〜 ～～～	punct
+’	' ‘ ＇ ′	punct
+”	" “ ＂ ″	punct
+’’	'' ‘’ ＇＇	punct
+””	"" “” ＂＂	punct
+''	‘’ ＇＇	punct
+""	“” ＂＂	punct
+
+# === 記号の直接入力：矢印 ===
+←	⇐ <- <= ⬅	arrow
+↓	⇓ ⬇	arrow
+↑	⇑ ⬆	arrow
+→	⇒ -> => ➡	arrow
+ー＞	→ -> ⇒ ⟶	arrow
+＜ー	← <- ⇐ ⟵	arrow
+＝＞	⇒ => → ⟹	arrow
+＜＝	≦ ≤ ⇐ <=	arrow
+＜ー＞	↔ <-> ⇔	arrow
+＜＝＞	⇔ <=> ↔	arrow
+ーー＞	⟶ → -->	arrow
+＜ーー	⟵ ← <--	arrow
+＝＝＞	⟹ ⇒ ==>	arrow
+＜＝＝	⟸ ⇐ <==	arrow
+ー＞＞	↠ ->>	arrow
+＜＜ー	↞ <<-	arrow
+－＞	→ -> ⇒	arrow
+＜－	← <- ⇐	arrow
+＜－＞	↔ <-> ⇔	arrow
+->	→ ⇒ ⟶	arrow
+<-	← ⇐ ⟵	arrow
+=>	⇒ → ⟹	arrow
+<=	≦ ≤ ⇐	arrow
+<->	↔ ⇔	arrow
+<=>	⇔ ↔	arrow
+-->	⟶ →	arrow
+<--	⟵ ←	arrow
+==>	⟹ ⇒	arrow
+<==	⟸ ⇐	arrow
+->>	↠	arrow
+<<-	↞	arrow
+
+# === 記号の直接入力：括弧 ===
+「	[ 『 【 ［ 〔	bracket
+」	] 』 】 ］ 〕	bracket
+『	「 【 [ ［	bracket
+』	」 】 ] ］	bracket
+（	( 〔 【	bracket
+）	) 〕 】	bracket
+｛	{ 〔	bracket
+｝	} 〕	bracket
+＜	< 〈 《 ≪	bracket
+＞	> 〉 》 ≫	bracket
+＜＜	《 << ≪ «	bracket
+＞＞	》 >> ≫ »	bracket
+「」	[] 『』 【】 ［］ 〔〕	bracket
+『』	「」 【】 [] ［］ 〔〕	bracket
+（）	() 〔〕 【】	bracket
+｛｝	{} 〔〕	bracket
+＜＞	〈〉 <> 《》 ≠	bracket
+＜＜＞＞	《》 <<>> «»	bracket
+[]	「」 『』 【】 ［］ 〔〕	bracket
+()	（） 〔〕 【】	bracket
+{}	｛｝ 〔〕	bracket
+<>	〈〉 《》 ＜＞ ≠	bracket
+<<	《 ≪ «	bracket
+>>	》 ≫ »	bracket
+<<>>	《》 «»	bracket
+
+# === 記号の直接入力：数学・論理 ===
+＋	+ ±	math
+＊	* × ∗ ※	math
+＝	= ≠ ≒ ≡	math
+＾	^ ∧	math
+＋ー	± +-	math
+ー＋	∓ -+	math
+＋・ー	± +/-	math
+ー・＋	∓ -/+	math
+！＝	≠ !=	math
+・＝	≠ /=	math
+＞＝	≧ ≥ >=	math
+＝＜	≦ ≤ =<	math
+〜＝	≒ ≈ ~=	math
+＝＝	≡ ==	math
+＆＆	∧ &&	math
+｜｜	∨ ∥ ||	math
++-	±	math
+-+	∓	math
++/-	±	math
+-/+	∓	math
+!=	≠	math
+/=	≠	math
+>=	≧ ≥	math
+=<	≦ ≤	math
+~=	≒ ≈	math
+==	≡	math
+&&	∧	math
+||	∨ ∥	math
+
+# === 記号の直接入力：単位・通貨 ===
+％	% ‰ ‱	unit
+￥	\ ¥ ＼	unit
+＄	$ € £ ¢	unit
+¥	￥ \	unit
+$	＄ € £ ¢	unit
+＾２	² ^2	unit
+＾３	³ ^3	unit
+^2	²	unit
+^3	³	unit
+°	℃ ℉	unit
+°C	℃	unit
+°F	℉	unit
+℃	°C	unit
+℉	°F	unit
+m²	㎡	unit
+m³	㎥	unit
+㎡	m²	unit
+㎥	m³	unit
 
 # === 数学・論理 ===
 すうがく	± × ÷ ≠ ≒ ≦ ≧ ≪ ≫ ∞ √ ∑ ∏ ∫ ∂ ∇ ∈ ∉ ⊂ ⊃ ∪ ∩ ∀ ∃ ⇒ ⇔ ∴ ∵ ⊥ ∥ ∠ ∝	math

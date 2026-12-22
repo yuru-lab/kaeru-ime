@@ -2,7 +2,7 @@ use kaeru_engine::rewriters::{
     natural_calc_candidates, natural_date_candidates, run_rewriters, special_rewrite_candidates,
     weekday_sun0, RewriterConfig,
 };
-use kaeru_engine::{default_symbol_table, lookup_symbols};
+use kaeru_engine::{default_symbol_table, lookup_symbols, romaji::roman_to_kana};
 
 #[test]
 fn default_symbols_tsv_loads_cleanly_and_supports_runtime_extension() {
@@ -23,6 +23,70 @@ fn default_symbols_tsv_loads_cleanly_and_supports_runtime_extension() {
     assert!(custom.lookup("かえる").iter().any(|s| s == "🐸"));
 }
 
+fn assert_symbol(reading: &str, expected: &str) {
+    let candidates = special_rewrite_candidates(reading);
+    assert!(
+        candidates
+            .iter()
+            .any(|c| c.text == expected && c.source == "symbol"),
+        "expected {expected:?} for {reading:?}, got {candidates:?}. Check data/symbols.tsv"
+    );
+}
+
+#[test]
+fn every_punctuation_key_offers_its_ascii_form_in_japanese_input() {
+    for key in ('!'..='~').filter(char::is_ascii_punctuation) {
+        let ascii = key.to_string();
+        assert_symbol(&roman_to_kana(&ascii, true), &ascii);
+    }
+}
+
+#[test]
+fn symbol_shortcuts_and_sequences_offer_related_forms() {
+    for (keys, expected) in [
+        ("zh", "⇐"),
+        ("zj", "⇓"),
+        ("zk", "⇑"),
+        ("zl", "⇒"),
+        ("z-", "~"),
+        ("z.", "..."),
+        ("z,", ".."),
+        ("z/", "/"),
+        ("z[", "「"),
+        ("z]", "」"),
+        ("z[z]", "「」"),
+        ("->", "→"),
+        ("<-", "←"),
+        ("=>", "⇒"),
+        ("<=", "⇐"),
+        ("<->", "↔"),
+        ("<=>", "⇔"),
+        ("[]", "【】"),
+        ("()", "()"),
+        ("{}", "{}"),
+        ("<>", "〈〉"),
+        ("<<", "《"),
+        (">>", "》"),
+        ("/", "÷"),
+        ("/=", "≠"),
+        ("!=", "≠"),
+        (">=", "≧"),
+        ("<=", "≦"),
+        ("+/-", "±"),
+        ("~=", "≒"),
+        ("==", "≡"),
+        ("--", "―"),
+        ("~~", "～～"),
+        ("^2", "²"),
+        ("%", "‰"),
+        ("\\", "¥"),
+        ("$", "€"),
+        ("\"", "“"),
+    ] {
+        assert_symbol(&roman_to_kana(keys, true), expected);
+    }
+}
+
 #[test]
 fn symbols_offer_variants_for_whole_punctuation_readings() {
     for (reading, expected) in [
@@ -36,14 +100,13 @@ fn symbols_offer_variants_for_whole_punctuation_readings() {
         ("！？", "!?"),
         ("？！", "⁈"),
         ("さんてん", "..."),
+        ("->", "→"),
+        ("<=>", "⇔"),
+        ("!=", "≠"),
+        ("/=", "≠"),
+        ("°C", "℃"),
     ] {
-        let candidates = special_rewrite_candidates(reading);
-        assert!(
-            candidates
-                .iter()
-                .any(|c| c.text == expected && c.source == "symbol"),
-            "expected {expected:?} for {reading:?}, got {candidates:?}. Check data/symbols.tsv"
-        );
+        assert_symbol(reading, expected);
     }
 
     let mixed = special_rewrite_candidates("あ・・・");

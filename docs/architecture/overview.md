@@ -68,7 +68,7 @@ The session preserves non-exact edit metadata across projection, reranking and s
 
 [Dictionary lookup](../../src/dictionary.rs) keeps registrations separate from standard entries. For an exact reading, configured entries take priority in registration order, followed by extra files in configuration order. Prefix completion tries exact registrations first. Private requests exclude both registration sources, including during segmentation. [Session projection](../../src/interaction/mod.rs) preserves registered spellings and applies style rules once to other conversion and prediction surfaces. Longer matching phrases win and replacements are never fed back into the rule set. Space preserves the ranking used for live preview.
 
-When enabled, the [symbol rewriter](../../crates/kaeru-engine/src/symbols.rs) looks up the entire normalized reading in [data/symbols.tsv](../../data/symbols.tsv). Both kana names and explicitly listed punctuation sequences can offer candidates. For example, `・・・` offers `...` and `…`. The rewriter leaves punctuation inside longer readings alone.
+When enabled, the [symbol rewriter](../../crates/kaeru-engine/src/symbols.rs) looks up the entire normalized reading in [data/symbols.tsv](../../data/symbols.tsv). In Japanese input, every ASCII punctuation key offers the original ASCII character alongside its composed form. The table also covers kana names, [romaji](../../crates/kaeru-engine/src/romaji.rs) `z` shortcuts and explicit sequences such as `・・・` for `...` or `…`, and `ー＞` for `→`. The rewriter leaves punctuation inside longer readings alone.
 
 ## Parts
 
