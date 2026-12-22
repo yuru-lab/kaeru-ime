@@ -585,8 +585,43 @@ fn restart_ibus_engine() -> bool {
     }
 }
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
+fn live_conversion_exit(args: &[std::ffi::OsString]) -> Option<i32> {
+    let target = match args {
+        [] => return None,
+        [arg] if arg == "--live-conversion-read" => None,
+        [arg] if arg == "--live-conversion-on" => Some(true),
+        [arg] if arg == "--live-conversion-off" => Some(false),
+        _ => return Some(1),
+    };
+    let Ok(handle) = config_handle() else {
+        return Some(1);
+    };
+    let Some(path) = handle.path() else {
+        return Some(1);
+    };
+    let current = handle.get();
+    if let Some(enabled) = target {
+        // The menu requested the opposite of what it displayed. Reject a stale click.
+        if current.live_conversion_enabled == enabled {
+            return Some(1);
+        }
+        let mut next = current.clone();
+        next.live_conversion_enabled = enabled;
+        if update_config(path, current, &next).is_err() {
+            return Some(1);
+        }
+    }
+    let enabled = target.unwrap_or(current.live_conversion_enabled);
+    Some(if enabled { 11 } else { 10 })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if let Some(code) = live_conversion_exit(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -794,6 +829,25 @@ mod tests {
             return;
         }
         let cfg_file = default_config_path().unwrap();
+        let read = ["--live-conversion-read".into()];
+        let on = ["--live-conversion-on".into()];
+        let off = ["--live-conversion-off".into()];
+        assert_eq!(
+            live_conversion_exit(&[]),
+            None,
+            "plain launch opens Settings"
+        );
+        assert_eq!(live_conversion_exit(&read), Some(10), "default is off");
+        assert_eq!(live_conversion_exit(&["--unknown".into()]), Some(1));
+        assert_eq!(
+            live_conversion_exit(&["--live-conversion-on".into(), "other.json".into()]),
+            Some(1),
+            "reject extra arguments before accessing settings"
+        );
+        assert!(
+            !cfg_file.exists(),
+            "reading defaults must not save settings"
+        );
         let initial = get_state().unwrap();
         let mut cfg = initial.config.clone();
         cfg.live_conversion_enabled = true;
@@ -807,6 +861,7 @@ mod tests {
                 result.is_err(),
                 "Missing Secret Service must prevent saving settings"
             );
+            assert_eq!(live_conversion_exit(&on), Some(1));
             assert!(!cfg_file.exists(), "Must not fall back to plaintext");
             return;
         }
@@ -872,5 +927,27 @@ mod tests {
         assert!(empty.words.is_empty());
         assert!(!empty.can_import);
         assert_eq!(export_tsv().unwrap(), exported);
+
+        let mut reader = config_handle().unwrap();
+        let previous = get_state().unwrap().config;
+        assert_eq!(live_conversion_exit(&read), Some(11), "Settings saved on");
+        assert_eq!(live_conversion_exit(&off), Some(10));
+        assert!(reader.reload_if_changed(), "reload without a restart");
+        let mut expected = previous.clone();
+        expected.live_conversion_enabled = false;
+        assert_eq!(reader.get(), &expected, "change only live conversion");
+        assert_eq!(get_state().unwrap().config, expected);
+        assert_eq!(live_conversion_exit(&off), Some(1), "reject a stale click");
+        assert!(save_config(previous.clone(), previous.clone()).is_err());
+        assert_eq!(live_conversion_exit(&read), Some(10));
+        assert_eq!(live_conversion_exit(&on), Some(11));
+        assert_eq!(get_state().unwrap().config, previous);
+
+        fs::write(&cfg_file, b"invalid bootstrap").unwrap();
+        assert_eq!(live_conversion_exit(&off), Some(1), "save failed");
+        assert_eq!(live_conversion_exit(&read), Some(11), "keep saved value");
+        fs::write(cfg_file.with_file_name("vault/settings"), b"corrupt").unwrap();
+        assert_eq!(live_conversion_exit(&read), Some(1), "unreadable vault");
+        assert_eq!(live_conversion_exit(&on), Some(1), "never write defaults");
     }
 }

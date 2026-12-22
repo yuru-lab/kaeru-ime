@@ -425,7 +425,9 @@ function render(navigate = false) {
   main.scrollTop = position;
   if (!navigate && (focus instanceof HTMLInputElement || focus instanceof HTMLSelectElement) && focus.name) {
     const selected = focus.type === "radio" ? ":checked" : "";
-    main.querySelector<HTMLElement>(`[name="${focus.name}"]${selected}`)?.focus({ preventScroll: true });
+    const target = main.querySelector<HTMLElement>(`[name="${focus.name}"]${selected}`)
+      ?? main.querySelector<HTMLElement>("[name=live_conversion_enabled]:checked");
+    target?.focus({ preventScroll: true });
   }
   for (const button of app.querySelectorAll<HTMLButtonElement>("nav button")) {
     button.setAttribute("aria-current", button.value === page ? "page" : "false");
@@ -450,7 +452,12 @@ function showPage(next: Page) {
   if (page !== "input") void refresh();
 }
 
-function editing() {
+function editing(fresh: UserConfig) {
+  if (page === "input" && fresh.live_conversion_enabled !== state?.config.live_conversion_enabled) {
+    // Only a number field can have an unfinished edit on this page.
+    const number = main.querySelector<HTMLInputElement>("input[type=number]:focus");
+    return number && (number.validity.badInput || number.value !== number.defaultValue);
+  }
   return main.querySelector("form:focus-within, input:focus, select:focus") ||
     [...main.querySelectorAll<HTMLInputElement>("form input")].some(el => el.value !== el.defaultValue);
 }
@@ -468,7 +475,7 @@ async function refresh() {
       clearPersonal();
       request = generation;
     }
-    if (privacyChanged || (!busy && !editing() && JSON.stringify(fresh) !== JSON.stringify(state))) {
+    if (privacyChanged || (!busy && !editing(fresh.config) && JSON.stringify(fresh) !== JSON.stringify(state))) {
       state = fresh;
       render();
     }

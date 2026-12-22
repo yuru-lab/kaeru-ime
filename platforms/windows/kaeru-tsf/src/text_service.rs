@@ -1149,8 +1149,7 @@ impl ITfFnConfigure_Impl for KaeruTextService_Impl {
         _langid: u16,
         _rguidprofile: *const GUID,
     ) -> WinResult<()> {
-        launch_kaeru_settings();
-        Ok(())
+        launch_kaeru_settings()
     }
 }
 

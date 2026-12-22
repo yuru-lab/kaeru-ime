@@ -8,6 +8,8 @@ mod display_attr;
 mod keys;
 #[cfg(windows)]
 mod langbar;
+#[cfg(any(windows, test))]
+mod menu;
 #[cfg(windows)]
 mod pipe_client;
 #[cfg(windows)]
@@ -126,7 +128,9 @@ mod dll_exports {
 
     #[no_mangle]
     pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-        if DLL_LOCK_COUNT.load(Ordering::SeqCst) == 0 && DLL_OBJECT_COUNT.load(Ordering::SeqCst) == 0
+        if DLL_LOCK_COUNT.load(Ordering::SeqCst) == 0
+            && DLL_OBJECT_COUNT.load(Ordering::SeqCst) == 0
+            && crate::menu::workers_idle()
         {
             S_OK
         } else {
