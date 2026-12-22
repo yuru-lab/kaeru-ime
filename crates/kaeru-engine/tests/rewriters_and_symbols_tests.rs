@@ -24,6 +24,36 @@ fn default_symbols_tsv_loads_cleanly_and_supports_runtime_extension() {
 }
 
 #[test]
+fn symbols_offer_variants_for_whole_punctuation_readings() {
+    for (reading, expected) in [
+        ("・・・", "..."),
+        ("・・・", "…"),
+        ("。。。", "..."),
+        ("…", "..."),
+        ("・・", "‥"),
+        ("？", "?"),
+        ("！", "!"),
+        ("！？", "!?"),
+        ("？！", "⁈"),
+        ("さんてん", "..."),
+    ] {
+        let candidates = special_rewrite_candidates(reading);
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.text == expected && c.source == "symbol"),
+            "expected {expected:?} for {reading:?}, got {candidates:?}. Check data/symbols.tsv"
+        );
+    }
+
+    let mixed = special_rewrite_candidates("あ・・・");
+    assert!(
+        mixed.iter().all(|c| c.source != "symbol"),
+        "expected no symbol for a partial match in あ・・・, got {mixed:?}. Check whole-reading lookup"
+    );
+}
+
+#[test]
 fn rewrites_era_symbols_and_dates() {
     let era = special_rewrite_candidates("2026");
     assert!(era.iter().any(|c| c.text == "令和8年"));
@@ -138,6 +168,11 @@ fn rewriter_plugins_respect_individual_on_off_toggles() {
         ..def.clone()
     };
     assert!(run_rewriters("やじるし", &no_sym).is_empty());
+    let disabled = run_rewriters("・・・", &no_sym);
+    assert!(
+        disabled.is_empty(),
+        "expected no rewrites for ・・・ with symbols off, got {disabled:?}. Check the symbol toggle"
+    );
     assert!(!run_rewriters("ぜいこみ1280", &no_sym).is_empty());
 
     // Turning OFF `date_weekday` disables ONLY dates while keeping symbols ON!

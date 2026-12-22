@@ -53,6 +53,27 @@
 あんだーばー	_ ＿	punct
 ぱいぷ	| ｜	punct
 
+# === 記号の直接入力 ===
+・・・	... … ．．．	punct
+。。。	... … ・・・ ．．．	punct
+．．．	... … ・・・	punct
+...	… ・・・ ．．．	punct
+…	... ・・・ ．．．	punct
+・・	.. ‥ ．．	punct
+。。	.. ‥ ・・ ．．	punct
+．．	.. ‥ ・・	punct
+..	‥ ・・ ．．	punct
+‥	.. ・・ ．．	punct
+・	/ ／ ·	punct
+。	. ．	punct
+、	, ，	punct
+？	? ❓	punct
+！	! ❗	punct
+？？	?? ⁇	punct
+！！	!! ‼	punct
+！？	!? ⁉	punct
+？！	?! ⁈	punct
+
 # === 数学・論理 ===
 すうがく	± × ÷ ≠ ≒ ≦ ≧ ≪ ≫ ∞ √ ∑ ∏ ∫ ∂ ∇ ∈ ∉ ⊂ ⊃ ∪ ∩ ∀ ∃ ⇒ ⇔ ∴ ∵ ⊥ ∥ ∠ ∝	math
 ぷらす	+ ＋ ±	math
