@@ -26,6 +26,36 @@ before admitting clients. Keep the gate closed through recovery and Repair.
 A verified commit, verified restoration or safe pre-mutation stop reopens it.
 If the platform cannot enforce admission, do not offer the upgrade.
 
+## Linux recovery material
+
+The installer records a stable installation identity, ownership, channel and
+the initial installed version. This record grants no authority to restore.
+Display an eligible first offer only with the extra download and version
+disclosure. Startup discovery still uses the [existing request](settings-update.md).
+Only an accepted click can send the installed version to GitHub.
+
+During Preparing the independent updater owns the recovery files. Under the
+installation lock distinguish the following cases before entering Waiting.
+
+| Evidence | Action | Failure |
+|---|---|---|
+| First install, no committed package receipt yet | Fetch the exact installed version on click. Require a fresh [Bootstrap](../rules/update-index.md) signature and complete bytes. Compare the signed package's managed files and registration to the actual installation. | Stop before mutation on mismatch, expiry or missing material. Keep the official link. |
+| Committed package receipt | Revalidate the retained index, signature and package against the protected record and current installation. No network request for the installed version. | Missing or corrupt retained material stops the upgrade. Never reinterpret a broken record as a first install. |
+| Unknown identity, absent installation record or unsupported channel | Do not offer an upgrade. | Show the reason and official link. |
+
+Persist the current package, signed index, signature and receipt together before
+mutation. Tie restoration authority to the active transaction only. Preflight
+may validate retained material without authorizing a downgrade. Recheck under
+the final privilege boundary immediately before a change. Require freshness
+for a new offer and first acquisition. Only retained evidence with an exact
+protected match may survive expiry. A retry after an aborted first preparation
+must repeat the disclosure if the installed package will be requested again.
+
+On verified commit atomically promote the staged target to the retained
+version with the terminal journal decision. On verified restoration keep the
+prior set. Never drop the only recoverable set while the result is uncertain.
+On restart reconcile this decision before new offers or any personal data use.
+
 ## States and events
 
 A transaction belongs to one installation. Events are click, prepared, allowed,
@@ -107,3 +137,4 @@ and multi-user readiness remain unverified until exercised in disposable OS sess
 | Keep the user's install method and require a click | Requirement | [#37](https://github.com/yuru-lab/kaeru-ime/issues/37) | The supported channels change |
 | The updating process must survive replacing Settings | Installer behavior | [Windows Setup](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/windows/installer/kaeru-ime.iss#L107-L132) | The OS provides an atomic whole-IME replacement |
 | Package verification precedes publication, local activation still needs evidence | Release policy | [Release verification](release-quality.md) | Distribution supplies equivalent installation and rollback guarantees |
+| Linux can acquire its original package only after an explicit click when it was not retained | Owner decision | [#41](https://github.com/yuru-lab/kaeru-ime/issues/41#issuecomment-7964829514) | Both installers provide verified recovery bytes |

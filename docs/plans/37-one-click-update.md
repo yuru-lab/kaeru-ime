@@ -43,8 +43,10 @@ prevents activation. A checksum next to a replaceable download cannot establish
 publisher identity on its own.
 
 The first updater-enabled version must be installed by the existing method.
-It records its channel and retains verified recovery material for that version.
-Never infer ownership from the presence of a package manager. Only enable an
+It records its channel. On [Linux](../models/ime-update.md#linux-recovery-material),
+first acquire verified recovery material after the first update click.
+Other platforms retain verified recovery material on installation.
+Never infer ownership from the presence of a package manager. Only apply an
 upgrade when both the target and recovery path are available on that machine.
 
 ## Design and inventory
@@ -61,7 +63,9 @@ index to the exact stable tag shown, repository, OS, architecture, channel,
 asset name, byte count and SHA-256. Limit metadata, download size and time.
 For new offers reject duplicate entries, mismatched or expired metadata and
 non-increasing versions. Construct only versioned official asset URLs. Restrict HTTPS redirects
-to approved GitHub asset hosts. Send no user data or local settings. Verify
+to approved GitHub asset hosts. Send no user data or local settings. On Linux,
+the first update also requests the installed release by version after disclosure
+and activation. Verify
 before unpacking. Reject traversal, escaping links and special files. Bound
 expanded size. Revalidate from protected staging before any privileged change.
 
@@ -122,7 +126,7 @@ A channel ships only after both the upgrade and recovery tests pass.
    outputs and the Homebrew recipe. No production signing in tests.
 2. **First complete upgrade on Linux.** After 1 and the notification feature, implement
    the shared Settings action, handoff, recovery and Linux deb and archive paths.
-   Test the user and privileged boundaries separately.
+   Deliver the user and privileged boundaries separately under #41.
 3. **Windows Setup and ZIP.** Reuse the transaction from 2. Verify UAC refusal,
    TSF registration, a loaded old DLL and a fresh client after upgrade and recovery.
 4. **macOS direct and Homebrew.** Reuse the transaction from 2 independently of 3.

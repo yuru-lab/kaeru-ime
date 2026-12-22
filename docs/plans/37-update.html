@@ -32,6 +32,7 @@ progress::-webkit-progress-value{background:var(--solid);border-radius:8px}
 footer{display:flex;align-items:center;justify-content:center;gap:8px 16px;flex-wrap:wrap;border-top:1px solid var(--line);padding:10px 12px;font-size:.85rem;background:var(--group)}
 footer select,footer button{border:1px solid var(--edge);background:var(--bg);text-align:left;max-width:none;font-size:inherit;padding:5px 8px;min-height:34px}
 footer span{color:var(--muted)}
+footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
 @media(max-width:840px){
  #update{min-height:0;padding:14px;gap:0 10px}
  #update svg{width:30px;height:30px}
@@ -100,6 +101,7 @@ footer span{color:var(--muted)}
     <option>macOS · Homebrew</option><option>macOS · 直接導入</option>
     <option>Linux · deb</option><option>Linux · アーカイブ</option>
   </select>
+  <label id="bootstrap" hidden><input id="first" type="checkbox" checked>初回</label>
   <select id="example" aria-label="動作例">
     <option value="normal">通常の更新</option><option value="wait">入力中</option>
     <option value="offline">通信失敗</option><option value="restore">旧版に復旧</option>
@@ -123,6 +125,11 @@ const symbols = {
   error: "M20 11v11m0 6v1"
 };
 let timer;
+if (location.hash === "#linux-deb") platform.selectedIndex = 4;
+if (location.hash === "#linux-archive") platform.selectedIndex = 5;
+function firstUpdate() {
+  return platform.selectedIndex >= 4 && $("#first").checked;
+}
 function show(state, title, detail, label = "") {
   $("#update").dataset.state = state;
   for (const section of document.querySelectorAll("main > :not(#update, h1)")) {
@@ -140,7 +147,12 @@ function show(state, title, detail, label = "") {
 function offer() {
   clearTimeout(timer);
   $("#update").hidden = false;
-  show("offer", "Kaeru IME 0.2.10 が利用できます", "現在のバージョン 0.2.9　·　128 MB", "アップデート");
+  $("#bootstrap").hidden = platform.selectedIndex < 4;
+  show("offer", "Kaeru IME 0.2.10 が利用できます", "現在のバージョン 0.2.9　·　新版 128 MB", "アップデート");
+  if (firstUpdate()) {
+    $("#detail").append(document.createElement("br"),
+      "初回は復旧用に 0.2.9 もダウンロードします。追加の通信が発生し、GitHub に現在のバージョンが伝わります。");
+  }
   if ([0, 1, 4].includes(platform.selectedIndex)) {
     $("#detail").append(document.createElement("br"), "更新時に管理者の許可を求められます。");
   }
@@ -172,16 +184,26 @@ function start() {
     $("#reset").focus();
     return;
   }
-  show("busy", "Kaeru IME 0.2.10 をダウンロード中…", "このまま入力を続けられます。");
+  download(firstUpdate());
+}
+function download(recovery) {
+  const size = recovery ? 120 : 128;
+  const title = recovery ? "復旧用の 0.2.9 をダウンロード中…" : "Kaeru IME 0.2.10 をダウンロード中…";
+  show("busy", title, "このまま入力を続けられます。");
   $("#meter").hidden = false;
   let percent = 0;
   function tick() {
     $("progress").value = percent;
-    $("#amount").textContent = Math.round(128 * percent / 100) + " MB / 128 MB";
+    $("#amount").textContent = Math.round(size * percent / 100) + " MB / " + size + " MB";
     $("#percent").textContent = percent + "%";
-    if (percent === 100) return verify();
+    if (percent === 100) {
+      if (!recovery) return verify();
+      show("busy", "復旧用の 0.2.9 を検証中…", "現在の版に戻せることを確認しています。");
+      timer = setTimeout(() => download(false), 900);
+      return;
+    }
     if (example.value === "offline" && percent === 40) {
-      return show("error", "ダウンロードできませんでした", "0.2.9 を引き続き使えます。接続を確認して再試行してください。", "再試行");
+      return show("error", recovery ? "復旧用のファイルを取得できませんでした" : "ダウンロードできませんでした", "0.2.9 を引き続き使えます。接続を確認して再試行してください。", "再試行");
     }
     percent += 2;
     timer = setTimeout(tick, 80);
@@ -194,7 +216,7 @@ action.onclick = () => {
   start();
 };
 $("#notes").onclick = () => $("dialog").showModal();
-$("#reset").onclick = platform.onchange = example.onchange = offer;
+$("#reset").onclick = platform.onchange = $("#first").onchange = example.onchange = offer;
 $("#theme").onclick = event => {
   const dark = document.documentElement.dataset.theme === "light";
   document.documentElement.dataset.theme = dark ? "dark" : "light";

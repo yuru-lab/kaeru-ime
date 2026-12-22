@@ -2,7 +2,10 @@
 
 Settings checks GitHub once on launch by default. A newer stable release adds a notice
 with both versions and a link. On macOS the notice also gives the Homebrew command.
-The check never blocks editing or installs anything.
+The check never blocks editing or installs anything. The planned
+[Linux upgrade](ime-update.md#linux-recovery-material) explains before the
+first click that it will request the installed version on activation.
+The startup request never includes it.
 
 See the [notice](../images/settings-update.png) and [preference](../images/settings-update-preference.png)
 captured in Chromium with a simulated macOS reply and example versions.
