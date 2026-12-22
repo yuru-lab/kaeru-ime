@@ -10,6 +10,10 @@ on:
         description: "URL of the dictionary pack pinned in quality-baseline.json"
         required: true
         default: "https://github.com/yuru-lab/kaeru-ime/releases/download/v0.1.0/kaeru-lexicon.tar.gz"
+      publish:
+        description: "Publish to GitHub Releases. Turn off to only test the build, signing and notarization"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -149,11 +153,64 @@ jobs:
       - name: Verify version and download the reference lexicon
         run: python3 scripts/release_assets.py prepare
 
-      - name: Build Kaeru Settings frontend, Rust workspace & macOS bundle
+      - name: Build Kaeru Settings frontend & Rust workspace
         run: |
           (cd apps/kaeru-settings && npm ci && npm run build)
           cargo build --release --workspace
+          # The exact build of build-macos.sh, so no dependency's build script runs once the secrets are loaded.
+          MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --bin kaeru-ime
+
+      - name: Load the Developer ID certificate into a temporary keychain
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          for name in MACOS_CERT_P12 MACOS_CERT_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Secret $name is empty. Register it in the repository's Actions secrets and rerun."
+              exit 1
+            fi
+          done
+          KEYCHAIN="$RUNNER_TEMP/kaeru-signing.keychain-db"
+          PASSWORD="$(openssl rand -hex 32)"
+          trap 'rm -f "$RUNNER_TEMP/cert.p12"' EXIT
+          (umask 077; printf %s "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12")
+          security create-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -f pkcs12 -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" "$HOME/Library/Keychains/login.keychain-db"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p' | head -1)"
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::MACOS_CERT_P12 has no valid 'Developer ID Application' identity. Export the certificate together with its private key and check that it has not expired."
+            exit 1
+          fi
+          echo "KAERU_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Sign, notarize & package the macOS bundle
+        timeout-minutes: 30
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          if [ -z "$APPLE_API_KEY_P8" ]; then
+            echo "::error::Secret APPLE_API_KEY_P8 is empty. Register the App Store Connect .p8 key and rerun."
+            exit 1
+          fi
+          export APPLE_API_KEY_PATH="$RUNNER_TEMP/notary.p8"
+          trap 'rm -f "$APPLE_API_KEY_PATH"' EXIT
+          (umask 077; printf '%s\n' "$APPLE_API_KEY_P8" > "$APPLE_API_KEY_PATH")
+          unset APPLE_API_KEY_P8
           ./scripts/release/package-macos.sh
+
+      - name: Remove the signing keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
+          KEYCHAIN="$RUNNER_TEMP/kaeru-signing.keychain-db"
+          if [ -f "$KEYCHAIN" ]; then security delete-keychain "$KEYCHAIN"; fi
 
       - name: Install the shipped macOS archive and exercise the Swift bridge
         timeout-minutes: 10
@@ -163,6 +220,8 @@ jobs:
           tar -xzf dist/kaeru-ime-macos-arm64.tar.gz -C "$SANDBOX"
           PKG="$SANDBOX/kaeru-ime-macos-arm64"
           codesign --verify --deep --strict "$PKG/KaeruIME.app"
+          xcrun stapler validate "$PKG/KaeruIME.app"
+          spctl --assess --type execute --verbose=2 "$PKG/KaeruIME.app"
           export HOME="$SANDBOX/home"
           mkdir -p "$HOME"
           "$PKG/install.sh"
@@ -306,6 +365,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-linux, build-macos, build-windows]
+    if: inputs.publish
     permissions:
       contents: write
     runs-on: ubuntu-latest
