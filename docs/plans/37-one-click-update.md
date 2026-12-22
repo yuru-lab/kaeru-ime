@@ -1,0 +1,115 @@
+# Update the installed IME from Settings in one click
+
+**Goal** — [#37](https://github.com/yuru-lab/kaeru-ime/issues/37) asks for
+「アップデートボタンが出てきてワンポチで切り替わるようにしたい」 and
+「全 3 OS を対象にし、既存の導入方法を維持する」. One click starts the upgrade
+on the current channel. Keep OS authorization prompts. No terminal, file picker,
+installer wizard or browser on the successful path.
+
+## User experience
+
+Extend [the Settings notice](https://github.com/yuru-lab/kaeru-ime/pull/33).
+For example, show **Kaeru IME 0.2.10 が利用できます** with the installed version
+and **アップデート**. Keep release notes as a separate link. Report the package size
+and any required permission before the click. Show ダウンロード中 → 検証中 →
+更新中 → 更新しました after the new version passes its startup check.
+If input is in progress, show 入力の確定を待っています. Never commit it for the user.
+On Windows, explain that applications still using the old DLL must reopen to pick
+up the change. Never close another application.
+
+The existing startup preference controls discovery. Leave it on by default and
+honor opt-out. The resident IME stays offline. No updater polling, silent install,
+change of channel, data reset, downgrade button or separate model upgrade.
+If the release is missing verification material or the installation is ambiguous,
+show why the button is unavailable and keep the official page link.
+
+## Delivery decision
+
+**Recommend a signed release index for all five packages.** The owner supplies a
+public verification key for the first updater-capable build and signs the index
+after release checks, outside the app. Use an established signature verifier.
+Keep private keys out of this repository. This can start with offline signing.
+Publishing the index, changing CI, and updating the tap remain owner actions.
+[OS signing and notarization](https://github.com/yuru-lab/kaeru-ime/issues/10)
+are separate. Preserve OS checks and leave a channel disabled if platform policy
+prevents activation. A checksum next to a replaceable download cannot establish
+publisher identity on its own.
+
+The first updater-enabled version must be installed by the existing method.
+It records its channel and retains verified recovery material for that version.
+Never infer ownership from the presence of a package manager. Only enable an
+upgrade when both the target and recovery path are available on that machine.
+
+## Design and inventory
+
+Keep the notification and opt-out in `apps/kaeru-settings/src/main.ts` and
+`src/config.rs`. After explicit activation, a local updater independent of the
+replaceable Settings process owns the [transition](../models/ime-update.md).
+The webview can request only the offer issued to it. It cannot specify a URL,
+destination, executable, command line, install method or arbitrary version.
+Do not run the remote one-line installer, or update the Tauri shell in isolation.
+
+At discovery use only the existing release metadata. On click bind the signed
+index to the exact stable tag shown, repository, OS, architecture, channel,
+asset name, byte count and SHA-256. Limit metadata, download size and time.
+Reject duplicate entries, mismatched or expired metadata and non-increasing
+versions. Construct only versioned official asset URLs. Restrict HTTPS redirects
+to approved GitHub asset hosts. Send no user data or local settings. Verify
+before unpacking. Reject traversal, escaping links and special files. Bound
+expanded size. Revalidate from protected staging before any privileged change.
+
+| Existing installation | Identification and replacement boundary |
+|---|---|
+| macOS arm64, Homebrew | Require the official tap and matching cask receipt. Use Homebrew as the user, with the exact reviewed recipe and its archive pinned to the offer. Suppress unrelated upgrades and cleanup. Require a usable previous recipe and archive. If the tap lags or cannot be pinned, wait. Never overwrite a managed install by hand. |
+| macOS arm64, direct archive | Stage the input method, Settings bundle and bundled lexicon on the destination volumes. Preserve previous bundles and registration until verified. Replace the delete-first path in `platforms/macos/install-macos.sh` for upgrades. Re-register and start the input method. |
+| Windows x64, Setup | Match the Inno AppId and registered location. Use the verified versioned Setup with OS elevation, unattended UI and no forced reboot. Replace process-name kills in the upgrade path. Retain the previous installer and restore registration on failure. |
+| Windows x64, ZIP | Require the ZIP installer receipt and matching TSF registration. No Setup registration at this location. Stage ZIP contents and update the registered DLL, server and Settings together. Keep the loaded DLL copy until released. Never return success based only on a script exit code. |
+| Linux amd64, deb | Match package ownership of the resolved Settings binary. Use OS authorization and the package manager for exactly the verified local deb. Check the planned transaction for unrelated changes. Retain the previous deb, verify package state and restart Kaeru in the user's IBus session. |
+| Linux x64, archive | Match the user installation under the XDG data directory. Swap only packaged files. Preserve user models, configuration and learning. Reuse the existing component registration if valid. Avoid system writes unless required and explicitly authorized. |
+
+The bootstrap installers write a channel receipt outside personal data and validate
+its location and ownership on use. A user-writable receipt never grants authority.
+For privileged methods use a protected, preinstalled updater with fixed operations,
+OS-controlled elevation and private staging. Recheck ownership, version, signature
+and bytes at that boundary. Do not run code from a writable user directory as admin.
+Keep the original desktop user for per-user data and restarts.
+
+## Evidence and limits
+
+At `d554b95`, [publication](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/.github/workflows/release.yml#L324-L334)
+checks five packages and checksums. The public v0.2.0 release lists five packages
+and five checksum files. [Homebrew](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/scripts/release/generate-homebrew-cask.sh#L21-L43)
+delegates to the [macOS installer](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/macos/install-macos.sh#L42-L61).
+[Setup](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/windows/installer/kaeru-ime.iss#L19-L43)
+and [ZIP](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/windows/scripts/install-tsf.ps1#L8-L14)
+share a directory. Linux has separate [package](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/scripts/release/build-linux-deb.sh#L35-L37)
+and [archive](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/linux/install-ibus.sh#L19-L30) locations.
+Exact Homebrew pinning and rollback, privilege prompts, locked files, multi-session
+coordination and desktop reactivation are unverified until exercised on each OS.
+
+## Acceptance tests and slices
+
+Use disposable installations with synthetic data and signed test fixtures.
+Today there is no action to upgrade or recover. For each channel prove one activation
+from N to N+1, no second action beyond OS consent, the new executable and Settings
+version, and a real conversion in a fresh client. Compare preferences, dictionary,
+learning and models before and after. Fault-inject every failure in the state model.
+A channel ships only after both the upgrade and recovery tests pass.
+
+1. **Verified packages and recovery inputs.** Define the index, offline signing
+   procedure, receipts and negative fixtures in the release tooling. Verify all five
+   outputs and the Homebrew recipe. No production signing in tests.
+2. **First complete upgrade on Linux.** After 1 and the notification feature, implement
+   the shared Settings action, handoff, recovery and Linux deb and archive paths.
+   Test the user and privileged boundaries separately.
+3. **Windows Setup and ZIP.** Reuse the transaction from 2. Verify UAC refusal,
+   TSF registration, a loaded old DLL and a fresh client after upgrade and recovery.
+4. **macOS direct and Homebrew.** Reuse the transaction from 2 independently of 3.
+   Test tap lag, signing policy, input sources and recovery. The last platform PR
+   removes this plan and keeps the model and usage docs current.
+
+## Open decision
+
+Approve the signed-index bootstrap and the requirement to retain one recoverable
+version, at the cost of extra local disk space. The alternative is to keep manual
+installation wherever publisher verification or recovery is missing.

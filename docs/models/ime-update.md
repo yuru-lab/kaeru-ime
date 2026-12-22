@@ -1,0 +1,90 @@
+# IME upgrade after a click (proposed)
+
+Settings offers a stable version. Only an explicit click can start an upgrade.
+Users can continue typing during download and verification. A failed installation
+must report whether the old version is working or recovery is needed.
+
+## Where the state lives
+
+| Fact | Owner and writer | Readers |
+|---|---|---|
+| Offer token, exact version and installation identity | Settings backend, after successful discovery | Settings view and updater |
+| Transaction ID, phase, versions, channel and recovery references | Independent updater under the installation lock, in a durable journal outside replaceable files | Progress view, updater on restart |
+| Active composition and outstanding writes | Each running frontend and resident controller | Local readiness handshake, returning only busy or ready |
+| Installed and running versions | Package registration, installed files, Settings and IME processes | Updater health check |
+
+The UI is a disposable view. Never persist typed text, user paths from IPC or
+credentials in the journal. Use protected storage for machine-wide installs.
+
+## States and events
+
+A transaction belongs to one installation. Events are click, prepared, allowed,
+idle, applied, healthy, restored, failure, interruption and restart. Each reply
+carries the transaction ID. Failure includes timeout, refusal and cancellation.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Offered
+    Offered --> Preparing: click
+    Preparing --> Waiting: prepared and authorized
+    Waiting --> Applying: all sessions idle
+    Preparing --> Stopped: failure
+    Waiting --> Stopped: failure
+    Applying --> Checking: applied
+    Checking --> Updated: healthy
+    Applying --> Restoring: failure
+    Checking --> Restoring: failure
+    Restoring --> Stopped: restored
+    Restoring --> Repair: failure
+    Repair --> Restoring: authorized recovery
+```
+
+## Transitions and work alive at each edge
+
+| State | Event or guard | Next and effects |
+|---|---|---|
+| Offered | Valid click with exclusive lock | Preparing. Pin the offer, start one updater and record intent before downloading. A stale offer or failed lock starts nothing. |
+| Preparing | Verified target, compatible previous package, free space and authorization when needed | Waiting. Keep both versions, close network handles and start a bounded readiness handshake. Permission alone never licenses unverified bytes. |
+| Waiting | Every affected session has flushed writes, has no preedit and holds a readiness lease | Applying. Prevent new composition on the retiring engine, recheck the installed version, durably record rollback intent before the first change. Release Settings for replacement. |
+| Preparing or Waiting | Failure, busy deadline or lost lease | Stopped. Abort preparation, release leases, report cause and retry action. The installed version remains untouched. |
+| Applying | Authorized installation finishes | Checking. Start the target IME and Settings in the user's session. Keep old files and recovery inputs. |
+| Checking | Target version confirmed across package, engine and Settings, isolated known conversion succeeds | Updated. Commit durably, release leases and resume normal input. Retain recovery material for the now-current version. |
+| Applying or Checking | Failure, including partial application | Restoring. Reconcile installer status first. Restore the recorded prior installation and registration, then verify old startup and conversion. |
+| Restoring | Old version verified | Stopped. Resume input and report the original failure and recovery. |
+| Restoring | Recovery fails or cannot determine package state | Repair. Preserve evidence and recovery inputs, block new updates and show a specific repair action. |
+| Repair | Explicit authorized recovery | Restoring. Resume the same transaction after rechecking recovery material. |
+| Any active phase | UI closes | Updater continues independently. A reopened view reads durable progress. |
+| Any active phase | Updater interrupted, then restarted | Reacquire the lock via a surviving recovery entry point. Before mutation stop safely. From Applying or Checking reconcile the installer and restore unless committed. From Restoring resume idempotently. Never run two installers. |
+| Any state | Duplicate click, stale reply or unexpected event | Ignore without side effects. A new check after a terminal result creates a distinct offer. |
+
+The installer may outlive its caller. Preserve a protected recovery launcher
+outside the replaced paths before entering Applying. If a worker dies, release
+pre-mutation leases on disconnect. After mutation the launcher owns recovery.
+A deadline never implies that an installer has stopped. Wait for the OS transaction
+to finish or enter Repair. Retire only updater-owned temporary files.
+
+## Invariants and guards
+
+1. One authorized activation, one installation, one verified target. The UI cannot
+   supply installer parameters. Test duplicate clicks, two sessions and stale
+   callbacks at every phase (levels 1 and 3).
+2. No installation before publisher, channel, version, architecture and integrity
+   checks pass at the final privilege boundary. Test wrong signatures, downgrades,
+   partial downloads, path replacement and missing recovery bytes (level 3).
+3. No forced commit, lost writes, data deletion or automatic migration between
+   package managers. Test active composition, unsaved edits, permission denial,
+   loss of a session and low disk space (level 3).
+4. Only Checking can declare success. Interrupt at every journal write and package
+   boundary. Prove recovery after restart, including a failed rollback (level 3).
+
+OS installers and external processes can fail between writes. Types alone cannot
+prove these properties. Recovery after a machine crash, existing client DLL behavior
+and multi-user readiness remain unverified until exercised in disposable OS sessions.
+
+## Why this shape
+
+| Ground | Kind | Ref | Reconsider when |
+|---|---|---|---|
+| Keep the user's install method and require a click | Requirement | [#37](https://github.com/yuru-lab/kaeru-ime/issues/37) | The supported channels change |
+| The updating process must survive replacing Settings | Installer behavior | [Windows Setup](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/windows/installer/kaeru-ime.iss#L107-L132) | The OS provides an atomic whole-IME replacement |
+| Package verification precedes publication, local activation still needs evidence | Release policy | [Release verification](release-quality.md) | Distribution supplies equivalent installation and rollback guarantees |
