@@ -157,6 +157,8 @@ jobs:
         run: |
           (cd apps/kaeru-settings && npm ci && npm run build)
           cargo build --release --workspace
+          # The exact build of build-macos.sh, so no dependency's build script runs once the secrets are loaded.
+          MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --release --bin kaeru-ime
 
       - name: Load the Developer ID certificate into a temporary keychain
         env:
@@ -206,6 +208,7 @@ jobs:
       - name: Remove the signing keychain
         if: always()
         run: |
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
           KEYCHAIN="$RUNNER_TEMP/kaeru-signing.keychain-db"
           if [ -f "$KEYCHAIN" ]; then security delete-keychain "$KEYCHAIN"; fi
 

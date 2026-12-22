@@ -32,7 +32,7 @@ if [[ "$RC" -ne 0 || "$STATUS" != "Accepted" ]]; then
     xcrun notarytool log "$ID" "${AUTH[@]}" >&2 || true
     echo "[notarize] Fix the issues listed above and rebuild. If Apple had not finished, run the release again." >&2
   else
-    echo "[notarize] Nothing was submitted. Check the three APPLE_API_* values and that the key is a team key with Developer access." >&2
+    echo "[notarize] No submission ID was returned. See the notarytool message above. For an authentication error, check the three APPLE_API_* values and that the key is a team key with Developer access. For a timeout or network error, run the release again." >&2
   fi
   exit 1
 fi
