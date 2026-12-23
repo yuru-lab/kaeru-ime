@@ -187,8 +187,9 @@ try {
   check($("#update").textContent.trim().replace(/\s+/g, " ") === notice, "Managed offer must contain only the announcement and action");
   $("nav [value=settings]").click();
   await tick();
-  const disclosure = $("[name=check_for_updates]").closest("label").textContent;
-  check(["GitHub", "初回", "2", "バージョン"].every(t => disclosure.includes(t)), "Missing first-click disclosure in " + disclosure);
+  const preference = $("[name=check_for_updates]").closest(".group").innerText.replace(/\s+/g, " ").trim();
+  check(preference === "Kaeru IME バージョン 0.2.9 更新を確認 起動時に自動で更新を確認",
+    "Expected only the version, manual action and automatic switch, got " + preference);
   $("nav [value=dict]").click();
   await tick();
   $("#new-word").click();

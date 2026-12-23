@@ -136,7 +136,6 @@ interface UpdateStatus {
   message?: string;
 }
 
-let managed = false;
 let checking = false;
 let discovery: { manual: boolean; latest?: string; message?: string } | undefined;
 let update: UpdateStatus | null = null;
@@ -570,15 +569,13 @@ function settingsPage(s: AppState) {
     date_weekday: "日付・曜日", calc: "計算・税・割引", number_format: "数値・和暦",
     symbols: "記号", unix_epoch: "UNIX時刻", uuid: "UUID生成", base_convert: "2進数・16進数",
   };
-  const automatic = "起動時に自動で更新を確認";
-  const disclosure = "初回のアップデートでは復旧用に現在のバージョンも GitHub に伝え、最大2バージョン分をダウンロードします。";
   return `
     <div class="group">
       <div class="setting">
         <span><strong>Kaeru IME</strong><small>バージョン ${esc(s.version)}</small><small id="checkResult" role="status"></small></span>
-        <button id="checkUpdates" title="GitHub で安定版を確認">更新を確認</button>
+        <button id="checkUpdates">更新を確認</button>
       </div>
-      ${toggle(managed ? `<span>${automatic}<small>${disclosure}</small></span>` : automatic, "check_for_updates", c.check_for_updates)}
+      ${toggle("起動時に自動で更新を確認", "check_for_updates", c.check_for_updates)}
     </div>
     <div class="group">
       ${select("テーマ", "theme", c.theme, { system: "システムに合わせる", light: "ライト", dark: "ダーク" })}
@@ -1205,7 +1202,6 @@ async function start() {
   state = await invoke<AppState>("get_state");
   const status = await invoke<UpdateStatus | null>("update_status")
     .catch(error => ({ phase: "error", message: String(error) }));
-  managed = !!status;
   document.querySelector("nav")!.innerHTML = Object.entries(pages).map(([key, [label, icon]]) =>
     `<button value="${key}"><img src="/icons/${icon}.png" alt="">${label}</button>`).join("");
   render();
@@ -1249,7 +1245,7 @@ async function start() {
 }
 
 async function lockSettings(error: unknown) {
-  if (managed || discovery) void invoke("discard_update_offer").catch(() => {});
+  if (state) void invoke("discard_update_offer").catch(() => {});
   discovery = undefined;
   clearPersonal();
   state = undefined;

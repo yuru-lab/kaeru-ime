@@ -23,7 +23,7 @@ Open the [preview](37-update.html#linux-deb), select a Linux channel and toggle
    and keep the official link. An offer authorizes preparation only.
 2. Show only the new version announcement and **アップデート** for both
    channels on every offer. Explain the extra download and version sent to
-   GitHub beside the update preference. OS consent follows the click on deb.
+   GitHub in the [update instructions](../../README.md#アップデート). OS consent follows the click on deb.
    The backend issues a single-use offer bound to
    that screen, exact tag, install identity and channel. Invalidate on disable,
    disposal before acceptance, supersession, expiry or changed ownership.

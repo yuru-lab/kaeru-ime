@@ -31,7 +31,7 @@ If the platform cannot enforce admission, do not offer the upgrade.
 The installer records a stable installation identity, ownership, channel and
 the initial installed version. This record grants no authority to restore.
 Use the same two-item offer on first and subsequent updates. Document the
-extra download and version disclosure beside the update preference.
+extra download and version disclosure in the [update instructions](../../README.md#アップデート).
 Startup and manual discovery use the [same request](settings-update.md).
 Only an accepted click can send the installed version to GitHub.
 

@@ -8,8 +8,8 @@ release normally shows just the new version announcement and **アップデー�
 On eligible installations the button starts the [IME update](ime-update.md)
 using the original channel. Linux supports archives and deb, Windows supports
 Setup and ZIP, and macOS supports direct archives and the official Homebrew Cask.
-The preference explains that the first upgrade can download two versions and send
-the installed version to GitHub. Without a trusted key or a supported installation,
+Keep the preference to two rows. The [update instructions](../../README.md#アップデート)
+cover the first upgrade's recovery download. Without a trusted key or a supported installation,
 keep the official release link, with its destination in the tooltip and
 accessible description.
 Discovery never installs anything.
