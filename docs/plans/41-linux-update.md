@@ -125,4 +125,4 @@ No changes to release workflows, tap, Windows or macOS activation are included.
 |---|---|---|---|
 | The installer discards its download directory | Implementation | [install.sh](https://github.com/yuru-lab/kaeru-ime/blob/dfc9e1174347ccdb3f88693c71b0bc5471629647/install.sh#L36-L37) | Both methods supply authenticated originals |
 | No original package or detached index was present in either test tree | Measurement | [Isolated packaging probe](https://github.com/yuru-lab/kaeru-ime/issues/41#issuecomment-7964798345) | Packaging retains recovery inputs |
-| A deb hook can fetch a model and affect a desktop session | Implementation | [postinst](https://github.com/yuru-lab/kaeru-ime/blob/dfc9e1174347ccdb3f88693c71b0bc5471629647/scripts/release/build-linux-deb.sh#L115-L154) | Package lifecycle is isolated from user sessions |
+| A deb hook can fetch a model and affect a desktop session | Implementation | [postinst](https://github.com/yuru-lab/kaeru-ime/blob/20335609464ad5fd45fa029bfa14f331173644bb/scripts/release/build-linux-deb.sh#L144-L162) | Package lifecycle is isolated from user sessions |
