@@ -1,6 +1,6 @@
 [package]
 name = "kaeru-settings"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Cross-platform desktop settings app for Kaeru IME"

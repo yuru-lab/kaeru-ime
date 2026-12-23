@@ -1,10 +1,10 @@
 ; Kaeru IME Official Windows 11 Setup Script (Inno Setup 6)
-; Produces a standard, single-file GUI installer (`KaeruIME-Setup-0.3.1-x64.exe`)
+; Produces a standard, single-file GUI installer (`KaeruIME-Setup-0.3.2-x64.exe`)
 ; with Japanese/English wizard UI, Windows "Apps & Features" uninstall integration,
 ; TSF registration, Win+Space setup, and automatic Hugging Face model download.
 
 #ifndef AppVersion
-  #define AppVersion "0.3.1"
+  #define AppVersion "0.3.2"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\..\dist\inno-stage"
