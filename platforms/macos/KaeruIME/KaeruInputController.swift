@@ -11,6 +11,53 @@ final class KaeruInputController: IMKInputController {
     private static let kSourceIdHiragana = "dev.kaeru.inputmethod.KaeruIME.Hiragana"
     private static let kSourceIdRoman = "dev.kaeru.inputmethod.KaeruIME.Roman"
 
+    // IMK callbacks and the retirement timer run on the main queue.
+    private static let active = NSHashTable<KaeruInputController>.weakObjects()
+    private enum Retirement { case running, draining, failed }
+    private static var retirement = Retirement.running
+    static let pending = NSHomeDirectory() + "/Library/Input Methods/.kaeru-install/pending"
+    private static var closed: Bool {
+        retirement != .running || FileManager.default.fileExists(atPath: pending)
+    }
+
+    static func retireIfIdle() {
+        guard retirement != .draining else { return }
+        guard FileManager.default.fileExists(atPath: pending) else {
+            if retirement == .failed {
+                retirement = .running
+                KaeruBridge.shared.warmUpAsync()
+            }
+            return
+        }
+        guard retirement == .running, LiveConversionSetting.isIdle else { return }
+        let controllers = active.allObjects
+        guard !controllers.contains(where: { $0.inputDepth > 0 }) else { return }
+        for controller in controllers where controller.isGhostAnchor {
+            if let client = controller.lastClient, controller.permitsInput(client) {
+                controller.clearGhostAnchor(on: client)
+            }
+        }
+        guard !controllers.contains(where: { $0.hasMarkedText }) else { return }
+        retirement = .draining
+        for controller in controllers { controller.closeInput() }
+        KaeruBridge.shared.retire { clean in
+            if !FileManager.default.fileExists(atPath: pending) {
+                retirement = .running
+                KaeruBridge.shared.warmUpAsync()
+            } else if clean {
+                exit(0)
+            } else {
+                NSLog("[KaeruIME] Engine did not exit cleanly. Holding update lease until cancellation. Restart Kaeru before retrying.")
+                retirement = .failed
+            }
+        }
+    }
+
+    private var inputDepth = 0
+    private var acceptsEvent: Bool {
+        (hasMarkedText && !isGhostAnchor) || !Self.closed
+    }
+
     private lazy var contextId: String = "mac-\(ObjectIdentifier(self).hashValue)"
     private var hasMarkedText = false
     private var isGhostAnchor = false
@@ -102,6 +149,7 @@ final class KaeruInputController: IMKInputController {
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        Self.active.add(self)
         closeInput()
         lastClient = sender as AnyObject?
         guard permitsInput(sender) else { return }
@@ -116,7 +164,7 @@ final class KaeruInputController: IMKInputController {
                 isRomanMode = curId.hasSuffix(".Roman")
             }
         }
-        KaeruBridge.shared.warmUpAsync()
+        if !Self.closed { KaeruBridge.shared.warmUpAsync() }
     }
 
     override func deactivateServer(_ sender: Any!) {
@@ -152,8 +200,8 @@ final class KaeruInputController: IMKInputController {
                 applyAction(action, client: sender)
             }
         }
+        // Only applyAction can confirm the client finished its marked text.
         hideCandidates()
-        hasMarkedText = false
     }
 
     private func setGhostAnchor(on textInput: IMKTextInput) {
@@ -227,7 +275,7 @@ final class KaeruInputController: IMKInputController {
     }
 
     private func dispatchPopup(_ request: [String: Any], session: UUID) {
-        guard let cl = lastClient, session == inputSession, permitsInput(cl),
+        guard acceptsEvent, let cl = lastClient, session == inputSession, permitsInput(cl),
               let resp = KaeruBridge.shared.sendAction(request, session: session),
               resp.handled else { return }
         inputGeneration &+= 1
@@ -241,6 +289,12 @@ final class KaeruInputController: IMKInputController {
         guard let event = event, event.type == .keyDown else {
             return false
         }
+        guard acceptsEvent else {
+            if isGhostAnchor && permitsInput(sender) { clearGhostAnchor(on: sender) }
+            return false
+        }
+        inputDepth += 1
+        defer { inputDepth -= 1 }
         guard beginInput(sender), let session = inputSession else { return false }
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -430,7 +484,7 @@ final class KaeruInputController: IMKInputController {
 
     private func updateLiveConversion(_ target: Bool? = nil) {
         let helper = "Kaeru Settings.app/Contents/MacOS/kaeru-settings"
-        guard let executable = Bundle.main.resourceURL?.appendingPathComponent(helper),
+        guard !Self.closed, let executable = Bundle.main.resourceURL?.appendingPathComponent(helper),
               let enabled = LiveConversionSetting.request(target, executable: executable) else {
             liveConversionItem.isEnabled = false
             liveConversionItem.state = .off
@@ -444,6 +498,7 @@ final class KaeruInputController: IMKInputController {
     }
 
     @objc func openSettings(_ sender: Any?) {
+        guard !Self.closed else { return }
         let fm = FileManager.default
         let bundleRes = Bundle.main.resourceURL?.appendingPathComponent("Kaeru Settings.app").path ?? ""
         let appCandidates = [
@@ -477,6 +532,7 @@ final class KaeruInputController: IMKInputController {
     }
 
     @objc func reloadEngine(_ sender: Any?) {
+        guard !Self.closed else { return }
         inputGeneration &+= 1
         cancelPoll()
         hideCandidates()
@@ -489,6 +545,8 @@ final class KaeruInputController: IMKInputController {
         guard let session = inputSession, session == action.session,
               action.context_id == contextId, session == KaeruBridge.shared.currentSession,
               permitsInput(sender), let textInput = sender as? IMKTextInput else { return }
+        inputDepth += 1
+        defer { inputDepth -= 1 }
         var applied = false
         var replacementVerified = false
         defer {
@@ -553,7 +611,7 @@ final class KaeruInputController: IMKInputController {
                 // ALWAYS delivers `Tab` / `Esc` / `Space` / `Backspace`) and show the muted-gray overlay!
                 KaeruGhostOverlay.shared.hide()
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
-                    guard let self = self, self.inputGeneration == gen, self.permitsInput(textInput) else { return }
+                    guard let self = self, !Self.closed, self.inputGeneration == gen, self.permitsInput(textInput) else { return }
                     self.setGhostAnchor(on: textInput)
                     KaeruGhostOverlay.shared.show(text: ghostText, for: textInput)
                 }
@@ -695,14 +753,14 @@ final class KaeruInputController: IMKInputController {
         cancelPoll()
         let item = DispatchWorkItem { [weak self] in
             guard let self = self,
-                  self.inputGeneration == generation,
+                  self.acceptsEvent, self.inputGeneration == generation,
                   self.inputSession == session, self.permitsInput(self.lastClient),
                   let timer = self.pollWorkItem else { return }
             var request: [String: Any] = ["type": "poll", "context_id": self.contextId]
             request["poll_id"] = pollId
             KaeruBridge.shared.sendActionAsync(request, session: session, timer: timer) { [weak self] action in
                 guard let self = self,
-                      self.inputGeneration == generation, !timer.isCancelled,
+                      self.acceptsEvent, self.inputGeneration == generation, !timer.isCancelled,
                       let client = self.lastClient, self.permitsInput(client),
                       let action = action else {
                     return

@@ -23,44 +23,12 @@ elif [[ -f "$ROOT/dist/kaeru-ime-macos-arm64.sha256" ]]; then
 fi
 
 mkdir -p "$(dirname "$OUT_FILE")"
-cat > "$OUT_FILE" <<EOF
-cask "kaeru-ime" do
-  arch arm: "arm64"
-
-  version "${VERSION}"
-  sha256 arm: "${ARM_SHA}"
-
-  url "https://github.com/${REPO}/releases/download/v#{version}/kaeru-ime-macos-#{arch}.tar.gz"
-  name "Kaeru IME"
-  desc "Local-first Japanese/Bilingual AI IME written in Pure Rust"
-  homepage "https://github.com/${REPO}"
-
-  depends_on macos: :sonoma
-
-  installer script: {
-    executable: "#{staged_path}/kaeru-ime-macos-#{arch}/install.sh",
-    args:       ["--homebrew", "#{version}", "${ARM_SHA}"],
-    sudo:       false,
-  }
-
-  uninstall script: {
-    executable: "#{staged_path}/kaeru-ime-macos-#{arch}/uninstall.sh",
-    args:       ["--homebrew", "#{version}", "${ARM_SHA}"],
-    sudo:       false,
-  }
-
-  zap trash: [
-    "~/Library/Application Support/kaeru-ime",
-  ]
-
-  caveats <<~EOS
-    Kaeru IME has been installed to ~/Library/Input Methods/KaeruIME.app
-    and Kaeru Settings to ~/Applications/Kaeru Settings.app.
-
-    If Kaeru does not appear immediately in your Menu Bar input sources:
-      System Settings -> Keyboard -> Text Input -> Input Sources -> Edit... -> '+' -> Japanese -> Kaeru IME
-  EOS
-end
-EOF
+[[ "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ && "$REPO" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ &&
+   ( "$ARM_SHA" =~ ^[a-f0-9]{64}$ || "$ARM_SHA" == REPLACE_WITH_ARM64_SHA256 ) ]] || {
+  echo "Invalid Cask version, repository or checksum. Verify the release inputs." >&2
+  exit 1
+}
+sed -e "s|@VERSION@|$VERSION|g" -e "s|@REPO@|$REPO|g" -e "s|@ARM_SHA@|$ARM_SHA|g" \
+  "$ROOT/scripts/release/kaeru-ime.rb.in" > "$OUT_FILE"
 
 echo "[OK] Generated Homebrew Cask: $OUT_FILE (version=${VERSION}, arm64 sha256=${ARM_SHA})"

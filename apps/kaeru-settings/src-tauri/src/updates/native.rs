@@ -26,6 +26,8 @@ pub(super) fn token() -> Result<String, String> {
 }
 #[cfg(target_os = "linux")]
 use super::deb as platform;
+#[cfg(target_os = "macos")]
+use super::macos as platform;
 
 fn disk(e: io::Error) -> String {
     format!("更新の準備に失敗しました（{e}）。権限と空き容量を確認してください。")
@@ -476,6 +478,8 @@ fn acquire() -> Result<(), String> {
     {
         *super::linux::LEASE.lock().map_err(|_| INVALID)? = kaeru_ime::admission::enter()?;
     }
+    #[cfg(target_os = "macos")]
+    platform::acquire()?;
     Ok(())
 }
 
@@ -490,6 +494,8 @@ pub(super) fn ready() -> Result<(), String> {
     let tx = progress["transaction"].as_str().ok_or(INVALID)?;
     #[cfg(target_os = "linux")]
     super::linux::LEASE.lock().map_err(|_| INVALID)?.take();
+    #[cfg(target_os = "macos")]
+    platform::release()?;
     ready
         .take()
         .ok_or(INVALID)?

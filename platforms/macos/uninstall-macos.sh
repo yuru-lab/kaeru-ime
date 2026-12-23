@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Uninstall Kaeru IME from macOS (keeps user config & learning history unless --purge is passed).
 set -euo pipefail
+if [[ -n "${KAERU_BREW_TRANSACTION:-}" ]]; then
+  cd "$(dirname "${BASH_SOURCE[0]}")"
+  action=uninstall
+  source ./brew-update.sh
+fi
 
 IM_DIR="$HOME/Library/Input Methods"
 RECEIPT="$IM_DIR/.kaeru-receipt"
@@ -27,14 +32,21 @@ elif [[ "$HERE" == */Caskroom/kaeru-ime/* || -d /opt/homebrew/Caskroom/kaeru-ime
 fi
 if [[ -e "$RECEIPT" || -L "$RECEIPT" ]]; then
   [[ -f "$RECEIPT" && ! -L "$RECEIPT" && -O "$RECEIPT" ]] || fail "Expected an owned, regular receipt"
-  read -r channel version checksum < "$RECEIPT" || fail "Incomplete receipt"
+  read -r channel version checksum index_hash < "$RECEIPT" || fail "Incomplete receipt"
   [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || fail "Malformed receipt version"
   if [[ "${1:-}" == --homebrew ]]; then
     [[ "${3:-}" =~ ^[0-9a-f]{64}$ ]] || fail "Invalid Homebrew checksum"
     expected="homebrew $2 $3"
+    if [[ -n "$index_hash" ]]; then
+      [[ "$index_hash" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid signed receipt"
+      expected="$expected $index_hash"
+    fi
   else
-    [[ "$channel" == archive || "$channel" == source ]] || fail "Expected an archive or source receipt"
+    [[ -z "$index_hash" && ( "$channel" == archive || "$channel" == source ) ]] || fail "Expected an archive or source receipt"
     expected="$channel $version"
+    if [[ "$channel" == archive && "$checksum" =~ ^[a-f0-9]{64}$ ]]; then
+      expected="$expected $checksum"
+    fi
   fi
   printf '%s\n' "$expected" | cmp -s - "$RECEIPT" || fail "Malformed or mismatched receipt"
 fi

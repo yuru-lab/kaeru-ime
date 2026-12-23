@@ -1,10 +1,15 @@
-# macOS installation before update activation
+# macOS installation, activation and recovery
 
 The [macOS slice](../plans/37-one-click-update.md#acceptance-tests-and-slices)
 starts with manual installation. Both the archive and Cask install the same
 two bundles. Repeat installations leave input source choices and personal
-files alone. Quit Settings and finish input before installing, then log out
-and back in to load the new processes. Settings still links to the release.
+files alone. The installed launcher prefers the packaged lexicon and library,
+keeping the Application Support copies intact. For a manual installation,
+quit Settings and finish input first. Log out and back in to load the new
+processes. Both update paths require a pinned publisher key, a
+signed release, Python 3, the packaged lexicon and framework, the local
+large Q5_K_M model and the matching lease file and installation receipt.
+An ineligible installation keeps the official release link.
 
 ## State and work
 
@@ -73,6 +78,94 @@ retention, crash recovery, Keychain access, input registration and conversion
 are unverified. [Automatic activation](ime-update.md) requires all of them,
 including independent verification of the official tap and installed Cask
 receipt against the [signed index](../rules/update-index.md).
+
+## Activation under the Settings worker
+
+The [worker](../../apps/kaeru-settings/src-tauri/src/updates/macos.rs)
+and [coordinator](../../apps/kaeru-settings/src-tauri/src/updates/macos/apply.py)
+cover verified archive and Homebrew installations on Apple Silicon. The Settings process
+and IMK server hold shared leases on the installed client file. The package installer records the lease device and inode. Both clients
+and the worker check this identity. The installer lock excludes manual removal. A pending record blocks new starts, including
+after an interruption. A running client holds its lease until it has finished.
+The worker cannot force a client to release it. A lock conflict aborts before
+replacement.
+On the first click the worker obtains both signed releases. During extraction
+it merges AppleDouble metadata for regular files and discards the sidecars
+of deferred framework links so macOS cannot create files at those link paths.
+It copies the verified standalone Settings executable to the private recovery directory
+before closing admission. The runner accepts only `--kaeru-mac-recover`
+and cannot issue a new offer. A committed receipt includes the exact index
+hash. Missing or inconsistent retained material stops later updates.
+Homebrew also records its archive hash. A missing index hash means bootstrap.
+The protected record and both verified archives include the signed recipes on
+that channel. The channel cannot change during recovery.
+
+| Phase | Event | Result and work alive |
+|---|---|---|
+| Preparing | Both signed packages verified | Acquire installer lock. Compare installed files with the prior archive, check both versions, signatures and Keychain requirements and probe the old installation. Keep both signed inputs under the private recovery directory. |
+| Preparing | Any error | Leave the installed pair alone. Discard only this invocation's staging. |
+| Waiting | Pending record published | Exclude new Settings and IMK starts. Wait up to 20 seconds for the exclusive lease. On timeout remove pending and reopen IMK. |
+| Applying | Final package checks pass | Rename both bundles, keeping originals beside their destinations. Probe the installed target with isolated profiles. |
+| Checking | Version, launch and neural checks pass | Publish the new receipt, then release the gate. Request launch of the input method. Wait for a fresh challenge response from the expected bundle version after IMK and engine startup. On timeout keep the old Settings view blocked for repair. Otherwise relaunch Settings. |
+| Applying or Checking | Error before receipt publication | Restore both prior bundles. Recheck the original signed bytes and probe again. Release the gate and reopen IMK only on success. |
+| Restoring | Restoration or verification failed | Repair. Keep both staging directories, pending marker and recovery files. |
+| Restoring | Original pair verified | Release the gate. Reopen Settings on the prior version only after the IMK host answers the startup challenge. A failed restart requires repair. |
+| Any active phase | Abrupt interruption | Preserve installer state. A pending record blocks ordinary startup. Do not infer success from installed paths. |
+
+An atomic rename publishes the fully written pending record. The pending record binds the original lease identity, token, prior receipt,
+target version, both index hashes and recovery binary. The receipt rename is
+the commit decision for direct installs. Homebrew also records its successful
+upgrade under the child lock after receiving the host health verdict. If the
+coordinator disappears before publishing the receipt, an exact child success
+record, the matching verdict and verified target Caskroom allow recovery to
+finish the local commit after probing the target pair again. An active child
+or an uncertain result keeps the gate closed. Recovery takes the same exclusive client lock, rechecks
+the signed archives against these hashes even after expiration and verifies
+the files at every occupied location before moving either bundle.
+A prior receipt restores the prior pair. A target receipt keeps the target.
+A repeated interruption during restoration replays the same decision.
+An ambiguous or damaged path keeps the gate closed for manual repair.
+Run the following from the original desktop account if a crash left Settings
+unavailable. Never remove the backup directories during an unresolved update.
+
+```sh
+"$HOME/Library/Input Methods/.kaeru-recovery/runner" --kaeru-mac-recover
+```
+
+The transaction token identifies pending work. Commands run synchronously
+with no late callbacks. External command timeouts abort the current phase.
+The [tests](../../tests/test_macos_update.py) interrupt each of the five
+renames in a disposable home with synthetic packages. Native admission, crash recovery
+by a surviving launcher, Keychain access and registration remain unverified.
+
+## Homebrew transaction
+
+Only the standard Apple Silicon prefix is supported. Homebrew owns Caskroom,
+the installed receipt and its metadata. Kaeru owns its private locks and the
+application receipt. Its generated recipe and the exact staged installer scripts
+must match the signed release. A missing hook, unknown metadata, a different
+remote, an untrusted tap or a lagging recipe disallows activation.
+
+| State | Event | Effect |
+|---|---|---|
+| Preparing | Matching official tap, installed metadata and verified prior hooks | Keep each signed recipe and archive. Validate both templates as data before passing them to Homebrew. |
+| Applying | Exclusive lease and matching transaction | Use the local Homebrew Cask upgrade operation as the desktop user. Disable networking, analytics, updates and cleanup. Supply the exact recipe contents and archive. No mutable tap file is evaluated. |
+| Applying | Old uninstall hook | Defer removal for this transaction only. The new install hook swaps the staged pair and waits for a bounded verification reply. |
+| Checking | Worker health checks pass | Confirm to Homebrew. Require successful exit and matching new Caskroom metadata and hooks before publishing the local receipt. |
+| Checking | Probe fails | Reject the hook. Homebrew restores its prior installation record. Restore the bundle pair only after confirming the old Caskroom state. |
+| Active | Timeout, uncertain child state, interruption or mismatched records | Preserve the pending gate, receipts and backups. Recovery verifies the surviving Homebrew version before selecting a generation. Reject ambiguous states. |
+
+Homebrew strips custom environment variables when launching `brew ruby`.
+Pass the transaction ID and both signed recipe digests as arguments. The Ruby
+worker checks them before exporting the transaction ID to Cask hooks. Start the
+transaction through Homebrew’s own sandbox with network denied and limited write
+paths. The installed `brew ruby` launcher runs before isolation and may provision
+its runtime. Require inherited isolation before loading either recipe. A second macOS
+sandbox around the extractor fails on Apple Silicon. An unavailable or
+incompatible Homebrew API stops the upgrade. The generated recipe template
+is shared with the publisher. Earlier releases without transaction-aware hooks
+require manual installation. Native sandboxing, Caskroom transitions and
+signed desktop recovery require validation on a disposable macOS account.
 
 ## Why this shape
 
