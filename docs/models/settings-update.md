@@ -1,11 +1,12 @@
 # Settings update notice
 
-Settings checks GitHub once on launch by default. A newer stable release adds a notice
-with both versions and a link. On macOS the notice also gives the Homebrew command.
+Settings checks GitHub once on launch by default. On every OS a newer stable
+release shows just the new version announcement and **アップデート**. The link
+opens the official release page. Its tooltip and accessible description say where it leads.
 The check never blocks editing or installs anything.
 
 See the [notice](../images/settings-update.png) and [preference](../images/settings-update-preference.png)
-captured in Chromium with a simulated macOS reply and example versions.
+captured with simulated release data and an example version.
 
 ## Where the state lives
 
@@ -33,10 +34,14 @@ stateDiagram-v2
   Loading --> Quiet: disabled
   Checking --> Notice: newer stable and enabled
   Checking --> Quiet: other result
+  Notice --> Opening: activate link
+  Opening --> Notice: launched or failed
+  Opening --> Quiet: disabled
   Notice --> Quiet: disabled
   Loading --> Closed: disposal
   Checking --> Closed: disposal
   Notice --> Closed: disposal
+  Opening --> Closed: disposal
   Quiet --> Closed: disposal
   Closed --> [*]
 ```
@@ -49,9 +54,12 @@ stateDiagram-v2
 | Loading | Startup reads on | Checking | Start command. Repeated calls, disabled or inaccessible settings cannot send a request |
 | Checking | Reply has a newer stable version and the preference is still on | Notice | Insert notice without rebuilding the form |
 | Checking | Other reply, including timeout, invalid response or failure | Quiet | No version claim |
-| Notice | Activate link | Notice | Ask the OS to open the fixed release page, report launch errors |
+| Notice | Activate link | Opening | Ask the OS to open the fixed release page once. Show a spinner inside the same button without moving the surrounding settings while launch is pending. |
+| Opening | Duplicate activation or navigation | Opening | Keep the link disabled across renders. |
+| Opening | Launch finishes | Notice | Enable the link again. Report launch errors. |
+| Opening | Save or refresh reads off | Quiet | Discard the notice and any late result. |
 | Notice | Save or refresh reads off | Quiet | Remove notice |
-| Checking, Notice, Quiet | Other save or refresh | Same | No new check |
+| Checking, Notice, Opening, Quiet | Other save or refresh | Same | No new check |
 | Any live state | Lock or close | Closed | Discard view |
 | Closed | Late reply | Closed | No live view to update |
 
@@ -88,4 +96,4 @@ Network and UI event order depend on external input, so types alone cannot verif
 | Ground | Kind | Ref | Overturned if |
 |---|---|---|---|
 | A launch checks once, users choose how to update | Requirement | [#11](https://github.com/yuru-lab/kaeru-ime/issues/11) | Automatic installation or periodic checks are requested |
-| The root package determines the release tag | Rule | [release verification](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/scripts/release_assets.py#L80-L83) | Settings ships independently |
+| The root package determines the release tag | Rule | [release verification](https://github.com/yuru-lab/kaeru-ime/blob/dfc9e1174347ccdb3f88693c71b0bc5471629647/scripts/release_assets.py#L124-L127) | Settings ships independently |

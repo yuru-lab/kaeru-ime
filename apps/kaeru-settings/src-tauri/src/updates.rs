@@ -1,5 +1,5 @@
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -8,13 +8,6 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
-}
-
-#[derive(Serialize)]
-pub(super) struct Update {
-    current: &'static str,
-    latest: String,
-    macos: bool,
 }
 
 fn release_request() -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
@@ -55,22 +48,17 @@ fn check_once(
     checked: &AtomicBool,
     enabled: bool,
     fetch: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-) -> Result<Option<Update>, String> {
+) -> Result<Option<String>, String> {
     if checked.swap(true, Ordering::Relaxed) || !enabled {
         return Ok(None);
     }
     let response = fetch()
         .map_err(|_| "GitHub に接続できません。通信環境を確認して設定を開き直してください。")?;
-    let current = kaeru_ime::VERSION;
-    Ok(newer_release(current, response).map(|latest| Update {
-        current,
-        latest,
-        macos: cfg!(target_os = "macos"),
-    }))
+    Ok(newer_release(kaeru_ime::VERSION, response))
 }
 
 #[tauri::command]
-pub(super) async fn check_for_updates() -> Result<Option<Update>, String> {
+pub(super) async fn check_for_updates() -> Result<Option<String>, String> {
     static CHECKED: AtomicBool = AtomicBool::new(false);
     tauri::async_runtime::spawn_blocking(|| {
         let config = super::config_handle()?;

@@ -126,6 +126,7 @@ let learning: Learning | undefined;
 let suggestions: UserDictEntry[] = [];
 let loadError = "";
 let releaseNotice = "";
+let openingRelease = false;
 
 function esc(value: string) {
   return value.replace(/[&<>"]/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch]!);
@@ -471,6 +472,7 @@ function render(navigate = false) {
   if (!c.check_for_updates) releaseNotice = "";
   main.innerHTML = `<h1>${pages[page][0]}</h1>
     <div id="update" role="status">${releaseNotice}</div>${content[page]()}`;
+  if (openingRelease) updateReleaseButton();
   main.scrollTop = position;
   if (!navigate && (focus instanceof HTMLInputElement || focus instanceof HTMLSelectElement) && focus.name) {
     const selected = focus.type === "radio" ? ":checked" : "";
@@ -763,7 +765,7 @@ app.addEventListener("click", event => {
   const button = (event.target as Element).closest("button");
   if (!state || !button || (button.form && button.type === "submit")) return;
   if (button.closest("nav")) return showPage(button.value as Page);
-  if (button.id === "releases") return void invoke("open_releases").catch(error => notify(String(error), true));
+  if (button.id === "releases") return void openReleasePage();
   void run(() => click(button));
 });
 main.addEventListener("submit", event => {
@@ -785,15 +787,36 @@ main.addEventListener("input", event => {
   }
 });
 
+function updateReleaseButton() {
+  const link = document.querySelector<HTMLButtonElement>("#releases");
+  if (!link) return;
+  link.disabled = openingRelease;
+  link.setAttribute("aria-busy", String(openingRelease));
+  if (openingRelease) link.setAttribute("aria-label", "公式ページを開いています…");
+  else link.removeAttribute("aria-label");
+}
+
+async function openReleasePage() {
+  if (openingRelease) return;
+  openingRelease = true;
+  updateReleaseButton();
+  try {
+    await invoke("open_releases");
+  } catch (error) {
+    if (document.getElementById("releases")) notify(String(error), true);
+  } finally {
+    openingRelease = false;
+    updateReleaseButton();
+  }
+}
+
 async function checkForUpdates() {
-  type Update = { current: string; latest: string; macos: boolean };
-  const update = await invoke<Update | null>("check_for_updates");
-  if (!update || !state?.config.check_for_updates) return;
-  releaseNotice = `<div class="group">
-    <div class="tools"><strong>Kaeru IME ${esc(update.latest)} が利用できます
-      <small>現在のバージョン　${esc(update.current)}</small></strong>
-      <button id="releases" role="link">公式リリースページを開く</button></div>
-    ${update.macos ? "<p>Homebrew でインストールした場合は <code>brew upgrade --cask kaeru-ime</code></p>" : ""}
+  const latest = await invoke<string | null>("check_for_updates");
+  if (!latest || !state?.config.check_for_updates) return;
+  releaseNotice = `<div class="group tools">
+    <strong>Kaeru IME ${esc(latest)} が利用できます</strong>
+    <button class="primary" id="releases" role="link" title="公式リリースページを開く"
+      aria-description="公式リリースページを開く">アップデート</button>
   </div>`;
   document.getElementById("update")!.innerHTML = releaseNotice;
 }

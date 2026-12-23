@@ -6,9 +6,9 @@
 <script type="module">
 const check = (ok, message) => { if (!ok) throw Error(message) };
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
-const release = { current: "0.2.9", latest: "0.2.10", macos: true };
+const release = "0.2.10";
 let config = { private_enabled: false, check_for_updates: true, dict_packs: [], rewriters: {} };
-let checks, opens;
+let checks, opens, finishOpen;
 async function launch(response) {
   document.querySelector("iframe")?.remove();
   const frame = document.createElement("iframe");
@@ -17,7 +17,7 @@ async function launch(response) {
   checks = opens = 0;
   win.ipc = (cmd, args) => {
     if (cmd === "check_for_updates") { checks++; return response() }
-    if (cmd === "open_releases") { opens++; return }
+    if (cmd === "open_releases") { opens++; return new Promise(resolve => { finishOpen = resolve }) }
     if (cmd === "save_config") config = args.config;
     if (cmd === "get_state" || cmd === "save_config") return { config, plaintext: [], stats: {} };
     throw Error("Unexpected Settings IPC " + cmd);
@@ -40,12 +40,32 @@ try {
   let $ = await launch(() => release);
   check(checks === 1, "Launch plus focus should check once, got " + checks);
   check(opens === 0, "Startup opened a browser without user activation");
-  const notice = $("main").textContent;
-  for (const text of ["0.2.9", "0.2.10", "brew upgrade --cask kaeru-ime"]) {
-    check(notice.includes(text), "macOS update notice missing " + text);
-  }
+  const notice = $("#update").textContent.trim().replace(/\s+/g, " ");
+  check(notice === "Kaeru IME 0.2.10 が利用できます アップデート",
+    "Expected only the new version and update action, got " + notice);
+  check($("#update").querySelectorAll("button, a").length === 1 &&
+    $("#releases").getAttribute("role") === "link" && $("#releases").title.includes("公式リリースページ") &&
+    $("#releases").getAttribute("aria-description") === $("#releases").title,
+    "The only action must identify the official release page as its destination");
+  const frame = document.querySelector("iframe");
+  frame.width = "720";
+  const height = () => $("#update").getBoundingClientRect().height;
+  const beforeOpening = height();
   $("#releases").click();
   await tick();
+  check(height() === beforeOpening,
+    "Opening the release page shifted the notice from " + beforeOpening + " to " + height() + "px");
+  check($("#releases").disabled && $("#releases").getAttribute("aria-busy") === "true",
+    "Opening the official page must mark the action busy");
+  $("nav [value=settings]").click();
+  await tick();
+  check($("#releases").disabled && $("#releases").getAttribute("aria-busy") === "true",
+    "Navigation must keep the release action busy until the page opens");
+  $("#releases").click();
+  await tick();
+  finishOpen();
+  await tick();
+  check(!$("#releases").disabled, "The action must be available again after the page opens");
   check(opens === 1, "One release click must open the official page once, got " + opens);
 
   let finish;
