@@ -144,6 +144,7 @@ if ($Watch) {
         Write-Warning "kaeru-ime tsf-server exited (code=$($proc.ExitCode)); restarting in 2s..."
         Start-Sleep -Seconds 2
     }
+    return
 }
 
 $proc = Start-Process -FilePath $Exe `

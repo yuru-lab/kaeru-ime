@@ -25,7 +25,9 @@ class WindowsInstallers(unittest.TestCase):
     def test_pending_update_blocks_server_before_config_and_watch_relaunch(self):
         launcher = (WIN / "scripts/start-kaeru-server.ps1").read_text(encoding="utf-8-sig")
         self.assertLess(launcher.index("if (-not $ProbeAssets"), launcher.index("$CfgFile"))
-        self.assertIn("while (-not (Test-UpdatePending))", launcher)
+        watch = launcher.split("if ($Watch) {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("while (-not (Test-UpdatePending))", watch)
+        self.assertTrue(watch.rstrip().endswith("return"), "watchdog must not fall through to Start-Process")
         self.assertLess(launcher.index("if ($ProbeAssets)"), launcher.index("Start-Process"))
         entry = (ROOT / "src/main.rs").read_text()
         self.assertLess(entry.index("tsf_server::pending()"), entry.index("let result = run_ime("))
