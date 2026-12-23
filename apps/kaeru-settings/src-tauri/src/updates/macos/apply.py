@@ -288,11 +288,9 @@ def cask_command(home, stage, token, releases):
                HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_INSTALL_CLEANUP="1",
                HOMEBREW_DEVELOPER="1", HOMEBREW_NO_INSTALL_FROM_API="1",
                HOMEBREW_NO_ANALYTICS="1", HOMEBREW_CACHE=str(stage / "cache"),
-               KAERU_BREW_TRANSACTION=token, NONINTERACTIVE="1")
-    for side, release in zip(("PRIOR", "TARGET"), releases):
-        env[f"KAERU_{side}_RECIPE"] = release[2]
-    return subprocess.Popen(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",
-                             PREFIX / "bin/brew", "ruby", stage / "upgrade.rb"],
+               NONINTERACTIVE="1")
+    # brew strips custom environment variables before starting Ruby.
+    return subprocess.Popen([PREFIX / "bin/brew", "ruby", stage / "upgrade.rb", token, releases[0][2], releases[1][2]],
                             cwd=stage, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True)
 
