@@ -53,6 +53,8 @@ try {
     "Opening the official page must mark the action busy");
   $("nav [value=settings]").click();
   await tick();
+  check($("#releases").disabled && $("#releases").getAttribute("aria-busy") === "true",
+    "Navigation must keep the release action busy until the page opens");
   $("#releases").click();
   await tick();
   finishOpen();
