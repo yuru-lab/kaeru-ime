@@ -106,6 +106,11 @@ version within three minutes. A late target reply cannot confirm restoration.
 A failed target acknowledgement triggers restoration. An unconfirmed prior
 startup leaves the gate closed until a new authorized recovery.
 
+Retirement remembers whether Kaeru was the selected IBus engine in that
+session. After re-registration, restore the selection asynchronously only
+if no engine is selected. Never replace another input method chosen during
+the update. Verify a new client's first conversion without reselecting Kaeru.
+
 On restart, opening Settings with a pending transaction requests fresh OS
 authorization before reopening the installed program. An operator can also
 run `/var/lib/kaeru-ime/pending/recover --kaeru-deb-recover` even if dpkg

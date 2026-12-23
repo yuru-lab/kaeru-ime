@@ -265,6 +265,6 @@ must be avoided during repair.
 | Ground | Kind | Ref | Reconsider when |
 |---|---|---|---|
 | Keep the user's install method and require a click | Requirement | [#37](https://github.com/yuru-lab/kaeru-ime/issues/37) | The supported channels change |
-| The updating process must survive replacing Settings | Installer behavior | [Windows Setup](https://github.com/yuru-lab/kaeru-ime/blob/200ec611638bbcabe00730fb0ee2d3cbe95528d7/platforms/windows/scripts/install-identity.ps1#L32-L50) | The OS provides an atomic whole-IME replacement |
+| The updating process must survive replacing Settings | Installer behavior | [Windows Setup](https://github.com/yuru-lab/kaeru-ime/blob/0ef16bdcff3cffcffbb0f98a9647c58732ad50d3/platforms/windows/scripts/install-identity.ps1#L96-L110) | The OS provides an atomic whole-IME replacement |
 | Package verification precedes publication, local activation still needs evidence | Release policy | [Release verification](release-quality.md) | Distribution supplies equivalent installation and rollback guarantees |
 | Linux can acquire its original package only after an explicit click when it was not retained | Owner decision | [#41](https://github.com/yuru-lab/kaeru-ime/issues/41#issuecomment-7964829514) | Both installers provide verified recovery bytes |
