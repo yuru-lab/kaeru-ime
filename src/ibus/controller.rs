@@ -3335,15 +3335,8 @@ impl IbusBridge {
                 }
                 if comp.temp_ascii {
                     comp.buf.push_raw_ascii(ch);
-                } else {
-                    comp.buf.push_char(ch);
-                    if cfg.auto_ascii_enabled
-                        && kaeru_engine::is_auto_ascii_trigger(comp.buf.raw_ascii())
-                    {
-                        comp.temp_ascii = true;
-                        let raw = comp.buf.raw_ascii().to_string();
-                        comp.buf = PreeditBuffer::from_raw_ascii(raw);
-                    }
+                } else if comp.buf.push_char(ch) && cfg.auto_ascii_enabled {
+                    comp.temp_ascii = comp.buf.try_auto_ascii();
                 }
                 self.edit(context_id, &mut comp, true);
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;

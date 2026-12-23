@@ -1561,6 +1561,23 @@ fn temp_ascii_uppercase_mixed_japanese_chip_tab_vs_enter() {
 }
 
 #[test]
+fn inserting_a_trigger_before_existing_kana_keeps_the_cursor_and_suffix() {
+    let mut bridge = make_bridge(false);
+    configure_auto_ascii_bridge(&mut bridge, "chip", vec![]);
+    for prefix in ["/", "@"] {
+        let id = "insert-trigger";
+        type_ascii(&mut bridge, id, "tesuto");
+        bridge.process_key_event(id, IBUS_KEY_HOME, 0, 0).unwrap();
+        let inserted = type_ascii(&mut bridge, id, prefix);
+        assert_eq!(inserted.preedit.cursor_chars, 1, "after inserting {prefix}");
+        type_ascii(&mut bridge, id, "ka");
+        let action = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+        assert_eq!(action.preedit.text, format!("{prefix}katesuto"));
+        bridge.reset(id);
+    }
+}
+
+#[test]
 fn auto_ascii_url_path_command_mention_triggers_and_guards() {
     let mut bridge = make_bridge(false);
     let dict = vec![

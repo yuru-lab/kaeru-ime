@@ -265,6 +265,15 @@ impl PreeditBuffer {
         &self.raw_ascii
     }
 
+    /// Switching the whole buffer to literal text must not move an interior cursor.
+    pub fn try_auto_ascii(&mut self) -> bool {
+        if !self.after_cursor.is_empty() || !is_auto_ascii_trigger(&self.raw_ascii) {
+            return false;
+        }
+        *self = Self::from_raw_ascii(std::mem::take(&mut self.raw_ascii));
+        true
+    }
+
     pub fn push_char(&mut self, ch: char) -> bool {
         if self.display_text().chars().count() >= 256 {
             return false;
