@@ -354,15 +354,13 @@ fn finish(private: &Path, plan: &Plan, updated: bool, mut pipe: &File) -> Result
         .map_err(disk)
 }
 
-fn execute(cmd: &mut Command, private: &Path, access: Access) -> io::Result<bool> {
-    if !os::single_session()
-        || !os::tree(Path::new(ROOT))
-        || !os::idle(Path::new(ROOT), access)
-        || !os::no_children()
-    {
-        return Err(io::ErrorKind::WouldBlock.into());
-    }
-    cmd.env_clear()
+fn installer_environment(cmd: &mut Command, private: &Path) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .env_clear()
+        // PowerShell needs PATHEXT to resolve the ZIP installer's icacls command.
+        .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
         .env("SystemRoot", r"C:\Windows")
         .env("WINDIR", r"C:\Windows")
         .env(
@@ -382,6 +380,30 @@ fn execute(cmd: &mut Command, private: &Path, access: Access) -> io::Result<bool
         .env("USERPROFILE", private)
         .env("TEMP", private)
         .env("TMP", private);
+}
+
+#[test]
+fn isolated_installer_can_resolve_icacls() {
+    let private = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+    installer_environment(&mut cmd, private.path());
+    let output = cmd
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            r#"if ((Get-Command icacls -CommandType Application -ErrorAction Stop).Path -ne "$env:SystemRoot\System32\icacls.exe") { exit 1 }"#])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "Expected System32 icacls in the isolated installer environment. Check PATH and PATHEXT. {}", String::from_utf8_lossy(&output.stderr));
+}
+
+fn execute(cmd: &mut Command, private: &Path, access: Access) -> io::Result<bool> {
+    if !os::single_session()
+        || !os::tree(Path::new(ROOT))
+        || !os::idle(Path::new(ROOT), access)
+        || !os::no_children()
+    {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    installer_environment(cmd, private);
     let status = cmd.status()?;
     if !os::no_children() {
         return Err(io::ErrorKind::WouldBlock.into());

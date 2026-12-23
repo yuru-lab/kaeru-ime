@@ -148,7 +148,13 @@ pub(super) fn probe(root: &Path, version: &str) -> io::Result<()> {
         ("kaeru-settings.exe", "--kaeru-probe"),
     ] {
         let output = profile.path().join(format!("{file}.version"));
-        let mut child = Command::new(root.join(file))
+        let mut command = Command::new(root.join(file));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let mut child = command
             .current_dir(profile.path())
             .env("APPDATA", profile.path())
             .env("LOCALAPPDATA", profile.path())

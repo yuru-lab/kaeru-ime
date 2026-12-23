@@ -67,6 +67,9 @@ name and worker PID. Each side checks the other process before transferring
 bounded bytes. No caller paths cross this boundary.
 
 The authorized helper owns one named machine job with all its installers.
+Console probes and installers run without opening a terminal. The installer
+uses a fixed system search path and executable extensions so PowerShell can
+resolve `icacls` during both installation and rollback.
 A surviving child prevents a second job entering after a crash. The helper
 checks the machine registration and ACLs, imports both packages, re-verifies
 publisher, channel, version and hashes, and publishes a protected pending
