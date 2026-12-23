@@ -7,6 +7,8 @@ use std::time::Duration;
 mod archive;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod windows;
 
 #[cfg(target_os = "linux")]
 #[derive(Deserialize)]
@@ -60,6 +62,10 @@ fn newer_release(current: &str, mut response: ureq::http::Response<ureq::Body>) 
     #[cfg(target_os = "linux")]
     if let Some(version) = &available {
         linux::offer(version, &release.assets);
+    }
+    #[cfg(windows)]
+    if let Some(version) = &available {
+        windows::inspect(version);
     }
     available
 }
@@ -130,7 +136,9 @@ pub(super) async fn update_status() -> Result<Option<serde_json::Value>, String>
     return tauri::async_runtime::spawn_blocking(linux::status)
         .await
         .map_err(|_| "更新状態を確認できません。設定を開き直してください。")?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    return Ok(windows::status());
+    #[cfg(not(any(target_os = "linux", windows)))]
     Ok(None)
 }
 

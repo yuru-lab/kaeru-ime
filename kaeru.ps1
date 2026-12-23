@@ -26,7 +26,7 @@ Usage:
 Commands:
   build [-WithSettings]                 Build the engine, TSF DLL and Settings together
                                         (-WithSettings also reinstalls frontend dependencies)
-  install [-SkipModelDownload]          Build & hot-swap into C:\ProgramData\KaeruIME (no reboot)
+  install [-SkipModelDownload]          Build & install after closing Kaeru and TSF clients
   installer [-WithSettings] [-Run]      Build single-file GUI Setup EXE in dist\ (runs if -Run)
   uninstall                             Uninstall Kaeru IME TSF & services
   server [-Watch]                       Start resident tsf-server (-Watch auto-restarts on exit)

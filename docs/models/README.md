@@ -9,6 +9,7 @@ at each edge, guards with their level, and *Why this shape*.
 |---|---|---|
 | [windows-tsf-composition.md](windows-tsf-composition.md) | Windows TSF composition, edit-session fallback, poll reconciliation, and Enter/Escape commit recovery (`platforms/windows/kaeru-tsf/`) | Current |
 | [windows-live-conversion.md](windows-live-conversion.md) | Taskbar preference and Settings handoff | Current |
+| [windows-update.md](windows-update.md) | Setup and ZIP registration and Settings guidance | Implemented in part |
 | [diagnostics-self-test.md](diagnostics-self-test.md) | The launch self-test run by "診断情報をコピー" in Kaeru Settings (`apps/kaeru-settings/src-tauri`) | Design, not built |
 | [diagnostic-log.md](diagnostic-log.md) | Resident diagnostic file lifecycle and retention | Current |
 | [release-quality.md](release-quality.md) | Packaged engine verification and release publication | Current |

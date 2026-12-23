@@ -43,6 +43,11 @@ Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\Install-KaeruIME.ba
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\Uninstall-KaeruIME.bat") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\install-tsf.ps1") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\uninstall-tsf.ps1") $Stage
+$Metadata = cargo metadata --no-deps --format-version 1 --manifest-path (Join-Path $Root "Cargo.toml") | ConvertFrom-Json
+$Version = ($Metadata.packages | Where-Object name -eq "kaeru-ime").version
+if (-not $Version) { throw "Missing kaeru-ime version. Check Cargo.toml before packaging." }
+Set-Content -Path (Join-Path $Stage "version.txt") -Encoding ASCII -Value $Version
+Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\install-identity.ps1") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\start-kaeru-server.ps1") $Stage
 Copy-Item -Force (Join-Path $Root "scripts\release\download-model.ps1") $Stage
 

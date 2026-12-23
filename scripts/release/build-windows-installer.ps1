@@ -96,6 +96,7 @@ and are downloaded directly from Hugging Face during setup.
 "@ | Set-Content -Encoding UTF8 (Join-Path $Stage "NOTICE.txt")
 
 # 5. Helper scripts
+Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\install-identity.ps1") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\start-kaeru-server.ps1") $Stage
 Copy-Item -Force (Join-Path $Root "scripts\release\download-model.ps1") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\installer\post-install.ps1") $Stage

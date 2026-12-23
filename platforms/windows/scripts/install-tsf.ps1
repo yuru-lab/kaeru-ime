@@ -44,23 +44,19 @@ foreach ($exe in @("kaeru-ime.exe", "kaeru-settings.exe")) {
     }
 }
 
-Write-Host "[1/6] Stopping any running Kaeru IME processes..."
-Get-Process -Name "kaeru-ime" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Get-Process -Name "kaeru-settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
+Write-Host "[1/6] Checking the installation method and open files..."
+$Identity = Join-Path $Here "install-identity.ps1"
+$Channel = if ($IsReleasePack) { "WindowsZip" } else { "Source" }
+if ($IsReleasePack) {
+    $Version = (Get-Content -LiteralPath (Join-Path $Here "version.txt") -Raw).Trim()
+    if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid ZIP version. Extract the complete official package." }
+}
+& $Identity -Channel $Channel -Root $InstallDir
 
 Write-Host "[2/6] Installing binaries & runtime libraries to $InstallDir..."
 New-Item -ItemType Directory -Force -Path $InstallDir, (Join-Path $InstallDir "data"), (Join-Path $InstallDir "licenses") | Out-Null
 
-# Hot-swap rename locked kaeru_tsf.dll if an older app still holds a handle
 $DllDst = Join-Path $InstallDir "kaeru_tsf.dll"
-Get-ChildItem $InstallDir -Filter "kaeru_tsf.dll.old*" -ErrorAction SilentlyContinue | ForEach-Object {
-    Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
-}
-if (Test-Path $DllDst) {
-    $Stamp = Get-Date -Format "yyyyMMddHHmmss"
-    try { Move-Item -Force $DllDst "$DllDst.old.$Stamp" } catch {}
-}
 Copy-Item -Force $DllSrc $DllDst
 
 foreach ($exe in @("kaeru-ime.exe", "kaeru-settings.exe")) {
@@ -145,9 +141,9 @@ if (-not (Test-Path $ModelDst)) {
 }
 
 Write-Host "[5/6] Registering Windows 11 TSF IME & Start Menu / Startup shortcuts..."
-& regsvr32.exe /s $DllDst
-if ($LASTEXITCODE -ne 0) {
-    throw "regsvr32 failed with exit code $LASTEXITCODE"
+$Registration = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -ArgumentList '/s', "`"$DllDst`"" -Wait -PassThru
+if ($Registration.ExitCode -ne 0) {
+    throw "TSF registration exited with $($Registration.ExitCode), expected 0. Check administrator access and retry the original installer."
 }
 
 $TipId = "0411:{7E4A1B82-9D3C-4F61-B2A5-3C8E7F1029A1}{8F5B2C93-AE4D-4072-C3B6-4D9F80213AB2}"
@@ -176,6 +172,10 @@ $sc2.Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `
 $sc2.WorkingDirectory = $InstallDir
 $sc2.Description = "Kaeru IME Background Engine"
 $sc2.Save()
+
+if ($IsReleasePack) {
+    & $Identity -Channel $Channel -Root $InstallDir -Version $Version
+}
 
 Write-Host "[6/6] Starting Kaeru IME resident engine..."
 if ((Test-Path (Join-Path $LexDst "vocab_trie.klex")) -and (Test-Path $ModelDst)) {

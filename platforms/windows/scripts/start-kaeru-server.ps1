@@ -1,7 +1,8 @@
 ﻿# Start Kaeru IME resident Named Pipe backend (`\\.\pipe\kaeru-ime-v2`) for Windows TSF
 # Supports installed C:\ProgramData\KaeruIME, Release ZIP, and source repository layouts.
 param(
-    [switch]$Watch
+    [switch]$Watch,
+    [switch]$Restart
 )
 $ErrorActionPreference = "Stop"
 
@@ -91,8 +92,17 @@ if (-not (Test-Path $Model)) {
     throw "Model GGUF not found at $Model (run scripts\release\download-model.ps1 first)"
 }
 
-Get-Process -Name "kaeru-ime" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 200
+$Running = Get-Process -Name "kaeru-ime" -ErrorAction SilentlyContinue
+if ($Running) {
+    if (-not $Restart) {
+        Write-Warning "Kaeru IME is already running. Finish input and exit it before starting another server."
+        return
+    }
+    # Only Settings requests a restart of its own session's installed engine.
+    $Session = (Get-Process -Id $PID).SessionId
+    $Running | Where-Object { $_.SessionId -eq $Session -and $_.Path -eq $Exe } | Stop-Process -Force
+    Start-Sleep -Milliseconds 200
+}
 
 $serverArgs = @("tsf-server", "--model", $Model, "--lexicon-dir", $LexDir, "--llama-dylib", $Dylib, "--threads", "$Threads", "--gpu-layers", "$GpuLayers")
 
