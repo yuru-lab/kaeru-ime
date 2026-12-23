@@ -95,6 +95,8 @@ try {
   $("[name=check_for_updates]").click();
   await tick();
   check(config.check_for_updates === false, "Settings must save off even during the request");
+  check($("#toast").textContent === "",
+    "Expected no toast after autosaving check_for_updates, got " + $("#toast").textContent);
   finish(release);
   await tick();
   check(!$("#releases"), "Discard a late notice after switching off");
