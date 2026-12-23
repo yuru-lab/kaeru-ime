@@ -363,15 +363,15 @@ fn ibus_event_to_ime_key(keyval: u32, state: u32) -> (ImeKey, ImeModifiers) {
 }
 
 impl IbusBridge {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn editing(&self, id: &str) -> bool {
         self.contexts
             .get(id)
             .is_some_and(|ctx| !matches!(ctx.mode, ContextMode::Idle) || !ctx.deliveries.is_empty())
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn ready_for_update(&mut self) -> bool {
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn ready_for_update(&mut self) -> bool {
         !self.contexts.keys().any(|id| self.editing(id))
             && self.session.engine.learning.writes_drained()
             && self.stats.flush_if_dirty()

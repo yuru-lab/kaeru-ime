@@ -17,6 +17,18 @@ fn ipc_failed(op: IpcOp, cause: Cause) -> Cause {
 }
 
 #[cfg(windows)]
+fn installed() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return true };
+    exe == std::path::Path::new(r"C:\ProgramData\KaeruIME\kaeru-ime.exe")
+}
+
+#[cfg(windows)]
+pub fn pending() -> bool {
+    installed() && std::path::Path::new(r"C:\Program Files\KaeruIME Updater\pending")
+            .try_exists().unwrap_or(true)
+}
+
+#[cfg(windows)]
 pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
     use crate::diag_log::Op;
     use crate::ibus::{request_failed, PipeSession};
@@ -118,7 +130,11 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
     }
 
     let bridge = Arc::new(Mutex::new(bridge));
-    let pipe_name = to_wide_nul(r"\\.\pipe\kaeru-ime-v2");
+    const PIPE: &str = r"\\.\pipe\kaeru-ime-v2";
+    let pipe_name = to_wide_nul(PIPE);
+    if pending() {
+        return Err(Cause::ResourceBusy);
+    }
     use windows_sys::Win32::{
         Storage::FileSystem::FILE_FLAG_FIRST_PIPE_INSTANCE, System::Pipes::PIPE_REJECT_REMOTE_CLIENTS,
     };
@@ -171,6 +187,23 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
         if !ready {
             log(LogEvent::Ready);
             ready = true;
+            if installed() {
+                // Wake ConnectNamedPipe without interrupting any connected application.
+                let clients = Arc::downgrade(&bridge);
+                std::thread::spawn(move || {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    use std::time::Duration;
+                    while clients.strong_count() != 0 {
+                        std::thread::sleep(Duration::from_millis(500));
+                        if clients.strong_count() == 1 && pending() {
+                            let _wake = std::fs::File::options().read(true).write(true)
+                                .security_qos_flags(windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION)
+                                .open(PIPE);
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                });
+            }
         }
 
         let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
@@ -183,6 +216,14 @@ pub fn run_tsf_pipe_server(bridge: IbusBridge) -> Result<(), Cause> {
                 }
                 continue;
             }
+        }
+        if pending() {
+            unsafe { CloseHandle(handle) };
+            if Arc::strong_count(&bridge) == 1
+                && bridge.lock().is_ok_and(|mut b| b.ready_for_update()) {
+                return Ok(());
+            }
+            continue;
         }
         log(LogEvent::Ipc {
             op: IpcOp::Connect,

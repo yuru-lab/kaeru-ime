@@ -1,6 +1,8 @@
 # Post-install hook executed by KaeruIME-Setup-x64.exe (Inno Setup)
-param([string]$Version)
+param([string]$Version, [switch]$UpdateOnly)
 $ErrorActionPreference = "Stop"
+# Setup runs Windows PowerShell 5.1 even when launched by PowerShell 7.
+$env:PSModulePath = "$PSHOME\Modules"
 
 $InstallDir = $PSScriptRoot
 $DllPath = Join-Path $InstallDir "kaeru_tsf.dll"
@@ -16,6 +18,11 @@ $LegacyModel = Join-Path $env:LOCALAPPDATA "KaeruIME\models\kaeru-large-Q5_K_M.g
 $Registration = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -ArgumentList '/s', "`"$DllPath`"" -Wait -PassThru
 if ($Registration.ExitCode -ne 0) {
     throw "TSF registration exited with $($Registration.ExitCode), expected 0. Check administrator access and retry the original installer."
+}
+
+if ($UpdateOnly) {
+    & (Join-Path $InstallDir "install-identity.ps1") -Channel WindowsSetup -Root $InstallDir -Version $Version
+    return
 }
 
 # 3. Add Kaeru IME to Windows 11 Win+Space language list

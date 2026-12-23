@@ -194,6 +194,7 @@ fn signed_pair_and_offer_sizes_gate_every_handoff() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn replacing_the_view_drops_only_the_pre_activation_pipe() {
     let mut child = Command::new("/bin/cat")

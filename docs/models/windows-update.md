@@ -1,8 +1,8 @@
 # Windows installation identity
 
-When a new release is found, Settings directs users to the same manual
-installer or explains that the installation cannot be identified. It never
-offers automatic replacement. The two installers share a machine directory.
+Settings offers one click and a UAC prompt on a signed, registered x64
+installation with a protected helper. Unsupported installations keep the
+manual guidance. The two installers share a machine directory.
 
 ## State and ownership
 
@@ -19,6 +19,16 @@ stateDiagram-v2
     Inspect --> Unknown: missing or conflicting evidence
     Inspect --> Setup: Setup record and matching Inno registration
     Inspect --> Zip: ZIP record without Inno registration
+    Zip --> Preparing: click and authorization
+    Setup --> Preparing: click and authorization
+    Preparing --> Applying: gated and idle
+    Applying --> Checking: installer exit
+    Applying --> Restoring: definite failure
+    Checking --> Restoring: failed probe
+    Restoring --> Repair: uncertain state
+    Repair --> Restoring: explicit authorized recovery
+    Restoring --> Idle: prior healthy
+    Checking --> Idle: updated
 ```
 
 | State | Event | Effect |
@@ -26,13 +36,11 @@ stateDiagram-v2
 | Initial | No offer or lookup failure | No inspection or notice. |
 | Initial | A newer stable release | Inspect this running Settings installation once. |
 | Inspect | Read error, changed file, mismatched registration or unsupported location | Unknown, keep the official link. |
-| Inspect | All facts agree | Setup or Zip. Keep the official link and name the matching method. |
+| Inspect | All facts agree | Setup or Zip. Offer only if the protected worker, identity, key and exact release assets are available. |
 | Any terminal state | Read status again | Same guidance. Closing Settings drops it. |
 
 Inspection is synchronous on the discovery worker. No installer runs and no
-lease survives it. Concurrent changes can invalidate the result. No transition
-to Applying exists here. The [upgrade contract](ime-update.md) still requires
-protected staging, admission control, recovery and fresh conversion probes.
+lease survives it. Concurrent changes can invalidate the result. Only the worker can advance to Applying under the [upgrade contract](ime-update.md).
 
 1. A missing or damaged Setup key never qualifies a Setup record as ZIP.
 2. A failed registration cannot publish new identity. An interrupted manual
@@ -45,6 +53,74 @@ Native installer behavior is unverified. On separate disposable Windows 11
 machines install each distribution and check the notice, then exercise a
 locked DLL, denied elevation, conflicting registration and registration
 failure. Compare the prior machine record and running clients on rejection.
+
+## Replacement under a machine lease
+
+The installers provision a versioned copy of Settings under Program Files
+and a machine installation ID. The worker runs there under the desktop account.
+It obtains the original signed package on the initial click if the installer
+left no signed receipt. A recorded package must be available locally for all
+subsequent updates. Publish the receipt and protected hard links to the
+verified package, index and signature together before reopening admission.
+A damaged cache stops the next update. UAC starts the same installed copy with a one-time pipe
+name and worker PID. Each side checks the other process before transferring
+bounded bytes. No caller paths cross this boundary.
+
+The authorized helper owns one named machine job with all its installers.
+Console probes and installers run without opening a terminal. The installer
+uses a fixed system search path and executable extensions so PowerShell can
+resolve `icacls` during both installation and rollback.
+A surviving child prevents a second job entering after a crash. The helper
+checks the machine registration and ACLs, imports both packages, re-verifies
+publisher, channel, version and hashes, and publishes a protected pending
+directory before draining clients. A second logged-in session blocks the
+update, including a disconnected desktop. The initiating Settings process
+stays open until the engine and DLL can be replaced. If either remains
+busy, revoke the gate, resume the engine and keep the original window. The original worker remains unelevated, probes in isolation and
+owns the only relaunch. Duplicate requests fail closed. A disconnected probe
+cannot authorize a commit. Unknown outcomes leave the gate closed.
+
+| State | Event | Effect |
+|---|---|---|
+| Preparing | No lease, UAC refusal, mismatched ownership, invalid pair, corrupt archive or failed preflight | Stop before starting any installer. |
+| Preparing | Both packages copied and independently verified in private storage, matching installation | Record the plan and exact package fingerprints before Applying. |
+| Applying | Successful installer exit | Check registration and isolated startup and conversion. |
+| Applying or checking | Definite failure | Restore only the exact prior package under the same lease and verify it. |
+| Applying or restoring | Installer still running after five minutes, unknown child state or interruption | Repair. Leave the installer running, keep the journal and refuse another installation until the child has exited. |
+| Restoring | Changed recovery evidence, failed registration or failed health check | Repair. Keep admission closed. |
+| Checking or restoring | Healthy | Durably record the terminal version before requesting a single restart. Restart failure cannot repeat an install. |
+| Any existing transaction | Repeated request | Reject without launching a second process. |
+
+Only verified restoration can replace a missing core file. In-use binaries
+and reparse points block both modes. The installed launcher and server check
+the gate before loading preferences, including on watchdog restart. A read-only
+launcher query selects the same model and lexicon for isolated conversion.
+Publish a protected receipt alongside the retained directory before opening
+the gate. Resume incomplete publication from the terminal journal. A missing
+directory with a surviving receipt cannot authorize bootstrap.
+
+Setup uses a silent update mode. ZIP validates archive members before using a
+dedicated script mode. Both skip normal launches, model operations, language
+preferences and per-user setup. A busy DLL blocks the update. Never assume an
+installer has stopped after a communication failure. If a crash leaves the gate closed, run the original version's
+`C:\Program Files\KaeruIME Updater\<version>\worker.exe --kaeru-windows-recover`
+as the desktop user. Authorization is required. Recovery derives its plan
+only from the gate. Before mutation the old installation is checked.
+After recorded intent the job, both signed indexes and exact journal
+must agree.
+A terminal decision is rechecked before admission. An incomplete switch
+restores the recorded prior package, including repeated restoration after
+interruption. An ambiguous installer or changed journal requires repair.
+
+Run `cargo test -p kaeru-settings --lib updates::windows` and
+`python3 -m unittest discover -s tests -p test_windows_installers.py`.
+On Linux and Windows the late failure test starts disposable executables, checks the restored
+machine record and verifies a single restart. Windows also exercises pipe
+ownership and exclusive access to disposable files. Actual UAC, cross-session
+admission, native TSF conversion and recovery after reboot remain unverified.
+
+Setup uses Windows PowerShell 5.1 system modules for preflight and registration.
+Inheriting a PowerShell 7 module path can break Get-Acl before any files are copied.
 
 ## Why this shape
 

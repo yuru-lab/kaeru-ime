@@ -9,6 +9,10 @@ $InstallDir = "C:\ProgramData\KaeruIME"
 $DllDst = Join-Path $InstallDir "kaeru_tsf.dll"
 $TipId = "0411:{7E4A1B82-9D3C-4F61-B2A5-3C8E7F1029A1}{8F5B2C93-AE4D-4072-C3B6-4D9F80213AB2}"
 
+if (Test-Path -LiteralPath "C:\Program Files\KaeruIME Updater\pending") {
+    throw "An IME update is in progress. Finish or recover it before uninstalling."
+}
+
 Write-Host "[1/4] Stopping Kaeru IME processes..."
 Get-Process -Name "kaeru-ime" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process -Name "kaeru-settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

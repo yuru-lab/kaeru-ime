@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::{ChildStdin, Command, Stdio},
     sync::Mutex,
     time::{Duration, Instant, UNIX_EPOCH},
@@ -28,11 +28,28 @@ pub(super) fn token() -> Result<String, String> {
 use super::deb as platform;
 #[cfg(target_os = "macos")]
 use super::macos as platform;
+#[cfg(windows)]
+use super::windows as platform;
 
 fn disk(e: io::Error) -> String {
     format!("更新の準備に失敗しました（{e}）。権限と空き容量を確認してください。")
 }
 
+#[cfg(windows)]
+fn regular(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let f = File::options()
+        .read(true)
+        .custom_flags(0x00200000)
+        .open(path)?; // OPEN_REPARSE_POINT
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(f)
+}
+
+#[cfg(unix)]
 fn regular(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let f = File::options()
@@ -119,7 +136,7 @@ pub(super) fn verify_pair(plan: &Plan, stage: &Path) -> Result<(), String> {
 }
 
 // Only for a protected pending directory after the OS helper checks its seal.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) fn verify_recovery_pair(plan: &Plan, stage: &Path) -> Result<(), String> {
     let key = key()?;
     for (name, version) in [("prior", &plan.installed), ("target", &plan.target)] {
@@ -287,7 +304,8 @@ enum Session {
         progress: Value,
         ready: Option<ChildStdin>,
     },
-    Restart(PathBuf, String, bool),
+    #[cfg(unix)]
+    Restart(std::path::PathBuf, String, bool),
     Finished(Value),
 }
 static SESSION: Mutex<Session> = Mutex::new(Session::Idle);
@@ -342,7 +360,9 @@ pub(super) fn offer(version: &str, assets: &[Asset]) {
 }
 
 pub(super) fn status() -> Result<Option<Value>, String> {
-    let mut state = SESSION.lock().map_err(|_| INVALID)?;
+    let state = SESSION.lock().map_err(|_| INVALID)?;
+    #[cfg(unix)]
+    let mut state = state;
     Ok(match &*state {
         Session::Idle if key().is_ok() && platform::identify().is_some() => {
             Some(json!({"phase":"managed"}))
@@ -353,23 +373,26 @@ pub(super) fn status() -> Result<Option<Value>, String> {
         }
         Session::Offered(..) => Some(json!({"phase":"unavailable","message":INVALID})),
         Session::Running { progress, .. } | Session::Finished(progress) => Some(progress.clone()),
+        #[cfg(unix)]
         Session::Restart(exe, version, restored) => {
-            let mut command = Command::new(exe);
-            command.args([
-                if *restored {
-                    "--kaeru-native-restored"
-                } else {
-                    "--kaeru-native-updated"
-                },
-                version,
-            ]);
             use std::os::unix::process::CommandExt;
-            let error = command.exec();
+            let error = settings_command(exe, version, *restored).exec();
             let result = json!({"phase":"repair","message":format!("設定を再起動できません（{error}）。設定を開き直してください。")});
             *state = Session::Finished(result.clone());
             Some(result)
         }
     })
+}
+
+pub(super) fn settings_command(exe: &Path, version: &str, restored: bool) -> Command {
+    let flag = if restored {
+        "--kaeru-native-restored"
+    } else {
+        "--kaeru-native-updated"
+    };
+    let mut command = Command::new(exe);
+    command.args([flag, version]);
+    command
 }
 
 fn take_offer(state: &mut Session, token: &str) -> Result<Request, String> {
@@ -386,7 +409,10 @@ fn take_offer(state: &mut Session, token: &str) -> Result<Request, String> {
 pub(super) fn start(token: &str) -> Result<(), String> {
     let mut state = SESSION.lock().map_err(|_| INVALID)?;
     let req = take_offer(&mut state, token)?;
+    #[cfg(unix)]
     let exe = std::env::current_exe().map_err(disk)?;
+    #[cfg(windows)]
+    let exe = platform::worker_path();
     let mut child = Command::new(&exe)
         .arg("--kaeru-native-worker")
         .stdin(Stdio::piped())
@@ -409,6 +435,7 @@ pub(super) fn start(token: &str) -> Result<(), String> {
     std::thread::spawn(move || {
         let mut message = INVALID.to_string();
         let mut repair = false;
+        #[cfg(unix)]
         let mut terminal = None;
         for line in BufReader::new(output).lines().map_while(Result::ok) {
             let Ok(event) = serde_json::from_str::<Value>(&line) else {
@@ -424,15 +451,27 @@ pub(super) fn start(token: &str) -> Result<(), String> {
             let Ok(mut state) = SESSION.lock() else {
                 break;
             };
-            let Session::Running { progress, .. } = &mut *state else {
+            let Session::Running {
+                progress,
+                ready: _handoff,
+            } = &mut *state
+            else {
                 break;
             };
             repair |= event["phase"] == "repair";
-            terminal = match event["phase"].as_str() {
-                Some("restored") => Some(true),
-                Some("restarting") => Some(false),
-                _ => None,
-            };
+            #[cfg(windows)]
+            if !repair && event["phase"] == "closing" && _handoff.is_none() {
+                // The installed binaries must be closed. The separate worker owns relaunch.
+                std::process::exit(0);
+            }
+            #[cfg(unix)]
+            {
+                terminal = match event["phase"].as_str() {
+                    Some("restored") => Some(true),
+                    Some("restarting") => Some(false),
+                    _ => None,
+                };
+            }
             if !repair {
                 *progress = event;
             }
@@ -445,6 +484,7 @@ pub(super) fn start(token: &str) -> Result<(), String> {
             return;
         };
         let released = ready.is_none();
+        #[cfg(unix)]
         if let Some(restored) = terminal {
             if released
                 && !repair

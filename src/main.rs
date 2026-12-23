@@ -547,6 +547,10 @@ fn run() -> Result<(), String> {
             if mode.is_none() {
                 return run_ime(&args, None).map(|_| ()).map_err(|e| e.1);
             }
+            #[cfg(windows)]
+            if cmd == "tsf-server" && kaeru_ime::tsf_server::pending() {
+                return Err("更新中です。完了後に Kaeru を起動してください。".into());
+            }
             diag_log::install_panic_hook();
             let result = run_ime(&args, mode);
             log(LogEvent::ProcessExit {
