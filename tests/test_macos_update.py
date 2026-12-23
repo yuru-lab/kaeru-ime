@@ -41,7 +41,7 @@ class SwitchTests(unittest.TestCase):
         self.addCleanup(os.umask, os.umask(0o077))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
+        self.home = Path(temp.name).resolve()
         self.stage = self.home / "stage"
         self.stage.mkdir(mode=0o700)
         self.im = self.home / "Library/Input Methods"
@@ -66,9 +66,15 @@ class SwitchTests(unittest.TestCase):
             binary = settings / "Contents/MacOS/kaeru-settings"
             binary.parent.mkdir(parents=True)
             binary.write_text(version)
-            binary.chmod(0o700)
+            binary.chmod(0o755)
+            for name in ["kaeru-ime", "KaeruIME"]:
+                host = app / "Contents/MacOS" / name
+                host.parent.mkdir(exist_ok=True)
+                host.write_text(version)
+                host.chmod(0o755)
             for bundle in (app, settings):
                 (bundle / "version").write_text(version)
+                (bundle / "version").chmod(0o644)
             (tree / "update-index.json").write_text(version)
             (tree / "update-index.sig").write_text("fixture")
             with tarfile.open(tree / mac.PACKAGE, "w:gz") as archive:
@@ -277,3 +283,128 @@ class SwitchTests(unittest.TestCase):
             tar.addfile(link)
         with self.assertRaisesRegex(RuntimeError, "Unsafe framework"):
             mac.unpack(archive, self.stage)
+
+    def prepare_cask(self):
+        # Only Homebrew registration is simulated. Its hooks are the packaged shell scripts.
+        import json
+        import subprocess
+        self.prefix = self.home / "opt/homebrew"
+        self.room = self.prefix / "Caskroom/kaeru-ime"
+        self.tap = self.prefix / "Library/Taps/yuru-lab/homebrew-tap/Casks" / mac.RECIPE
+        self.tap.parent.mkdir(parents=True)
+        prefix = patch.object(mac, "PREFIX", self.prefix)
+        prefix.start()
+        self.addCleanup(prefix.stop)
+        shutil.copy(ROOT / "scripts/release/kaeru-ime.rb.in", self.stage)
+        packages = {}
+        for side, version in [("prior", "0.3.0"), ("target", "0.3.1")]:
+            source = self.stage / side
+            archive = source / mac.PACKAGE
+            package = source / mac.BASE
+            package.mkdir()
+            for hook in mac.HOOKS:
+                name = hook if hook == "brew-update.sh" else hook.replace(".sh", "-macos.sh")
+                shutil.copy(ROOT / "platforms/macos" / name, package / hook)
+                (package / hook).chmod(0o644 if hook == "brew-update.sh" else 0o755)
+            with tarfile.open(archive, "w:gz") as contents:
+                contents.add(source / mac.IME, f"{mac.BASE}/{mac.IME}")
+                for hook in mac.HOOKS:
+                    contents.add(package / hook, f"{mac.BASE}/{hook}")
+            sha = mac.digest(archive).hex()
+            subprocess.run(["bash", ROOT / "scripts/release/generate-homebrew-cask.sh", version,
+                            "yuru-lab/kaeru-ime", source / mac.RECIPE, sha],
+                           check=True, stdout=subprocess.DEVNULL)
+            packages[side] = package, sha
+        shutil.copy(self.stage / "target" / mac.RECIPE, self.tap)
+        old_package, old = packages["prior"]
+        new_package, new = packages["target"]
+        self.receipt.write_text(f"homebrew 0.3.0 {old}\n")
+        old_install = self.room / "0.3.0" / mac.BASE
+        new_install = self.room / "0.3.1" / mac.BASE
+        shutil.copytree(old_package, old_install)
+        metadata = self.room / ".metadata"
+        (metadata / "0.3.0").mkdir(parents=True)
+        self.tab = metadata / "INSTALL_RECEIPT.json"
+        def record(version):
+            script = {"executable": str(self.room / version / mac.BASE / "uninstall.sh"), "sudo": False,
+                      "args": ["--homebrew", version, old if version == "0.3.0" else new]}
+            return json.dumps({"source": {"tap": "yuru-lab/tap", "version": version},
+                               "uninstall_artifacts": [{"uninstall": [{"script": script}]}]})
+        self.tab.write_text(record("0.3.0"))
+        def invoke(home, stage, token, releases):
+            shutil.copytree(new_package, new_install)
+            return subprocess.Popen(["bash", "-c", """
+                set -e
+                bash "$1/uninstall.sh" --homebrew 0.3.0 "$2"
+                if bash "$3/install.sh" --homebrew 0.3.1 "$4"; then
+                  mv "$5/0.3.0" "$HOME/old-cask"
+                  mv "$5/.metadata/0.3.0" "$5/.metadata/0.3.1"
+                  printf '%s' "$6" > "$5/.metadata/INSTALL_RECEIPT.json"
+                  printf '%s' "$KAERU_BREW_TRANSACTION" > "$HOME/Library/Input Methods/.kaeru-install/brew-complete"
+                else
+                  mv "$5/0.3.1" "$HOME/rejected-cask"
+                  bash "$1/install.sh" --homebrew 0.3.0 "$2"
+                  exit 1
+                fi
+            """, "cask", old_install, old, new_install, new, self.room, record("0.3.1")],
+                env=dict(HOME=str(home), PATH="/usr/bin:/bin", KAERU_BREW_TRANSACTION=token),
+                stderr=subprocess.DEVNULL)
+        return invoke
+
+    def brew_switch(self):
+        mac.apply(self.home, self.stage, "0.3.0", "0.3.1", "a" * 32, self.identity,
+                  self.phases.append, "Homebrew")
+
+    def test_cask_commits_after_signed_pair_and_metadata(self):
+        with patch.object(mac, "cask_command", side_effect=self.prepare_cask()):
+            self.brew_switch()
+        self.assertPair("0.3.1")
+        self.assertEqual(self.receipt.read_text().split()[:2], ["homebrew", "0.3.1"])
+        self.assertEqual(self.probes, ["0.3.0", "0.3.1"])
+        self.assertEqual(self.phases, ["applying", "restarting"])
+        for version in ("0.3.0", "0.3.1"):
+            self.assertTrue((self.im / ".kaeru-recovery" / version / mac.RECIPE).is_file())
+
+    def test_cask_recovers_after_homebrew_finishes_before_receipt(self):
+        original = mac.publish
+        def interrupt(path, data):
+            if path.name == "receipt":
+                raise OSError("receipt write failed")
+            original(path, data)
+        with patch.object(mac, "cask_command", side_effect=self.prepare_cask()), \
+             patch.object(mac, "publish", side_effect=interrupt), self.assertRaises(Exception):
+            self.brew_switch()
+        lock = self.im / ".kaeru-install"
+        self.assertTrue((lock / "brew-complete").is_file())
+        self.assertEqual(self.receipt.read_text().split()[1], "0.3.0")
+        # Coordinator exit before observing the child's success also leaves this marker.
+        (lock / "uncertain").write_bytes(b"Homebrew")
+        journal = (lock / "pending").read_bytes()
+        with tempfile.TemporaryDirectory(dir=self.home) as temp:
+            shutil.copy(self.stage / "kaeru-ime.rb.in", temp)
+            mac.recover(self.home, Path(temp), journal)
+        self.assertPair("0.3.1")
+        self.assertEqual(self.receipt.read_text().split()[:2], ["homebrew", "0.3.1"])
+        self.assertFalse(lock.exists())
+
+    def test_cask_probe_failure_reverts_homebrew_and_live_bundles(self):
+        mac.probe.side_effect = [None, RuntimeError("failed health check"), None]
+        with patch.object(mac, "cask_command", side_effect=self.prepare_cask()), self.assertRaisesRegex(RuntimeError, "failed health"):
+            self.brew_switch()
+        self.assertPair("0.3.0")
+        self.assertTrue((self.room / "0.3.0").is_dir())
+        self.assertFalse((self.im / ".kaeru-install").exists())
+        self.assertEqual(self.phases, ["applying", "restoring"])
+
+    def test_lagging_tap_changed_hook_or_forged_metadata_prevents_cask_start(self):
+        self.prepare_cask()
+        for file in (self.tap, self.tab, self.room / "0.3.0" / mac.BASE / "uninstall.sh",
+                     self.stage / "target" / mac.RECIPE):
+            with self.subTest(path=file), patch.object(mac, "cask_command") as brew:
+                original = file.read_bytes()
+                file.write_text('{"source":{"tap":"another/tap","version":"0.3.0"}}')
+                with self.assertRaises(RuntimeError):
+                    self.brew_switch()
+                brew.assert_not_called()
+                self.assertPair("0.3.0")
+                file.write_bytes(original)

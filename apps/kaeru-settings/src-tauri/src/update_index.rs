@@ -99,7 +99,7 @@ pub struct Receipt {
     index_sha256: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl Receipt {
     /// Values must come from the committed local installation record.
     pub(crate) fn retained(

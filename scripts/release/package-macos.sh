@@ -24,9 +24,11 @@ mkdir -p "$PACK_DIR/licenses" "$OUT_DIR"
 
 cp -R "$OUT_DIR/KaeruIME.app" "$PACK_DIR/KaeruIME.app"
 cp -f "$ROOT/platforms/macos/install-macos.sh" "$PACK_DIR/install.sh"
+cp -f "$ROOT/platforms/macos/brew-update.sh" "$PACK_DIR/brew-update.sh"
+chmod 644 "$PACK_DIR/brew-update.sh"
 cp -f "$ROOT/platforms/macos/uninstall-macos.sh" "$PACK_DIR/uninstall.sh"
 cp -f "$ROOT/scripts/release/download-model.sh" "$PACK_DIR/download-model.sh"
-chmod +x "$PACK_DIR/install.sh" "$PACK_DIR/uninstall.sh" "$PACK_DIR/download-model.sh"
+chmod 755 "$PACK_DIR/install.sh" "$PACK_DIR/uninstall.sh" "$PACK_DIR/download-model.sh"
 
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$PACK_DIR/"
 cp -f "$ROOT/licenses/"* "$PACK_DIR/licenses/" 2>/dev/null || true
