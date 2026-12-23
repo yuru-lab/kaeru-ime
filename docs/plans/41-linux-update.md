@@ -14,16 +14,17 @@ Requiring the installer to receive those files separately would exclude users
 who installed a single deb or unpacked a tarball.
 
 Open the [preview](37-update.html#linux-deb), select a Linux channel and toggle
-**初回**. [Example capture](41-ui/first.png). Sizes, timers and failures are simulated.
+**初回**. [Example capture](41-ui/first.png). Timers and failures are simulated.
 
 1. Keep the existing opt-out and single startup request. Use its release asset
-   metadata to display the **new** package size and detect missing or ambiguous
-   assets. Never follow response URLs. Require a pinned key, a supported local
+   metadata to check sizes internally and detect missing or ambiguous assets.
+   Never follow response URLs. Require a pinned key, a supported local
    installation and a usable recovery mechanism. Without them explain why
    and keep the official link. An offer authorizes preparation only.
-2. Before the first click disclose the extra download and that GitHub learns
-   the installed version. The current release size is unknown until the click.
-   Show OS consent for deb. The backend issues a single-use offer bound to
+2. Show only the new version announcement and **アップデート** for both
+   channels on every offer. Explain the extra download and version sent to
+   GitHub beside the update preference. OS consent follows the click on deb.
+   The backend issues a single-use offer bound to
    that screen, exact tag, install identity and channel. Invalidate on disable,
    disposal before acceptance, supersession, expiry or changed ownership.
 3. After activation under the lock, request only versioned official assets.
@@ -47,7 +48,8 @@ Each delivery includes a complete path with tests and a reversible rollout.
 
 - Extend `apps/kaeru-settings/src/main.ts`, its styles, `tests/updates.html`
   and the Rust `updates` commands. Accept a backend offer identifier only.
-  Preserve edits and the official link. Reconnect to the active transaction
+  Preserve edits. Keep the official link for ineligible installations.
+  Reconnect to the active transaction
   on reopen. Keep unsupported channels on their existing notification path.
 - Package an independent updater and stable admission and recovery entry
   points through `scripts/release/package-linux.sh` and
@@ -105,9 +107,9 @@ and model contents before and after. No production keys or publication.
 | Scenario | Required evidence |
 |---|---|
 | Off, on, ineligible, repeated clicks | Zero requests when off. One metadata request on launch when on. Zero package requests before activation. No transaction for an invalid offer, one for two racing clicks. |
-| First and subsequent updates | One click plus OS consent if required. First fetches N and N+1, next fetches only N+2. Confirm package, running engine and Settings versions, and conversion in a fresh IBus client. |
+| First and subsequent updates | Only the new version announcement and update button appear. One click plus OS consent if required. First fetches N and N+1, next fetches only N+2. Confirm package, running engine and Settings versions, and conversion in a fresh IBus client. |
 | Missing, expired or substituted bytes, downgrade, interrupted download, low space | No mutation. No expiry exception for first acquisition. No arbitrary recovery target. |
-| Retry after interrupted first download or verified restoration | Issue a fresh single-use offer before enabling retry. Repeat the disclosure if the current version needs downloading. After verified restoration reuse the retained package and fetch only the target. |
+| Retry after interrupted first download or verified restoration | Issue a fresh single-use offer before enabling retry. Require a new click before downloading either package. After verified restoration reuse the retained package and fetch only the target. |
 | Composition, unsaved edits, pending writes, late client, lost lease | Wait or stop before mutation. No lost input. No entry while admission is closed. |
 | Close Settings, interrupt at each journal or package boundary, reboot | Independent progress, single writer, safe stop before mutation or verified restoration after it. |
 | New startup or conversion fails, old startup also fails | Test both successful restoration and Repair. Never claim success or reopen admission until a verified terminal result. |

@@ -30,8 +30,9 @@ If the platform cannot enforce admission, do not offer the upgrade.
 
 The installer records a stable installation identity, ownership, channel and
 the initial installed version. This record grants no authority to restore.
-Display an eligible first offer only with the extra download and version
-disclosure. Startup discovery still uses the [existing request](settings-update.md).
+Use the same two-item offer on first and subsequent updates. Document the
+extra download and version disclosure beside the update preference.
+Startup discovery still uses the [existing request](settings-update.md).
 Only an accepted click can send the installed version to GitHub.
 
 During Preparing the independent updater owns the recovery files. Under the
@@ -49,7 +50,7 @@ may validate retained material without authorizing a downgrade. Recheck under
 the final privilege boundary immediately before a change. Require freshness
 for a new offer and first acquisition. Only retained evidence with an exact
 protected match may survive expiry. A retry after an aborted first preparation
-must repeat the disclosure if the installed package will be requested again.
+requires another explicit click before requesting the installed package again.
 
 On verified commit atomically promote the staged target to the retained
 version with the terminal journal decision. On verified restoration keep the

@@ -10,7 +10,7 @@
 body{height:100dvh;display:grid;grid-template-rows:minmax(0,1fr) auto}
 #app{height:100%;min-height:0}
 nav button:disabled{cursor:default;opacity:.76}
-#update{min-height:140px;--ink:var(--accent);background:#eef5ff;border:1px solid #cfe1ff;padding:18px;display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:0 14px}
+#update{--ink:var(--accent);background:#eef5ff;border:1px solid #cfe1ff;padding:18px;display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:0 14px}
 [data-theme="dark"] #update{background:#1d304a;border-color:#344d70}
 #update[data-state=done]{--ink:#167044;background:#edf9f1;border-color:#c6e8d0}
 [data-theme="dark"] #update[data-state=done]{--ink:#79dfaa;background:#183829;border-color:#2e6045}
@@ -19,12 +19,11 @@ nav button:disabled{cursor:default;opacity:.76}
 #update svg{width:40px;height:40px;align-self:center;color:var(--ink);margin-top:2px}
 #update h2{margin:0;font-size:1.08rem;line-height:1.5}
 #update small{margin-top:4px;line-height:1.55}
-#action{padding:10px 18px;border-radius:10px}
-#notes{color:var(--accent);border:0;padding:0;margin-top:6px;font-size:.9rem}
-#notes:hover{text-decoration:underline;background:none}
-#meter{grid-column:2/-1;margin-top:12px}
-#meter div{display:flex;justify-content:space-between;color:var(--muted);font-size:.87rem;font-variant-numeric:tabular-nums}
-progress{display:block;width:100%;height:8px;border:0;border-radius:8px;overflow:hidden;margin-bottom:6px;background:var(--line)}
+#update small:empty,#update[data-state=offer] svg,#update[data-state=error] svg{display:none}
+#update:is([data-state=offer],[data-state=error]){display:flex;justify-content:space-between}
+#action{flex:none;padding:10px 18px;border-radius:10px}
+#meter{grid-column:2/-1;margin-top:12px;display:flex;align-items:center;gap:12px;color:var(--muted);font-size:.87rem;font-variant-numeric:tabular-nums}
+progress{display:block;width:100%;height:8px;border:0;border-radius:8px;overflow:hidden;margin:0;background:var(--line)}
 progress::-webkit-progress-bar{background:var(--line)}
 progress::-webkit-progress-value{background:var(--solid);border-radius:8px}
 #copy{grid-column:2/-1}
@@ -34,7 +33,7 @@ footer select,footer button{border:1px solid var(--edge);background:var(--bg);te
 footer span{color:var(--muted)}
 footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
 @media(max-width:840px){
- #update{min-height:0;padding:14px;gap:0 10px}
+ #update{padding:14px;gap:0 10px}
  #update svg{width:30px;height:30px}
  #update h2{font-size:1rem}
  #action{padding:9px 12px}
@@ -43,6 +42,7 @@ footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
  footer{gap:6px;padding:8px}
  footer span{width:100%;text-align:center}
  #copy:has(+ #action:not([hidden])){grid-column:2/-1}
+ #update:is([data-state=offer],[data-state=error]){align-items:start;flex-direction:column}
  #action{grid-column:2/-1;margin-top:12px;justify-self:start}
  main{padding:16px}
  nav button:disabled{display:none}
@@ -69,12 +69,11 @@ footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
       </svg>
       <div id="copy">
         <div role="status" aria-atomic="true"><h2 id="status"></h2><small id="detail"></small></div>
-        <button id="notes">更新内容を見る</button>
       </div>
       <button id="action" class="primary"></button>
       <div id="meter" hidden>
         <progress value="0" max="100" aria-label="ダウンロードの進み具合"></progress>
-        <div><span id="amount"></span><span id="percent"></span></div>
+        <span id="percent"></span>
       </div>
     </div>
     <div class="group">
@@ -109,20 +108,12 @@ footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
   <button id="theme" aria-pressed="false">ダーク</button>
   <button id="reset">最初から</button>
 </footer>
-<dialog aria-labelledby="release">
-  <h2 id="release">Kaeru IME 0.2.10 の更新内容</h2>
-  <p>更新内容の表示例です。実際のリリース情報ではありません。</p>
-  <ul><li>変換候補を開くときの応答を改善</li><li>記号の変換候補を追加</li></ul>
-  <form method="dialog"><button class="primary">閉じる</button></form>
-</dialog>
 <script>
 const $ = selector => document.querySelector(selector);
 const action = $("#action"), platform = $("#platform"), example = $("#example");
 const symbols = {
-  offer: "M20 11v15m-6-6 6 6 6-6M13 30h14",
   busy: "M20 10v10l7 4",
   done: "m11 20 6 6 12-12",
-  error: "M20 11v11m0 6v1"
 };
 let timer, needsCurrent;
 if (location.hash === "#linux-deb") platform.selectedIndex = 4;
@@ -135,7 +126,6 @@ function show(state, title, detail, label = "") {
   $("#mark").setAttribute("d", symbols[state] ?? symbols.busy);
   $("#status").textContent = title;
   $("#detail").textContent = detail;
-  $("#notes").hidden = state !== "offer";
   $("#meter").hidden = true;
   action.textContent = label;
   action.hidden = !label;
@@ -146,22 +136,7 @@ function offer() {
   $("#update").hidden = false;
   $("#bootstrap").hidden = platform.selectedIndex < 4;
   needsCurrent = !$("#bootstrap").hidden && $("#first").checked;
-  show("offer", "Kaeru IME 0.2.10 が利用できます", "現在のバージョン 0.2.9　·　新版 128 MB", "アップデート");
-  explainDownload();
-}
-function explainDownload() {
-  if (needsCurrent) {
-    $("#detail").append(document.createElement("br"),
-      "初回は復旧用に 0.2.9 もダウンロードします。追加の通信が発生し、GitHub に現在のバージョンが伝わります。");
-  }
-  if ([0, 1, 4].includes(platform.selectedIndex)) {
-    $("#detail").append(document.createElement("br"), "更新時に管理者の許可を求められます。");
-  }
-}
-function retryOffer(title, detail) {
-  show("error", title, detail, "再試行");
-  $("#detail").append(document.createElement("br"), "更新先 0.2.10　·　新版 128 MB");
-  explainDownload();
+  show("offer", "Kaeru IME 0.2.10 が利用できます", "", "アップデート");
 }
 function install() {
   show("switching", "Kaeru IME を更新中…", "新しい版に切り替えて、変換を確認しています。");
@@ -170,7 +145,7 @@ function install() {
       show("switching", "以前の版に戻しています…", "新しい版で変換を確認できませんでした。");
       timer = setTimeout(() => {
         needsCurrent = false;
-        retryOffer("0.2.9 に戻しました", "設定と学習データはそのままです。後でもう一度お試しください。");
+        show("error", "以前の版に戻しました", "", "0.2.10 への更新を再試行");
       }, 1600);
       return;
     }
@@ -196,24 +171,22 @@ function start() {
   download(needsCurrent);
 }
 function download(recovery) {
-  const size = recovery ? 120 : 128;
-  const title = recovery ? "復旧用の 0.2.9 をダウンロード中…" : "Kaeru IME 0.2.10 をダウンロード中…";
+  const title = recovery ? "復旧用ファイルをダウンロード中…" : "Kaeru IME 0.2.10 をダウンロード中…";
   show("busy", title, "このまま入力を続けられます。");
   $("#meter").hidden = false;
   let percent = 0;
   function tick() {
     $("progress").value = percent;
-    $("#amount").textContent = Math.round(size * percent / 100) + " MB / " + size + " MB";
     $("#percent").textContent = percent + "%";
     if (percent === 100) {
       if (!recovery) return verify();
-      show("busy", "復旧用の 0.2.9 を検証中…", "現在の版に戻せることを確認しています。");
+      show("busy", "復旧用ファイルを検証中…", "以前の版に戻せることを確認しています。");
       timer = setTimeout(() => download(false), 900);
       return;
     }
     if (example.value === "offline" && percent === 40) {
-      return retryOffer(recovery ? "復旧用のファイルを取得できませんでした" : "ダウンロードできませんでした",
-        "0.2.9 を引き続き使えます。接続を確認して再試行してください。");
+      return show("error", recovery ? "復旧用ファイルを取得できませんでした" : "ダウンロードできませんでした",
+        "", "0.2.10 への更新を再試行");
     }
     percent += 2;
     timer = setTimeout(tick, 80);
@@ -225,7 +198,6 @@ action.onclick = () => {
   if ($("#update").dataset.state === "error") example.value = "normal";
   start();
 };
-$("#notes").onclick = () => $("dialog").showModal();
 $("#reset").onclick = platform.onchange = $("#first").onchange = example.onchange = offer;
 $("#theme").onclick = event => {
   const dark = document.documentElement.dataset.theme === "light";

@@ -10,16 +10,17 @@ installer wizard or browser on the successful path.
 
 Open [the interactive preview](37-update.html) in a browser from a checkout.
 Choose an installation channel and scenario in the footer, then press
-**アップデート**. Try **再試行** after a simulated failure. **最初から** resets
-the demo. The versions, file sizes, release notes, timing and end of
-composition are simulated. The preview controls are outside the proposed app.
+**アップデート**. Try **0.2.10 への更新を再試行** after a simulated failure. **最初から** resets
+the demo. The version, timing and end of composition are simulated.
+The preview controls are outside the proposed app.
 No installer, personal data, network or OS authorization is involved.
 
 Extend [the Settings notice](https://github.com/yuru-lab/kaeru-ime/pull/33).
-For example, show **Kaeru IME 0.2.10 が利用できます** with the installed version
-and **アップデート**. Keep release notes as a separate link. Report the package size
-and any required permission before the click. Show ダウンロード中 → 検証中 →
-更新中 → 更新しました after the new version passes its startup check.
+Every eligible offer has just **Kaeru IME 0.2.10 が利用できます** and
+**アップデート**, including first use and installs requiring OS authorization.
+Keep the installed version, byte counts and release notes out of the banner.
+After the click, show progress as a percentage and request OS consent when
+required. Show ダウンロード中 → 検証中 → 更新中 → 更新しました after the new version passes its startup check.
 If input is in progress, show 入力の確定を待っています. Never commit it for the user.
 On Windows, explain that applications still using the old DLL must reopen to pick
 up the change. Never close another application.
@@ -64,8 +65,8 @@ asset name, byte count and SHA-256. Limit metadata, download size and time.
 For new offers reject duplicate entries, mismatched or expired metadata and
 non-increasing versions. Construct only versioned official asset URLs. Restrict HTTPS redirects
 to approved GitHub asset hosts. Send no user data or local settings. On Linux,
-the first update also requests the installed release by version after disclosure
-and activation. Verify before unpacking. Reject traversal, escaping links and special files. Bound
+the first update requests the installed release by version only after activation.
+Verify before unpacking. Reject traversal, escaping links and special files. Bound
 expanded size. Revalidate from protected staging before any privileged change.
 
 | Existing installation | Identification and replacement boundary |
