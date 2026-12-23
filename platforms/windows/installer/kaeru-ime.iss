@@ -1,10 +1,10 @@
 ; Kaeru IME Official Windows 11 Setup Script (Inno Setup 6)
-; Produces a standard, single-file GUI installer (`KaeruIME-Setup-0.2.0-x64.exe`)
+; Produces a standard, single-file GUI installer (`KaeruIME-Setup-0.3.0-x64.exe`)
 ; with Japanese/English wizard UI, Windows "Apps & Features" uninstall integration,
 ; TSF registration, Win+Space setup, and automatic Hugging Face model download.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\..\dist\inno-stage"
@@ -59,7 +59,7 @@ english.LaunchSettings=Open Kaeru IME Settings
 [Files]
 ; Core binaries & runtime DLLs (BSD-3-Clause / MIT)
 Source: "{#StageDir}\kaeru-ime.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\kaeru_tsf.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "{#StageDir}\kaeru_tsf.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\kaeru-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\llama.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\ggml*.dll"; DestDir: "{app}"; Flags: ignoreversion
@@ -79,6 +79,7 @@ Source: "{#StageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversio
 ; Helper scripts for TSF lifecycle, background server, and HF model download
 Source: "{#StageDir}\start-kaeru-server.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\download-model.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\install-identity.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\post-install.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\pre-uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -91,8 +92,7 @@ Name: "{group}\{cm:UninstallShortcut}"; Filename: "{uninstallexe}"
 Name: "{commonstartup}\Kaeru IME Server"; Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\start-kaeru-server.ps1"""; WorkingDir: "{app}"; Comment: "Kaeru IME Resident Engine"
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\post-install.ps1"""; StatusMsg: "{cm:PostInstallStatus}"; Flags: runhidden waituntilterminated
-Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\start-kaeru-server.ps1"""; Flags: runhidden nowait runasoriginaluser
+Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\start-kaeru-server.ps1"""; Flags: runhidden nowait runasoriginaluser; BeforeInstall: RegisterKaeru; StatusMsg: "{cm:PostInstallStatus}"
 Filename: "{app}\kaeru-settings.exe"; Description: "{cm:LaunchSettings}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
@@ -107,31 +107,21 @@ Type: dirifempty; Name: "{app}"
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
-  DllPath, OldDllPath: String;
-  FindRec: TFindRec;
 begin
   Result := '';
-  // Stop any running kaeru-ime / kaeru-settings before replacing binaries
-  Exec('powershell.exe', '-NoProfile -WindowStyle Hidden -Command "Get-Process -Name kaeru-ime,kaeru-settings -ErrorAction SilentlyContinue | Stop-Process -Force"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  ExtractTemporaryFile('install-identity.ps1');
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{tmp}\install-identity.ps1" -Channel WindowsSetup -Root "{app}"'),
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    Result := 'Installation check failed. Finish input, close Kaeru and affected clients, and check the original installation method.';
+end;
 
-  // Best-effort cleanup of stale hot-swapped DLL backups from previous installs
-  if FindFirst(ExpandConstant('{app}\kaeru_tsf.dll.old*'), FindRec) then
-  begin
-    try
-      repeat
-        DeleteFile(ExpandConstant('{app}\') + FindRec.Name);
-      until not FindNext(FindRec);
-    finally
-      FindClose(FindRec);
-    end;
-  end;
-
-  // Rename locked in-use kaeru_tsf.dll before copying the new DLL so Inno Setup never demands a reboot.
-  // Windows allows renaming loaded DLLs; processes pick up the new DLL on next launch without restart.
-  DllPath := ExpandConstant('{app}\kaeru_tsf.dll');
-  if FileExists(DllPath) then
-  begin
-    OldDllPath := DllPath + '.old.' + GetDateTimeString('yyyymmddhhnnss', '-', '-');
-    RenameFile(DllPath, OldDllPath);
-  end;
+procedure RegisterKaeru;
+var
+  ResultCode: Integer;
+begin
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{app}\post-install.ps1" -Version "{#AppVersion}"'),
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    RaiseException('Kaeru setup failed. Check TSF registration and the model download before retrying.');
 end;

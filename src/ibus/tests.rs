@@ -393,13 +393,9 @@ fn exhaustive_japanese_input_patterns_digits_symbols_numpad_and_shortcuts() {
 #[test]
 fn ibus_bridge_composing_converting_and_segment_editing() {
     let mut bridge = make_bridge(false);
-    // Idle ignores Space/Enter/Arrow keys
-    assert!(
-        !bridge
-            .process_key_event("win-1", IBUS_KEY_SPACE, 0, 0)
-            .unwrap()
-            .handled
-    );
+    let space = bridge.process_key_event("win-1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert!(space.handled);
+    assert_eq!(space.commit_text.as_deref(), Some("　"));
 
     // Type "kishanokisha" -> "きしゃのきしゃ" and verify multi-segment preedit updates during sentence navigation
     let pre_kisha = type_ascii(&mut bridge, "win-1", "kishanokisha");
@@ -738,6 +734,22 @@ fn failed_learning_write_preserves_only_independent_tab_completions() {
         assert!(!b.session.engine.learning_enabled());
         assert_eq!(b.session.engine.learning_len(), 0);
         assert!(!path.exists());
+    }
+}
+
+#[test]
+fn japanese_space_dismisses_post_commit_predictions() {
+    for (mask, expected) in [(0, "　"), (IBUS_SHIFT_MASK, " ")] {
+        let mut bridge = tab_chain_bridge();
+        let id = "space";
+        type_ascii(&mut bridge, id, "otsu");
+        let tab = bridge.process_key_event(id, IBUS_KEY_TAB, 0, 0).unwrap();
+        assert_eq!(tab.state.mode, InputModeKind::ZeroQuery { expanded: false });
+
+        let space = bridge.process_key_event(id, IBUS_KEY_SPACE, 0, mask).unwrap();
+        assert!(space.handled && space.dismiss_ui && !space.lookup.visible);
+        assert_eq!(space.commit_text.as_deref(), Some(expected));
+        assert_eq!(space.state.mode, InputModeKind::Idle);
     }
 }
 
@@ -1166,12 +1178,11 @@ fn f10_never_reuses_whole_input_for_a_segment_or_uncommitted_tail() {
 fn shift_space_inline_cursor_surrounding_and_reconvert() {
     let mut bridge = make_bridge(false);
 
-    // Shift+Space commits fullwidth space while Idle
     let sp = bridge
         .process_key_event("win-p", IBUS_KEY_SPACE, 0, IBUS_SHIFT_MASK)
         .unwrap();
     assert!(sp.handled);
-    assert_eq!(sp.commit_text.as_deref(), Some("　"));
+    assert_eq!(sp.commit_text.as_deref(), Some(" "));
 
     // Surrounding text captures both left_context and right_context
     bridge.set_surrounding_text("win-p", "前文。後文。", 3);

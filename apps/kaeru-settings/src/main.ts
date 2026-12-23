@@ -988,11 +988,11 @@ async function run(action: () => Promise<void>, restore = false) {
 
 app.addEventListener("click", event => {
   const button = (event.target as Element).closest("button");
-  if (!state || frozen || !button || (button.form && button.type === "submit")) return;
-  if (!button.isConnected) return;
+  if (!state || !button?.isConnected || (button.form && button.type === "submit")) return;
+  if (button.id === "releases") return void openReleasePage();
+  if (frozen) return;
   if (button.closest("nav")) return showPage(button.value as Page);
   if (button.id === "install") return void startUpdate();
-  if (button.id === "releases") return void openReleasePage();
   void run(() => click(button));
 });
 main.addEventListener("submit", event => {

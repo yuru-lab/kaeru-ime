@@ -201,6 +201,18 @@ def run_ibus_e2e(installed=False, unclassified=False):
             assert len(mpids) == 0, f"Kaeru v2 must be 100% Mozc-free, found mozc pids: {mpids}"
             passed.append(f"1. 100% Mozc-free process verified (kaeru pid={kpids[0]}, mozc=0)")
 
+            # Each key must deliver exactly one space through IBus.
+            for mask, expected in [(0, "　"), (1, " ")]:
+                before = len(state["commits"])
+                handled = ctx.process_key_event(0x0020, 0, mask)
+                pump(40)
+                actual = state["commits"][before:]
+                assert handled and actual == [expected], (
+                    f"Idle Space (mask={mask}) expected one {expected!a}, got {actual!a}, "
+                    f"handled={handled}. Check the Japanese Space mapping and IBus delivery."
+                )
+            passed.append("Idle Space and Shift+Space commit full-width and half-width spaces once")
+
             # 1b. Default 2nd-Space candidate popup mode: 1st Space converts inline (lookup hidden), 2nd Space shows popup!
             type_str("sennyou")
             pump(40)

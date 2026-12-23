@@ -49,8 +49,8 @@
       "arch": "aarch64",
       "channel": "homebrew",
       "name": "kaeru-ime.rb",
-      "size": 1067,
-      "sha256": "9c4c897328517697ffc7a0864d00e87ec37b40cbc16985c838df77d97c72cb9a"
+      "size": 1295,
+      "sha256": "d322465e5acf21ff765f8b9236a17877b64007376fab5ea553a8f22b19653330"
     }
   ]
 }

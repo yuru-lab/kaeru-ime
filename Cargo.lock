@@ -1930,7 +1930,7 @@ dependencies = [
 
 [[package]]
 name = "kaeru-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "serde",
@@ -1939,7 +1939,7 @@ dependencies = [
 
 [[package]]
 name = "kaeru-ime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -1959,7 +1959,7 @@ dependencies = [
 
 [[package]]
 name = "kaeru-settings"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "hex",
@@ -1974,6 +1974,7 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "ureq",
+ "winreg",
 ]
 
 [[package]]

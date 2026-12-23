@@ -91,7 +91,8 @@
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Space` | Convert / cycle candidates |
+| `Space` | In hiragana mode, insert a full-width space when idle, convert pending text, or cycle candidates during conversion |
+| `Shift + Space` | Insert a half-width space when idle in hiragana mode |
 | `Shift + Left / Right` | Resize bunsetsu segment |
 | `Tab` | Accept inline prediction *(auto-suppressed in terminals & IDEs)* |
 | `F6`–`F10` / `Ctrl + U/I/O/P/T` | Hiragana / Katakana / width transforms |
@@ -146,8 +147,8 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) and [benchmarks/kaeru_bench/LEADERB
 | Platform | Command | Output (`dist/`) |
 | :--- | :--- | :--- |
 | macOS | `./kaeru.sh package` | `kaeru-ime-macos-<arch>.tar.gz` |
-| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.2.0-x64.exe` |
-| Linux | `./kaeru.sh package` | `kaeru-ime_0.2.0_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
+| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-<version>-x64.exe` |
+| Linux | `./kaeru.sh package` | `kaeru-ime_<version>_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
 
 ### Download Optional Models (`medium` / `small`)
 

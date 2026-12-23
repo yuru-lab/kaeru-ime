@@ -643,6 +643,7 @@ fn restart_ibus_engine() -> bool {
                     "Bypass",
                     "-File",
                     &script.to_string_lossy(),
+                    "-Restart",
                 ])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();

@@ -91,7 +91,8 @@
 
 | 操作 | 動作 |
 | :--- | :--- |
-| `Space` | 変換 / 候補選択 |
+| `Space` | ひらがな入力で未確定文字がないときは全角スペース、入力中は変換、変換中は候補選択 |
+| `Shift + Space` | ひらがな入力で未確定文字がないときは半角スペース |
 | `Shift + ← / →` | 文節の区切り変更 |
 | `Tab` | インライン予測の確定（※ターミナル・IDE では自動オフ） |
 | `F6`〜`F10` / `Ctrl + U/I/O/P/T` | ひらがな・カタカナ・半角/全角変換 |
@@ -146,8 +147,8 @@ Hugging Face（[`Yurup/kaeru-models`](https://huggingface.co/Yurup/kaeru-models)
 | 対象 OS | コマンド | 出力（`dist/`） |
 | :--- | :--- | :--- |
 | macOS | `./kaeru.sh package` | `kaeru-ime-macos-<arch>.tar.gz` |
-| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.2.0-x64.exe` |
-| Linux | `./kaeru.sh package` | `kaeru-ime_0.2.0_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
+| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-<version>-x64.exe` |
+| Linux | `./kaeru.sh package` | `kaeru-ime_<version>_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
 
 ### 追加モデルの取得（`medium` / `small`）
 

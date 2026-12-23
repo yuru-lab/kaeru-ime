@@ -13,11 +13,13 @@ cask "kaeru-ime" do
 
   installer script: {
     executable: "#{staged_path}/kaeru-ime-macos-#{arch}/install.sh",
+    args:       ["--homebrew", "#{version}", "89f984add10d05a159188560501bcdd308abfe239d695a69d2917f478e76e02e"],
     sudo:       false,
   }
 
   uninstall script: {
     executable: "#{staged_path}/kaeru-ime-macos-#{arch}/uninstall.sh",
+    args:       ["--homebrew", "#{version}", "89f984add10d05a159188560501bcdd308abfe239d695a69d2917f478e76e02e"],
     sudo:       false,
   }
 

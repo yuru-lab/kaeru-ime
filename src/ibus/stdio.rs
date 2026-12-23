@@ -382,6 +382,7 @@ pub fn component_xml(exec_command: &str) -> String {
 }
 
 pub fn component_xml_with_layout(exec_command: &str, layout: &str) -> String {
+    let version = crate::VERSION;
     let escaped = exec_command
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -396,7 +397,7 @@ pub fn component_xml_with_layout(exec_command: &str, layout: &str) -> String {
   <name>org.freedesktop.IBus.KaeruIme</name>
   <description>Kaeru IME</description>
   <exec>{escaped}</exec>
-  <version>0.2.0</version>
+  <version>{version}</version>
   <author>Kaeru IME</author>
   <license>BSD-3-Clause</license>
   <homepage>https://github.com/yuru-lab/kaeru-ime</homepage>

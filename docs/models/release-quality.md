@@ -51,6 +51,9 @@ Pass on all three platforms → Verify release files → Publish
 - Release requires the Cargo package version and the reference dictionary URL. The
   [baseline](../../scripts/release/quality-baseline.json) pins SHA-256 for that
   archive, the Kaeru Large model and the [100 cases](../../scripts/release/quality-cases.md).
+- Keep app versions, installer defaults and IBus output aligned with Cargo.
+  A source version bump does not publish a release. If the latest deb tag
+  cannot be resolved, stop and ask for a published tag or a retry.
 - On disposable runners install the Debian package, the macOS archive using its
   installer, and Windows Setup. Test the installed components through IBus, the Swift
   bridge and the Windows server pipe respectively. Check the macOS signature,

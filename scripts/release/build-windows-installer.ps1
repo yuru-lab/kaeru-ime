@@ -1,7 +1,7 @@
-# Build the official single-file Windows GUI Setup Installer (`dist\KaeruIME-Setup-0.2.0-x64.exe`)
+# Build the official single-file Windows GUI Setup Installer (`dist\KaeruIME-Setup-0.3.0-x64.exe`)
 # using Inno Setup 6. Bundles ONLY permissive-licensed binaries, lexicon, graph, and upstream licenses.
 param(
-    [string]$Version = "0.2.0",
+    [string]$Version = "0.3.0",
     [string]$LlamaDir = "",
     [string]$LexDir = ""
 )
@@ -96,6 +96,7 @@ and are downloaded directly from Hugging Face during setup.
 "@ | Set-Content -Encoding UTF8 (Join-Path $Stage "NOTICE.txt")
 
 # 5. Helper scripts
+Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\install-identity.ps1") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\scripts\start-kaeru-server.ps1") $Stage
 Copy-Item -Force (Join-Path $Root "scripts\release\download-model.ps1") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\installer\post-install.ps1") $Stage

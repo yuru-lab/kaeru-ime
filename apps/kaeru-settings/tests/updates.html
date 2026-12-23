@@ -209,6 +209,13 @@ try {
   config.check_for_updates = false;
   $ = await launch(() => release, { phase: "applying" });
   check(!checks && !starts.length && $("input").closest("[inert]"), "Reconnect must skip discovery and keep replacement frozen");
+  $ = await launch(() => release, { phase: "repair", message: "要修復" });
+  $("#releases").click();
+  $("#releases").click();
+  await tick();
+  check(opens === 1 && $("nav").inert && $("input").closest("[inert]") && !starts.length,
+    "Repair must allow exactly one official link request while keeping edits frozen");
+  finishOpen();
   $ = await launch(() => release, { phase: "done" });
   check(!checks && !starts.length && $("#update").textContent.includes("更新しました"), "Expected success without another check or activation");
   await pause(3100);
