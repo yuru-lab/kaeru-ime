@@ -11,6 +11,7 @@ LLAMA_DIR="${2:-${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}}"
 [[ -f "$LLAMA_DIR/libllama.so" ]] || LLAMA_DIR="$ROOT/.experiments/llama-build/bin"
 LEX_DIR="${3:-${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}}"
 
+umask 022
 OUT_DIR="$ROOT/dist"
 PKG_NAME="kaeru-ime_${VERSION}_${ARCH}"
 STAGE="$(mktemp -d)"
@@ -38,6 +39,7 @@ if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
 fi
 ln -sf "../lib/kaeru-ime/kaeru-ime" "$PKG/usr/bin/kaeru-ime"
 cp -a "$LLAMA_DIR"/libllama.so* "$LLAMA_DIR"/libggml*.so* "$PKG/usr/lib/kaeru-ime/lib/"
+chmod -R go-w "$PKG/usr/lib/kaeru-ime/lib"
 
 install -m 0755 "$ROOT/platforms/linux/kaeru-ibus.sh" "$PKG/usr/lib/kaeru-ime/kaeru-ibus.sh"
 install -m 0755 "$ROOT/scripts/release/download-model.sh" "$PKG/usr/lib/kaeru-ime/download-model.sh"
@@ -61,7 +63,7 @@ done
 
 # 3. IBus component XML + GNOME Desktop entry + icon
 "$ROOT/target/release/kaeru-ime" ibus-xml --exec "/usr/lib/kaeru-ime/kaeru-ibus.sh --ibus" \
-  > "$PKG/usr/share/ibus/component/kaeru-ime.xml"
+  | sed 's|<layout>[^<]*</layout>|<layout>default</layout>|' > "$PKG/usr/share/ibus/component/kaeru-ime.xml"
 chmod 0644 "$PKG/usr/share/ibus/component/kaeru-ime.xml"
 
 install -m 0644 "$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png" \
@@ -110,15 +112,38 @@ cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 if [ "$1" = "configure" ]; then
+  # Select the target keymap without starting the IME during replacement.
+  layout=default
+  if grep -Eq "^[[:space:]]*XKBLAYOUT=[[:space:]]*['\"]?([^,]*,)*[[:space:]]*jp[[:space:]]*([,'\"]|$)" /etc/default/keyboard 2>/dev/null; then
+    layout=jp
+  fi
+  sed -i "s|<layout>[^<]*</layout>|<layout>$layout</layout>|" /usr/share/ibus/component/kaeru-ime.xml
+
+  state=/var/lib/kaeru-ime
+  if [ -L "$state" ]; then
+    echo "Kaeru IME: unexpected link at $state. Repair the package state directory before configuring." >&2
+    exit 1
+  elif [ -d "$state" ]; then
+    # Only explicit removal unregisters the input source.
+    [ -d "$state/removed" ] || exit 0
+    rmdir "$state/removed"
+  else
+    umask 022
+    staging="$(mktemp -d /var/lib/.kaeru-ime.XXXXXXXX)"
+    cat /proc/sys/kernel/random/uuid > "$staging/install-id"
+    : > "$staging/leases"
+    stat -c %i "$staging/leases" > "$staging/leases.inode"
+    chmod 0755 "$staging"
+    mv -T "$staging" "$state"
+    # An upgrade from an unmanaged version still has a previous version.
+    [ -z "${2:-}" ] || exit 0
+  fi
+
   MODEL="/usr/share/kaeru-ime/models/kaeru-large-Q5_K_M.gguf"
   if [ ! -f "$MODEL" ] && [ -x /usr/lib/kaeru-ime/download-model.sh ]; then
     echo "Downloading default local AI model (kaeru-large, CC-BY-SA 4.0) from Hugging Face..."
     /usr/lib/kaeru-ime/download-model.sh large "$MODEL" || \
       echo "Note: Offline install detected; model will download on first use."
-  fi
-  if [ -x /usr/lib/kaeru-ime/kaeru-ime ]; then
-    /usr/lib/kaeru-ime/kaeru-ime ibus-xml --exec "/usr/lib/kaeru-ime/kaeru-ibus.sh --ibus" \
-      > /usr/share/ibus/component/kaeru-ime.xml || true
   fi
   command -v ibus >/dev/null 2>&1 && ibus write-cache || true
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true
@@ -162,8 +187,21 @@ EOF
 cat > "$PKG/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
+state=/var/lib/kaeru-ime
+if [ "$1" = "remove" ] && [ -d "$state" ] && [ ! -L "$state" ]; then
+  mkdir -p "$state/removed"
+fi
 if [ "$1" = "purge" ]; then
   rm -rf /usr/share/kaeru-ime/models
+  if [ -d "$state" ] && [ ! -L "$state" ]; then
+    if [ -d "$state/removed" ]; then rmdir "$state/removed"; fi
+    # Keep the complete identity if recovery material survives a purge.
+    extra="$(find "$state" -mindepth 1 -maxdepth 1 ! -name install-id ! -name leases ! -name leases.inode -print -quit)"
+    if [ -z "$extra" ]; then
+      rm -f "$state/install-id" "$state/leases" "$state/leases.inode"
+      rmdir "$state"
+    fi
+  fi
 fi
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -184,9 +222,9 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
       " >/dev/null 2>&1 || true
     fi
   fi
+  command -v ibus >/dev/null 2>&1 && ibus write-cache || true
+  command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true
 fi
-command -v ibus >/dev/null 2>&1 && ibus write-cache || true
-command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true
 exit 0
 EOF
 

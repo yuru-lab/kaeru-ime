@@ -1,4 +1,5 @@
-//! Linux archive entry points. Unpackaged and system binaries have no release tree.
+//! Linux admission for archive and machine-wide installations.
+pub mod deb;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -103,7 +104,7 @@ fn recover(root: &Path) -> Result<(), String> {
 pub fn enter() -> Result<Option<File>, String> {
     let exe = std::env::current_exe().map_err(inspect)?;
     let Some(root) = install_root(&exe) else {
-        return Ok(None);
+        return deb::enter(&exe);
     };
     let update = root.join(".update");
     check_owner(&root.symlink_metadata().map_err(inspect)?, true)?;
