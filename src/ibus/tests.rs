@@ -1114,7 +1114,7 @@ fn f10_cycles_and_commits_the_original_keys_once_even_after_conversion() {
 }
 
 #[test]
-fn f10_resets_on_other_transforms_release_and_edits() {
+fn ascii_transforms_reset_on_width_change_other_transforms_release_and_edits() {
     let mut bridge = make_bridge(false);
     let id = "reset";
     type_ascii(&mut bridge, id, "tesuto");
@@ -1132,7 +1132,8 @@ fn f10_resets_on_other_transforms_release_and_edits() {
         (IBUS_KEY_F10, "tesuto"),
         (IBUS_KEY_BACKSPACE, "てすと"),
         (IBUS_KEY_BACKSPACE, "てす"),
-        (IBUS_KEY_F10, "てす"),
+        (IBUS_KEY_F10, "tesu"),
+        (IBUS_KEY_F9, "ｔｅｓｕ"),
     ] {
         let action = bridge.process_key_event(id, key, 0, 0).unwrap();
         assert_eq!(action.preedit.text, expected, "key={key:#x}");
@@ -1140,7 +1141,7 @@ fn f10_resets_on_other_transforms_release_and_edits() {
 }
 
 #[test]
-fn f10_resets_across_contexts_and_drops_raw_keys_after_an_interior_edit() {
+fn f10_resets_across_contexts_and_preserves_an_interior_edit() {
     let mut bridge = make_bridge(false);
     let id = "edit";
     type_ascii(&mut bridge, id, "tesuto");
@@ -1153,7 +1154,41 @@ fn f10_resets_across_contexts_and_drops_raw_keys_after_an_interior_edit() {
     type_ascii(&mut bridge, id, "na");
     bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
     let edited = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
-    assert_eq!(edited.preedit.text, "てすなと");
+    assert_eq!(edited.preedit.text, "tesunato");
+}
+
+#[test]
+fn full_and_half_width_cycle_independently_after_deletion_and_conversion() {
+    let mut bridge = make_bridge(false);
+    let id = "width";
+    for convert in [false, true] {
+        type_ascii(&mut bridge, id, "tesuto");
+        bridge
+            .process_key_event(id, IBUS_KEY_BACKSPACE, 0, 0)
+            .unwrap();
+        if convert {
+            bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+        }
+        for (key, mods, expected) in [
+            (IBUS_KEY_F9, 0, "ｔｅｓｕ"),
+            (b'p' as u32, IBUS_CONTROL_MASK, "ＴＥＳＵ"),
+            (IBUS_KEY_F9, 0, "Ｔｅｓｕ"),
+            (IBUS_KEY_F9, 0, "ｔｅｓｕ"),
+            (IBUS_KEY_F10, 0, "tesu"),
+            (b't' as u32, IBUS_CONTROL_MASK, "TESU"),
+            (b'p' as u32, IBUS_CONTROL_MASK, "ｔｅｓｕ"),
+            (IBUS_KEY_F9, 0, "ＴＥＳＵ"),
+        ] {
+            let action = bridge.process_key_event(id, key, 0, mods).unwrap();
+            assert_eq!(
+                action.preedit.text, expected,
+                "convert={convert}, key={key:#x}"
+            );
+            assert_eq!(action.commit_text, None);
+        }
+        let enter = bridge.process_key_event(id, IBUS_KEY_RETURN, 0, 0).unwrap();
+        assert_eq!(enter.commit_text.as_deref(), Some("ＴＥＳＵ"));
+    }
 }
 
 #[test]

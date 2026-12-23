@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::interaction::{Delivery, Prepared};
 use kaeru_engine::llama_ffi::GenerationGate;
-use kaeru_engine::KanaTransform;
+use kaeru_engine::{apply_kana_transform, to_fullwidth_ascii, KanaTransform, PreeditBuffer};
 
 const AMBIGUOUS_PAUSE: Duration = Duration::from_millis(110);
 
@@ -79,7 +79,7 @@ enum Choices {
     Light(Vec<String>, Vec<f32>),
     Popup(Output),
     Live(Output),
-    Transform(String, Option<AsciiCase>),
+    Transform(String, Option<(KanaTransform, AsciiCase)>),
 }
 
 impl Choices {
@@ -148,6 +148,20 @@ pub(super) enum Event {
     TimerFailed(u64),
     Keep,
     End,
+}
+
+impl Event {
+    pub(super) fn transform(kind: KanaTransform, buf: &PreeditBuffer) -> Self {
+        // Apply case to ASCII before expanding the width, even after accepting a full-width edit.
+        let source = match kind {
+            KanaTransform::FullwidthAscii => KanaTransform::HalfwidthAscii,
+            other => other,
+        };
+        Self::Transform(
+            kind,
+            apply_kana_transform(source, &buf.clone().finish(), buf.raw_ascii()),
+        )
+    }
 }
 
 impl Prediction {
@@ -367,25 +381,30 @@ impl Prediction {
             }
             Event::Transform(kind, mut text) => {
                 self.prefix = None;
-                let case = if kind == KanaTransform::HalfwidthAscii {
+                let case = if matches!(
+                    kind,
+                    KanaTransform::FullwidthAscii | KanaTransform::HalfwidthAscii
+                ) {
                     use AsciiCase::*;
-                    Some(match self.choices() {
-                        Choices::Transform(_, Some(Lower)) => {
-                            text.make_ascii_uppercase();
-                            Upper
-                        }
-                        Choices::Transform(_, Some(Upper)) => {
-                            text.make_ascii_lowercase();
+                    let next = match self.choices() {
+                        Choices::Transform(_, Some((last, Lower))) if *last == kind => Upper,
+                        Choices::Transform(_, Some((last, Upper))) if *last == kind => Initial,
+                        _ => Lower,
+                    };
+                    text.make_ascii_lowercase();
+                    match next {
+                        Lower => {}
+                        Upper => text.make_ascii_uppercase(),
+                        Initial => {
                             if let Some(i) = text.find(|ch: char| ch.is_ascii_alphabetic()) {
                                 text[i..=i].make_ascii_uppercase();
                             }
-                            Initial
                         }
-                        _ => {
-                            text.make_ascii_lowercase();
-                            Lower
-                        }
-                    })
+                    }
+                    if kind == KanaTransform::FullwidthAscii {
+                        text = to_fullwidth_ascii(&text);
+                    }
+                    Some((kind, next))
                 } else {
                     None
                 };

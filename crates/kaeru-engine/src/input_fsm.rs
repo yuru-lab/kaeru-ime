@@ -4,7 +4,7 @@
 //! Shared across Linux (IBus), Windows (TSF / local server), and macOS (IMK) so every OS
 //! frontend only needs a thin ~20-line OS-key-to-`ImeKey` mapper while inheriting identical
 //! romaji provenance tracking, keybindings, and state transitions.
-use crate::romaji::roman_to_kana;
+use crate::romaji::{roman_to_kana, single_kana_keys, tokenize_romaji};
 use crate::typo::{normalize_hiragana, to_katakana};
 use serde::{Deserialize, Serialize};
 
@@ -140,74 +140,100 @@ pub fn to_halfwidth_katakana(s: &str) -> String {
 
 /// Applies `KanaTransform` to `(reading, raw_ascii)`.
 pub fn apply_kana_transform(tf: KanaTransform, reading: &str, raw_ascii: &str) -> String {
-    let hira = normalize_hiragana(reading);
     let ascii = if raw_ascii.is_empty() {
         reading
     } else {
         raw_ascii
     };
     match tf {
-        KanaTransform::Hiragana => hira,
-        KanaTransform::Katakana => to_katakana(&hira),
-        KanaTransform::HalfwidthKatakana => to_halfwidth_katakana(&hira),
+        KanaTransform::Hiragana => normalize_hiragana(reading),
+        KanaTransform::Katakana => to_katakana(&normalize_hiragana(reading)),
+        KanaTransform::HalfwidthKatakana => to_halfwidth_katakana(reading),
         KanaTransform::FullwidthAscii => to_fullwidth_ascii(ascii),
-        KanaTransform::HalfwidthAscii => ascii.to_string(),
+        KanaTransform::HalfwidthAscii => ascii
+            .chars()
+            .map(crate::reading_cursor::normalize_width)
+            .collect(),
     }
 }
 
-/// Romaji-to-kana preedit buffer with strict `raw_ascii` provenance tracking.
-///
-/// Guarantees that editing with BackSpace (`koreha` -> BS -> `ha`) sets `raw_ascii_broken = true`
-/// so stale/partial raw ASCII can NEVER disagree with `kana_prefix` and corrupt conversion!
+/// One key span per displayed character, in text order on both sides of the cursor.
+/// The second kana of a digraph shares the first span (zero bytes) until edited.
 #[derive(Clone, Debug, Default)]
 pub struct PreeditBuffer {
     kana_prefix: String,
     roman_tail: String,
     after_cursor: String,
     raw_ascii: String,
-    raw_ascii_broken: bool,
+    key_widths: Vec<u8>,
 }
 
 impl PreeditBuffer {
     pub fn from_kana(kana: String) -> Self {
         Self {
             kana_prefix: kana,
-            roman_tail: String::new(),
-            after_cursor: String::new(),
-            raw_ascii: String::new(),
-            raw_ascii_broken: true,
+            ..Self::default()
         }
     }
 
     pub fn from_raw_ascii(raw: String) -> Self {
         Self {
             kana_prefix: raw.clone(),
-            roman_tail: String::new(),
-            after_cursor: String::new(),
+            key_widths: raw.chars().map(|c| c.len_utf8() as u8).collect(),
             raw_ascii: raw,
-            raw_ascii_broken: false,
+            ..Self::default()
         }
+    }
+
+    fn split_at_char(&mut self, pos: usize) -> usize {
+        let offset = self.key_widths[..pos].iter().map(|&n| usize::from(n)).sum();
+        if self.key_widths.get(pos) != Some(&0) {
+            return offset;
+        }
+        let text = self.display_text();
+        let mut pair = text.chars().skip(pos - 1);
+        let left = single_kana_keys(pair.next().unwrap());
+        let right = single_kana_keys(pair.next().unwrap());
+        let start = offset - usize::from(self.key_widths[pos - 1]);
+        self.raw_ascii
+            .replace_range(start..offset, &format!("{left}{right}"));
+        self.key_widths[pos - 1] = left.len() as u8;
+        self.key_widths[pos] = right.len() as u8;
+        start + left.len()
+    }
+
+    fn insert_key(&mut self, ch: char) {
+        // A restored reading has no keystrokes. Never present a new suffix as the whole input.
+        if self.raw_ascii.is_empty() && !self.is_empty() {
+            return;
+        }
+        let pos = self.key_widths.len() - self.after_cursor.chars().count();
+        let offset = if self.after_cursor.is_empty() {
+            self.raw_ascii.len()
+        } else {
+            self.split_at_char(pos)
+        };
+        self.raw_ascii.insert(offset, ch);
+        self.key_widths.insert(pos, ch.len_utf8() as u8);
+    }
+
+    fn remove_keys(&mut self, pos: usize) {
+        if self.raw_ascii.is_empty() {
+            return;
+        }
+        let start = self.split_at_char(pos);
+        let end = self.split_at_char(pos + 1);
+        self.raw_ascii.replace_range(start..end, "");
+        self.key_widths.remove(pos);
     }
 
     pub fn push_raw_ascii(&mut self, ch: char) -> bool {
         if self.display_text().chars().count() >= 256 {
             return false;
         }
-        if self.is_empty() {
-            self.raw_ascii.clear();
-            self.raw_ascii_broken = false;
-        }
-        if !self.roman_tail.is_empty() {
-            self.kana_prefix.push_str(&self.roman_tail);
-            self.roman_tail.clear();
-        }
+        self.insert_key(ch);
+        self.flush_tail_for_cursor();
         self.kana_prefix.push(ch);
-        if !self.after_cursor.is_empty() {
-            self.raw_ascii.clear();
-            self.raw_ascii_broken = true;
-        } else if !self.raw_ascii_broken {
-            self.raw_ascii.push(ch);
-        }
         true
     }
 
@@ -231,43 +257,35 @@ impl PreeditBuffer {
         self.kana_prefix.truncate(prefix_len);
         self.kana_prefix.push_str(replacement);
         self.roman_tail.clear();
-        if self.after_cursor.is_empty() {
-            self.raw_ascii = self.kana_prefix.clone();
-            self.raw_ascii_broken = false;
-        } else {
-            self.raw_ascii.clear();
-            self.raw_ascii_broken = true;
-        }
+        self.raw_ascii = self.display_text();
+        self.key_widths = self.raw_ascii.chars().map(|c| c.len_utf8() as u8).collect();
     }
 
     pub fn raw_ascii(&self) -> &str {
-        if self.raw_ascii_broken {
-            ""
-        } else {
-            &self.raw_ascii
-        }
+        &self.raw_ascii
     }
 
     pub fn push_char(&mut self, ch: char) -> bool {
         if self.display_text().chars().count() >= 256 {
             return false;
         }
-        if self.is_empty() {
-            self.raw_ascii.clear();
-            self.raw_ascii_broken = false;
-        }
-        if !self.after_cursor.is_empty() {
-            self.raw_ascii.clear();
-            self.raw_ascii_broken = true;
-        } else if !self.raw_ascii_broken {
-            self.raw_ascii.push(ch);
-        }
+        self.insert_key(ch);
         self.roman_tail.push(ch);
-        let converted = roman_to_kana(&self.roman_tail, false);
+        let mut pos = self.kana_prefix.chars().count();
+        let mut converted = String::new();
+        for token in tokenize_romaji(&self.roman_tail, false) {
+            let count = token.kana.chars().count();
+            // Previously resolved kana in a mixed tail (e.g. tyぽ) already have their spans.
+            if !self.raw_ascii.is_empty() && token.raw.is_ascii() && token.raw.len() > 1 {
+                let keys = token.raw.len();
+                self.key_widths
+                    .splice(pos..pos + keys, [keys as u8, 0].into_iter().take(count));
+            }
+            pos += count;
+            converted.push_str(&token.kana);
+        }
         let split_byte = converted
-            .char_indices()
-            .find(|&(_, c)| c.is_ascii())
-            .map(|(i, _)| i)
+            .find(|c: char| c.is_ascii())
             .unwrap_or(converted.len());
         self.kana_prefix.push_str(&converted[..split_byte]);
         self.roman_tail = converted[split_byte..].to_string();
@@ -275,47 +293,22 @@ impl PreeditBuffer {
     }
 
     pub fn backspace(&mut self) -> bool {
-        if !self.roman_tail.is_empty() {
-            let popped = self.roman_tail.pop();
-            if self.after_cursor.is_empty()
-                && popped.is_some_and(|c| c.is_ascii())
-                && !self.raw_ascii_broken
-            {
-                self.raw_ascii.pop();
-            } else {
-                self.raw_ascii.clear();
-                self.raw_ascii_broken = true;
-            }
-            if self.is_empty() {
-                self.raw_ascii.clear();
-                self.raw_ascii_broken = false;
-            }
-            true
-        } else if !self.kana_prefix.is_empty() {
-            self.kana_prefix.pop();
-            self.raw_ascii.clear();
-            self.raw_ascii_broken = !self.is_empty();
-            true
-        } else {
-            if self.is_empty() {
-                self.raw_ascii.clear();
-                self.raw_ascii_broken = false;
-            }
-            false
-        }
+        let Some(pos) = self.cursor_char_pos().checked_sub(1) else {
+            return false;
+        };
+        self.remove_keys(pos);
+        self.roman_tail.pop().or_else(|| self.kana_prefix.pop());
+        true
     }
 
     /// Deletes the character immediately after the inline cursor (`Delete` key).
     pub fn delete(&mut self) -> bool {
-        let mut chars = self.after_cursor.chars();
-        if chars.next().is_some() {
-            self.after_cursor = chars.as_str().to_string();
-            self.raw_ascii.clear();
-            self.raw_ascii_broken = !self.is_empty();
-            true
-        } else {
-            false
+        if self.after_cursor.is_empty() {
+            return false;
         }
+        self.remove_keys(self.cursor_char_pos());
+        self.after_cursor.remove(0);
+        true
     }
 
     fn flush_tail_for_cursor(&mut self) {
@@ -339,10 +332,6 @@ impl PreeditBuffer {
                     break;
                 }
             }
-            if moved {
-                self.raw_ascii.clear();
-                self.raw_ascii_broken = true;
-            }
             moved
         } else if delta > 0 {
             if self.after_cursor.is_empty() {
@@ -360,10 +349,6 @@ impl PreeditBuffer {
                     break;
                 }
             }
-            if moved {
-                self.raw_ascii.clear();
-                self.raw_ascii_broken = true;
-            }
             moved
         } else {
             false
@@ -378,8 +363,6 @@ impl PreeditBuffer {
         let mut combined = std::mem::take(&mut self.kana_prefix);
         combined.push_str(&self.after_cursor);
         self.after_cursor = combined;
-        self.raw_ascii.clear();
-        self.raw_ascii_broken = true;
         true
     }
 
@@ -390,8 +373,6 @@ impl PreeditBuffer {
         self.flush_tail_for_cursor();
         self.kana_prefix.push_str(&self.after_cursor);
         self.after_cursor.clear();
-        self.raw_ascii.clear();
-        self.raw_ascii_broken = true;
         true
     }
 
@@ -986,16 +967,14 @@ mod tests {
         assert_eq!(buf.display_text(), "これは");
         assert_eq!(buf.raw_ascii(), "koreha");
 
-        // Deleting an already-committed kana (`は`) breaks raw_ascii provenance
         assert!(buf.backspace());
         assert_eq!(buf.display_text(), "これ");
-        assert_eq!(buf.raw_ascii(), "");
+        assert_eq!(buf.raw_ascii(), "kore");
 
-        // Re-typing `ha` MUST keep raw_ascii empty (never `"ha"` on `"これは"`!)
         buf.push_char('h');
         buf.push_char('a');
         assert_eq!(buf.display_text(), "これは");
-        assert_eq!(buf.raw_ascii(), "");
+        assert_eq!(buf.raw_ascii(), "koreha");
 
         // Deleting all the way to empty restores clean provenance for the next word
         while buf.backspace() {}
@@ -1471,6 +1450,50 @@ mod tests {
     }
 
     #[test]
+    fn preedit_edits_keep_complete_spellings_and_respect_unknown_origins() {
+        for (keys, expected, raw) in [
+            ("shika", "し", "shi"),
+            ("sika", "し", "si"),
+            ("tann", "た", "ta"),
+            ("typo", "ty", "ty"),
+            ("kyou", "きょ", "kyo"),
+            ("kya", "き", "ki"),
+            ("tesuk", "てす", "tesu"),
+        ] {
+            let mut buf = PreeditBuffer::default();
+            for ch in keys.chars() {
+                buf.push_char(ch);
+            }
+            assert!(buf.backspace());
+            assert_eq!(buf.display_text(), expected, "after Backspace on {keys}");
+            assert_eq!(buf.raw_ascii(), raw, "after Backspace on {keys}");
+        }
+
+        let mut buf = PreeditBuffer::default();
+        for ch in "shikya".chars() {
+            buf.push_char(ch);
+        }
+        assert!(buf.move_cursor(-1));
+        assert_eq!(buf.raw_ascii(), "shikya");
+        buf.push_char('a');
+        assert_eq!(buf.display_text(), "しきあゃ");
+        assert_eq!(buf.raw_ascii(), "shikiaxya");
+        assert!(buf.delete());
+        assert_eq!(buf.raw_ascii(), "shikia");
+
+        let mut buf = PreeditBuffer::from_kana("これ".into());
+        for ch in "ha".chars() {
+            buf.push_char(ch);
+        }
+        assert_eq!(buf.finish(), "これは");
+        assert_eq!(
+            buf.raw_ascii(),
+            "",
+            "a restored reading must never supply only the suffix ha"
+        );
+    }
+
+    #[test]
     fn preedit_buffer_inline_cursor_edit_and_delete() {
         let mut buf = PreeditBuffer::default();
         for ch in "kasa".chars() {
@@ -1485,6 +1508,7 @@ mod tests {
             assert!(buf.push_char(ch));
         }
         assert_eq!(buf.display_text(), "かなさ");
+        assert_eq!(buf.raw_ascii(), "kanasa");
         assert_eq!(buf.cursor_char_pos(), 2);
 
         assert!(buf.delete());
@@ -1494,5 +1518,6 @@ mod tests {
         assert!(buf.move_end());
         assert_eq!(buf.cursor_char_pos(), 2);
         assert_eq!(buf.finish(), "かな");
+        assert_eq!(buf.raw_ascii(), "kana");
     }
 }

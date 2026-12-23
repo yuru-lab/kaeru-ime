@@ -213,6 +213,29 @@ def run_ibus_e2e(installed=False, unclassified=False):
                 )
             passed.append("Idle Space and Shift+Space commit full-width and half-width spaces once")
 
+            before = len(state["commits"])
+            type_str("tesuto")
+            for key, expected in [
+                (IBus.KEY_BackSpace, "てす"),
+                (IBus.KEY_F9, "ｔｅｓｕ"),
+                (IBus.KEY_F9, "ＴＥＳＵ"),
+                (IBus.KEY_F9, "Ｔｅｓｕ"),
+                (IBus.KEY_F10, "tesu"),
+                (IBus.KEY_F10, "TESU"),
+            ]:
+                handled = ctx.process_key_event(key, 0, 0)
+                pump(40)
+                assert handled and state["preedit"] == expected, (
+                    f"After editing tesuto, key {key:#x} expected {expected!r}, got "
+                    f"{state['preedit']!r}, handled={handled}. Check key spans and width cycling."
+                )
+            ctx.process_key_event(IBus.KEY_Return, 0, 0)
+            pump(40)
+            assert state["commits"][before:] == ["TESU"], (
+                f"Expected only TESU on Enter, got {state['commits'][before:]!r}. Check transform delivery."
+            )
+            passed.append("F9 and F10 preserve the edited spelling and commit once")
+
             # 1b. Default 2nd-Space candidate popup mode: 1st Space converts inline (lookup hidden), 2nd Space shows popup!
             type_str("sennyou")
             pump(40)

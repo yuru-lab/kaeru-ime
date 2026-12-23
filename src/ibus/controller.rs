@@ -3,10 +3,7 @@ use super::prediction::{fresh, Event, Prediction, Predictions, Request as Kind};
 use super::protocol::*;
 use crate::interaction::Session;
 use crate::{InputKind, Request};
-use kaeru_engine::{
-    apply_kana_transform, ImeKey, ImeModifiers, InputCommand, InputKeyFsm, InputModeKind,
-    KanaTransform,
-};
+use kaeru_engine::{ImeKey, ImeModifiers, InputCommand, InputKeyFsm, InputModeKind, KanaTransform};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -3213,9 +3210,8 @@ impl IbusBridge {
                 let ContextMode::Composing(comp) = &self.contexts[context_id].mode else {
                     unreachable!()
                 };
-                let transformed =
-                    apply_kana_transform(tf, &comp.buf.clone().finish(), comp.buf.raw_ascii());
-                self.select_prediction(context_id, Event::Transform(tf, transformed))
+                let event = Event::transform(tf, &comp.buf);
+                self.select_prediction(context_id, event)
             }
             InputCommand::ComposingStartConvert => {
                 let ContextMode::Composing(mut comp) =
@@ -3478,14 +3474,12 @@ impl IbusBridge {
                     return Ok(self.show_segment_edit(context_id, conv, snapshot));
                 }
                 self.session.cancel();
-                let transformed =
-                    apply_kana_transform(tf, conv.buf.kana_prefix(), conv.buf.raw_ascii());
+                let event = Event::transform(tf, &conv.buf);
                 let mut comp = ComposingState {
                     buf: conv.buf,
                     ..ComposingState::default()
                 };
-                comp.prediction
-                    .step(Event::Transform(tf, transformed), Instant::now());
+                comp.prediction.step(event, Instant::now());
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action = Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);

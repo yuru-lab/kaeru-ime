@@ -98,7 +98,7 @@
 | `F6`–`F10` / `Ctrl + U/I/O/P/T` | Hiragana / Katakana / width transforms |
 | `Alt + Z` / `Ctrl + Shift + R` | Retroactively fix previous homophone using following context |
 
-- **Half-width ASCII** — Press `F10` or `Ctrl + T` repeatedly on the same romaji input to cycle through `tesuto → TESUTO → Tesuto → tesuto`. This also works after `Space` converts the whole input. The cycle starts in lowercase for each new input.
+- **ASCII conversion** — Use `F9` / `Ctrl + P` for full width or `F10` / `Ctrl + T` for half width. Repeat at the same width to cycle through lowercase, uppercase and initial capital. This also works after edits and whole-input conversion with `Space`. Switching widths or starting a new input resets the cycle to lowercase.
 - **Short expressions** — Conversion favors kana for sentence-initial あと and どう？ and keeps the particle in 夢の. Use `Space` for other spellings. Explicit user dictionary entries take priority.
 - **User dictionaries** — In **ユーザー辞書**, select a dictionary on the left to see ten words per page on the right. Search by reading or spelling and use the numbered buttons below the table to change pages.
   - Choose **＋ 単語を登録** and enter the spelling and reading. The selected dictionary is the default destination. Check **続けて登録する** to keep adding words to that dictionary.

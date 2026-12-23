@@ -109,11 +109,20 @@ fn ibus_stdio_and_xml_protocol() {
         (json!({"kind":"char","value":"j"}), "３ーj"),
         (json!({"kind":"char","value":"i"}), "３ーじ"),
         (json!({"kind":"space"}), ""),
+        (
+            json!({"kind":"fn_kana","value":"fullwidth_ascii"}),
+            "３－ｊｉ",
+        ),
+        (json!({"kind":"char","value":"p"}), "３－ＪＩ"),
+        (
+            json!({"kind":"fn_kana","value":"fullwidth_ascii"}),
+            "３－Ｊｉ",
+        ),
         (json!({"kind":"fn_kana","value":"halfwidth_ascii"}), "3-ji"),
         (json!({"kind":"char","value":"t"}), "3-JI"),
         (json!({"kind":"fn_kana","value":"halfwidth_ascii"}), "3-Ji"),
     ] {
-        let ctrl = key["value"] == "t";
+        let ctrl = key["value"] == "t" || key["value"] == "p";
         line.clear();
         writeln!(
             stdin,
