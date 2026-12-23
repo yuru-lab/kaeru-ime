@@ -28,6 +28,7 @@ let pauseSave, pausePreview, failSave = false;
 let broken, damage = null, recreated = [];
 const preview = [7, 3, 5, "opaque"];
 mockIPC((cmd, args) => {
+  if (cmd === "update_status") return null;
   if (cmd === "vault_damage") return damage;
   if (cmd === "recreate") {
     recreated.push(args.store + ":" + args.expected);

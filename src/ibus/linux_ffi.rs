@@ -30,6 +30,10 @@ mod native_ibus {
     struct IbusFfi {
         ibus_init: unsafe extern "C" fn(),
         ibus_main: unsafe extern "C" fn(),
+        #[cfg(target_os = "linux")]
+        ibus_quit: unsafe extern "C" fn(),
+        #[cfg(target_os = "linux")]
+        flush: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> c_int,
         ibus_bus_new: unsafe extern "C" fn() -> *mut c_void,
         ibus_bus_is_connected: unsafe extern "C" fn(*mut c_void) -> c_int,
         ibus_bus_get_connection: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
@@ -138,6 +142,10 @@ mod native_ibus {
         Ok(IbusFfi {
             ibus_init: load_sym(ibus, "ibus_init")?,
             ibus_main: load_sym(ibus, "ibus_main")?,
+            #[cfg(target_os = "linux")]
+            ibus_quit: load_sym(ibus, "ibus_quit")?,
+            #[cfg(target_os = "linux")]
+            flush: load_sym(ibus, "g_dbus_connection_flush_sync")?,
             ibus_bus_new: load_sym(ibus, "ibus_bus_new")?,
             ibus_bus_is_connected: load_sym(ibus, "ibus_bus_is_connected")?,
             ibus_bus_get_connection: load_sym(ibus, "ibus_bus_get_connection")?,
@@ -342,6 +350,10 @@ mod native_ibus {
         ffi: IbusFfi,
         connection: usize,
         engine_seq: u64,
+        #[cfg(target_os = "linux")]
+        install: Option<std::path::PathBuf>,
+        #[cfg(target_os = "linux")]
+        retiring: bool,
         owner: FocusOwner,
         bridge: IbusBridge,
         pending_timers: HashMap<usize, (c_uint, Option<u64>)>,
@@ -350,6 +362,57 @@ mod native_ibus {
     }
 
     static NATIVE_STATE: OnceLock<Mutex<NativeDaemonState>> = OnceLock::new();
+
+    #[cfg(target_os = "linux")]
+    impl NativeDaemonState {
+        fn pending(&self) -> bool {
+            self.install
+                .as_ref()
+                .is_some_and(|root| crate::admission::pending(root).unwrap_or(false))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe extern "C" fn on_update_timeout(_: *mut c_void) -> c_int {
+        let Some(mut st) = NATIVE_STATE.get().and_then(|lock| lock.lock().ok()) else {
+            return 0;
+        };
+        if !st.pending() || !st.bridge.ready_for_update() {
+            return 1;
+        }
+        // Flush queued D-Bus commits before closing this engine's connection on exec.
+        if (st.ffi.flush)(
+            st.connection as *mut c_void,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return 1;
+        }
+        st.retiring = true;
+        (st.ffi.ibus_quit)();
+        0
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn retired_install() -> Result<Option<std::path::PathBuf>, Cause> {
+        let mut st = NATIVE_STATE
+            .get()
+            .ok_or(Cause::IbusUnavailable)?
+            .lock()
+            .map_err(|_| Cause::IbusUnavailable)?;
+        if let Some(root) = st.install.take() {
+            match std::fs::remove_file(root.join(".update/ibus-ready")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Cause::from_io(&e)),
+            }
+            if st.retiring {
+                return Ok(Some(root));
+            }
+        }
+        Ok(None)
+    }
 
     fn context_id_for_engine(engine: *mut c_void) -> String {
         format!("engine-{:x}", engine as usize)
@@ -779,6 +842,11 @@ mod native_ibus {
         let Ok(mut st) = lock.lock() else {
             return 0;
         };
+        #[cfg(target_os = "linux")]
+        if st.retiring || (!st.bridge.editing(&ctx_id) && st.pending()) {
+            // Leave new keystrokes to the host. Existing preedits can still finish.
+            return 0;
+        }
         // FocusInId precedes daemon scope synchronization. Identical scopes produce
         // no set-content-type signal, so sample the local value at the first ordered key.
         if st.bridge.active_context.as_deref() != Some(&ctx_id) {
@@ -1274,11 +1342,19 @@ mod native_ibus {
             let desc_new = ffi.ibus_engine_desc_new;
             let comp_add_engine = ffi.ibus_component_add_engine;
             let main_loop = ffi.ibus_main;
+            #[cfg(target_os = "linux")]
+            let install = crate::admission::root();
+            #[cfg(target_os = "linux")]
+            let timeout = ffi.g_timeout_add;
 
             let _ = NATIVE_STATE.set(Mutex::new(NativeDaemonState {
                 ffi,
                 connection: conn as usize,
                 engine_seq: 0,
+                #[cfg(target_os = "linux")]
+                install: install.clone(),
+                #[cfg(target_os = "linux")]
+                retiring: false,
                 owner: FocusOwner::default(),
                 bridge,
                 pending_timers: HashMap::new(),
@@ -1323,7 +1399,17 @@ mod native_ibus {
             if register_comp(bus, comp) == 0 {
                 return Err(Cause::IbusRegistration);
             }
-            request_name(bus, c"org.freedesktop.IBus.KaeruIme".as_ptr(), 0);
+            let _owner = request_name(bus, c"org.freedesktop.IBus.KaeruIme".as_ptr(), 0);
+            #[cfg(target_os = "linux")]
+            if let Some(root) = install {
+                // Only the primary owner (or existing owner) may signal registration.
+                if !matches!(_owner, 1 | 4)
+                    || timeout(100, on_update_timeout as *mut c_void, std::ptr::null_mut()) == 0
+                {
+                    return Err(Cause::IbusRegistration);
+                }
+                crate::admission::registered(&root).map_err(|e| Cause::from_io(&e))?;
+            }
             Ok(main_loop)
         }
     }
@@ -1526,7 +1612,8 @@ mod native_ibus {
     }
 }
 
-pub fn run_ibus_daemon_component(bridge: IbusBridge) -> Result<(), Cause> {
+/// Returns the installation to relaunch only after an idle retirement.
+pub fn run_ibus_daemon_component(bridge: IbusBridge) -> Result<Option<std::path::PathBuf>, Cause> {
     let start = std::time::Instant::now();
     #[cfg(unix)]
     let result = native_ibus::start(bridge);
@@ -1550,5 +1637,8 @@ pub fn run_ibus_daemon_component(bridge: IbusBridge) -> Result<(), Cause> {
     });
     log(LogEvent::Ready);
     unsafe { main_loop() };
-    Ok(())
+    #[cfg(target_os = "linux")]
+    return native_ibus::retired_install();
+    #[cfg(not(target_os = "linux"))]
+    Ok(None)
 }

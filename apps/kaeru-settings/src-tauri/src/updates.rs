@@ -3,11 +3,26 @@ use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+mod archive;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    size: u64,
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    assets: Vec<Asset>,
 }
 
 fn release_request() -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
@@ -37,11 +52,16 @@ fn newer_release(current: &str, mut response: ureq::http::Response<ureq::Body>) 
     let release: Release = serde_json::from_slice(&bytes).ok()?;
     let latest = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
     let installed = Version::parse(current).ok()?;
-    (!release.draft
+    let available = (!release.draft
         && !release.prerelease
         && latest.pre.is_empty()
         && latest.cmp_precedence(&installed).is_gt())
-    .then(|| latest.to_string())
+    .then(|| latest.to_string());
+    #[cfg(target_os = "linux")]
+    if let Some(version) = &available {
+        linux::offer(version, &release.assets);
+    }
+    available
 }
 
 fn check_once(
@@ -103,3 +123,40 @@ pub(super) async fn open_releases() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests;
+
+#[tauri::command]
+pub(super) async fn update_status() -> Result<Option<serde_json::Value>, String> {
+    #[cfg(target_os = "linux")]
+    return tauri::async_runtime::spawn_blocking(linux::status)
+        .await
+        .map_err(|_| "更新状態を確認できません。設定を開き直してください。")?;
+    #[cfg(not(target_os = "linux"))]
+    Ok(None)
+}
+
+#[tauri::command]
+pub(super) fn start_update(token: String) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let config = super::config_handle()?;
+        if config.path().is_some() && config.get().check_for_updates {
+            return linux::start(&token);
+        }
+    }
+    let _ = token;
+    Err("更新の確認が無効です。詳細設定を確認してください。".into())
+}
+
+#[tauri::command]
+pub(super) fn update_ready() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    return linux::ready();
+    #[cfg(not(target_os = "linux"))]
+    Err("更新処理がありません。設定を開き直してください。".into())
+}
+
+#[tauri::command]
+pub(super) fn discard_update_offer() {
+    #[cfg(target_os = "linux")]
+    linux::invalidate();
+}

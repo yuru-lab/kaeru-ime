@@ -495,7 +495,7 @@ fn bench() -> Result<(), String> {
     Ok(())
 }
 
-fn run_ime(args: &[String], mode: Option<Mode>) -> Result<(), LaunchError> {
+fn run_ime(args: &[String], mode: Option<Mode>) -> Result<Option<std::path::PathBuf>, LaunchError> {
     let config = mode.map(UserConfigHandle::for_resident);
     validate_engine_options(args, 1, &[], &["--user-config"])?;
     let mut session = kaeru_ime::interaction::Session::new(make_engine(args, mode.is_some())?);
@@ -509,9 +509,10 @@ fn run_ime(args: &[String], mode: Option<Mode>) -> Result<(), LaunchError> {
     };
     match mode {
         Some(Mode::Ibus) => kaeru_ime::ibus::run_ibus_daemon_component(bridge),
-        Some(Mode::TsfServer) => kaeru_ime::tsf_server::run_tsf_pipe_server(bridge),
+        Some(Mode::TsfServer) => kaeru_ime::tsf_server::run_tsf_pipe_server(bridge).map(|_| None),
         Some(Mode::Stdio) | None => {
             return kaeru_ime::ibus::run_stdio(bridge)
+                .map(|_| None)
                 .map_err(|(cause, detail)| LaunchError(cause, detail))
         }
     }
@@ -523,6 +524,13 @@ fn run() -> Result<(), String> {
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "invalid_options"))
         .collect::<Result<_, _>>()?;
+    #[cfg(target_os = "linux")]
+    if args == ["--kaeru-version"] {
+        println!("{}", kaeru_ime::VERSION);
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    let lease = kaeru_ime::admission::enter()?;
     match args.first().map(String::as_str) {
         None | Some("help") | Some("--help") => {
             help();
@@ -537,13 +545,22 @@ fn run() -> Result<(), String> {
                 _ => None,
             };
             if mode.is_none() {
-                return run_ime(&args, None).map_err(|e| e.1);
+                return run_ime(&args, None).map(|_| ()).map_err(|e| e.1);
             }
             diag_log::install_panic_hook();
             let result = run_ime(&args, mode);
             log(LogEvent::ProcessExit {
                 code: i32::from(result.is_err()),
             });
+            #[cfg(target_os = "linux")]
+            if let Ok(Some(root)) = &result {
+                use std::os::unix::process::CommandExt;
+                drop(lease);
+                let error = std::process::Command::new(root.join("kaeru-ibus.sh"))
+                    .arg("--ibus")
+                    .exec();
+                return Err(format!("Kaeru の再起動に失敗しました（{error}）。入力メソッドで Kaeru を選択し直してください。"));
+            }
             if let Err(error) = result {
                 eprintln!("{}", error.0.code());
                 std::process::exit(1);

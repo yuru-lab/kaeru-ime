@@ -1,4 +1,6 @@
 //! Kaeru IME: local-first Japanese/Bilingual AI IME (Pure Rust FSM core + macOS IMK + Windows TSF + Linux IBus).
+#[cfg(target_os = "linux")]
+pub mod admission;
 pub mod config;
 pub mod diag_log;
 pub mod dictionary;

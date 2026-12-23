@@ -40,6 +40,10 @@ chmod +x "$PACK_DIR/kaeru-ibus.sh" "$PACK_DIR/install.sh" "$PACK_DIR/uninstall.s
 cp -f "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$PACK_DIR/"
 cp -f "$ROOT/licenses/"* "$PACK_DIR/licenses/"
 
+# A build without the owner's pinned public key keeps the existing manual installation.
+if [[ -x "$PACK_DIR/bin/kaeru-settings" ]] && version="$("$PACK_DIR/bin/kaeru-settings" --kaeru-archive-version 2>/dev/null)"; then
+  printf '%s\n' "$version" > "$PACK_DIR/archive-version"
+fi
 tar -C "$STAGE" -czf "$OUT_DIR/kaeru-ime-linux-x64.tar.gz" kaeru-ime-linux-x64
 (cd "$OUT_DIR" && sha256sum kaeru-ime-linux-x64.tar.gz > kaeru-ime-linux-x64.sha256)
 ls -lh "$OUT_DIR"/kaeru-ime-linux-x64.*
