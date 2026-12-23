@@ -3,7 +3,7 @@ use super::{
     Asset,
 };
 use super::{key, native::token};
-use crate::update_index::{Purpose, Receipt};
+use crate::update_index::{Channel, Purpose, Receipt};
 use kaeru_ime::{admission, VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,16 +26,7 @@ const BUSY: &str = "更新を開始できません。ほかの更新が終わっ
 const REPAIR: &str = "復旧を確認できません。入力を再開する前に公式アーカイブから修復してください。";
 
 fn size(assets: &[Asset]) -> Option<u64> {
-    let one = |name: &str, max| {
-        let mut matching = assets.iter().filter(|a| a.name == name);
-        let n = matching.next()?.size;
-        (matching.next().is_none() && (1..=max).contains(&n)).then_some(n)
-    };
-    one(INDEX, 16384)?;
-    if one(SIGNATURE, 64)? != 64 {
-        return None;
-    }
-    one(PACKAGE, 1 << 32)
+    super::transfer::sizes(Channel::LinuxArchive, VERSION, assets)?.pop()
 }
 
 fn disk(e: io::Error) -> String {

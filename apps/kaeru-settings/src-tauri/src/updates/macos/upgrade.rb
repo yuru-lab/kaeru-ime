@@ -1,7 +1,4 @@
-# Invoked as the desktop user by brew ruby, with networking denied by macOS.
-require "cask/cask_loader"
-require "cask/upgrade"
-require "digest"
+# Start the isolated Cask transaction as the desktop user.
 require "sandbox"
 
 stage = Pathname(__dir__)
@@ -23,6 +20,10 @@ if ARGV.length == 3
 end
 abort "Expected Homebrew isolation. Check the installed brew version." unless
   ARGV.pop == "isolated" && Sandbox.inherited_sandbox?
+
+require "cask/cask_loader"
+require "cask/upgrade"
+require "digest"
 
 tap = Tap.fetch("yuru-lab/tap")
 recipe = tap.path/"Casks/kaeru-ime.rb"

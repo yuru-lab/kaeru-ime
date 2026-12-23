@@ -140,14 +140,17 @@ fn index_hash(dir: &Path) -> Result<String, String> {
     )))
 }
 
-pub(super) fn prior_receipt(plan: &Plan) -> Result<Option<Receipt>, String> {
-    Ok(cache(Path::new(STATE), 0, &plan.id, &plan.installed)?.map(|(_, receipt)| receipt))
-}
-
-pub(super) fn retained() -> Result<Option<PathBuf>, String> {
+pub(super) fn retained(plan: &Plan) -> Result<Option<(PathBuf, Receipt)>, String> {
     let root = Path::new(STATE);
     let id = fs::read_to_string(root.join("install-id")).map_err(disk)?;
-    Ok(cache(root, 0, id.trim_end(), VERSION)?.map(|(dir, _)| dir))
+    if plan.channel != Channel::LinuxDeb || plan.installed != VERSION || id.trim_end() != plan.id {
+        return Err(INVALID.into());
+    }
+    cache(root, 0, &plan.id, VERSION)
+}
+
+pub(super) fn prior_receipt(plan: &Plan) -> Result<Option<Receipt>, String> {
+    Ok(retained(plan)?.map(|(_, receipt)| receipt))
 }
 
 fn send(w: &mut impl Write, n: u64, r: impl Read) -> Result<(), String> {
@@ -180,7 +183,7 @@ fn frame(r: &mut impl Read, max: u64) -> Result<Vec<u8>, String> {
 }
 
 fn package(version: &str) -> String {
-    format!("kaeru-ime_{version}_amd64.deb")
+    Channel::LinuxDeb.target(version).3
 }
 
 fn transfer(
@@ -759,8 +762,8 @@ fn helper(recovering: bool) -> Result<(), String> {
     };
     let plan: Plan = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     if plan.channel != Channel::LinuxDeb
-        || (!resume && (!deb::installed() || plan.installed != VERSION))
-        || (resume && plan.installed != VERSION)
+        || plan.installed != VERSION
+        || (!resume && !deb::installed())
         || plan.token.len() != 32
         || !plan.token.bytes().all(|c| c.is_ascii_hexdigit())
         || semver::Version::parse(&plan.installed).is_err()

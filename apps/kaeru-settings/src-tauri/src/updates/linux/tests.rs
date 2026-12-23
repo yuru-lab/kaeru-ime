@@ -42,6 +42,10 @@ fn only_unique_bounded_assets_enable_the_offer() {
     assets.pop();
     assets[1].size = 65;
     assert_eq!(size(&assets), None, "signature must be exactly 64 bytes");
+    assets[1].size = 64;
+    assets[0].size = super::super::transfer::INDEX_LIMIT + 1;
+    assert_eq!(size(&assets), None, "oversized index must disable updates");
+    assets[0].size = 100;
     assets.pop();
     assert_eq!(size(&assets), None, "missing package must disable updates");
 }

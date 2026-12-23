@@ -269,7 +269,10 @@ def cask_installed(version, release):
               "args": ["--homebrew", version, sha]}
     require(source["tap"] == "yuru-lab/tap" and source["version"] == version and
             {p.name for p in room.iterdir() if not p.name.startswith(".")} == {version} and
-            [a["uninstall"] for a in tab["uninstall_artifacts"] if "uninstall" in a] == [[{"script": script}]] and
+            tab["uninstall_artifacts"] == [
+                {"uninstall": [{"script": script}]},
+                {"zap": [{"trash": ["~/Library/Application Support/kaeru-ime"]}]},
+            ] and
             (metadata / version).is_dir() and
             all(digest(package / name) == hashes for name, hashes in hooks.items()),
             "Mismatched Homebrew registration or hooks. Repair using the official Cask.")
@@ -434,8 +437,7 @@ def apply(home, stage, prior, target, token, expected_id, phase, channel="MacArc
         owned(path, True)
     lock.mkdir(mode=0o700)
     keep = False
-    notified = False
-    committed = False
+    outcome = None
     try:
         separate.mkdir(mode=0o700)
     except BaseException:
@@ -480,7 +482,7 @@ def apply(home, stage, prior, target, token, expected_id, phase, channel="MacArc
         with (lock / "active").open("xb") as owner, lease.open() as clients:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
             publish(lock / "pending", json.dumps(journal).encode())
-            notified = True
+            outcome = "waiting"
             drain(clients)
             require(old == (manifest(ime), manifest(settings)) and new == (manifest(next_ime), manifest(next_settings)),
                     "Files changed during staging. Check the installation.")
@@ -503,7 +505,7 @@ def apply(home, stage, prior, target, token, expected_id, phase, channel="MacArc
                     verify()
                 publish(lock / "receipt", f"{new_record} {target_hash}\n".encode())
                 (lock / "receipt").replace(receipt)
-                committed = True
+                outcome = "committed"
             except BaseException:
                 keep = True
                 phase("restoring")
@@ -518,6 +520,7 @@ def apply(home, stage, prior, target, token, expected_id, phase, channel="MacArc
                 except BaseException:
                     phase("repair")
                     raise
+                outcome = "restored"
                 keep = False
                 raise
             finally:
@@ -527,10 +530,16 @@ def apply(home, stage, prior, target, token, expected_id, phase, channel="MacArc
         if not keep:
             shutil.rmtree(separate)
             shutil.rmtree(lock)
-            if notified:
-                if committed:
+            if outcome:
+                if outcome == "committed":
                     phase("restarting")
-                restart(ime)
+                try:
+                    restart(ime)
+                except Exception:
+                    phase("repair")
+                    raise
+                if outcome == "restored":
+                    phase("restored")
 
 
 def report(event):

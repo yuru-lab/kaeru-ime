@@ -2,6 +2,7 @@
 import fcntl
 import os
 import hashlib
+import json
 import shutil
 from pathlib import Path
 import sys
@@ -122,6 +123,14 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(self.receipt.read_text(), "archive 0.3.0\n")
         self.assertFalse((self.im / ".kaeru-install").exists())
 
+    def test_restored_bundles_without_a_running_host_require_repair(self):
+        mac.probe.side_effect = [None, RuntimeError("target"), None]
+        mac.restart.side_effect = RuntimeError("host")
+        with self.assertRaisesRegex(RuntimeError, "host"):
+            self.switch()
+        self.assertPair("0.3.0")
+        self.assertEqual(self.phases, ["applying", "restoring", "repair"])
+
     def test_failed_recovery_keeps_gate_closed(self):
         mac.probe.side_effect = [None, RuntimeError("target"), RuntimeError("prior")]
         with self.assertRaisesRegex(RuntimeError, "prior"):
@@ -197,7 +206,7 @@ class SwitchTests(unittest.TestCase):
         with patch.object(Path, "rename", interrupt), self.assertRaisesRegex(OSError, "second move"):
             self.switch()
         self.assertPair("0.3.0")
-        self.assertEqual(self.phases, ["applying", "restoring"])
+        self.assertEqual(self.phases, ["applying", "restoring", "restored"])
 
     def test_final_verification_refusal_cancels_without_replacement(self):
         with self.assertRaisesRegex(RuntimeError, "verification"), patch.object(mac.sys, "stdin") as request:
@@ -309,7 +318,6 @@ class SwitchTests(unittest.TestCase):
 
     def prepare_cask(self):
         # Only Homebrew registration is simulated. Its hooks are the packaged shell scripts.
-        import json
         import subprocess
         self.prefix = self.home / "opt/homebrew"
         self.room = self.prefix / "Caskroom/kaeru-ime"
@@ -352,7 +360,10 @@ class SwitchTests(unittest.TestCase):
             script = {"executable": str(self.room / version / mac.BASE / "uninstall.sh"), "sudo": False,
                       "args": ["--homebrew", version, old if version == "0.3.0" else new]}
             return json.dumps({"source": {"tap": "yuru-lab/tap", "version": version},
-                               "uninstall_artifacts": [{"uninstall": [{"script": script}]}]})
+                               "uninstall_artifacts": [
+                                   {"uninstall": [{"script": script}]},
+                                   {"zap": [{"trash": ["~/Library/Application Support/kaeru-ime"]}]},
+                               ]})
         self.tab.write_text(record("0.3.0"))
         def invoke(home, stage, token, releases):
             shutil.copytree(new_package, new_install)
@@ -386,6 +397,15 @@ class SwitchTests(unittest.TestCase):
             mac.PREFIX / "bin/brew", "ruby", self.stage / "upgrade.rb", token, old, new,
         ])
         self.assertEqual(start.call_args.kwargs["env"]["HOMEBREW_NO_AUTO_UPDATE"], "1")
+
+    def test_extra_uninstall_artifact_prevents_cask_start(self):
+        self.prepare_cask()
+        tab = json.loads(self.tab.read_bytes())
+        tab["uninstall_artifacts"].append({"uninstall_preflight": None})
+        self.tab.write_text(json.dumps(tab))
+        with patch.object(mac, "cask_command") as brew, self.assertRaisesRegex(RuntimeError, "registration"):
+            self.brew_switch()
+        brew.assert_not_called()
 
     def test_cask_commits_after_signed_pair_and_metadata(self):
         with patch.object(mac, "cask_command", side_effect=self.prepare_cask()):
@@ -426,7 +446,7 @@ class SwitchTests(unittest.TestCase):
         self.assertPair("0.3.0")
         self.assertTrue((self.room / "0.3.0").is_dir())
         self.assertFalse((self.im / ".kaeru-install").exists())
-        self.assertEqual(self.phases, ["applying", "restoring"])
+        self.assertEqual(self.phases, ["applying", "restoring", "restored"])
 
     def test_lagging_tap_changed_hook_or_forged_metadata_prevents_cask_start(self):
         self.prepare_cask()

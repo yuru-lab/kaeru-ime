@@ -1,4 +1,4 @@
-//! No network or package-manager invocation. Inputs come from the signed native worker.
+//! The native worker supplies verified packages for direct and Homebrew updates.
 use super::{native::verify_pair, Plan};
 use crate::update_index::{self, Channel, Purpose, Receipt};
 use kaeru_ime::VERSION;
@@ -151,24 +151,29 @@ fn committed(dir: &Path) -> Result<(Channel, Option<String>), String> {
     receipt(std::str::from_utf8(&read(&dir.join(".kaeru-receipt"), 256)?).map_err(|_| INVALID)?)
 }
 
-pub(super) fn prior_receipt(plan: &Plan) -> Result<Option<Receipt>, String> {
-    let dir = home().ok_or(INVALID)?.join(IM);
-    let (channel, hash) = committed(&dir)?;
+fn prior_hash(dir: &Path, plan: &Plan) -> Result<Option<String>, String> {
+    let (channel, hash) = committed(dir)?;
     if plan.installed != VERSION
         || plan.channel != channel
-        || identity(&dir).ok_or(INVALID)? != plan.id
+        || identity(dir).ok_or(INVALID)? != plan.id
     {
         return Err(INVALID.into());
     }
-    Ok(hash.map(|hash| Receipt::retained(&plan.id, plan.channel, VERSION, &hash)))
+    Ok(hash)
 }
+
+pub(super) fn prior_receipt(plan: &Plan) -> Result<Option<Receipt>, String> {
+    Ok(prior_hash(&home().ok_or(INVALID)?.join(IM), plan)?
+        .map(|hash| Receipt::retained(&plan.id, plan.channel, VERSION, &hash)))
+}
+
 fn retained_files(
     dir: &Path,
     id: &str,
     channel: Channel,
     version: &str,
     hash: &str,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Receipt), String> {
     let root = dir.join(".kaeru-recovery").join(version);
     let prior = Receipt::retained(id, channel, version, hash);
     update_index::verify(
@@ -180,13 +185,13 @@ fn retained_files(
         Purpose::Recovery { prior: &prior },
     )?
     .verify_staged(|name| file(&root.join(name)).map_err(std::io::Error::other))?;
-    Ok(root)
+    Ok((root, prior))
 }
-pub(super) fn retained() -> Result<Option<PathBuf>, String> {
+
+pub(super) fn retained(plan: &Plan) -> Result<Option<(PathBuf, Receipt)>, String> {
     let dir = home().ok_or(INVALID)?.join(IM);
-    let id = identity(&dir).ok_or(INVALID)?;
-    let (channel, hash) = committed(&dir)?;
-    hash.map(|hash| retained_files(&dir, &id, channel, VERSION, &hash))
+    prior_hash(&dir, plan)?
+        .map(|hash| retained_files(&dir, &plan.id, plan.channel, VERSION, &hash))
         .transpose()
 }
 
@@ -324,10 +329,6 @@ fn coordinator(stage: &Path) -> Result<Command, String> {
     Ok(command)
 }
 
-fn committed_receipt_changed() -> bool {
-    home().is_none_or(|home| committed(&home.join(IM)).is_err())
-}
-
 pub(super) fn apply(plan: &Plan, stage: &Path, phase: &dyn Fn(&str)) -> Result<(), String> {
     if identify() != Some((plan.channel, plan.id.clone())) || plan.installed != VERSION {
         return Err(INVALID.into());
@@ -345,43 +346,44 @@ pub(super) fn apply(plan: &Plan, stage: &Path, phase: &dyn Fn(&str)) -> Result<(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| INVALID)?;
-    let mut checking = false;
-    let mut committed = false;
-    let mut repairing = false;
+    enum State {
+        Waiting,
+        Applying,
+        Restoring,
+        Restored,
+        Restarting,
+        Repair,
+    }
+    use State::*;
+    let mut state = Waiting;
     for line in BufReader::new(process.stdout.take().ok_or(INVALID)?).lines() {
-        match line.as_deref() {
-            Ok("applying") if !checking => {
-                checking = true;
+        state = match (state, line.as_deref()) {
+            (Waiting, Ok("applying")) => {
                 let mut permit = process.stdin.take().ok_or(INVALID)?;
                 if verify_pair(plan, stage).is_ok() {
-                    phase("applying");
                     let _ = permit.write_all(b"verified\n");
                 }
+                Applying
             }
-            Ok("restoring") => phase("restoring"),
-            Ok("repair") => {
-                repairing = true;
+            (Applying, Ok("restoring")) => {
+                phase("restoring");
+                Restoring
             }
-            Ok("restarting") => {
-                committed = true;
-                phase("restarting")
-            }
+            (Restoring, Ok("restored")) => Restored,
+            (Applying, Ok("restarting")) => Restarting,
             _ => {
                 drop(process.stdin.take());
-                break;
+                Repair
             }
-        }
+        };
     }
-    let success = process.wait().map_err(|_| INVALID)?.success();
-    if success && committed {
+    let success = process.wait().is_ok_and(|exit| exit.success());
+    if success && matches!(state, Restarting) {
         return Ok(());
     }
-    if committed {
-        phase("repair");
-        return Err("更新後の起動に失敗しました。Kaeru IME と設定を開き直してください。".into());
-    }
-    if repairing
-        || committed_receipt_changed()
+    if success
+        || !matches!(state, Waiting | Applying | Restored)
+        || prior_receipt(plan).is_err()
         || home()
             .ok_or(INVALID)?
             .join(IM)
@@ -393,6 +395,10 @@ pub(super) fn apply(plan: &Plan, stage: &Path, phase: &dyn Fn(&str)) -> Result<(
         return Err(
             "復旧を確認できません。更新ファイルを保存し、導入先を修復してください。".into(),
         );
+    }
+    if matches!(state, Restored) {
+        phase("restored");
+        return Err("更新に失敗したため、元の版に戻しました。".into());
     }
     Err("更新を中止しました。ほかの設定画面と入力を終了し、導入済みの版を確認してください。".into())
 }

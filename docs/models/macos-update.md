@@ -109,6 +109,7 @@ that channel. The channel cannot change during recovery.
 | Checking | Version, launch and neural checks pass | Publish the new receipt, then release the gate. Request launch of the input method. Wait for a fresh challenge response from the expected bundle version after IMK and engine startup. On timeout keep the old Settings view blocked for repair. Otherwise relaunch Settings. |
 | Applying or Checking | Error before receipt publication | Restore both prior bundles. Recheck the original signed bytes and probe again. Release the gate and reopen IMK only on success. |
 | Restoring | Restoration or verification failed | Repair. Keep both staging directories, pending marker and recovery files. |
+| Restoring | Original pair verified | Release the gate. Reopen Settings on the prior version only after the IMK host answers the startup challenge. A failed restart requires repair. |
 | Any active phase | Abrupt interruption | Preserve installer state. A pending record blocks ordinary startup. Do not infer success from installed paths. |
 
 An atomic rename publishes the fully written pending record. The pending record binds the original lease identity, token, prior receipt,
@@ -158,7 +159,8 @@ Homebrew strips custom environment variables when launching `brew ruby`.
 Pass the transaction ID and both signed recipe digests as arguments. The Ruby
 worker checks them before exporting the transaction ID to Cask hooks. Start the
 transaction through Homebrew’s own sandbox with network denied and limited write
-paths. Require inherited isolation before loading either recipe. A second macOS
+paths. The installed `brew ruby` launcher runs before isolation and may provision
+its runtime. Require inherited isolation before loading either recipe. A second macOS
 sandbox around the extractor fails on Apple Silicon. An unavailable or
 incompatible Homebrew API stops the upgrade. The generated recipe template
 is shared with the publisher. Earlier releases without transaction-aware hooks
