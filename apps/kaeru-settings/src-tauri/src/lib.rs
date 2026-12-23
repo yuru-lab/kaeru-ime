@@ -21,6 +21,7 @@ struct InstalledAssetInfo {
 
 #[derive(Serialize)]
 struct AppState {
+    version: &'static str,
     encrypted_settings: bool,
     plaintext: Vec<String>,
     config: UserConfig,
@@ -210,6 +211,9 @@ fn learning_profile() -> Result<(PathBuf, UserConfigHandle), String> {
 fn get_state() -> Result<AppState, String> {
     let handle = config_handle()?;
     let cfg = visible_config(handle.get());
+    if !cfg.check_for_updates {
+        updates::discard_automatic_offer();
+    }
     let preset_rules = cfg.active_profile_rules();
     let path = handle.path().ok_or(NO_CONFIG)?;
     let encrypted_settings = path.with_file_name("vault").join("settings").is_file();
@@ -245,6 +249,7 @@ fn get_state() -> Result<AppState, String> {
     let avg_response_ms = stats.avg_response_ms();
     let avg_ai_ms = stats.avg_ai_ms();
     Ok(AppState {
+        version: kaeru_ime::VERSION,
         encrypted_settings,
         plaintext,
         config: cfg,
@@ -305,9 +310,6 @@ fn save_config(mut config: UserConfig, previous: UserConfig) -> Result<AppState,
     }
     sync_existing_packs(path, current.get(), &mut config);
     update_config(path, current.get(), &config)?;
-    if !config.check_for_updates {
-        updates::discard_update_offer();
-    }
     get_state()
 }
 
@@ -1004,6 +1006,11 @@ mod tests {
             "reading defaults must not save settings"
         );
         let initial = get_state().unwrap();
+        assert_eq!(
+            initial.version,
+            kaeru_ime::VERSION,
+            "show the running IME version"
+        );
         let mut cfg = initial.config.clone();
         assert!(
             cfg.check_for_updates,

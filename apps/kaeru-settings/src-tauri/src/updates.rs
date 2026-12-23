@@ -3,7 +3,7 @@ use semver::Version;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -38,7 +38,7 @@ mod synthetic {
     use super::*;
     #[tauri::command(rename = "get_state")]
     pub(super) fn probe_state() -> Value {
-        json!({"config":kaeru_ime::config::UserConfig::default(),"stats":{},"plaintext":[],"installed_assets":[],"preset_rules":[]})
+        json!({"version":VERSION,"config":kaeru_ime::config::UserConfig::default(),"stats":{},"plaintext":[],"installed_assets":[],"preset_rules":[]})
     }
     #[tauri::command(rename = "update_status")]
     pub(super) fn probe_status() -> Value {
@@ -97,58 +97,170 @@ fn release_request() -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
         .build()
 }
 
-fn newer_release(current: &str, mut response: ureq::http::Response<ureq::Body>) -> Option<String> {
+const INVALID_RELEASE: &str =
+    "GitHub の応答から正式版を確認できません。時間をおいて再試行してください。";
+
+fn request_error(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::StatusCode(status) => {
+            format!("GitHub の応答が HTTP {status} でした。時間をおいて再試行してください。")
+        }
+        ureq::Error::Timeout(_) => {
+            "更新の確認がタイムアウトしました。通信環境を確認して再試行してください。".into()
+        }
+        ureq::Error::BodyExceedsLimit(_) => {
+            "更新情報のサイズが上限を超えました。時間をおいて再試行してください。".into()
+        }
+        _ => "GitHub から更新情報を取得できません。通信環境を確認して再試行してください。".into(),
+    }
+}
+
+fn newer_release(
+    current: &str,
+    mut response: ureq::http::Response<ureq::Body>,
+) -> Result<Option<String>, String> {
     if response.status() != 200 {
-        return None;
+        return Err(request_error(ureq::Error::StatusCode(
+            response.status().as_u16(),
+        )));
     }
     let bytes = response
         .body_mut()
         .with_config()
         .limit(1024 * 1024)
         .read_to_vec()
-        .ok()?;
+        .map_err(request_error)?;
     // Serde also accepts positional arrays for structs. GitHub returns an object.
     if !bytes.trim_ascii_start().starts_with(b"{") {
-        return None;
+        return Err(INVALID_RELEASE.into());
     }
-    let release: Release = serde_json::from_slice(&bytes).ok()?;
-    let latest = Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
-    let installed = Version::parse(current).ok()?;
-    let available = (!release.draft
-        && !release.prerelease
-        && latest.pre.is_empty()
-        && latest.cmp_precedence(&installed).is_gt())
-    .then(|| latest.to_string());
-    if let Some(version) = &available {
-        native::offer(version, &release.assets);
-        #[cfg(target_os = "linux")]
-        linux::offer(version, &release.assets);
-        #[cfg(windows)]
-        windows::inspect(version);
+    let release: Release = serde_json::from_slice(&bytes).map_err(|_| INVALID_RELEASE)?;
+    let latest = Version::parse(release.tag_name.strip_prefix('v').ok_or(INVALID_RELEASE)?)
+        .map_err(|_| INVALID_RELEASE)?;
+    if release.draft || release.prerelease || !latest.pre.is_empty() {
+        return Err(INVALID_RELEASE.into());
     }
-    available
-}
-
-fn check_once(
-    checked: &AtomicBool,
-    enabled: bool,
-    fetch: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-) -> Result<Option<String>, String> {
-    if checked.swap(true, Ordering::Relaxed) || !enabled {
+    let installed = Version::parse(current).map_err(|_| INVALID)?;
+    if !latest.cmp_precedence(&installed).is_gt() {
         return Ok(None);
     }
-    let response = fetch()
-        .map_err(|_| "GitHub に接続できません。通信環境を確認して設定を開き直してください。")?;
-    Ok(newer_release(kaeru_ime::VERSION, response))
+    let version = latest.to_string();
+    native::offer(&version, &release.assets);
+    #[cfg(target_os = "linux")]
+    linux::offer(&version, &release.assets);
+    #[cfg(windows)]
+    windows::inspect(Some(&version));
+    Ok(Some(version))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Automatic,
+    Manual,
+}
+
+#[derive(Default)]
+struct Discovery {
+    attempted: bool,
+    checking: bool,
+    // Cleared on cancellation, even while the blocking request is finishing.
+    source: Option<Source>,
+}
+
+static DISCOVERY: LazyLock<Mutex<Discovery>> = LazyLock::new(Mutex::default);
+
+fn clear_offers() {
+    native::clear_offer();
+    #[cfg(target_os = "linux")]
+    linux::clear_offer();
+    #[cfg(windows)]
+    windows::inspect(None);
+}
+
+impl Discovery {
+    fn opt_out(&mut self) {
+        if self.source == Some(Source::Automatic) {
+            self.source = None;
+            clear_offers();
+        }
+    }
+
+    fn can_start(&mut self, enabled: bool) -> bool {
+        if !enabled {
+            self.opt_out();
+        }
+        !self.checking && self.source.is_some()
+    }
+}
+
+fn check(
+    discovery: &Mutex<Discovery>,
+    source: Source,
+    preference: impl FnOnce() -> Result<bool, String>,
+    fetch: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<Option<String>, String> {
+    {
+        let mut state = discovery.lock().map_err(|_| INVALID)?;
+        if source == Source::Automatic && state.attempted {
+            return Ok(None);
+        }
+        if state.checking {
+            return Err("更新を確認中です。完了までお待ちください。".into());
+        }
+        clear_offers();
+        state.source = None;
+        let enabled = preference()?;
+        if source == Source::Automatic {
+            state.attempted = true;
+            if !enabled {
+                return Ok(None);
+            }
+        }
+        state.source = Some(source);
+        state.checking = true;
+    }
+    let result = fetch()
+        .map_err(request_error)
+        .and_then(|response| newer_release(VERSION, response));
+    let mut state = discovery.lock().map_err(|_| INVALID)?;
+    state.checking = false;
+    if state.source.is_none() {
+        clear_offers();
+        return if source == Source::Automatic {
+            Ok(None)
+        } else {
+            Err(INVALID.into())
+        };
+    }
+    if !matches!(result, Ok(Some(_))) {
+        state.source = None;
+    }
+    result
+}
+
+fn automatic_enabled() -> Result<bool, String> {
+    let config = super::config_handle()?;
+    config.path().ok_or(super::NO_CONFIG)?;
+    Ok(config.get().check_for_updates)
+}
+
+pub(super) fn discard_automatic_offer() {
+    if let Ok(mut state) = DISCOVERY.lock() {
+        state.opt_out();
+    }
 }
 
 #[tauri::command]
-pub(super) async fn check_for_updates() -> Result<Option<String>, String> {
-    static CHECKED: AtomicBool = AtomicBool::new(false);
-    tauri::async_runtime::spawn_blocking(|| {
-        let config = super::config_handle()?;
-        let enabled = config.path().is_some() && config.get().check_for_updates;
-        check_once(&CHECKED, enabled, || release_request().call())
+pub(super) async fn check_for_updates(manual: bool) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = if manual {
+            Source::Manual
+        } else {
+            Source::Automatic
+        };
+        check(&DISCOVERY, source, automatic_enabled, || {
+            release_request().call()
+        })
     })
     .await
     .map_err(|_| "更新を確認できません。設定を開き直してください。")?
@@ -208,9 +320,9 @@ pub(super) async fn update_status() -> Result<Option<serde_json::Value>, String>
 
 #[tauri::command]
 pub(super) fn start_update(token: String) -> Result<(), String> {
-    let config = super::config_handle()?;
-    if config.path().is_none() || !config.get().check_for_updates {
-        return Err("更新の確認が無効です。詳細設定を確認してください。".into());
+    let mut state = DISCOVERY.lock().map_err(|_| INVALID)?;
+    if !state.can_start(automatic_enabled()?) {
+        return Err("更新情報が無効です。詳細設定で更新を確認し直してください。".into());
     }
     #[cfg(target_os = "linux")]
     if kaeru_ime::admission::root().is_some() {
@@ -230,7 +342,12 @@ pub(super) fn update_ready() -> Result<(), String> {
 
 #[tauri::command]
 pub(crate) fn discard_update_offer() {
+    if let Ok(mut state) = DISCOVERY.lock() {
+        state.source = None;
+    }
     native::invalidate();
     #[cfg(target_os = "linux")]
     linux::invalidate();
+    #[cfg(windows)]
+    windows::inspect(None);
 }

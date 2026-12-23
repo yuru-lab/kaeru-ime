@@ -53,6 +53,9 @@ small { display: block; margin-top: 2px }
 fieldset, legend { padding: 0; border: 0; min-width: 0 }
 main > section, main > .group, #update:not(:empty) { margin-block: 0 22px }
 main > section:not(.group) { margin-top: 28px }
+#checkUpdates { min-width: 7.25em; color: var(--accent) }
+#checkUpdates:not(:hover) { background: var(--bg) }
+#checkResult:empty { margin: 0 }
 #update .tools { flex-wrap: nowrap; min-height: calc(3.5rem + 26px); margin: 0; padding-block: 12px; background: #eef5ff; border: 1px solid #cfe1ff }
 [data-theme=dark] #update .tools { background: #1d304a; border-color: #344d70 }
 #update strong { flex: 1; font-size: 1.08rem; overflow-wrap: anywhere }

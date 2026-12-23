@@ -34,10 +34,10 @@ stateDiagram-v2
 | State | Event | Effect |
 |---|---|---|
 | Initial | No offer or lookup failure | No inspection or notice. |
-| Initial | A newer stable release | Inspect this running Settings installation once. |
+| Initial | A newer stable release | Inspect this running Settings installation once per check. |
 | Inspect | Read error, changed file, mismatched registration or unsupported location | Unknown, keep the official link. |
 | Inspect | All facts agree | Setup or Zip. Offer only if the protected worker, identity, key and exact release assets are available. |
-| Any terminal state | Read status again | Same guidance. Closing Settings drops it. |
+| Any terminal state | Read status again | Same guidance until a fresh [update check](settings-update.md) or closure. |
 
 Inspection is synchronous on the discovery worker. No installer runs and no
 lease survives it. Concurrent changes can invalidate the result. Only the worker can advance to Applying under the [upgrade contract](ime-update.md).

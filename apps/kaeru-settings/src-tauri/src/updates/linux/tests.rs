@@ -14,6 +14,26 @@ fn guards(dir: &Path) {
 }
 
 #[test]
+fn stale_click_cannot_consume_a_replacement_offer() {
+    let mut offer = Some(Offer {
+        token: "replacement".into(),
+        version: "0.3.1".into(),
+        id: "installation".into(),
+        size: 100,
+        expires: now() + 900,
+    });
+    assert!(
+        take_offer(&mut offer, "stale").is_err(),
+        "a stale click must be rejected"
+    );
+    take_offer(&mut offer, "replacement").expect("stale click consumed the replacement offer");
+    assert!(
+        take_offer(&mut offer, "replacement").is_err(),
+        "a replay must be rejected"
+    );
+}
+
+#[test]
 fn only_unique_bounded_assets_enable_the_offer() {
     let mut assets = vec![
         Asset {
