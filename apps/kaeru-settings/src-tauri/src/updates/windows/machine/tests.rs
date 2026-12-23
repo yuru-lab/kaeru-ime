@@ -3,6 +3,12 @@ use crate::update_index::Channel::{self, WindowsSetup, WindowsZip};
 use std::cell::{Cell, RefCell};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
+fn wire(plan: &Plan, stage: &Path) -> io::Cursor<Vec<u8>> {
+    let mut bytes = Vec::new();
+    send(plan, stage, &mut bytes).unwrap();
+    io::Cursor::new(bytes)
+}
+
 fn fixture(stage: &Path, channel: Channel, bad: Option<&str>) -> Plan {
     let plan = Plan {
         channel,
@@ -61,7 +67,7 @@ fn both_modes_recheck_private_bytes_and_restore_after_a_late_failure() {
             };
             let result = run(
                 &plan,
-                d.path(),
+                &mut wire(&plan, d.path()),
                 &lease,
                 &|p| phases.borrow_mut().push(p.to_owned()),
                 |_, dir| {
@@ -73,7 +79,8 @@ fn both_modes_recheck_private_bytes_and_restore_after_a_late_failure() {
                     );
                     Ok(())
                 },
-                |cmd| {
+                |cmd, restoring| {
+                    assert_eq!(restoring, !calls.borrow().is_empty());
                     assert!(private.join("applying").exists());
                     let args: Vec<_> = cmd.get_args().collect();
                     if channel == WindowsSetup {
@@ -122,11 +129,11 @@ fn both_modes_recheck_private_bytes_and_restore_after_a_late_failure() {
             }
             assert!(run(
                 &plan,
-                d.path(),
+                &mut wire(&plan, d.path()),
                 &lease,
                 &|_| panic!("replayed a terminal transaction"),
                 |_, _| Ok(()),
-                |_| unreachable!()
+                |_, _| unreachable!()
             )
             .is_err());
         }
@@ -148,11 +155,11 @@ fn uncertain_exit_and_changed_recovery_never_launch_a_second_installer() {
         let phases = RefCell::new(Vec::new());
         let result = run(
             &plan,
-            d.path(),
+            &mut wire(&plan, d.path()),
             &lease,
             &|p| phases.borrow_mut().push(p.to_owned()),
             |_, _| Ok(()),
-            |_| {
+            |_, _| {
                 calls += 1;
                 if interrupted {
                     return Err(io::ErrorKind::TimedOut.into());
@@ -187,11 +194,11 @@ fn rejects_escaping_reserved_and_aliased_windows_paths_before_applying() {
         };
         let result = run(
             &plan,
-            d.path(),
+            &mut wire(&plan, d.path()),
             &lease,
             &|_| panic!("started unsafe ZIP {bad}"),
             |_, _| Ok(()),
-            |_| unreachable!(),
+            |_, _| unreachable!(),
         );
         assert!(result.is_err(), "ZIP accepted unsafe entry {bad}");
         assert!(!private.join("applying").exists());
@@ -210,11 +217,11 @@ fn denied_verification_and_missing_probes_never_install() {
     };
     let result = run(
         &plan,
-        d.path(),
+        &mut wire(&plan, d.path()),
         &lease,
         &|_| unreachable!(),
         |_, _| Err("bad signature".into()),
-        |_| unreachable!(),
+        |_, _| unreachable!(),
     );
     assert_eq!(result.unwrap_err(), "bad signature");
     assert!(installer::probe(d.path(), &plan.installed).is_err());
@@ -298,11 +305,11 @@ fn late_settings_failure_reinstalls_prior_files_and_restarts_once() {
     };
     let outcome = run(
         &plan,
-        d.path(),
+        &mut wire(&plan, d.path()),
         &lease,
         &|_| {},
         |_, _| Ok(()),
-        |cmd| {
+        |cmd, _| {
             install(&fs::read_to_string(cmd.get_program())?);
             Ok(true)
         },
@@ -318,23 +325,44 @@ fn late_settings_failure_reinstalls_prior_files_and_restarts_once() {
     );
 }
 
-#[cfg(windows)]
 #[test]
-fn update_scripts_parse_in_windows_powershell() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../platforms/windows");
-    let result = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        .current_dir(root)
-        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
-            foreach ($file in 'installer/post-install.ps1','scripts/install-identity.ps1','scripts/install-tsf.ps1') {
-                $errors = $null
-                $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$null, [ref]$errors)
-                if ($errors.Count) { $errors | Out-String | Write-Output; exit 1 }
-            }"#])
-        .output().unwrap();
-    assert!(
-        result.status.success(),
-        "Windows installer parsing failed. Check update switches. {} {}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
+fn bounded_wire_pair_never_accepts_truncation_or_caller_selected_paths() {
+    let d = tempfile::tempdir().unwrap();
+    let plan = fixture(d.path(), WindowsZip, None);
+    let mut bytes = vec![];
+    send(&plan, d.path(), &mut bytes).unwrap();
+    let mut malformed = bytes.clone();
+    malformed[..8].copy_from_slice(&16385u64.to_le_bytes());
+    let folder = d.path().join("test");
+    for (i, mut input) in [&bytes[..bytes.len() - 1], &malformed, &[]]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            receive(&plan, &folder.with_extension(i.to_string()), &mut input).is_err(),
+            "bad frame {i} passed, check receiver bounds"
+        );
+    }
+    receive(&plan, &folder, &mut bytes.as_slice()).unwrap();
+    assert_eq!(seal(&folder).unwrap(), seal(d.path()).unwrap());
+}
+
+#[test]
+fn recovery_rejects_substituted_index_plan_or_terminal_record() {
+    let d = tempfile::tempdir().unwrap();
+    let mut plan = fixture(d.path(), WindowsSetup, None);
+    let path = d.path();
+    let journal = serde_json::to_vec(&(&plan, seal(path).unwrap())).unwrap();
+    mark(path, "applying", &journal).unwrap();
+    assert_eq!(decision(path, &plan).unwrap(), None);
+    mark(path, "updated", &journal).unwrap();
+    assert_eq!(decision(path, &plan).unwrap(), Some(true));
+    plan.id = "another machine".into();
+    assert!(decision(path, &plan).is_err());
+    plan.id = "machine".into();
+    fs::write(path.join("prior/update-index.json"), "changed").unwrap();
+    assert!(decision(path, &plan).is_err());
+    fs::write(path.join("prior/update-index.json"), &plan.installed).unwrap();
+    mark(path, "restored", &journal).unwrap();
+    assert!(decision(path, &plan).is_err());
 }

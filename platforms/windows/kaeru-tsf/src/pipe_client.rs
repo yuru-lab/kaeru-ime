@@ -153,6 +153,10 @@ impl WorkerState {
         if until > 0 && monotonic_ms() < until {
             return false;
         }
+        if std::path::Path::new(r"C:\Program Files\KaeruIME Updater\pending").try_exists().unwrap_or(true) {
+            self.set_cooldown();
+            return false;
+        }
         if !self.ensure_io_event() {
             self.set_cooldown();
             return false;

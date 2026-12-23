@@ -2,12 +2,19 @@
 # Supports installed C:\ProgramData\KaeruIME, Release ZIP, and source repository layouts.
 param(
     [switch]$Watch,
-    [switch]$Restart
+    [switch]$Restart,
+    [switch]$ReportProcess,
+    [switch]$ProbeAssets
 )
 $ErrorActionPreference = "Stop"
 
 $DataHome = Join-Path $env:LOCALAPPDATA "KaeruIME"
 $Here = $PSScriptRoot
+
+function Test-UpdatePending {
+    return ($Here -eq "C:\ProgramData\KaeruIME" -and (Test-Path -LiteralPath "C:\Program Files\KaeruIME Updater\pending"))
+}
+if (-not $ProbeAssets -and (Test-UpdatePending)) { return }
 
 $ActiveModel = "kaeru_large"
 $Threads = 4
@@ -92,8 +99,19 @@ if (-not (Test-Path $Model)) {
     throw "Model GGUF not found at $Model (run scripts\release\download-model.ps1 first)"
 }
 
+if ($ProbeAssets) {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    [Console]::WriteLine((@{ model = $Model; lexicon = $LexDir } | ConvertTo-Json -Compress))
+    return
+}
+if (Test-UpdatePending) { return }
 $Running = Get-Process -Name "kaeru-ime" -ErrorAction SilentlyContinue
 if ($Running) {
+    if ($ReportProcess) {
+        $Session = (Get-Process -Id $PID).SessionId
+        $Running | Where-Object { $_.SessionId -eq $Session -and $_.Path -eq $Exe } | ForEach-Object { $_.Id }
+        return
+    }
     if (-not $Restart) {
         Write-Warning "Kaeru IME is already running. Finish input and exit it before starting another server."
         return
@@ -106,9 +124,16 @@ if ($Running) {
 
 $serverArgs = @("tsf-server", "--model", $Model, "--lexicon-dir", $LexDir, "--llama-dylib", $Dylib, "--threads", "$Threads", "--gpu-layers", "$GpuLayers")
 
+if ($ReportProcess) {
+    $serverArgs = $serverArgs | ForEach-Object { '"' + $_ + '"' }
+    $proc = Start-Process -FilePath $Exe -ArgumentList $serverArgs -WorkingDirectory $WorkDir -WindowStyle Hidden -PassThru
+    $proc.Id
+    return
+}
+
 if ($Watch) {
     Write-Host "[WATCH] Starting Kaeru IME tsf-server watchdog on \\.\pipe\kaeru-ime-v2" -ForegroundColor Cyan
-    while ($true) {
+    while (-not (Test-UpdatePending)) {
         $proc = Start-Process -FilePath $Exe `
             -ArgumentList $serverArgs `
             -WorkingDirectory $WorkDir `

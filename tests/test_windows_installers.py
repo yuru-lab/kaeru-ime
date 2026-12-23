@@ -22,6 +22,14 @@ class WindowsInstallers(unittest.TestCase):
         settings = (ROOT / "apps/kaeru-settings/src-tauri/src/lib.rs").read_text()
         self.assertIn('"-Restart"', settings)
 
+    def test_pending_update_blocks_server_before_config_and_watch_relaunch(self):
+        launcher = (WIN / "scripts/start-kaeru-server.ps1").read_text(encoding="utf-8-sig")
+        self.assertLess(launcher.index("if (-not $ProbeAssets"), launcher.index("$CfgFile"))
+        self.assertIn("while (-not (Test-UpdatePending))", launcher)
+        self.assertLess(launcher.index("if ($ProbeAssets)"), launcher.index("Start-Process"))
+        entry = (ROOT / "src/main.rs").read_text()
+        self.assertLess(entry.index("tsf_server::pending()"), entry.index("let result = run_ime("))
+
     def test_both_distributions_ship_the_identity_check(self):
         for name in ("package-windows", "build-windows-installer"):
             script = (ROOT / f"scripts/release/{name}.ps1").read_text()
@@ -44,3 +52,13 @@ class WindowsInstallers(unittest.TestCase):
         self.assertIn("if ($UpdateOnly -and -not $IsReleasePack)", archive)
         self.assertLess(archive.index("if ($UpdateOnly)"), archive.index('Write-Host "[3/6]'))
         self.assertIn("return", archive.split("if ($UpdateOnly)")[-1].split('Write-Host "[3/6]')[0])
+
+    def test_worker_is_machine_owned_and_preflight_rejects_competing_installers(self):
+        identity = (WIN / "scripts/install-identity.ps1").read_text()
+        self.assertIn(r"C:\Program Files\KaeruIME Updater", identity)
+        self.assertIn("worker.exe", identity)
+        self.assertIn("UpdateId", identity)
+        self.assertIn("$RequireRecord -ne", identity)
+        self.assertIn("InitializeUninstall", (WIN / "installer/kaeru-ime.iss").read_text())
+        uninstall = (WIN / "scripts/uninstall-tsf.ps1").read_text(encoding="utf-8-sig")
+        self.assertLess(uninstall.index("pending"), uninstall.index("Stop-Process"))

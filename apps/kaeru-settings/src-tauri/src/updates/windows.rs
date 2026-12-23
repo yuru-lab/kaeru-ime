@@ -1,8 +1,11 @@
-// Machine activation remains isolated until a protected all-session worker exists.
-#[cfg(test)]
 mod installer;
-#[cfg(test)]
 mod machine;
+#[cfg(windows)]
+mod restart;
+#[cfg(windows)]
+mod worker;
+#[cfg(windows)]
+pub(super) use worker::{apply, entry, identify, prior_receipt, retained, worker_path};
 
 use crate::update_index::Channel::{self, WindowsSetup, WindowsZip};
 use ring::digest::{Context, SHA256};
@@ -162,6 +165,7 @@ mod tests {
         for file in [
             "scripts/install-identity.ps1",
             "scripts/install-tsf.ps1",
+            "scripts/uninstall-tsf.ps1",
             "scripts/start-kaeru-server.ps1",
             "installer/post-install.ps1",
         ] {

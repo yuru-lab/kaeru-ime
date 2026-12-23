@@ -152,7 +152,7 @@ eligibility before discovery, before download and again at the handoff.
 | Preparing | Click with that token | Consume once. Pass the immutable plan over a private pipe. Fetch signed rollback material and the exact target into private staging. No URL, command or path comes from the UI. |
 | Waiting | Both versions verified | Keep edits available until clean. Freeze the initiating view and release its lease before acknowledging. Loss of the view or a timeout before acknowledgement cancels the handoff. |
 | Applying | Worker receives acknowledgement | Recheck both versions and the installation. The OS adapter independently authorizes the operation, drains other clients and owns persistent recovery. Disconnecting the UI cannot cancel a mutation. |
-| Restarting | The OS adapter verifies activation and restarts the IME | Relaunch an open Settings window once at its original path. Suppress another discovery on the first page. |
+| Restarting | The OS adapter verifies activation and restarts the IME | On Windows a separate versioned worker requests exit only after OS consent and takes responsibility for relaunch in the original session. Elsewhere relaunch an open Settings window once at its original path. Suppress another discovery on the first page. |
 | Error | Preparation stopped or the old installation is healthy | Restore admission before edits. A new offer requires a fresh launch. |
 | Repair | Uncertain outcome after handoff or failed admission | Keep edits blocked and the official recovery link available. |
 
@@ -161,7 +161,27 @@ must independently establish current package identity and version, lock the
 installation, import bounded bytes into protected storage and repeat signature
 verification. A platform without these guarantees stays on manual updates.
 The initial bootstrap requires fresh signatures for both versions. A retained
-installation must never silently revert to bootstrap.
+installation must never silently revert to bootstrap. The protected receipt
+and cached directory must either both be present or both be absent. Recheck
+the retained index hash, version, identity and channel before using it.
+Only a protected pending transaction with a matching seal over the plan
+and both signed indexes may recover when the offer has expired. Recovery
+can verify the installed target or restore the prior version. It cannot
+authorize a fresh installation of the target.
+
+## Windows retirement and restart
+
+The desktop worker waits outside the installation. An exclusive updater
+publishes a protected pending directory before admission closes. New pipe
+connections stop on the background thread. Connected clients finish normally.
+A wake-up connection lets the server leave its blocking accept only once
+all clients have gone, commits and learning have drained and statistics
+are flushed. Contention must stop the installer before replacement.
+During the transaction the original desktop account checks the engine
+in a disposable profile with the installed model and lexicon. On success
+or verified restoration, the worker starts the registered server once,
+checks its new pipe against the launched process, and reopens Settings.
+A startup failure needs repair and never schedules another installation.
 
 ## Linux archive implementation contract
 
@@ -245,6 +265,6 @@ must be avoided during repair.
 | Ground | Kind | Ref | Reconsider when |
 |---|---|---|---|
 | Keep the user's install method and require a click | Requirement | [#37](https://github.com/yuru-lab/kaeru-ime/issues/37) | The supported channels change |
-| The updating process must survive replacing Settings | Installer behavior | [Windows Setup](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/windows/installer/kaeru-ime.iss#L107-L132) | The OS provides an atomic whole-IME replacement |
+| The updating process must survive replacing Settings | Installer behavior | [Windows Setup](https://github.com/yuru-lab/kaeru-ime/blob/200ec611638bbcabe00730fb0ee2d3cbe95528d7/platforms/windows/scripts/install-identity.ps1#L32-L50) | The OS provides an atomic whole-IME replacement |
 | Package verification precedes publication, local activation still needs evidence | Release policy | [Release verification](release-quality.md) | Distribution supplies equivalent installation and rollback guarantees |
 | Linux can acquire its original package only after an explicit click when it was not retained | Owner decision | [#41](https://github.com/yuru-lab/kaeru-ime/issues/41#issuecomment-7964829514) | Both installers provide verified recovery bytes |

@@ -33,15 +33,45 @@ if ($null -ne $Record) {
         throw "Installation method or directory differs from the machine record. Use the original installer."
     }
 }
+$Updater = "C:\Program Files\KaeruIME Updater"
+function Assert-Protected([string]$Path) {
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Link at $Path. Repair the machine installation before retrying."
+    }
+    $acl = Get-Acl -LiteralPath $Path
+    $trusted = "S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+        throw "Unexpected owner for $Path. Restore administrator ownership before retrying."
+    }
+    foreach ($entry in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $sid = $entry.IdentityReference.Value
+        if ($entry.AccessControlType -ne 'Allow' -or $sid -in $trusted) { continue }
+        if ($sid -eq "S-1-3-0" -and ($entry.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+        if ($entry.FileSystemRights -band 0x500D0156) {
+            throw "Non-administrator write access to $Path. Repair machine permissions before retrying."
+        }
+    }
+}
 if (-not $Version) {
+    if ($RequireRecord -ne (Test-Path -LiteralPath "$Updater\pending" -PathType Container)) {
+        throw "Update gate differs from requested operation. Finish or recover the current update first."
+    }
+    if (-not (Test-Path -LiteralPath $Root)) {
+        # Do not inherit ProgramData's create rights on a new machine installation.
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetSecurityDescriptorSddlForm("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)")
+        if ($PSVersionTable.PSEdition -eq "Core") {
+            [System.IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Root), $acl)
+        } else {
+            [System.IO.Directory]::CreateDirectory($Root, $acl) | Out-Null
+        }
+    }
     if ($Channel -eq "WindowsSetup" -and -not $Setup -and (Test-Path -LiteralPath $Dll)) {
         throw "Existing TSF DLL without Setup registration. Check the original installation method."
     }
     foreach ($Path in @($Root) + @($Files | ForEach-Object { Join-Path $Root $_ })) {
         if (-not (Test-Path -LiteralPath $Path)) { continue }
-        if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw "Unexpected link at $Path. Repair the installation before retrying."
-        }
+        Assert-Protected $Path
         if ($Path -ne $Root) {
             try { [IO.File]::Open($Path, 'Open', 'ReadWrite', 'None').Dispose() }
             catch { throw "Cannot replace $Path. Finish input and close Kaeru and affected clients before retrying. $_" }
@@ -62,6 +92,24 @@ $Hashes = foreach ($File in $Files) {
 }
 if ($Hashes.Count -ne $Files.Count -or ($Hashes -notmatch '^[0-9A-F]{64}$')) {
     throw "Missing installation hashes. Check all three Kaeru binaries and retry."
+}
+$WorkerHome = Join-Path $Updater $Version
+$Worker = Join-Path $WorkerHome "worker.exe"
+foreach ($Folder in $Updater,$WorkerHome) {
+    if (-not (Test-Path -LiteralPath $Folder)) { New-Item -ItemType Directory -Path $Folder | Out-Null }
+    Assert-Protected $Folder
+}
+Assert-Protected $Root
+Assert-Protected (Join-Path $Root "kaeru-settings.exe")
+if (-not (Test-Path -LiteralPath $Worker)) {
+    [IO.File]::Copy((Join-Path $Root "kaeru-settings.exe"), $Worker, $false)
+}
+Assert-Protected $Worker
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Worker).Hash -ne $Hashes[1]) {
+    throw "Installed update worker differs from Settings. Restore the official package."
+}
+if (-not $Record -or -not [Microsoft.Win32.Registry]::GetValue($Key, "UpdateId", $null)) {
+    [Microsoft.Win32.Registry]::SetValue($Key, "UpdateId", [guid]::NewGuid().ToString("N"))
 }
 $Json = [ordered]@{ channel=$Channel; version=$Version; root=$Root; hashes=$Hashes } | ConvertTo-Json -Compress
 [Microsoft.Win32.Registry]::SetValue($Key, "Installation", $Json)

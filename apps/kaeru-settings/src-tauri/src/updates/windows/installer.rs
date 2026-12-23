@@ -96,6 +96,15 @@ pub(super) fn unpack(source: &Path, dest: &Path, version: &str) -> io::Result<()
 }
 
 pub(super) fn command(channel: Channel, dir: &Path, version: &str) -> io::Result<Command> {
+    restore_command(channel, dir, version, "unpacked")
+}
+
+pub(super) fn restore_command(
+    channel: Channel,
+    dir: &Path,
+    version: &str,
+    generation: &str,
+) -> io::Result<Command> {
     let path = dir.join(package(channel, version)?);
     let mut command = if channel == WindowsSetup {
         let mut cmd = Command::new(path);
@@ -108,7 +117,7 @@ pub(super) fn command(channel: Channel, dir: &Path, version: &str) -> io::Result
         ]);
         cmd
     } else {
-        let dest = dir.join("unpacked");
+        let dest = dir.join(generation);
         unpack(&path, &dest, version)?;
         let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
         cmd.args([

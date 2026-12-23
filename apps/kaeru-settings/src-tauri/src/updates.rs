@@ -1,7 +1,6 @@
 use kaeru_ime::VERSION;
 use semver::Version;
 use serde::Deserialize;
-#[cfg(any(unix, test))]
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,21 +12,10 @@ mod archive;
 mod deb;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(unix)]
 mod native;
-#[cfg(unix)]
 mod transfer;
-#[cfg(unix)]
 pub(crate) use native::startup;
-#[cfg(windows)]
-pub(crate) fn startup() -> Result<(), String> {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--kaeru-probe")) {
-        return probe();
-    }
-    Ok(())
-}
 const INVALID: &str = "更新の確認に失敗しました。設定を開き直してください。";
-#[cfg(any(unix, test))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
@@ -84,7 +72,6 @@ pub(crate) mod linux;
 #[cfg(any(windows, all(test, target_os = "linux")))]
 mod windows;
 
-#[cfg(unix)]
 #[derive(Deserialize)]
 struct Asset {
     name: String,
@@ -96,7 +83,6 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
-    #[cfg(unix)]
     #[serde(default)]
     assets: Vec<Asset>,
 }
@@ -134,7 +120,6 @@ fn newer_release(current: &str, mut response: ureq::http::Response<ureq::Body>) 
         && latest.cmp_precedence(&installed).is_gt())
     .then(|| latest.to_string());
     if let Some(version) = &available {
-        #[cfg(unix)]
         native::offer(version, &release.assets);
         #[cfg(target_os = "linux")]
         linux::offer(version, &release.assets);
@@ -207,7 +192,6 @@ mod tests;
 #[tauri::command]
 pub(super) async fn update_status() -> Result<Option<serde_json::Value>, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        #[cfg(unix)]
         if let Some(value) = native::status()? {
             return Ok(Some(value));
         }
@@ -232,13 +216,7 @@ pub(super) fn start_update(token: String) -> Result<(), String> {
     if kaeru_ime::admission::root().is_some() {
         return linux::start(&token);
     }
-    #[cfg(unix)]
-    return native::start(&token);
-    #[cfg(windows)]
-    {
-        let _ = token;
-        Err(INVALID.into())
-    }
+    native::start(&token)
 }
 
 #[tauri::command]
@@ -247,15 +225,11 @@ pub(super) fn update_ready() -> Result<(), String> {
     if kaeru_ime::admission::root().is_some() {
         return linux::ready();
     }
-    #[cfg(unix)]
-    return native::ready();
-    #[cfg(windows)]
-    Err(INVALID.into())
+    native::ready()
 }
 
 #[tauri::command]
 pub(crate) fn discard_update_offer() {
-    #[cfg(unix)]
     native::invalidate();
     #[cfg(target_os = "linux")]
     linux::invalidate();

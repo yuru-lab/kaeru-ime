@@ -104,6 +104,12 @@ Type: files; Name: "{app}\kaeru_tsf.dll.old*"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+function InitializeUninstall(): Boolean;
+begin
+  Result := not DirExists('C:\Program Files\KaeruIME Updater\pending');
+  if not Result then MsgBox('Finish or recover the current Kaeru update before uninstalling.', mbError, MB_OK);
+end;
+
 function Updating: Boolean;
 begin
   Result := ExpandConstant('{param:KAERUUPDATE|0}') = '1';

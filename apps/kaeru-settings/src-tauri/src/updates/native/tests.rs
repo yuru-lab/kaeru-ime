@@ -82,6 +82,7 @@ fn signed_pair_and_offer_sizes_gate_every_handoff() {
         Channel::LinuxDeb,
         Channel::WindowsSetup,
         Channel::WindowsZip,
+        Channel::MacArchive,
         Channel::Homebrew,
     ] {
         let mut req = example(channel);
@@ -120,28 +121,48 @@ fn signed_pair_and_offer_sizes_gate_every_handoff() {
         );
         let stage = tempfile::tempdir().unwrap();
         fetch(None, get, &req, stage.path(), public, &notify).unwrap();
-        verify_with(&req.plan, stage.path(), public).unwrap();
+        verify_with(&req.plan, stage.path(), public, None).unwrap();
         assert!(events
             .borrow()
             .iter()
             .any(|e| e["phase"] == "download" && e["percent"] == 100));
         let prior = stage.path().join("prior");
         requests.borrow_mut().clear();
+        let digest = hex::encode(digest::digest(
+            &digest::SHA256,
+            &fs::read(prior.join(INDEX)).unwrap(),
+        ));
+        let receipt =
+            update_index::Receipt::retained(&req.plan.id, channel, &req.plan.installed, &digest);
+        let other =
+            update_index::Receipt::retained("wrong install", channel, &req.plan.installed, &digest);
+        assert!(
+            verify_with(&req.plan, stage.path(), public, Some(&other)).is_err(),
+            "a signed cache from another installation was accepted"
+        );
         let cached = tempfile::tempdir().unwrap();
-        fetch(Some(&prior), get, &req, cached.path(), public, &notify).unwrap();
+        fetch(
+            Some((&prior, &receipt)),
+            get,
+            &req,
+            cached.path(),
+            public,
+            &notify,
+        )
+        .unwrap();
         assert!(
             requests.borrow().iter().all(|(tag, _)| tag == "v0.3.1"),
             "cached version was sent over the network"
         );
         fs::write(stage.path().join("target").join(&package), "other").unwrap();
         assert!(
-            verify_with(&req.plan, stage.path(), public).is_err(),
+            verify_with(&req.plan, stage.path(), public, None).is_err(),
             "modified target accepted"
         );
         req.sizes[0] += 1;
         requests.borrow_mut().clear();
         assert!(fetch(
-            Some(&prior),
+            Some((&prior, &receipt)),
             get,
             &req,
             tempfile::tempdir().unwrap().path(),
@@ -157,7 +178,7 @@ fn signed_pair_and_offer_sizes_gate_every_handoff() {
         fs::write(prior.join(SIGNATURE), "broken").unwrap();
         requests.borrow_mut().clear();
         assert!(fetch(
-            Some(&prior),
+            Some((&prior, &receipt)),
             get,
             &req,
             tempfile::tempdir().unwrap().path(),
@@ -172,6 +193,7 @@ fn signed_pair_and_offer_sizes_gate_every_handoff() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn replacing_the_view_drops_only_the_pre_activation_pipe() {
     let mut child = Command::new("/bin/cat")

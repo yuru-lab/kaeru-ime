@@ -648,7 +648,7 @@ pub struct Learning {
     data: Data,
     path: Option<PathBuf>,
     writer: Option<Writer>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     retiring: Vec<thread::JoinHandle<()>>,
     generation: u64,
     retry: Option<std::time::Instant>,
@@ -661,7 +661,7 @@ impl Default for Learning {
             data: Data::default(),
             path: None,
             writer: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             retiring: Vec::new(),
             generation: 0,
             retry: None,
@@ -669,7 +669,7 @@ impl Default for Learning {
     }
 }
 impl Learning {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn writes_drained(&self) -> bool {
         self.retiring.iter().all(thread::JoinHandle::is_finished)
             && self
@@ -774,12 +774,12 @@ impl Learning {
             self.data = Data::default();
             if let Some(mut writer) = self.writer.take() {
                 // Closing the channel is enough. Never join a key-service call on input.
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 {
                     self.retiring.retain(|t| !t.is_finished());
                     self.retiring.extend(writer.worker.take());
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", windows)))]
                 writer.worker.take();
             }
             return;
