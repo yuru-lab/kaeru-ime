@@ -9,7 +9,7 @@ only the artifacts from successful jobs.
 Dispatch → Build → Install or extract → Check basic functions → Measure → Pass
              ↘             ↓                   ↓                 ↙
                                   Fail
-Pass on all three platforms → Verify release files → Publish
+Pass on all three platforms → Verify release files → Sign and verify → Publish
 ```
 
 | State | Event and guard | Next | Work and cleanup |
@@ -21,10 +21,11 @@ Pass on all three platforms → Verify release files → Publish
 | Check basic functions | Ready, known conversion, edits and direct typing succeed | Measure | Send fixed test inputs in independent contexts |
 | Measure | All samples received and limits met | Pass | Finish the child and save the report |
 | Any active check | Missing input, timeout, failed assertion, unexpected exit or missing evidence | Fail | Stop the child, retain diagnostics, block publication |
-| Pass | All three jobs successful, `publish` on | Verify release files | Collect the three sets of artifacts |
-| Pass | `publish` off | End | Keep the workflow artifacts. Do not create a release |
-| Verify release files | All expected files and checksums match | Publish | Publish from the tested revision |
-| Verify release files | Any failure | Fail | Do not create a release |
+| Pass | All three jobs successful, `publish` on for main | Verify release files | Collect the three sets of artifacts |
+| Pass | `publish` off or another ref | End | Keep the workflow artifacts. Do not create a release |
+| Verify release files | All reports, files and checksums match | Sign and verify | Generate the Cask and index from these packages |
+| Sign and verify | Ed25519 signature verifies under the key pinned at build time | Publish | Create a new release with the packages, checksums, Cask, index and signature |
+| Verify release files or Sign and verify | Any failure | Fail | Do not create a release |
 
 ## Invariants and evidence
 
