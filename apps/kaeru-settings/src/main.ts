@@ -750,9 +750,10 @@ async function updateState(command: string, args?: Record<string, unknown>) {
   return true;
 }
 
-async function save(config: UserConfig, message = "保存しました") {
+async function save(config: UserConfig, message?: string) {
   if (!state) return;
-  if (await updateState("save_config", { config, previous: state.config })) notify(message);
+  const updated = await updateState("save_config", { config, previous: state.config });
+  if (updated && message) notify(message);
 }
 
 async function change(control: HTMLInputElement | HTMLSelectElement) {

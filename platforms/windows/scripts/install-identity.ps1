@@ -36,7 +36,8 @@ if ($null -ne $Record) {
     }
 }
 $Updater = "C:\Program Files\KaeruIME Updater"
-function Assert-Protected([string]$Path) {
+function Assert-Protected([string]$Path, [switch]$DetectLegacy) {
+    $legacy = $false
     if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Link at $Path. Repair the machine installation before retrying."
     }
@@ -50,13 +51,44 @@ function Assert-Protected([string]$Path) {
         if ($entry.AccessControlType -ne 'Allow' -or $sid -in $trusted) { continue }
         if ($sid -eq "S-1-3-0" -and ($entry.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
         if ($entry.FileSystemRights -band 0x500D0156) {
+            if ($DetectLegacy -and $sid -eq "S-1-5-32-545" -and $entry.IsInherited -and
+                $entry.FileSystemRights -eq "Write" -and $entry.InheritanceFlags -eq "ContainerInherit" -and
+                $entry.PropagationFlags -eq "None") {
+                $legacy = $true
+                continue
+            }
             throw "Non-administrator write access to $Path. Repair machine permissions before retrying."
         }
     }
+    if ($DetectLegacy) { return $legacy }
 }
 if (-not $Version) {
+    # Setup hides the PowerShell console. Report the failed check to its localized dialog.
+    trap {
+        if ($Channel -eq "WindowsSetup") {
+            [Console]::Error.WriteLine($_.Exception.Message)
+            exit $checkCode
+        }
+        break
+    }
+    $checkCode = 20
     if ($RequireRecord -ne (Test-Path -LiteralPath "$Updater\pending" -PathType Container)) {
         throw "Update gate differs from requested operation. Finish or recover the current update first."
+    }
+    $checkCode = 21
+    $paths = $Files | ForEach-Object { Join-Path $Root $_ }
+    $unregistered = $Channel -in "WindowsSetup","WindowsZip" -and -not $RequireRecord -and
+        $null -eq $Record -and -not $Setup -and -not $Registered -and -not $Active
+    if ($unregistered -and (Test-Path -LiteralPath $Root) -and (Assert-Protected $Root -DetectLegacy)) {
+        # Never bless or reuse files from a previously writable directory.
+        if ($paths | Where-Object { Test-Path -LiteralPath $_ }) {
+            throw "Found Kaeru binaries in an unprotected directory. Repair the original installation first."
+        }
+        $backup = "$Root.legacy-$([guid]::NewGuid().ToString('N'))"
+        $checkCode = 22
+        [IO.Directory]::Move($Root, $backup)
+        $checkCode = 21
+        Write-Host "Preserved the old installation directory at $backup"
     }
     if (-not (Test-Path -LiteralPath $Root)) {
         # Do not inherit ProgramData's create rights on a new machine installation.
@@ -68,16 +100,17 @@ if (-not $Version) {
             [System.IO.Directory]::CreateDirectory($Root, $acl) | Out-Null
         }
     }
+    Assert-Protected $Root
     if ($Channel -eq "WindowsSetup" -and -not $Setup -and (Test-Path -LiteralPath $Dll)) {
         throw "Existing TSF DLL without Setup registration. Check the original installation method."
     }
-    foreach ($Path in @($Root) + @($Files | ForEach-Object { Join-Path $Root $_ })) {
+    foreach ($Path in $paths) {
         if (-not (Test-Path -LiteralPath $Path)) { continue }
         Assert-Protected $Path
-        if ($Path -ne $Root) {
-            try { [IO.File]::Open($Path, 'Open', 'ReadWrite', 'None').Dispose() }
-            catch { throw "Cannot replace $Path. Finish input and close Kaeru and affected clients before retrying. $_" }
-        }
+        $checkCode = 23
+        try { [IO.File]::Open($Path, 'Open', 'ReadWrite', 'None').Dispose() }
+        catch { throw "Cannot replace $Path. Finish input and close Kaeru and affected clients before retrying. $_" }
+        $checkCode = 21
     }
     return
 }
