@@ -161,7 +161,13 @@ must independently establish current package identity and version, lock the
 installation, import bounded bytes into protected storage and repeat signature
 verification. A platform without these guarantees stays on manual updates.
 The initial bootstrap requires fresh signatures for both versions. A retained
-installation must never silently revert to bootstrap.
+installation must never silently revert to bootstrap. The protected receipt
+and cached directory must either both be present or both be absent. Recheck
+the retained index hash, version, identity and channel before using it.
+Only a protected pending transaction with a matching seal over the plan
+and both signed indexes may recover when the offer has expired. Recovery
+can verify the installed target or restore the prior version. It cannot
+authorize a fresh installation of the target.
 
 ## Linux archive implementation contract
 

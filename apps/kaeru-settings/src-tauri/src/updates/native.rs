@@ -74,6 +74,7 @@ fn package_index(
     plan: &Plan,
     key: &[u8],
     prior: bool,
+    receipt: Option<&update_index::Receipt>,
 ) -> Result<update_index::VerifiedIndex, String> {
     if !dir.symlink_metadata().map_err(disk)?.is_dir() {
         return Err(INVALID.into());
@@ -89,7 +90,9 @@ fn package_index(
     };
     let tag = format!("v{}", plan.target);
     let now = UNIX_EPOCH.elapsed().map_err(|_| INVALID)?.as_secs();
-    let purpose = if prior {
+    let purpose = if let Some(prior) = receipt {
+        Purpose::Recovery { prior }
+    } else if prior {
         Purpose::Bootstrap {
             installed: &plan.installed,
             now,
@@ -112,10 +115,15 @@ fn package_index(
     .map_err(|_| "配布物の署名・有効期限・版を確認できません。公式ページをご確認ください。".into())
 }
 
-fn verify_with(plan: &Plan, stage: &Path, key: &[u8]) -> Result<(), String> {
+fn verify_with(
+    plan: &Plan,
+    stage: &Path,
+    key: &[u8],
+    retained: Option<&update_index::Receipt>,
+) -> Result<(), String> {
     for (name, prior) in [("prior", true), ("target", false)] {
         let dir = stage.join(name);
-        package_index(&dir, plan, key, prior)?
+        package_index(&dir, plan, key, prior, retained.filter(|_| prior))?
             .verify_staged(|file| regular(&dir.join(file)))
             .map_err(|_| {
                 "更新ファイルの内容が署名済みの記録と一致しません。再取得してください。"
@@ -125,7 +133,32 @@ fn verify_with(plan: &Plan, stage: &Path, key: &[u8]) -> Result<(), String> {
 }
 
 pub(super) fn verify_pair(plan: &Plan, stage: &Path) -> Result<(), String> {
-    verify_with(plan, stage, &key()?)
+    verify_with(
+        plan,
+        stage,
+        &key()?,
+        platform::prior_receipt(plan)?.as_ref(),
+    )
+}
+
+// Only for a protected pending directory after the OS helper checks its seal.
+#[cfg(target_os = "linux")]
+pub(super) fn verify_recovery_pair(plan: &Plan, stage: &Path) -> Result<(), String> {
+    let key = key()?;
+    for (name, version) in [("prior", &plan.installed), ("target", &plan.target)] {
+        let dir = stage.join(name);
+        let mut bytes = Vec::new();
+        regular(&dir.join(INDEX))
+            .map_err(disk)?
+            .take(INDEX_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(disk)?;
+        let hash = hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes));
+        let known = update_index::Receipt::retained(&plan.id, plan.channel, version, &hash);
+        package_index(&dir, plan, &key, name == "prior", Some(&known))?
+            .verify_staged(|file| regular(&dir.join(file)))?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,7 +169,7 @@ struct Request {
 }
 
 fn fetch(
-    retained: Option<&Path>,
+    retained: Option<(&Path, &update_index::Receipt)>,
     get: impl Fn(&Path, &str, &str, u64, &dyn Fn(u64, u64)) -> Result<(), String>,
     request: &Request,
     stage: &Path,
@@ -152,7 +185,7 @@ fn fetch(
         fs::create_dir(&dir).map_err(disk)?;
         let source = retained.filter(|_| folder == "prior");
         let load = |name: &str, limit: u64, progress: &dyn Fn(u64, u64)| {
-            let Some(root) = source else {
+            let Some((root, _)) = source else {
                 return get(&dir, &format!("v{version}"), name, limit, progress);
             };
             let mut file = regular(&root.join(name)).map_err(disk)?.take(limit + 1);
@@ -166,7 +199,13 @@ fn fetch(
         notify(json!({"phase":phase}));
         load(INDEX, INDEX_LIMIT, &|_, _| {})?;
         load(SIGNATURE, 64, &|_, _| {})?;
-        let index = package_index(&dir, plan, key, folder == "prior")?;
+        let index = package_index(
+            &dir,
+            plan,
+            key,
+            folder == "prior",
+            source.map(|(_, receipt)| receipt),
+        )?;
         if folder == "target"
             && !index
                 .files()
@@ -227,10 +266,13 @@ fn worker() -> Result<(), String> {
         event["transaction"] = json!(plan.token);
         let _ = writeln!(io::stdout().lock(), "{event}");
     };
-    #[cfg(target_os = "linux")]
-    let retained: Option<PathBuf> = None;
+    let retained = platform::retained()?;
+    let receipt = platform::prior_receipt(plan)?;
+    if retained.is_some() != receipt.is_some() {
+        return Err(INVALID.into());
+    }
     fetch(
-        retained.as_deref(),
+        retained.as_deref().zip(receipt.as_ref()),
         transfer::get,
         &request,
         stage.path(),
@@ -270,7 +312,7 @@ enum Session {
         progress: Value,
         ready: Option<ChildStdin>,
     },
-    Restart(PathBuf, String),
+    Restart(PathBuf, String, bool),
     Finished(Value),
 }
 static SESSION: Mutex<Session> = Mutex::new(Session::Idle);
@@ -336,9 +378,16 @@ pub(super) fn status() -> Result<Option<Value>, String> {
         }
         Session::Offered(..) => Some(json!({"phase":"unavailable","message":INVALID})),
         Session::Running { progress, .. } | Session::Finished(progress) => Some(progress.clone()),
-        Session::Restart(exe, version) => {
+        Session::Restart(exe, version, restored) => {
             let mut command = Command::new(exe);
-            command.args(["--kaeru-native-updated", version]);
+            command.args([
+                if *restored {
+                    "--kaeru-native-restored"
+                } else {
+                    "--kaeru-native-updated"
+                },
+                version,
+            ]);
             use std::os::unix::process::CommandExt;
             let error = command.exec();
             let result = json!({"phase":"repair","message":format!("設定を再起動できません（{error}）。設定を開き直してください。")});
@@ -385,7 +434,7 @@ pub(super) fn start(token: &str) -> Result<(), String> {
     std::thread::spawn(move || {
         let mut message = INVALID.to_string();
         let mut repair = false;
-        let mut restarting = false;
+        let mut terminal = None;
         for line in BufReader::new(output).lines().map_while(Result::ok) {
             let Ok(event) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -404,7 +453,11 @@ pub(super) fn start(token: &str) -> Result<(), String> {
                 break;
             };
             repair |= event["phase"] == "repair";
-            restarting = event["phase"] == "restarting";
+            terminal = match event["phase"].as_str() {
+                Some("restored") => Some(true),
+                Some("restarting") => Some(false),
+                _ => None,
+            };
             if !repair {
                 *progress = event;
             }
@@ -417,9 +470,20 @@ pub(super) fn start(token: &str) -> Result<(), String> {
             return;
         };
         let released = ready.is_none();
-        if released && restarting && !repair && result.as_ref().is_ok_and(|s| s.success()) {
-            *state = Session::Restart(exe, req.plan.target);
-            return;
+        if let Some(restored) = terminal {
+            if released
+                && !repair
+                && result.as_ref().ok().and_then(|s| s.code()) == Some(i32::from(restored))
+            {
+                let version = if restored {
+                    req.plan.installed
+                } else {
+                    req.plan.target
+                };
+                *state = Session::Restart(exe, version, restored);
+                return;
+            }
+            repair = true;
         }
         if released
             && (result.as_ref().ok().and_then(|s| s.code()) != Some(1)
@@ -475,12 +539,16 @@ pub(crate) fn startup() -> Result<(), String> {
             }
             std::process::exit(0)
         }
-        Some("--kaeru-native-updated") => {
+        Some(mode @ ("--kaeru-native-updated" | "--kaeru-native-restored")) => {
             if std::env::args_os().nth(2).as_deref() != Some(std::ffi::OsStr::new(VERSION)) {
                 return Err(INVALID.into());
             }
             *SESSION.lock().map_err(|_| INVALID)? = Session::Finished(
-                json!({"phase":"done","message":format!("Kaeru IME {VERSION} に更新しました")}),
+                if mode == "--kaeru-native-restored" {
+                    json!({"phase":"error","message":format!("更新に失敗したため {VERSION} に戻しました。設定を開き直して再試行してください。")})
+                } else {
+                    json!({"phase":"done","message":format!("Kaeru IME {VERSION} に更新しました")})
+                },
             );
         }
         _ => {}
