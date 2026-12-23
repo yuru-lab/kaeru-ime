@@ -1,3 +1,5 @@
+use super::Asset;
+use crate::update_index::Channel;
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -9,6 +11,25 @@ pub(super) const SIGNATURE: &str = "update-index.sig";
 pub(super) const INDEX_LIMIT: u64 = 16 * 1024;
 const INVALID: &str = "配布物のサイズが一致しません。公式の配布物を確認してください。";
 const NETWORK: &str = "GitHub から配布物を取得できません。通信環境を確認して再試行してください。";
+
+pub(super) fn sizes(channel: Channel, version: &str, assets: &[Asset]) -> Option<Vec<u64>> {
+    let unique = |name: &str, max: u64| {
+        let mut iter = assets.iter().filter(|a| a.name == name);
+        let n = iter.next()?.size;
+        (iter.next().is_none() && (1..=max).contains(&n)).then_some(n)
+    };
+    unique(INDEX, INDEX_LIMIT)?;
+    if unique(SIGNATURE, 64)? != 64 {
+        return None;
+    }
+    let size = |kind: Channel| unique(&kind.target(version).3, kind.max_size());
+    let package = size(channel)?;
+    Some(if channel == Channel::Homebrew {
+        vec![size(Channel::MacArchive)?, package]
+    } else {
+        vec![package]
+    })
+}
 
 fn disk(e: io::Error) -> String {
     format!("更新ファイルを確認できません ({e})。権限と空き容量を確認してください。")

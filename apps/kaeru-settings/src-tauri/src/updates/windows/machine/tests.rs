@@ -1,5 +1,6 @@
 use super::*;
 use crate::update_index::Channel::{self, WindowsSetup, WindowsZip};
+use crate::updates::native::settings_command;
 use std::cell::{Cell, RefCell};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
@@ -162,7 +163,19 @@ fn uncertain_exit_and_changed_recovery_never_launch_a_second_installer() {
             |_, _| {
                 calls += 1;
                 if interrupted {
-                    return Err(io::ErrorKind::TimedOut.into());
+                    #[cfg(windows)]
+                    let mut cmd = Command::new("powershell.exe");
+                    #[cfg(windows)]
+                    cmd.args(["-NoProfile", "-Command", "$null = [Console]::ReadLine()"]);
+                    #[cfg(unix)]
+                    let mut cmd = Command::new("cat");
+                    let mut child = cmd.stdin(std::process::Stdio::piped()).spawn()?;
+                    let result =
+                        installer::wait_for_exit(&mut child, std::time::Duration::from_millis(50));
+                    assert_eq!(result.as_ref().unwrap_err().kind(), io::ErrorKind::TimedOut);
+                    assert!(child.try_wait()?.is_none());
+                    assert!(child.wait()?.success());
+                    return result.map(|status| status.success());
                 }
                 fs::write(private.join("prior/update-index.json"), "substitution")?;
                 Ok(false)
@@ -244,7 +257,10 @@ fn late_settings_failure_reinstalls_prior_files_and_restarts_once() {
             let root = exe.parent().unwrap();
             let version = fs::read_to_string(root.join("kaeru_tsf.dll")).unwrap();
             match env::args().nth(1).as_deref() {
-                None => fs::OpenOptions::new().create(true).append(true).open(root.join("starts")).unwrap().write_all(b"started\n").unwrap(),
+                None | Some("--kaeru-native-restored") => {
+                    let mut log = fs::OpenOptions::new().create(true).append(true).open(root.join("starts")).unwrap();
+                    writeln!(log, "{} {}", exe.file_name().unwrap().to_str().unwrap(), env::args().skip(1).collect::<Vec<_>>().join(" ")).unwrap();
+                }
                 Some("--kaeru-probe") if version == "0.3.1" => println!("invalid"),
                 Some("--kaeru-probe" | "--kaeru-version") => println!("{}", version),
                 _ => panic!("Unexpected probe"),
@@ -293,12 +309,11 @@ fn late_settings_failure_reinstalls_prior_files_and_restarts_once() {
         },
         restart: &|| {
             assert!(private.join("restored").exists());
-            for file in &files[..2] {
-                assert!(Command::new(root.join(file))
-                    .current_dir(&root)
-                    .status()
-                    .unwrap()
-                    .success());
+            for mut command in [
+                Command::new(root.join(files[0])),
+                settings_command(&root.join(files[1]), &plan.installed, true),
+            ] {
+                assert!(command.current_dir(&root).status().unwrap().success());
             }
             Ok(())
         },
@@ -317,7 +332,7 @@ fn late_settings_failure_reinstalls_prior_files_and_restarts_once() {
     assert!(outcome.unwrap_err().contains("以前の版"));
     assert_eq!(
         fs::read_to_string(root.join("starts")).unwrap(),
-        "started\nstarted\n"
+        "kaeru-ime.exe \nkaeru-settings.exe --kaeru-native-restored 0.3.0\n"
     );
     assert_eq!(
         fs::read_to_string(root.join("personal")).unwrap(),

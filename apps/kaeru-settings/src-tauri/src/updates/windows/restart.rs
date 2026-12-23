@@ -1,5 +1,6 @@
 // All probes and launches run as the desktop user, outside the elevated installer.
-use super::{worker::gate, ROOT};
+use super::{installer, worker::gate, ROOT};
+use crate::updates::native::settings_command;
 use serde_json::{json, Value};
 use std::{
     fs::{self, File},
@@ -19,25 +20,17 @@ const FAILED: &str =
 
 fn run(command: &mut Command, dir: &Path) -> io::Result<Vec<u8>> {
     let path = dir.join("output");
-    let mut child = command
+    let child = command
         .creation_flags(CREATE_NO_WINDOW)
         .current_dir(dir)
         .stdout(File::create_new(&path)?)
         .stderr(Stdio::null())
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(45);
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() || path.metadata()?.len() > 1024 * 1024 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            return fs::read(path);
-        }
-        std::thread::sleep(Duration::from_millis(75));
+    let status = installer::wait_probe(child, Duration::from_secs(45))?;
+    if !status.success() || path.metadata()?.len() > 1024 * 1024 {
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    child.kill()?;
-    child.wait()?;
-    Err(io::ErrorKind::TimedOut.into())
+    fs::read(path)
 }
 
 fn converted(bytes: &[u8]) -> bool {
@@ -173,16 +166,14 @@ pub(super) fn resume() -> Result<(), String> {
 
 pub(super) fn restart(version: &str, restored: bool) -> Result<(), String> {
     resume()?;
-    let flag = if restored {
-        "--kaeru-native-restored"
-    } else {
-        "--kaeru-native-updated"
-    };
-    Command::new(Path::new(ROOT).join("kaeru-settings.exe"))
-        .args([flag, version])
-        .spawn()
-        .map(|_| ())
-        .map_err(|_| "設定の再起動に失敗しました。設定を開き直してください。".into())
+    settings_command(
+        &Path::new(ROOT).join("kaeru-settings.exe"),
+        version,
+        restored,
+    )
+    .spawn()
+    .map(|_| ())
+    .map_err(|_| "設定の再起動に失敗しました。設定を開き直してください。".into())
 }
 
 #[test]

@@ -113,15 +113,20 @@ fn lost_retained_directory_does_not_authorize_bootstrap() {
     assert!(has_cache(&dir).is_err());
 }
 
-fn retained_record() -> Result<Option<(PathBuf, Receipt)>, String> {
-    let id = id().ok_or(STOP)?;
-    let dir = cache(VERSION, &id);
+pub(in crate::updates) fn retained(plan: &Plan) -> Result<Option<(PathBuf, Receipt)>, String> {
+    if plan.installed != VERSION
+        || id().as_ref() != Some(&plan.id)
+        || registered(VERSION) != Some(plan.channel)
+    {
+        return Err(STOP.into());
+    }
+    let dir = cache(VERSION, &plan.id);
     if !has_cache(&dir)? {
         return Ok(None);
     }
     let known: Record = read(&dir.with_extension("json"))?;
     if !os::protected(&dir)
-        || registered(VERSION) != Some(known.channel)
+        || known.channel != plan.channel
         || fingerprint(&dir.join("update-index.json"))
             .map_err(disk)?
             .to_ascii_lowercase()
@@ -131,22 +136,12 @@ fn retained_record() -> Result<Option<(PathBuf, Receipt)>, String> {
     }
     Ok(Some((
         dir,
-        Receipt::retained(&id, known.channel, VERSION, &known.hash),
+        Receipt::retained(&plan.id, known.channel, VERSION, &known.hash),
     )))
 }
 
-pub(in crate::updates) fn retained() -> Result<Option<PathBuf>, String> {
-    Ok(retained_record()?.map(|(path, _)| path))
-}
-
 pub(in crate::updates) fn prior_receipt(plan: &Plan) -> Result<Option<Receipt>, String> {
-    if plan.installed != VERSION
-        || id().as_ref() != Some(&plan.id)
-        || registered(VERSION) != Some(plan.channel)
-    {
-        return Err(STOP.into());
-    }
-    Ok(retained_record()?.map(|(_, receipt)| receipt))
+    Ok(retained(plan)?.map(|(_, receipt)| receipt))
 }
 
 fn validate(plan: &Plan) -> Result<(), String> {
@@ -404,7 +399,8 @@ fn execute(cmd: &mut Command, private: &Path, access: Access) -> io::Result<bool
         return Err(io::ErrorKind::WouldBlock.into());
     }
     installer_environment(cmd, private);
-    let status = cmd.status()?;
+    // A timed-out installer may still be writing. Leave it in the job and block rollback.
+    let status = installer::wait_for_exit(&mut cmd.spawn()?, std::time::Duration::from_secs(300))?;
     if !os::no_children() {
         return Err(io::ErrorKind::WouldBlock.into());
     }

@@ -1,9 +1,9 @@
 use super::{
     key,
-    transfer::{self, INDEX, INDEX_LIMIT, SIGNATURE},
+    transfer::{self, sizes, INDEX, INDEX_LIMIT, SIGNATURE},
     Asset, Plan, INVALID,
 };
-use crate::update_index::{self, Channel, Purpose};
+use crate::update_index::{self, Purpose};
 use kaeru_ime::VERSION;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,31 +33,6 @@ use super::windows as platform;
 
 fn disk(e: io::Error) -> String {
     format!("更新の準備に失敗しました（{e}）。権限と空き容量を確認してください。")
-}
-
-fn sizes(channel: Channel, version: &str, assets: &[Asset]) -> Option<Vec<u64>> {
-    let unique = |name: &str, max: u64| {
-        let mut iter = assets.iter().filter(|a| a.name == name);
-        let n = iter.next()?.size;
-        (iter.next().is_none() && (1..=max).contains(&n)).then_some(n)
-    };
-    unique(INDEX, INDEX_LIMIT)?;
-    if unique(SIGNATURE, 64)? != 64 {
-        return None;
-    }
-    let mut sizes = Vec::new();
-    if channel == Channel::Homebrew {
-        sizes.push(unique(&Channel::MacArchive.target(version).3, 1 << 32)?);
-    }
-    sizes.push(unique(
-        &channel.target(version).3,
-        if channel == Channel::Homebrew {
-            1 << 20
-        } else {
-            1 << 32
-        },
-    )?);
-    Some(sizes)
 }
 
 #[cfg(windows)]
@@ -285,13 +260,11 @@ fn worker() -> Result<(), String> {
         event["transaction"] = json!(plan.token);
         let _ = writeln!(io::stdout().lock(), "{event}");
     };
-    let retained = platform::retained()?;
-    let receipt = platform::prior_receipt(plan)?;
-    if retained.is_some() != receipt.is_some() {
-        return Err(INVALID.into());
-    }
+    let retained = platform::retained(plan)?;
     fetch(
-        retained.as_deref().zip(receipt.as_ref()),
+        retained
+            .as_ref()
+            .map(|(dir, receipt)| (dir.as_path(), receipt)),
         transfer::get,
         &request,
         stage.path(),
@@ -402,22 +375,24 @@ pub(super) fn status() -> Result<Option<Value>, String> {
         Session::Running { progress, .. } | Session::Finished(progress) => Some(progress.clone()),
         #[cfg(unix)]
         Session::Restart(exe, version, restored) => {
-            let mut command = Command::new(exe);
-            command.args([
-                if *restored {
-                    "--kaeru-native-restored"
-                } else {
-                    "--kaeru-native-updated"
-                },
-                version,
-            ]);
             use std::os::unix::process::CommandExt;
-            let error = command.exec();
+            let error = settings_command(exe, version, *restored).exec();
             let result = json!({"phase":"repair","message":format!("設定を再起動できません（{error}）。設定を開き直してください。")});
             *state = Session::Finished(result.clone());
             Some(result)
         }
     })
+}
+
+pub(super) fn settings_command(exe: &Path, version: &str, restored: bool) -> Command {
+    let flag = if restored {
+        "--kaeru-native-restored"
+    } else {
+        "--kaeru-native-updated"
+    };
+    let mut command = Command::new(exe);
+    command.args([flag, version]);
+    command
 }
 
 fn take_offer(state: &mut Session, token: &str) -> Result<Request, String> {

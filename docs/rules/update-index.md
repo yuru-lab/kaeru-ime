@@ -31,7 +31,10 @@ after commit or verified restoration. The verifier does no installation or stora
 
 ## Release signing
 
-The owner dispatches [Release](../../.github/workflows/release.yml) on main.
+The publication job requires `yuru-lab/kaeru-ime` on main and `yuru-lab` as
+both the original [Release](../../.github/workflows/release.yml) dispatcher
+and the triggering actor, including reruns. Only trusted editors may change
+workflows that can access repository secrets.
 The reviewed workflow pins the raw Ed25519 public key as 64 hex characters
 in `KAERU_UPDATE_PUBLIC_KEY` for all three builds. A trial with `publish=false`
 stops before production update signing. Apple signing and notarization remain

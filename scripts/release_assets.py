@@ -116,7 +116,7 @@ def verify_reports(root, revision, baseline):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["prepare", "verify", "index"])
+    parser.add_argument("stage", choices=["prepare", "reports", "index"])
     parser.add_argument("--expires-unix", type=int, help="index expiry, UTC seconds since the Unix epoch")
     args = parser.parse_args()
     if args.stage != "index" and args.expires_unix is not None:
@@ -136,7 +136,6 @@ def main():
         prepare(os.environ["LEXICON_URL"], Path(os.environ["RUNNER_TEMP"]), baseline)
     else:
         verify_reports(Path("quality-reports"), os.environ["GITHUB_SHA"], baseline)
-        verify_assets(Path("release-assets"), version)
 
 
 if __name__ == "__main__":

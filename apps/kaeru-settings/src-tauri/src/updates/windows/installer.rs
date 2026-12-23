@@ -4,7 +4,8 @@ use std::{
     fs::{self, File},
     io::{self, Read},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
 };
 
 pub(super) fn package(channel: Channel, version: &str) -> io::Result<String> {
@@ -139,9 +140,30 @@ pub(super) fn restore_command(
     Ok(command)
 }
 
+pub(super) fn wait_for_exit(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub(super) fn wait_probe(mut child: Child, timeout: Duration) -> io::Result<ExitStatus> {
+    let status = wait_for_exit(&mut child, timeout);
+    if status.is_err() {
+        child.kill()?;
+        child.wait()?;
+    }
+    status
+}
+
 // These checks run as the desktop user. TSF readiness is a separate lease condition.
 pub(super) fn probe(root: &Path, version: &str) -> io::Result<()> {
-    use std::time::{Duration, Instant};
     let profile = tempfile::tempdir()?;
     for (file, flag) in [
         ("kaeru-ime.exe", "--kaeru-version"),
@@ -154,7 +176,7 @@ pub(super) fn probe(root: &Path, version: &str) -> io::Result<()> {
             use std::os::windows::process::CommandExt;
             command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         }
-        let mut child = command
+        let child = command
             .current_dir(profile.path())
             .env("APPDATA", profile.path())
             .env("LOCALAPPDATA", profile.path())
@@ -165,22 +187,11 @@ pub(super) fn probe(root: &Path, version: &str) -> io::Result<()> {
             .stdout(Stdio::from(File::create_new(&output)?))
             .stderr(Stdio::null())
             .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if let Some(status) = child.try_wait()? {
-                let mut bytes = Vec::new();
-                File::open(&output)?.take(128).read_to_end(&mut bytes)?;
-                if !status.success() || bytes != format!("{version}\n").as_bytes() {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                break;
-            }
-            if Instant::now() >= deadline {
-                child.kill()?;
-                child.wait()?;
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            std::thread::sleep(Duration::from_millis(50));
+        let status = wait_probe(child, Duration::from_secs(30))?;
+        let mut bytes = Vec::new();
+        File::open(&output)?.take(128).read_to_end(&mut bytes)?;
+        if !status.success() || bytes != format!("{version}\n").as_bytes() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
     }
     Ok(())

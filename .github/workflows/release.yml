@@ -366,7 +366,10 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-linux, build-macos, build-windows]
-    if: inputs.publish && github.ref == 'refs/heads/main'
+    if: >-
+      inputs.publish && github.ref == 'refs/heads/main' &&
+      github.repository == 'yuru-lab/kaeru-ime' &&
+      github.actor == 'yuru-lab' && github.triggering_actor == 'yuru-lab'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -382,10 +385,10 @@ jobs:
           pattern: quality-*
           path: quality-reports
           merge-multiple: true
-      - name: Require three passing reports and five packages with matching checksums
-        run: python3 scripts/release_assets.py verify
+      - name: Require three passing quality reports
+        run: python3 scripts/release_assets.py reports
 
-      - name: Generate the update index and matching Homebrew Cask
+      - name: Verify all five package checksums and generate the update index and Cask
         run: python3 scripts/release_assets.py index --expires-unix "$(( $(date +%s) + 365 * 86400 ))"
 
       - name: Sign the update index and verify against the build key
