@@ -55,7 +55,9 @@ main > section, main > .group, #update:not(:empty) { margin-block: 0 22px }
 main > section:not(.group) { margin-top: 28px }
 #checkUpdates { min-width: 7.25em; color: var(--accent) }
 #checkUpdates:not(:hover) { background: var(--bg) }
-#checkResult:empty { margin: 0 }
+#checkResult { margin: 0 0 0 auto; text-align: right }
+#checkResult:empty { display: none }
+.setting:has(#checkResult) > span { flex: none }
 #update .tools { flex-wrap: nowrap; min-height: calc(3.5rem + 26px); margin: 0; padding-block: 12px; background: #eef5ff; border: 1px solid #cfe1ff }
 [data-theme=dark] #update .tools { background: #1d304a; border-color: #344d70 }
 #update strong { flex: 1; font-size: 1.08rem; overflow-wrap: anywhere }
@@ -85,7 +87,7 @@ main > section:not(.group) { margin-top: 28px }
 }
 @keyframes spin { to { transform: rotate(1turn) } }
 :where(.group) { background: var(--group); padding-inline: var(--inset); border-radius: 16px; display: flow-root }
-.group.list, form.group { padding-block: 16px }
+.group.list { padding-block: 16px }
 input[type=radio] { width: 21px; height: 21px; flex: none; cursor: pointer; padding: 0 }
 .setting, .tools, form, .pager, .pack { display: flex; align-items: center; gap: 12px }
 .setting { min-height: 57px; padding: 11px 0; justify-content: space-between; font-weight: 500; font-size: 1.04rem }
@@ -170,80 +172,114 @@ main:has(#reset-learning) > p { margin-block: 0 20px }
 main:has(#reset-learning) :is(th, td):nth-child(3) { text-align: right; white-space: nowrap }
 main:has(#reset-learning) :is(th, td):nth-child(4) { min-width: 7em }
 
+#styles label { flex: 1; min-height: 0; padding: 0 }
+#styles select { border: 1px solid var(--edge); background: var(--bg); text-align-last: left; width: 60% }
+#styles button { border-color: transparent }
+#rules h2 { margin: 0 }
+#rules .word-table { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: 14px }
+#rules :is(td, th):not(:last-child) { padding-inline: 8px }
+#rules th:nth-child(-n+2) { width: 24% }
+#rules td:nth-child(3) { font-size: 13px; color: var(--muted) }
+
 main > header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 31px }
 header h1 { flex: 1 1 7em; margin: 0; overflow-wrap: anywhere }
 
-#dictionary { display: grid; grid-template-columns: clamp(143px, 18vw, 184px) minmax(0, 1fr); gap: 11px clamp(12px, 2vw, 22px); align-items: start; font-size: 14px }
-#dictionary button, #word button { font-size: inherit }
-#dictionary svg, #word svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; fill: none; flex: none }
+#dictionary-menu { position: relative }
+#dictionary-menu summary { display: grid; place-items: center; width: 41px; height: 41px; border-radius: 10px; color: var(--muted); list-style: none }
+#dictionary-menu summary::-webkit-details-marker { display: none }
+#dictionary-menu summary:hover, #dictionary-menu[open] summary { background: var(--group); color: var(--text) }
+#dictionary-menu div { position: absolute; z-index: 1; top: calc(100% + 4px); right: 0; padding: 5px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg); box-shadow: 0 6px 24px #0002 }
+#dictionary-menu button { display: block; width: 100%; text-align: left; font-weight: 500; border: 0 }
+#dictionary-menu button:focus-visible { outline-offset: -3px }
+
+#dictionary { --books: clamp(143px, 18vw, 184px); font-size: 14px }
+.dictionary-list { min-height: min(509px, 100vh - 127px); display: grid; grid-template-columns: var(--books) minmax(0, 1fr); border: 1px solid var(--edge); border-radius: 12px; overflow: hidden }
+.dictionary-list :focus-visible { outline-offset: -3px }
+main:has(#dictionary) > header { margin-bottom: 18px }
+.dictionary-tools { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; margin-bottom: 12px }
+#new-word { margin-left: 10px; min-height: 41px }
+#dictionary button, .editor button { font-size: inherit }
+:where(#dictionary, #rules, .editor) svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; fill: none; flex: none }
 #dictionary small { font-size: 13px; margin: 0; font-variant-numeric: tabular-nums }
-#dictionary .books { max-height: max(240px, 100vh - 180px); overflow-y: auto; border-radius: 12px; background: var(--group) }
-.books button + button { margin-top: 3px }
-.books button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 41px; border: 0; padding: 10px; margin-top: 0; white-space: normal; text-align: left; font-weight: 500; overflow-wrap: anywhere }
+.books { display: flex; flex-direction: column; border-right: 1px solid var(--line); background: var(--group) }
+.books > div:first-child { display: flex; align-items: center; padding-left: 14px; color: var(--muted); border-bottom: 1px solid var(--line) }
+.book-list { max-height: max(240px, 100vh - 255px); flex: 1 1 auto; overflow-y: auto; scrollbar-width: thin }
+.book-list button + button { margin-top: 3px }
+.book-list button { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 41px; border: 0; padding: 10px; border-radius: 0; white-space: normal; text-align: left; font-weight: 500; overflow-wrap: anywhere }
 #dictionary .books small { margin-left: auto }
 .books button:not([aria-current]) svg, #new-group { color: var(--accent) }
 .books button[aria-current], .books button[aria-current]:hover { background: #dce9ff; color: #114eab; font-weight: 650 }
 [data-theme=dark] .books button[aria-current] { background: #223f65; color: #a5ceff }
 #dictionary [aria-current] small { color: inherit }
-#new-group { display: flex; align-items: center; justify-content: center; gap: 6px; height: 41px }
-#new-group span { font-size: 18px; line-height: 1 }
-.word-tools { position: relative }
+.book-actions { display: flex; align-items: center; margin-top: auto; padding-inline: 6px; min-height: 51px; border-top: 1px solid var(--line) }
+#dictionary .book-actions button { font-size: 21px; line-height: 1; width: 36px; height: 32px; padding: 0; border: 0 }
+.word-tools { position: relative; min-width: 0 }
 .word-tools svg { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); color: var(--muted) }
 #dictionary input[type=search] { height: 41px; padding: 7px 8px 7px 35px; margin: 0; appearance: none }
-.word-table { border: 1px solid var(--line); border-radius: 11px; overflow: hidden }
+#dictionary #entries { display: flex; flex-direction: column }
+.word-table { flex: 1 }
 .word-table table { table-layout: fixed }
 .word-table :is(td, th) { padding: 3px 14px }
-.word-table th { background: var(--group); font-size: 13px; font-weight: 550; height: 36px }
+.books > div:first-child, .word-table th { background: var(--group); font-size: 13px; font-weight: 550; height: 36px }
 .word-table th:first-child { width: 37% }
 .word-table td { height: 41px }
 .word-table td:nth-child(2) { font-weight: 550 }
 .word-table :is(td, th):last-child { width: 94px; text-align: center; padding-inline: 5px }
 .word-table tbody tr:hover { background: var(--group) }
-.word-table button, #word button[aria-label] { border: 0; color: var(--muted); width: 34px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle }
-#dictionary td svg { width: 16px; height: 16px }
+.word-table button, .editor button[aria-label] { border: 0; color: var(--muted); width: 34px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center; vertical-align: middle }
+.word-table td svg { width: 16px; height: 16px }
 .word-table button:hover { color: var(--accent) }
 .word-table [data-delete]:hover { color: var(--danger) }
-#dictionary .pager { font-size: 13px; font-variant-numeric: tabular-nums; margin: 14px 0 0; gap: 6px }
+#dictionary .pager { min-height: 51px; font-size: 13px; font-variant-numeric: tabular-nums; margin: 0; padding: 9px 12px; border-top: 1px solid var(--line); gap: 6px }
 #dictionary .pager div { display: flex; align-items: center; gap: 3px; color: var(--text) }
 #dictionary .pager button { min-width: 32px; height: 32px; padding: 0 5px; border-color: transparent; font-size: 14px; font-weight: 500 }
 #dictionary .pager [aria-current] { background: var(--solid); color: white; font-weight: 650 }
-#dictionary .pager button svg { margin: auto }
+#dictionary .pager svg { display: block; margin: auto }
 #dictionary .pager span[aria-hidden] { width: 15px; text-align: center; color: var(--muted) }
+#dictionary .pager button:first-child svg { transform: rotate(180deg) }
+
+.editor { width: 454px; max-width: 94%; border: 1px solid var(--line); box-shadow: 0 18px 60px #0003; font-size: 14px }
+.editor form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 13px }
+.editor form > div { display: flex; gap: 9px; align-items: center; justify-content: flex-end; margin-top: 10px }
+.editor form > div:first-child { justify-content: space-between; margin: 0 0 7px }
+.editor form > div:last-child button { min-width: 87px }
+#editor-title { font-size: 21px }
+.editor form > label:not([hidden]), [data-suggestion] label:not([hidden]) { display: grid; gap: 5px; flex: 1 1 130px; font-size: .85rem; font-weight: 550; min-width: 0 }
+.editor form > label:not([hidden]) { grid-template-columns: 96px minmax(0, 1fr); align-items: center; gap: 9px; font-size: inherit }
+.editor :is(input:not([type=radio]), textarea, select), [data-suggestion] label :is(input, select) {
+  font: inherit; font-size: 15px; width: 100%; padding: 8px 10px; font-weight: 400; text-align: left; text-align-last: left; color: var(--text); background: var(--bg);
+  border: 1px solid var(--edge); border-radius: 8px; min-width: 0; max-width: 100%;
+}
+.editor form:has(.transfer) > label:not([hidden]) { grid-template-columns: minmax(0, 1fr); gap: 6px }
+.editor form:has(.transfer) > div:last-child { border-top: 1px solid var(--line); padding-top: 16px; margin: 0 }
+.transfer { display: flex; gap: 4px; padding: 4px; border-radius: 11px; background: var(--group) }
+.transfer label { position: relative; flex: 1; cursor: pointer; text-align: center; font-weight: 600 }
+.transfer input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100% }
+.transfer span { display: block; padding: 8px; border: 1px solid transparent; border-radius: 8px }
+.transfer input:checked + span { color: var(--accent); background: var(--bg); border-color: var(--line); box-shadow: 0 1px 3px #0001 }
+.transfer input:focus-visible + span { outline: 3px solid var(--accent) }
+@media (forced-colors: active) {
+  .transfer input:checked + span { border-color: Highlight }
+}
+.editor [role=status]:empty { display: none }
+.editor .error { color: var(--danger) }
+.editor input::file-selector-button { background: var(--group); border: 1px solid var(--edge); border-radius: 6px; color: var(--text); padding: 4px 9px; margin-right: 8px; cursor: pointer }
+.editor textarea { resize: vertical }
+[data-suggestion] { gap: 10px; align-items: end }
 @media (max-width: 860px) {
+  main:has(#dictionary) { padding-inline: 14px }
+  #dictionary { --books: 143px; font-size: 13px }
+  main > header { margin-bottom: 20px }
+  .book-list button { padding: 8px 6px; gap: 5px }
+  .word-table :is(td, th) { padding-inline: 6px }
+  .word-table :is(td, th):last-child { width: 78px; padding-inline: 0 }
+  #dictionary .pager { font-size: 12px; padding-inline: 6px }
   #dictionary .pager div { gap: 1px }
   #dictionary .pager button { min-width: 27px; height: 30px; font-size: 13px; padding: 0 3px }
   #dictionary .pager span[aria-hidden] { width: 10px }
 }
-#dictionary .pager svg { display: block }
-#dictionary .pager button:first-child svg { transform: rotate(180deg) }
-#word-dialog { width: 454px; max-width: 94%; border: 1px solid var(--line); box-shadow: 0 18px 60px #0003; font-size: 14px }
-#word { display: grid; grid-template-columns: minmax(0, 1fr); gap: 13px }
-#word > div { display: flex; gap: 9px; align-items: center; justify-content: flex-end; margin-top: 10px }
-#word > div:first-child { justify-content: space-between; margin: 0 0 7px }
-#word > div:last-child button { min-width: 87px }
-#word-title { font-size: 21px }
-#word label:not([hidden]), [data-suggestion] label:not([hidden]) { display: grid; gap: 5px; flex: 1 1 130px; font-size: .85rem; font-weight: 550; min-width: 0 }
-#word label:not(.wide, [hidden]) { grid-template-columns: 96px minmax(0, 1fr); align-items: center; gap: 9px; font-size: inherit }
-#word :is(input:not([type=checkbox]), textarea, select), [data-suggestion] label :is(input, select) {
-  font: inherit; font-size: 15px; width: 100%; padding: 8px 10px; font-weight: 400; text-align: left; text-align-last: left; color: var(--text); background: var(--bg);
-  border: 1px solid var(--edge); border-radius: 8px; min-width: 0; max-width: 100%;
-}
-#word label.repeat:not([hidden]) { display: flex; margin: 5px 0 0 105px; font-weight: 400 }
-#word input[type=checkbox] { appearance: auto; padding: 0; width: 16px; height: 16px; accent-color: var(--solid) }
-#word input[type=checkbox]::before, #word [role=status]:empty { display: none }
-#word .error { color: var(--danger) }
-[data-suggestion] { gap: 10px; align-items: end }
-@media (max-width: 860px) {
-  main:has(#dictionary) { padding-inline: 14px }
-  #dictionary { grid-template-columns: 143px minmax(0, 1fr); gap: 12px; font-size: 13px }
-  main > header { margin-bottom: 20px }
-  .books button { padding: 8px 6px; gap: 5px }
-  .word-table :is(td, th) { padding-inline: 6px }
-  .word-table :is(td, th):last-child { width: 78px; padding-inline: 0 }
-  #dictionary .pager { font-size: 12px }
-}
 @media (pointer: coarse) {
-  #dictionary :is(button, select), #word :is(input:not([type=checkbox]), select, button) { min-width: 44px; min-height: 44px }
+  #dictionary button, #rules button, .editor :is(input:not([type=radio]), select, button) { min-width: 44px; min-height: 44px }
   .word-table :is(td, th):last-child { width: 96px; padding-inline: 0 }
 }
 @media (min-height: 675px) {
@@ -251,10 +287,11 @@ header h1 { flex: 1 1 7em; margin: 0; overflow-wrap: anywhere }
 }
 @media (max-height: 630px) and (pointer: fine) {
   main:has(#dictionary) { padding-top: 15px }
-  main > header { margin-bottom: 12px }
-  #dictionary { row-gap: 8px }
-  .word-table th { height: 30px }
+  main > header, main:has(#dictionary) > header { margin-bottom: 12px }
+  .book-actions, #dictionary .pager { min-height: 41px }
+  .books > div:first-child, .word-table th { height: 30px }
+  .dictionary-tools { margin-bottom: 8px }
   .word-table td { height: clamp(32px, calc(10vh - 20px), 41px); padding-block: 1px }
   .word-table button { height: 28px }
-  #dictionary .pager { margin-top: 8px }
+  #dictionary .pager { padding-block: 5px }
 }

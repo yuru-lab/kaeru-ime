@@ -97,7 +97,7 @@ stateDiagram-v2
 | Result | Successful relaunch | Quiet | Briefly confirm success, then collapse the notice automatically. |
 | Active, Frozen or Result | Discovery preference changed | Same | Automatic opt-out cannot cancel a started transaction. |
 | Checking | Local status shows a transaction or terminal result | Active, Frozen or Result | Resume the existing flow instead of offering another update. |
-| Checking | Valid stable release at or below the running version | Quiet | Show 最新バージョンです beside the button only for a manual check. |
+| Checking | Valid stable release at or below the running version | Quiet | Show 最新バージョンです beside the button only for a manual check. Keep the name and version at two lines and the row height unchanged down to the minimum window width. |
 | Checking | Timeout, invalid response or failure | Quiet | No version claim. Show a retry hint on manual failure. |
 | Notice or Result | Activate link | Opening | Ask the OS to open the fixed release page once. Show a spinner inside the same button without moving the surrounding settings while launch is pending. |
 | Opening | Duplicate activation or navigation | Opening | Keep the link disabled across renders. |

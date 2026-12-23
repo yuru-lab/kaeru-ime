@@ -18,7 +18,7 @@ async function closeDialog(button) {
 }
 const visit = async page => { $(`nav [value="${page}"]`).click(); await tick() };
 const version = "18446744073709551614";
-let config = { private_enabled: true, user_dictionary: [], dict_packs: [] };
+let config = { private_enabled: true, user_dictionary: [], dictionary_groups: [], dict_packs: [] };
 let words = Array.from({ length: 11 }, (_, i) => ({
   reading: "もじ" + i, surface: "文字" + i, count: 3, last_used_unix: 1700000000,
   next: [{ surface: "<合成>", count: 2 }]
