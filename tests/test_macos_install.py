@@ -16,6 +16,7 @@ class InstallTests(unittest.TestCase):
         self.home = Path(tmp.name)
         self.package = self.home / "Caskroom/kaeru-ime/0.2.10/kaeru-ime-macos-arm64"
         self.package.mkdir(parents=True)
+        shutil.copy(ROOT / "platforms/macos/brew-update.sh", self.package)
         self.recipe = self.home / "Library/Taps/yuru-lab/homebrew-tap/Casks/kaeru-ime.rb"
         self.recipe.parent.mkdir(parents=True)
         shutil.copy(ROOT / "tests/fixtures/kaeru-ime.rb", self.recipe)
@@ -228,3 +229,18 @@ fi''')
         args = result.stdout.splitlines()
         for option, path in [("--lexicon-dir", "Resources/lexicon"), ("--llama-dylib", "Frameworks/libllama.dylib")]:
             self.assertEqual(Path(args[args.index(option)+1]), contents / path)
+
+    def test_brew_handoff_preserves_pair_and_rejects_other_transactions(self):
+        self.invoke(brew=True)
+        methods = self.ime.parent
+        self.assertTrue((methods / ".kaeru-clients.id").is_file(),
+                        "Homebrew must pin the same client lease as an archive install")
+        lock = methods / ".kaeru-install"
+        lock.mkdir(mode=0o700)
+        (lock / "pending").touch()
+        token = "a" * 32
+        (lock / "brew").write_text(f"{token} {CASK[1]} {CASK[2]} 0.3.0 {CASK[2]}\n")
+        for action in ["install", "uninstall"]:
+            self.invoke(action=action, brew=True, fail=True, KAERU_BREW_TRANSACTION="b" * 32)
+            self.invoke(action=action, brew=True, KAERU_BREW_TRANSACTION=token)
+        self.assertTrue(self.ime.exists() and self.settings.exists() and self.receipt.exists())

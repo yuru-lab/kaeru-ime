@@ -2,6 +2,11 @@
 # Zero-to-Ready Installer for Kaeru IME on macOS (InputMethodKit).
 # Supports both standalone Release tarball (`kaeru-ime-macos-*.tar.gz`) and source repo layout.
 set -euo pipefail
+if [[ -n "${KAERU_BREW_TRANSACTION:-}" ]]; then
+  cd "$(dirname "${BASH_SOURCE[0]}")"
+  action=install
+  source ./brew-update.sh
+fi
 
 CHANNEL=archive
 CASK_VERSION=""
@@ -153,13 +158,17 @@ if [[ -e "$APP_DST" || -e "$SETTINGS_DST" || -e "$RECEIPT" ]]; then
   check_pair "$APP_DST" "$SETTINGS_DST"
   if [[ -e "$RECEIPT" ]]; then
     [[ -f "$RECEIPT" ]] || fail "Expected a regular receipt at $RECEIPT"
-    read -r method installed checksum < "$RECEIPT"
+    read -r method installed checksum index_hash < "$RECEIPT"
     [[ "$method" == "$CHANNEL" && "$installed" == "$VERSION" ]] ||
       fail "Recorded $method $installed, expected $CHANNEL $VERSION"
     expected="$method $installed"
     if [[ "$CHANNEL" == homebrew || ( "$CHANNEL" == archive && -n "$checksum" ) ]]; then
       [[ "$checksum" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid $method receipt checksum"
       expected="$expected $checksum"
+    fi
+    if [[ -n "$index_hash" ]]; then
+      [[ "$CHANNEL" == homebrew && "$index_hash" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid signed receipt"
+      expected="$expected $index_hash"
     fi
     printf '%s\n' "$expected" | cmp -s - "$RECEIPT" || fail "Malformed installation receipt"
   elif [[ "$CHANNEL" == homebrew ]]; then
@@ -178,7 +187,7 @@ if [[ -e "$APP_DST" || -e "$SETTINGS_DST" || -e "$RECEIPT" ]]; then
 fi
 
 echo "[2/4] Installing Kaeru IME and Settings..."
-if [[ "$CHANNEL" == archive ]]; then
+if [[ "$CHANNEL" == archive || "$CHANNEL" == homebrew ]]; then
   clients="$IM_DIR/.kaeru-clients"
   if [[ ! -e "$clients" && ! -e "$clients.id" ]]; then
     (umask 077; set -C; : > "$clients"; stat -f '%d:%i' "$clients" > "$clients.id")

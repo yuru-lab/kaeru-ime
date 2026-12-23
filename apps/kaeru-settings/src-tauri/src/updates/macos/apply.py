@@ -1,4 +1,4 @@
-"""Embedded by the Settings worker. Never invoke the downloaded installer."""
+"""Embedded by the Settings worker. Only Homebrew can run verified Cask hooks."""
 import fcntl
 import hashlib
 import json
@@ -14,6 +14,9 @@ import tempfile
 import time
 import uuid
 
+PREFIX = Path("/opt/homebrew")
+RECIPE = "kaeru-ime.rb"
+HOOKS = ("install.sh", "uninstall.sh", "brew-update.sh")
 IME = "KaeruIME.app"
 SETTINGS = "Kaeru Settings.app"
 BASE = "kaeru-ime-macos-arm64"
@@ -59,7 +62,7 @@ def manifest(root):
     return result
 
 
-def unpack(archive, destination):
+def unpack(archive, destination, brew=False):
     # Do not let a tar member select its destination through a previously created link.
     owned(archive)
     root = destination / IME
@@ -74,6 +77,13 @@ def unpack(archive, destination):
                     parts[:1] == (BASE,) and ".." not in parts and
                     (entry.isdir() or entry.isfile() or entry.issym()),
                     "Unsafe archive member. Check the release archive.")
+            if brew and len(parts) == 2 and parts[1] in HOOKS:
+                require(entry.isfile() and 0 < entry.size < 1048576, "Invalid Cask hook. Check the signed package.")
+                with (destination / parts[1]).open("xb") as script:
+                    script.write(entries.extractfile(entry).read())
+                continue
+            if brew and parts[1:2] != (IME,):
+                require(not entry.issym(), "Unexpected Homebrew link. Check the signed archive.")
             if parts[1:2] != (IME,) or entry.isdir():
                 continue
             rel = Path(*parts[2:])
@@ -158,15 +168,16 @@ def restart(ime):
         reply.unlink(missing_ok=True)
 
 
-def retain(root, inputs, version):
+def retain(root, inputs, version, brew):
+    names = (PACKAGE, "update-index.json", "update-index.sig") + ((RECIPE,) if brew else ())
     dest = root / version
     if not dest.exists():
         with tempfile.TemporaryDirectory(dir=root) as temp:
-            for name in (PACKAGE, "update-index.json", "update-index.sig"):
+            for name in names:
                 shutil.copyfile(inputs / name, Path(temp) / name)
             Path(temp).rename(dest)
     owned(dest, True)
-    for name in (PACKAGE, "update-index.json", "update-index.sig"):
+    for name in names:
         require(digest(inputs / name) == digest(dest / name),
                 "Retained release differs. Preserve it and check the signed distribution.")
 
@@ -227,6 +238,94 @@ def restore(paths, old, new):
             backup.rename(live)
 
 
+def cask_inputs(stage, source, version, extracted):
+    # Parse the exact shared template as bytes. Do not evaluate tap code here.
+    sha = digest(source / PACKAGE).hex()
+    expected = (stage / "kaeru-ime.rb.in").read_bytes().replace(b"@VERSION@", version.encode()).replace(
+        b"@ARM_SHA@", sha.encode()).replace(b"@REPO@", b"yuru-lab/kaeru-ime")
+    require(digest(source / RECIPE) == hashlib.sha256(expected).digest(),
+            "Unexpected recipe. Check the signed Cask and archive.")
+    hooks = {name: digest(extracted / name) for name in HOOKS}
+    return sha, hooks, hashlib.sha256(expected).hexdigest()
+
+
+def cask_installed(version, release):
+    sha, hooks, _ = release
+    room = PREFIX / "Caskroom/kaeru-ime"
+    metadata = room / ".metadata"
+    receipt = metadata / "INSTALL_RECEIPT.json"
+    package = room / version / BASE
+    for path in (receipt, package):
+        require(path.resolve(strict=True) == path, "Linked Homebrew registration. Repair the Cask.")
+    owned(receipt)
+    require(receipt.stat().st_size < 1048576, "Excessive Homebrew receipt. Repair the Cask.")
+    tab = json.loads(receipt.read_bytes())
+    source = tab["source"]
+    script = {"executable": str(package / "uninstall.sh"), "sudo": False,
+              "args": ["--homebrew", version, sha]}
+    require(source["tap"] == "yuru-lab/tap" and source["version"] == version and
+            {p.name for p in room.iterdir() if not p.name.startswith(".")} == {version} and
+            [a["uninstall"] for a in tab["uninstall_artifacts"] if "uninstall" in a] == [[{"script": script}]] and
+            (metadata / version).is_dir() and
+            all(digest(package / name) == hashes for name, hashes in hooks.items()),
+            "Mismatched Homebrew registration or hooks. Repair using the official Cask.")
+
+
+def check_tap(stage):
+    tap = PREFIX / "Library/Taps/yuru-lab/homebrew-tap"
+    recipe = tap / "Casks" / RECIPE
+    require(recipe.resolve(strict=True) == recipe and
+            digest(recipe) == digest(stage / "target" / RECIPE),
+            "Official tap does not match the signed release. Wait for the tap to update.")
+
+
+def cask_command(home, stage, token, releases):
+    env = dict(HOME=str(home), PATH="/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR=str(stage),
+               HOMEBREW_NO_AUTO_UPDATE="1", HOMEBREW_NO_INSTALL_CLEANUP="1",
+               HOMEBREW_DEVELOPER="1", HOMEBREW_NO_INSTALL_FROM_API="1",
+               HOMEBREW_NO_ANALYTICS="1", HOMEBREW_CACHE=str(stage / "cache"),
+               KAERU_BREW_TRANSACTION=token, NONINTERACTIVE="1")
+    for side, release in zip(("PRIOR", "TARGET"), releases):
+        env[f"KAERU_{side}_RECIPE"] = release[2]
+    return subprocess.Popen(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",
+                             PREFIX / "bin/brew", "ruby", stage / "upgrade.rb"],
+                            cwd=stage, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def cask_switch(home, stage, lock, token, prior, target, releases, verify):
+    old, new = (item[0] for item in releases)
+    cask_installed(prior, releases[0])
+    check_tap(stage)
+    publish(lock / "brew", f"{token} {prior} {old} {target} {new}\n".encode())
+    # A timed-out or orphaned Homebrew process must never race recovery.
+    publish(lock / "uncertain", b"Homebrew")
+    try:
+        child = cask_command(home, stage, token, releases)
+    except OSError:
+        (lock / "uncertain").unlink()
+        raise
+    deadline = time.monotonic() + 120
+    approved = False
+    try:
+        while not (lock / "probe").exists():
+            require(child.poll() is None and time.monotonic() < deadline,
+                    "Homebrew did not install the new pair. Check the tap and permissions.")
+            time.sleep(0.2)
+        verify()
+        approved = True
+    finally:
+        try:
+            publish(lock / "verdict", f"{token} {'ok' if approved else 'stop'}\n".encode())
+        finally:
+            child.wait(timeout=90)
+        require(child.returncode >= 0, "Homebrew terminated unexpectedly. Keep recovery files.")
+        (lock / "uncertain").unlink()
+    require(child.returncode == 0 and (lock / "brew-complete").read_text() == token,
+            "Homebrew rejected the Cask. Check its registration.")
+    cask_installed(target, releases[1])
+
+
 def recover(home, stage, journal):
     # Rust authenticates both retained packages and supplies the exact pending record.
     methods, apps = home / "Library/Input Methods", home / "Applications"
@@ -248,10 +347,21 @@ def recover(home, stage, journal):
                 "Recovery transaction changed. Check the installation before repair.")
         prior, target = data["prior"], data["target"]
         actual = receipt.read_text()
-        committed = actual == f"archive {target} {data['target_hash']}\n"
-        require(committed or (actual == data["receipt"] and actual in
-                (f"archive {prior}\n", f"archive {prior} {data['prior_hash']}\n")),
-                "Unrecognized commit. Preserve the transaction.")
+        brew = data["channel"] == "Homebrew"
+        releases = []
+        completed = False
+        if brew and (lock / "brew").exists():
+            with (lock / "brew").open() as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if (lock / "brew-complete").exists():
+                    for record in ("brew-complete", "verdict"):
+                        owned(lock / record)
+                    require((lock / "brew-complete").read_text() == data["token"] and
+                            (lock / "verdict").read_text() == data["token"] + " ok\n",
+                            "Unexpected Homebrew decision. Keep both versions for repair.")
+                    completed = True
+                require(completed or not (lock / "uncertain").exists(),
+                        "Unresolved Homebrew process. Check Caskroom before repair.")
         generations = []
         for version, index_sha in [(prior, data["prior_hash"]), (target, data["target_hash"])]:
             inputs = root / version
@@ -260,11 +370,22 @@ def recover(home, stage, journal):
                     "Recovery index changed. Check the retained release.")
             tree = stage / version
             tree.mkdir()
-            app = unpack(inputs / PACKAGE, tree)
+            app = unpack(inputs / PACKAGE, tree, brew)
+            if brew:
+                releases.append(cask_inputs(stage, inputs, version, tree))
             generations.append((manifest(app), manifest(app / "Contents/Resources" / SETTINGS)))
             if version == prior:
                 require(digest(app / "Contents/Resources" / SETTINGS / "Contents/MacOS/kaeru-settings").hex()
                         == data["runner"], "Unexpected recovery runner. Check the signed installation.")
+        before = f"homebrew {prior} {releases[0][0]}" if brew else f"archive {prior}"
+        after = f"homebrew {target} {releases[1][0]}" if brew else f"archive {target}"
+        committed = actual == f"{after} {data['target_hash']}\n"
+        require(committed or (actual == data["receipt"] and actual in
+                (f"{before}\n", f"{before} {data['prior_hash']}\n")),
+                "Unrecognized commit. Preserve the transaction.")
+        if brew:
+            committed = committed or completed
+            cask_installed(target if committed else prior, releases[int(committed)])
         paths = bundle_paths(home)
         for i, (_, incoming, backup) in enumerate(paths):
             for path, generation in [(incoming, 1), (backup, 0)]:
@@ -279,6 +400,8 @@ def recover(home, stage, journal):
                 "Recovered files differ. Preserve the transaction.")
         signature(ime, settings, version)
         probe(ime, settings, version, home, stage)
+        if completed and actual == data["receipt"]:
+            publish(receipt, f"{after} {data['target_hash']}\n".encode())
         pending.unlink()
         shutil.rmtree(separate)
         shutil.rmtree(lock)
@@ -297,7 +420,8 @@ def drain(clients):
             time.sleep(0.1)
 
 
-def apply(home, stage, prior, target, token, expected_id, phase):
+def apply(home, stage, prior, target, token, expected_id, phase, channel="MacArchive"):
+    brew = channel == "Homebrew"
     methods = home / "Library/Input Methods"
     apps = home / "Applications"
     ime, settings = methods / IME, apps / SETTINGS
@@ -322,14 +446,21 @@ def apply(home, stage, prior, target, token, expected_id, phase):
         previous = receipt.read_text()
         prior_hash = digest(stage / "prior/update-index.json").hex()
         target_hash = digest(stage / "target/update-index.json").hex()
-        require(previous in (f"archive {prior}\n", f"archive {prior} {prior_hash}\n"),
-                "Unexpected receipt. Check the original installation method.")
         recovery.mkdir(mode=0o700, exist_ok=True)
         owned(recovery, True)
-        retain(recovery, stage / "prior", prior)
-        retain(recovery, stage / "target", target)
-        before = unpack(stage / "prior" / PACKAGE, lock)
-        after = unpack(stage / "target" / PACKAGE, separate)
+        before = unpack(stage / "prior" / PACKAGE, lock, brew)
+        after = unpack(stage / "target" / PACKAGE, separate, brew)
+        old_record, new_record = f"archive {prior}", f"archive {target}"
+        if brew:
+            releases = [cask_inputs(stage, stage / "prior", prior, lock),
+                        cask_inputs(stage, stage / "target", target, separate)]
+            cask_installed(prior, releases[0])
+            check_tap(stage)
+            old_record, new_record = f"homebrew {prior} {releases[0][0]}", f"homebrew {target} {releases[1][0]}"
+        require(previous in (f"{old_record}\n", f"{old_record} {prior_hash}\n"),
+                "Unexpected receipt. Check the original installation method.")
+        retain(recovery, stage / "prior", prior, brew)
+        retain(recovery, stage / "target", target, brew)
         old = (manifest(before), manifest(before / "Contents/Resources" / SETTINGS))
         require(old == (manifest(ime), manifest(settings)), "Installed files differ. Reinstall the official archive.")
         new_settings = after / "Contents/Resources" / SETTINGS
@@ -340,9 +471,9 @@ def apply(home, stage, prior, target, token, expected_id, phase):
         # Copy onto each destination volume before closing admission.
         next_ime, next_settings = lock / "new.app", separate / "new.app"
         for source, destination in [(after, next_ime), (new_settings, next_settings)]:
-            run("/bin/cp", "-R", source, destination)
+            run("/bin/cp", "-pR", source, destination)
         runner = prepare_runner(settings, recovery)
-        journal = dict(token=token, prior=prior, target=target, receipt=previous, runner=runner,
+        journal = dict(channel=channel, token=token, prior=prior, target=target, receipt=previous, runner=runner,
                        prior_hash=prior_hash, target_hash=target_hash, id=expected_id)
         with (lock / "active").open("xb") as owner, lease.open() as clients:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -356,20 +487,28 @@ def apply(home, stage, prior, target, token, expected_id, phase):
                     "Installation identity changed. Check the receipt and lease.")
             phase("applying")
             paths = bundle_paths(home)
-            try:
-                for live, incoming, backup in paths:
-                    live.rename(backup)
-                    incoming.rename(live)
+            def verify():
                 require(new == (manifest(ime), manifest(settings)) and signature(ime, settings, target) == policy,
                         "Installed release differs from verified files. Restore the previous release.")
                 probe(ime, settings, target, home, stage)
-                publish(lock / "receipt", f"archive {target} {target_hash}\n".encode())
+            try:
+                if brew:
+                    cask_switch(home, stage, lock, token, prior, target, releases, verify)
+                else:
+                    for live, incoming, backup in paths:
+                        live.rename(backup)
+                        incoming.rename(live)
+                    verify()
+                publish(lock / "receipt", f"{new_record} {target_hash}\n".encode())
                 (lock / "receipt").replace(receipt)
                 committed = True
             except BaseException:
                 keep = True
                 phase("restoring")
                 try:
+                    if brew:
+                        require(not (lock / "uncertain").exists(), "Homebrew status unknown. Keep recovery files.")
+                        cask_installed(prior, releases[0])
                     restore(paths, old, new)
                     require(old == (manifest(ime), manifest(settings)) and signature(ime, settings, prior) == policy,
                             "Restoration mismatch. Keep recovery files for repair.")
@@ -408,4 +547,4 @@ if __name__ == "__main__":
     if sys.argv[3] == "recover":
         recover(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[4].encode())
     else:
-        apply(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:], report)
+        apply(Path(sys.argv[1]), Path(sys.argv[2]), *sys.argv[3:7], report, sys.argv[7])

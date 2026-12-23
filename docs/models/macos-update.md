@@ -6,7 +6,7 @@ two bundles. Repeat installations leave input source choices and personal
 files alone. The installed launcher prefers the packaged lexicon and library,
 keeping the Application Support copies intact. For a manual installation,
 quit Settings and finish input first. Log out and back in to load the new
-processes. The direct update path requires a pinned publisher key, a
+processes. Both update paths require a pinned publisher key, a
 signed release, Python 3, the packaged lexicon and framework, the local
 large Q5_K_M model and the matching lease file and installation receipt.
 An ineligible installation keeps the official release link.
@@ -79,12 +79,12 @@ are unverified. [Automatic activation](ime-update.md) requires all of them,
 including independent verification of the official tap and installed Cask
 receipt against the [signed index](../rules/update-index.md).
 
-## Direct activation under the Settings worker
+## Activation under the Settings worker
 
 The [worker](../../apps/kaeru-settings/src-tauri/src/updates/macos.rs)
 and [coordinator](../../apps/kaeru-settings/src-tauri/src/updates/macos/apply.py)
-cover a verified manual archive install on Apple Silicon. The Settings process
-and IMK server hold shared leases on the installed client file. The direct installer records the lease device and inode. Both clients
+cover verified archive and Homebrew installations on Apple Silicon. The Settings process
+and IMK server hold shared leases on the installed client file. The package installer records the lease device and inode. Both clients
 and the worker check this identity. The installer lock excludes manual removal. A pending record blocks new starts, including
 after an interruption. A running client holds its lease until it has finished.
 The worker cannot force a client to release it. A lock conflict aborts before
@@ -94,8 +94,9 @@ verified standalone Settings executable to the private recovery directory
 before closing admission. The runner accepts only `--kaeru-mac-recover`
 and cannot issue a new offer. A committed receipt includes the exact index
 hash. Missing or inconsistent retained material stops later updates.
-Homebrew additionally requires the exact installed and offered recipes.
-Its uninstall hook cannot yet defer normal changes, so it gets no offer.
+Homebrew also records its archive hash. A missing index hash means bootstrap.
+The protected record and both verified archives include the signed recipes on
+that channel. The channel cannot change during recovery.
 
 | Phase | Event | Result and work alive |
 |---|---|---|
@@ -110,7 +111,12 @@ Its uninstall hook cannot yet defer normal changes, so it gets no offer.
 
 An atomic rename publishes the fully written pending record. The pending record binds the original lease identity, token, prior receipt,
 target version, both index hashes and recovery binary. The receipt rename is
-the commit decision. Recovery takes the same exclusive client lock, rechecks
+the commit decision for direct installs. Homebrew also records its successful
+upgrade under the child lock after receiving the host health verdict. If the
+coordinator disappears before publishing the receipt, an exact child success
+record, the matching verdict and verified target Caskroom allow recovery to
+finish the local commit after probing the target pair again. An active child
+or an uncertain result keeps the gate closed. Recovery takes the same exclusive client lock, rechecks
 the signed archives against these hashes even after expiration and verifies
 the files at every occupied location before moving either bundle.
 A prior receipt restores the prior pair. A target receipt keeps the target.
@@ -128,6 +134,29 @@ with no late callbacks. External command timeouts abort the current phase.
 The [tests](../../tests/test_macos_update.py) interrupt each of the five
 renames in a disposable home with synthetic packages. Native admission, crash recovery
 by a surviving launcher, Keychain access and registration remain unverified.
+
+## Homebrew transaction
+
+Only the standard Apple Silicon prefix is supported. Homebrew owns Caskroom,
+the installed receipt and its metadata. Kaeru owns its private locks and the
+application receipt. Its generated recipe and the exact staged installer scripts
+must match the signed release. A missing hook, unknown metadata, a different
+remote, an untrusted tap or a lagging recipe disallows activation.
+
+| State | Event | Effect |
+|---|---|---|
+| Preparing | Matching official tap, installed metadata and verified prior hooks | Keep each signed recipe and archive. Validate both templates as data before passing them to Homebrew. |
+| Applying | Exclusive lease and matching transaction | Use the local Homebrew Cask upgrade operation as the desktop user. Disable networking, analytics, updates and cleanup. Supply the exact recipe contents and archive. No mutable tap file is evaluated. |
+| Applying | Old uninstall hook | Defer removal for this transaction only. The new install hook swaps the staged pair and waits for a bounded verification reply. |
+| Checking | Worker health checks pass | Confirm to Homebrew. Require successful exit and matching new Caskroom metadata and hooks before publishing the local receipt. |
+| Checking | Probe fails | Reject the hook. Homebrew restores its prior installation record. Restore the bundle pair only after confirming the old Caskroom state. |
+| Active | Timeout, uncertain child state, interruption or mismatched records | Preserve the pending gate, receipts and backups. Recovery verifies the surviving Homebrew version before selecting a generation. Reject ambiguous states. |
+
+Homebrew supplies the Cask upgrade operation through `brew ruby`. An unavailable
+or incompatible Homebrew API stops the upgrade. The generated recipe template
+is shared with the publisher. Earlier releases without transaction-aware hooks
+require manual installation. Native sandboxing, Caskroom transitions and
+signed desktop recovery require validation on a disposable macOS account.
 
 ## Why this shape
 

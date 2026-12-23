@@ -110,6 +110,23 @@ class DebUpdate(unittest.TestCase):
             self.assertEqual((state / name).stat().st_mode & 0o777, 0o644, name)
         return state
 
+    def test_runtime_dependencies_for_conversion_and_update(self):
+        dependencies = self.command("dpkg-deb", "-f", self.first, "Depends").strip().split(", ")
+        for package in ("libgomp1", "python3", "pkexec | policykit-1"):
+            self.assertIn(package, dependencies, "A clean desktop must support conversion, isolated probes and pkexec")
+
+    def test_helper_is_a_fixed_package_owned_copy_without_setuid(self):
+        self.install()
+        path = "/usr/lib/kaeru-ime/kaeru-deb-update"
+        helper = self.root / path.lstrip("/")
+        for package in (self.first, self.next, self.first):
+            self.command(*self.dpkg, "-i", package)
+            self.assertTrue(helper.is_file(), "Missing fixed pkexec helper. Rebuild the deb from the Settings binary.")
+            self.assertFalse(helper.is_symlink())
+            self.assertEqual(helper.stat().st_mode & 0o7777, 0o755)
+            self.assertEqual(helper.read_bytes(), (helper.parent / "kaeru-settings").read_bytes())
+            self.assertEqual(self.command(*self.query, "-S", path), f"kaeru-ime: {path}\n")
+
     def test_upgrade_retry_and_restoration_preserve_leases_and_sessions(self):
         state = self.install()
         guard = state / "leases"

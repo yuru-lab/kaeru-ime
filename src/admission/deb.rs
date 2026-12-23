@@ -130,7 +130,7 @@ fn acquire(dir: &Path, uid: u32) -> Result<Option<File>, String> {
     Ok(Some(lease))
 }
 
-/// Only for a manual update notice. Never authorizes privileged work.
+/// Discovery and preflight checks. The helper independently verifies both signed packages.
 pub fn installed() -> bool {
     const FILES: [&str; 4] = [
         IME,

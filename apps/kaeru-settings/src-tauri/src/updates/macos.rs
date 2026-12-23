@@ -124,40 +124,59 @@ fn identity(dir: &Path) -> Option<String> {
     let m = clients(dir)?.metadata().ok()?;
     Some(format!("{}:{}", m.dev(), m.ino()))
 }
-fn committed(dir: &Path) -> Result<Option<String>, String> {
-    let receipt =
-        String::from_utf8(read(&dir.join(".kaeru-receipt"), 256)?).map_err(|_| INVALID)?;
-    if receipt == format!("archive {VERSION}\n") {
-        return Ok(None);
+fn receipt(contents: &str) -> Result<(Channel, Option<String>), String> {
+    let fields: Vec<_> = contents
+        .strip_suffix('\n')
+        .ok_or(INVALID)?
+        .split(' ')
+        .collect();
+    let hash = |s: &str| {
+        s.len() == 64
+            && s.bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+    };
+    let (channel, rest) = match fields.as_slice() {
+        ["archive", VERSION, rest @ ..] => (Channel::MacArchive, rest),
+        ["homebrew", VERSION, archive, rest @ ..] if hash(archive) => (Channel::Homebrew, rest),
+        _ => return Err(INVALID.into()),
+    };
+    match rest {
+        [] => Ok((channel, None)),
+        [index] if hash(index) => Ok((channel, Some((*index).into()))),
+        _ => Err(INVALID.into()),
     }
-    let hash = receipt
-        .strip_prefix(&format!("archive {VERSION} "))
-        .and_then(|x| x.strip_suffix('\n'))
-        .ok_or(INVALID)?;
-    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(INVALID.into());
-    }
-    Ok(Some(hash.into()))
 }
+
+fn committed(dir: &Path) -> Result<(Channel, Option<String>), String> {
+    receipt(std::str::from_utf8(&read(&dir.join(".kaeru-receipt"), 256)?).map_err(|_| INVALID)?)
+}
+
 pub(super) fn prior_receipt(plan: &Plan) -> Result<Option<Receipt>, String> {
     let dir = home().ok_or(INVALID)?.join(IM);
+    let (channel, hash) = committed(&dir)?;
     if plan.installed != VERSION
-        || plan.channel != Channel::MacArchive
+        || plan.channel != channel
         || identity(&dir).ok_or(INVALID)? != plan.id
     {
         return Err(INVALID.into());
     }
-    Ok(committed(&dir)?.map(|hash| Receipt::retained(&plan.id, plan.channel, VERSION, &hash)))
+    Ok(hash.map(|hash| Receipt::retained(&plan.id, plan.channel, VERSION, &hash)))
 }
-fn retained_files(dir: &Path, id: &str, version: &str, hash: &str) -> Result<PathBuf, String> {
+fn retained_files(
+    dir: &Path,
+    id: &str,
+    channel: Channel,
+    version: &str,
+    hash: &str,
+) -> Result<PathBuf, String> {
     let root = dir.join(".kaeru-recovery").join(version);
-    let prior = Receipt::retained(id, Channel::MacArchive, version, hash);
+    let prior = Receipt::retained(id, channel, version, hash);
     update_index::verify(
         &read(&root.join("update-index.json"), 16384)?,
         &read(&root.join("update-index.sig"), 64)?,
         &super::key()?,
         id,
-        Channel::MacArchive,
+        channel,
         Purpose::Recovery { prior: &prior },
     )?
     .verify_staged(|name| file(&root.join(name)).map_err(std::io::Error::other))?;
@@ -166,8 +185,8 @@ fn retained_files(dir: &Path, id: &str, version: &str, hash: &str) -> Result<Pat
 pub(super) fn retained() -> Result<Option<PathBuf>, String> {
     let dir = home().ok_or(INVALID)?.join(IM);
     let id = identity(&dir).ok_or(INVALID)?;
-    committed(&dir)?
-        .map(|hash| retained_files(&dir, &id, VERSION, &hash))
+    let (channel, hash) = committed(&dir)?;
+    hash.map(|hash| retained_files(&dir, &id, channel, VERSION, &hash))
         .transpose()
 }
 
@@ -190,23 +209,43 @@ pub(super) fn identify() -> Option<(Channel, String)> {
             .join("KaeruIME.app/Contents/Resources/lexicon/vocab_trie.klex")
             .is_file()
         || dir.join(".kaeru-install").try_exists().ok()?
-        || Path::new("/opt/homebrew/Caskroom/kaeru-ime")
-            .try_exists()
-            .ok()?
         || Path::new("/usr/local/Caskroom/kaeru-ime")
             .try_exists()
             .ok()?
-        || env::var_os("HOMEBREW_PREFIX")
-            .is_some_and(|p| PathBuf::from(p).join("Caskroom/kaeru-ime").exists())
+        || env::var_os("HOMEBREW_PREFIX").is_some_and(|p| {
+            p != "/opt/homebrew"
+                && PathBuf::from(p)
+                    .join("Caskroom/kaeru-ime")
+                    .try_exists()
+                    .unwrap_or(true)
+        })
     {
         return None;
     }
-    committed(&dir).ok()?;
-    Some((Channel::MacArchive, identity(&dir)?))
+    let (channel, _) = committed(&dir).ok()?;
+    let room = Path::new("/opt/homebrew/Caskroom/kaeru-ime");
+    if channel == Channel::Homebrew {
+        if !Path::new("/usr/bin/sandbox-exec").is_file()
+            || !Path::new("/opt/homebrew/bin/brew").is_file()
+            || !room
+                .join(VERSION)
+                .join("kaeru-ime-macos-arm64/brew-update.sh")
+                .is_file()
+            || !room.join(".metadata/INSTALL_RECEIPT.json").is_file()
+            || !Path::new("/opt/homebrew/Library/Taps/yuru-lab/homebrew-tap/Casks/kaeru-ime.rb")
+                .is_file()
+        {
+            return None;
+        }
+    } else if room.try_exists().ok()? {
+        return None;
+    }
+    Some((channel, identity(&dir)?))
 }
 
 #[derive(serde::Deserialize)]
 struct Pending {
+    channel: Channel,
     id: String,
     prior: String,
     prior_hash: String,
@@ -223,7 +262,8 @@ fn recover(dir: &Path) -> Result<(), String> {
         String::from_utf8(read(&dir.join(".kaeru-install/pending"), 2048)?).map_err(|_| INVALID)?;
     let pending: Pending = serde_json::from_str(&journal).map_err(|_| INVALID)?;
     let target = semver::Version::parse(&pending.target).map_err(|_| INVALID)?;
-    if pending.prior != VERSION
+    if !matches!(pending.channel, Channel::MacArchive | Channel::Homebrew)
+        || pending.prior != VERSION
         || target <= semver::Version::parse(VERSION).map_err(|_| INVALID)?
         || pending.token.len() != 32
         || !pending.token.bytes().all(|b| b.is_ascii_hexdigit())
@@ -231,8 +271,20 @@ fn recover(dir: &Path) -> Result<(), String> {
     {
         return Err(INVALID.into());
     }
-    retained_files(dir, &pending.id, VERSION, &pending.prior_hash)?;
-    retained_files(dir, &pending.id, &pending.target, &pending.target_hash)?;
+    retained_files(
+        dir,
+        &pending.id,
+        pending.channel,
+        VERSION,
+        &pending.prior_hash,
+    )?;
+    retained_files(
+        dir,
+        &pending.id,
+        pending.channel,
+        &pending.target,
+        &pending.target_hash,
+    )?;
     let stage = tempfile::tempdir().map_err(|_| INVALID)?;
     let status = coordinator(stage.path())?
         .args(["recover", &journal])
@@ -246,6 +298,11 @@ fn recover(dir: &Path) -> Result<(), String> {
 
 fn coordinator(stage: &Path) -> Result<Command, String> {
     for (name, content) in [
+        ("upgrade.rb", include_str!("macos/upgrade.rb")),
+        (
+            "kaeru-ime.rb.in",
+            include_str!("../../../../../scripts/release/kaeru-ime.rb.in"),
+        ),
         (
             "engine_probe.py",
             include_str!("../../../../../scripts/engine_probe.py"),
@@ -278,6 +335,11 @@ pub(super) fn apply(plan: &Plan, stage: &Path, phase: &dyn Fn(&str)) -> Result<(
     verify_pair(plan, stage)?;
     let mut process = coordinator(stage)?
         .args([&plan.installed, &plan.target, &plan.token, &plan.id])
+        .arg(if plan.channel == Channel::Homebrew {
+            "Homebrew"
+        } else {
+            "MacArchive"
+        })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -381,6 +443,52 @@ fn imk_host_compiles_and_drains_the_engine_before_exit() {
     assert!(
         result.status.success(),
         "IMK lost an outstanding reply or misreported shutdown. {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn cask_receipt_distinguishes_archive_and_signed_index_hashes() {
+    let package = "a".repeat(64);
+    let index = "1".repeat(64);
+    assert_eq!(
+        receipt(&format!("homebrew {VERSION} {package}\n")).unwrap(),
+        (Channel::Homebrew, None)
+    );
+    assert_eq!(
+        receipt(&format!("homebrew {VERSION} {package} {index}\n")).unwrap(),
+        (Channel::Homebrew, Some(index.clone()))
+    );
+    for bad in [
+        format!("archive {VERSION} {package} {index}\n"),
+        format!("homebrew {VERSION}\n"),
+        format!("homebrew {VERSION} bad {index}\n"),
+    ] {
+        assert!(
+            receipt(&bad).is_err(),
+            "Invalid channel evidence accepted. Check the record layout."
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cask_hooks_switch_and_restore_in_disposable_home() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let result = Command::new("/usr/bin/python3")
+        .current_dir(root.join("tests"))
+        .args([
+            "-B", "-m", "unittest",
+            "test_macos_update.SwitchTests.test_cask_commits_after_signed_pair_and_metadata",
+            "test_macos_update.SwitchTests.test_cask_probe_failure_reverts_homebrew_and_live_bundles",
+            "test_macos_update.SwitchTests.test_lagging_tap_changed_hook_or_forged_metadata_prevents_cask_start",
+        ])
+        .output()
+        .expect("Install the Xcode command line tools for the Cask hook tests");
+    assert!(
+        result.status.success(),
+        "Unexpected Cask handoff or recovery. Check the transaction hooks. {}",
         String::from_utf8_lossy(&result.stderr)
     );
 }

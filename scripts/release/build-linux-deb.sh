@@ -35,6 +35,8 @@ mkdir -p \
 install -m 0755 "$ROOT/target/release/kaeru-ime" "$PKG/usr/lib/kaeru-ime/kaeru-ime"
 if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
   install -m 0755 "$ROOT/target/release/kaeru-settings" "$PKG/usr/lib/kaeru-ime/kaeru-settings"
+  # The package owns both paths. pkexec invokes only the fixed helper path.
+  install -m 0755 "$ROOT/target/release/kaeru-settings" "$PKG/usr/lib/kaeru-ime/kaeru-deb-update"
   ln -sf "../lib/kaeru-ime/kaeru-settings" "$PKG/usr/bin/kaeru-settings"
 fi
 ln -sf "../lib/kaeru-ime/kaeru-ime" "$PKG/usr/bin/kaeru-ime"
@@ -99,7 +101,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, ibus, curl, libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
+Depends: libc6, ibus, curl, libgomp1, python3, pkexec | policykit-1, libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
 Maintainer: Kaeru IME Contributors <noreply@github.com>
 Homepage: https://github.com/yuru-lab/kaeru-ime
 Description: Local-first Japanese/Bilingual AI IME (Pure Rust FSM + IBus)
