@@ -294,6 +294,12 @@ The weighted score rose from 80.2 to 83.0. All 90 Space winners and all accepted
 
 Early Tab stayed at 12/14/16 on 24 development inputs and 175/220/241 on 361 regression inputs (Top-1/3/10). A separate paced replay reused 197 of 223 prompt tokens across twelve immediate conversions. Space reused a single search per input in both modes. The Rust settings and protocol tests passed locally with the workspace, as did Clippy and the macOS ARM64 Rust cross-check. Native macOS and Windows behavior and energy use remain unverified.
 
+### Short expressions and particles
+
+On Linux, [check-input-feedback.py](../scripts/check-input-feedback.py) passed 17 readings per model with the standard lexicon, llama.cpp 1.2.0, Large and Medium Q5_K_M, and Small Q4_K_M. The checks cover immediate and settled live conversion, Space, appending の or ？ after a preview, and explicit user registrations. For example, ゆめの yields 夢の, while a user registration for ゆめの → 夢 takes priority. The probe uses `ibus-stdio` with isolated settings and history.
+
+On the separate [150-case ranking fixture](../scripts/ranking_bench.py), all graded ranks matched the baseline on Large. Completed inputs and Space each scored 87/90 first choices. Completion mean reciprocal rank (MRR) was 0.193624 in both runs. The comparison failed its strict improvement check because MRR tied.
+
 ### Left context and completion
 
 [ranking_bench.py](../scripts/ranking_bench.py) uses isolated settings, empty history, learning off and private mode off. A 60 ms popup delay shortens correctness runs. Archived baselines A and B used 500 ms and graded the same settled state. Both runs on the third file used 60 ms. Each file has 30 groups of five inputs. Each group pairs two completion requests and two complete inputs with different surrounding text. A fifth input has no context and counts under both intents. Mean reciprocal rank (MRR) gives zero for a missing answer. Higher is better. “Up / down / same” counts all 90 completion ranks, including missing answers.

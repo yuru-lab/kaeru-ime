@@ -112,7 +112,7 @@ stateDiagram-v2
 
 ### 手動変形の範囲と連打
 
-本変換には末尾を解決した入力バッファを渡す。全文の変形または Esc・Backspace で編集へ戻るときはそのバッファを引き継ぐ。途中編集やかなの削除で対応を失った打鍵は使わない。再変換と部分確定後の残りは読みだけから始める。複数文節の編集中は選択文節の読みだけを変形し、全文の打鍵を使わない。
+コントローラは全文変換中、末尾のローマ字をかなに解決した入力バッファを保持する。全文の変形または Esc・Backspace で編集へ戻るときはそのバッファを引き継ぐ。途中編集やかなの削除で対応を失った打鍵は使わない。再変換と部分確定後の残りは読みだけから始める。複数文節の編集中は選択文節の読みだけを変形し、全文の打鍵を使わない。
 
 一時英数入力でも手動変形は空白を含む全文を対象とする。Enter は表示どおりに確定し、Tab は変形結果を全文に反映して編集を続ける。Space は反映後に空白を一つ加える。英単語の補完だけがカーソル直前の単語を置き換える。
 
@@ -306,6 +306,6 @@ stateDiagram-v2
 | G12 | CPU が競合すると同期の待ち時間だけで変換期限を超え得る。完了した本変換を補完のロック待ちに戻さない | measurement | [負荷試験](../BENCHMARKS.md#cpu-contention)、[初回推論と復帰](../BENCHMARKS.md#cpu-team-recovery)、[並列数の遷移](https://github.com/yuru-lab/kaeru-ime/blob/08c1d9b0a8bb5a4df0e7238cb549e02462243f0a/crates/kaeru-engine/src/parallelism.rs#L4-L79)、[補完の分岐](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/completion.rs#L78-L213)、[補完の選択](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/crates/kaeru-engine/src/decoder.rs#L3830-L3878)、[個別推論との比較](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L1474-L1499)、[引き取りの検査](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/interaction/tests.rs#L419-L502) | CPU 構成、推論ランタイム、待機設定の変更 |
 | G13 | 先読みは並列数が上限にあるときだけ使い、通常の探索と一致した行だけを採用する | measurement | [速度と精度](../BENCHMARKS.md#verified-kana-tails)、[容量制限](https://github.com/yuru-lab/kaeru-ime/blob/d3b4f092d19c106b8c7addba26499e41d75570d0/crates/kaeru-engine/src/llama_ffi.rs#L748-L763)、[照合](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/crates/kaeru-engine/src/decoder.rs#L2584-L2599)、[実モデル比較](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L1418-L1470) | モデル、トークナイザ、バッチ処理、CPU 構成の変更 |
 | G14 | 確定操作の違いで学習回数を変えない。入力先・辞書・権限が変わったとき、以前の推論や選択を次の入力に使わない | rule | [確定経路](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/tests.rs#L2154-L2257)、[辞書・履歴更新](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/tests.rs#L2431-L2504)、[実測](../BENCHMARKS.md#commit-and-dictionary-isolation) | 確定方法・設定監視・候補識別子の変更 |
-| G15 | Space からかなだけで編集を再開すると、再度 F10 を押しても元打鍵を取り出せない | incident | [変形からの復帰](https://github.com/yuru-lab/kaeru-ime/blob/8511c1bbf11ed130e6535e68c35790ff2b55f522/src/ibus/controller.rs#L3469-L3476)、[かなからの生成](https://github.com/yuru-lab/kaeru-ime/blob/8511c1bbf11ed130e6535e68c35790ff2b55f522/crates/kaeru-engine/src/input_fsm.rs#L172-L180) | 打鍵の保持範囲や変形対象を変更するとき |
+| G15 | 全文変換の前後で同じローマ字から F10 の各表記を作れるよう、入力バッファを引き継ぐ。連打の段階は選択中の手動変形候補が持つ | rule | [入力バッファの受け渡し](../../src/ibus/controller.rs)、[変形段階](../../src/ibus/prediction.rs)、[連打と確定のテスト](../../src/ibus/tests.rs) | 打鍵の保持範囲や変形対象を変更するとき |
 
 **除外した設計**　独立した予約フラグの併用（G1）、Swift 側の応答破棄だけに頼る方式（G2、G4）、表示用の先頭を候補として共有する方式（G3）。
