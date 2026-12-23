@@ -28,6 +28,21 @@ fn logs(dir: &Path) -> String {
 
 #[test]
 fn typed_text_never_reaches_the_log() {
+    // Sibling tests spawn processes that can inherit a locked log descriptor until exec.
+    // Keep this writer isolated so a nonblocking lock cannot drop an event under test.
+    if std::env::var_os("KAERU_TEST_LOG_WRITER").is_none() {
+        let test = "typed_text_never_reaches_the_log";
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("KAERU_TEST_LOG_WRITER", "1")
+            .output()
+            .expect("failed to start the isolated diagnostic log test");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(test),
+            "expected {test} to run and pass in isolation, check child output: {output:?}"
+        );
+        return;
+    }
     let dir = scratch();
     fs::create_dir(dir.join("logs")).unwrap();
     kaeru_ime::diag_log::init(kaeru_ime::diag_log::LogInit {
