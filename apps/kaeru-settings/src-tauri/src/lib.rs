@@ -623,6 +623,13 @@ fn restart_ibus_engine() -> bool {
 fn live_conversion_exit(args: &[std::ffi::OsString]) -> Option<i32> {
     let target = match args {
         [] => return None,
+        // The updater has already set the completion message for this launch.
+        [mode, version]
+            if (mode == "--kaeru-native-updated" || mode == "--kaeru-native-restored")
+                && version == kaeru_ime::VERSION =>
+        {
+            return None;
+        }
         // Finder may supply a process serial number on a normal app launch.
         #[cfg(target_os = "macos")]
         [arg] if arg.to_string_lossy().starts_with("-psn_") => return None,
@@ -710,6 +717,16 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn native_relaunch_opens_settings_after_update_and_restore() {
+        for mode in ["--kaeru-native-updated", "--kaeru-native-restored"] {
+            let args = [mode.into(), kaeru_ime::VERSION.into()];
+            assert_eq!(live_conversion_exit(&args), None, "{mode} must reach the Settings window");
+            assert_eq!(live_conversion_exit(&args[..1]), Some(1));
+            assert_eq!(live_conversion_exit(&[mode.into(), "wrong".into()]), Some(1));
+        }
+    }
 
     #[test]
     fn missing_update_preference_defaults_on_independently_of_dictionary_updates() {
