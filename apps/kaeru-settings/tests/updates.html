@@ -196,10 +196,13 @@ try {
   $("nav [value=dict]").click();
   await tick();
   $("#new-word").click();
-  $("#word input").dispatchEvent(new Event("compositionstart", { bubbles: true }));
+  await progress({ phase: "waiting" }, "保存");
+  check(!ready, "An open registration dialog must delay replacement even before typing");
+  $("#cancel-word").click();
+  $("#pack input").dispatchEvent(new Event("compositionstart", { bubbles: true }));
   await progress({ phase: "waiting" }, "保存");
   check(!ready, "Composition before the first character must block readiness, got " + ready);
-  $("#word input").dispatchEvent(new Event("compositionend", { bubbles: true }));
+  $("#pack input").dispatchEvent(new Event("compositionend", { bubbles: true }));
   await progress({ phase: "waiting" }, "入力");
   check(ready === 1, "Composition ended without edits, expected one acknowledgement, got " + ready);
 

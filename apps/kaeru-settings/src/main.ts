@@ -122,6 +122,7 @@ let toastTimer: number;
 let ruleIndex = -1;
 let search = "";
 let offset = 0;
+let selectedGroup: string | undefined;
 let generation = 0;
 let learning: Learning | undefined;
 let suggestions: UserDictEntry[] = [];
@@ -148,6 +149,12 @@ function esc(value: string) {
 }
 
 function notify(message: string, error = false) {
+  const status = main.querySelector<HTMLElement>("#word-dialog[open] [role=status]");
+  if (status) {
+    status.textContent = message;
+    status.classList.toggle("error", error);
+    return;
+  }
   clearTimeout(toastTimer);
   toast.textContent = message;
   toast.classList.toggle("error", error);
@@ -214,136 +221,133 @@ function textField(name: string, label: string, value = "", optional = false) {
 const unclassified = "未分類";
 const chevron = '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="m6 3 6 6-6 6"/></svg>';
 const folder = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/><path d="M2 10h20"/></svg>';
-let opened: Set<string> | undefined;
-const collapsedMatches = new Set<string>();
-let detail: { group: string; page: number; query: string; scroll: number } | undefined;
 
-function destination(groups: Set<string>, source?: string) {
-  const selected = detail?.group ?? "";
-  const needsName = source === "" && groups.size === 1;
-  return `<label>${source === undefined ? "登録先" : "移動先"}の辞書<select name="group">
-    ${[...groups].filter(g => g !== source).map(g =>
-      `<option value="${esc(g)}" ${g === selected ? "selected" : ""}>${esc(g || unclassified)}</option>`).join("")}
-    <option value="${unclassified}">＋ 新しい辞書</option>
+function selectGroup(group: string) {
+  selectedGroup = group;
+  search = "";
+  offset = 0;
+}
+
+function destination(groups: Map<string, number>, needsName = false) {
+  return `<label>登録先の辞書<select name="group">
+    ${[...groups.keys()].map(g =>
+      `<option value="${esc(g)}" ${g === selectedGroup && !needsName ? "selected" : ""}>${esc(g || unclassified)}</option>`).join("")}
+    <option value="${unclassified}" ${needsName ? "selected" : ""}>＋ 新しい辞書</option>
   </select></label>
   <label ${needsName ? "" : "hidden"}>新しい辞書名<input name="newGroup" placeholder="例　趣味" ${needsName ? "" : "disabled"} required></label>`;
 }
 
-function dictionaryHeader(words: UserDictEntry[]) {
-  if (detail && !words.some(w => (w.group ?? "") === detail!.group)) detail = undefined;
-  return `${detail ? '<button class="link" id="back">‹　辞書一覧に戻る</button>' : ""}
-    <header><h1>${detail ? esc(detail.group || unclassified) : pages.dict[0]}</h1>
+function dictionaryHeader() {
+  return `<header><h1>${pages.dict[0]}</h1>
       <button id="batch">一括登録</button>
       <button class="primary" id="new-word"><span aria-hidden="true">＋</span> 単語を登録</button>
     </header>`;
 }
 
 function dictionaryEntries() {
-  const groups = new Map<string, { total: number; hits: number[] }>();
+  const size = 10;
+  const hits: number[] = [];
   const words = state!.config.user_dictionary;
-  const query = (detail?.query ?? search).trim().toLowerCase();
-  let count = 0;
+  const query = search.trim().toLowerCase();
   words.forEach(({ group = "", reading, surface }, index) => {
-    if (detail && group !== detail.group) return;
-    if (!groups.has(group)) groups.set(group, { total: 0, hits: [] });
-    const entries = groups.get(group)!;
-    entries.total++;
-    if (reading.toLowerCase().includes(query) || surface.toLowerCase().includes(query)) {
-      entries.hits.push(index);
-      count++;
-    }
+    if (group !== selectedGroup) return;
+    if (reading.toLowerCase().includes(query) || surface.toLowerCase().includes(query)) hits.push(index);
   });
-  opened ??= new Set(groups.size === 1 ? groups.keys() : []);
-  const matches = [...groups].filter(([, group]) => group.hits.length);
-  const expanded = (group: string) => query ? !collapsedMatches.has(group) : opened!.has(group);
-  const pages = Math.ceil(count / 10);
-  if (detail) detail.page = Math.max(0, Math.min(detail.page, pages - 1));
-  const start = (detail?.page ?? 0) * 10;
-  const range = count ? `${start + 1}〜${Math.min(start + 10, count)}件 / ` : "";
-  const summary = detail ? `${range}${query ? "一致 " : "全"}${count}件`
-    : query ? `${matches.length}辞書で ${count}件が一致` : `${matches.length}辞書　全${count}件`;
-  const tools = detail && pages > 1 ? `<div>
-    <button aria-label="前のページ" data-page="${detail.page - 1}" ${start ? "" : "disabled"}>‹</button>
-    <select id="dictionary-page" aria-label="ページを選択">${Array.from({ length: pages }, (_, i) =>
-      `<option value="${i}" ${i === detail!.page ? "selected" : ""}>${i + 1}/${pages}</option>`).join("")}</select>
-    <button aria-label="次のページ" data-page="${detail.page + 1}" ${start + 10 >= count ? "disabled" : ""}>›</button></div>`
-    : !detail && count ? `<button class="link" id="fold">${matches.some(([g]) => expanded(g)) ? "すべて閉じる" : "すべて開く"}</button>` : "";
-  const list = matches.map(([name, { hits, total }]) => {
-    const rows = hits.slice(start, detail ? start + 10 : 3).map(i => {
-      const { reading, surface } = words[i];
-      return `<tr><td>${esc(reading)}</td><td><b>${esc(surface)}</b></td><td>
-        <button class="link" data-move="${i}" aria-label="${esc(surface)}を移動">移動</button>
-        <button class="link danger" data-delete="${i}" aria-label="${esc(surface)}を削除">削除</button>
-      </td></tr>`;
-    }).join("");
-    const table = `<table><thead><tr><th>よみ</th><th>表記</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
-    if (detail) return `<div class="group">${table}</div>`;
-    return `<details class="group" data-group="${esc(name)}" ${expanded(name) ? "open" : ""}>
-      <summary>${chevron}${folder}${esc(name || unclassified)}<span>${query ? hits.length + " / " : ""}${total}件</span></summary>
-      ${table}
-      ${hits.length > 3 ? `<button class="link" data-more="${esc(name)}">
-        ${query ? "検索結果" + hits.length + "件をすべて見る" : hits.length + "件すべてを見る"}${chevron}</button>` : ""}
-    </details>`;
+  const count = hits.length;
+  const pages = Math.ceil(count / size);
+  offset = Math.max(0, Math.min(offset, (pages - 1) * size));
+  const end = Math.min(offset + size, count);
+  const summary = count ? `${query ? "一致 " : "全"}${count}件中 ${offset + 1}〜${end}件` : "0件";
+  const current = offset / size + 1;
+  const numbers = pages <= 7 ? Array.from({ length: pages }, (_, i) => i + 1)
+    : current <= 3 ? [1, 2, 3, 4, 0, pages]
+    : current >= pages - 2 ? [1, 0, pages - 3, pages - 2, pages - 1, pages]
+    : [1, 0, current - 1, current, current + 1, 0, pages];
+  const tools = pages > 1 ? `<div role="group" aria-label="ページ移動">
+    <button aria-label="前のページ" data-offset="${offset - size}" ${offset ? "" : "disabled"}>${chevron}</button>
+    ${numbers.map(n => n ?
+      `<button data-offset="${(n - 1) * size}" aria-label="${n}ページ目" ${current === n ? 'aria-current="page"' : ""}>${n}</button>`
+      : '<span aria-hidden="true">…</span>').join("")}
+    <button aria-label="次のページ" data-offset="${end}" ${end === count ? "disabled" : ""}>${chevron}</button>
+  </div>` : "";
+  const rows = hits.slice(offset, end).map(i => {
+    const { reading, surface } = words[i];
+    return `<tr><td>${esc(reading)}</td><td>${esc(surface)}</td><td>
+      <button data-edit="${i}" aria-label="${esc(surface)}を編集"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6 4 4M4 20l4.5-1L20 7.5a2.8 2.8 0 0 0-4-4L4.9 15Z"/></svg></button>
+      <button data-delete="${i}" aria-label="${esc(surface)}を削除"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 14h12l1-14M10 10v6m4-6v6"/></svg></button>
+    </td></tr>`;
   }).join("");
-  return `<div class="pager"><span aria-live="polite">${summary}</span>${tools}</div>
-    ${list || `<p class="empty">${query ? "一致する単語がありません" : "登録した単語がここに表示されます"}</p>`}`;
+  return `<div class="word-table"><table aria-label="登録単語"><thead><tr><th>よみ</th><th>単語</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>
+    ${rows ? "" : `<p class="empty">${query ? "一致する単語がありません" : "登録した単語がここに表示されます"}</p>`}</div>
+    <div class="pager"><span aria-live="polite">${summary}</span>${tools}</div>`;
 }
 
 function dictionaryGroups() {
-  return new Set(["", ...state!.config.user_dictionary.map(w => w.group ?? "")]);
+  const groups = new Map<string, number>();
+  let other = 0;
+  for (const { group } of state!.config.user_dictionary) {
+    if (group) groups.set(group, (groups.get(group) ?? 0) + 1);
+    else other++;
+  }
+  return groups.set("", other);
 }
 
-function editWord(button: HTMLButtonElement) {
-  const { move, delete: remove } = button.dataset;
-  const index = move ?? remove;
+function editWord(button: HTMLButtonElement, again = false) {
+  const { edit, delete: remove } = button.dataset;
+  const index = edit ?? remove;
   const item = index === undefined ? undefined : state!.config.user_dictionary[Number(index)];
   const batch = button.id === "batch";
-  const group = item ? item.group ?? "" : undefined;
-  const title = item ? `「${esc(item.surface)}」${move ? "の移動先" : `を「${esc(group || unclassified)}」から削除しますか？`}`
-    : batch ? "単語を一括登録" : "単語の登録";
+  const title = remove ? "単語の削除" : edit ? "単語の編集" : batch ? "単語の一括登録" : "単語の登録";
   const fields = batch ? `<label class="wide">貼り付ける単語（よみ・表記をタブかカンマで区切る）
       <textarea rows="3" name="tsv" placeholder="かいぎ,定例会議"></textarea></label>
       <label class="wide">またはファイルから読み込む（TSV・CSV）<input type="file" accept=".txt,.tsv,.csv"></label>`
-    : item ? "" : `<label>単語<input name="surface" placeholder="例　雨蛙" required></label>
-      <label>よみ<input name="reading" placeholder="例　あまがえる" required></label>`;
-  const html = `<form class="group" id="word" autocomplete="off"><strong>${title}</strong>
-    ${fields}${remove ? "" : destination(dictionaryGroups(), group)}
+    : remove ? `<p>「${esc(item!.surface)}」を「${esc(item!.group || unclassified)}」から削除しますか？</p>`
+    : `<label>単語<input name="surface" placeholder="例　締切日" value="${esc(item?.surface ?? "")}" required></label>
+      <label>よみ<input name="reading" placeholder="例　しめきり" value="${esc(item?.reading ?? "")}" required></label>`;
+  const dialog = document.createElement("dialog");
+  dialog.id = "word-dialog";
+  dialog.setAttribute("aria-labelledby", "word-title");
+  dialog.innerHTML = `<form id="word" autocomplete="off">
+    <div><h2 id="word-title">${title}</h2><button type="button" aria-label="閉じる"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    ${fields}${remove ? "" : destination(dictionaryGroups(), button.id === "new-group")}
+    ${item || batch ? "" : `<label class="repeat"><input type="checkbox" name="again" ${again ? "checked" : ""}>続けて登録する</label>`}
+    <span role="status"></span>
     <div><button type="button" id="cancel-word">キャンセル</button>
-      <button type="submit" class="${remove ? "danger" : "primary"}">${remove ? "削除" : move ? "移動する" : "登録"}</button></div>
+      <button type="submit" class="${remove ? "danger" : "primary"}">${remove ? "削除" : edit ? "保存" : "登録"}</button></div>
     </form>`;
-  const row = button.closest("tr");
-  if (row) row.insertAdjacentHTML("afterend", `<tr><td colspan="3">${html}</td></tr>`);
-  else document.getElementById("update")!.insertAdjacentHTML("afterend", html);
-  const form = main.querySelector<HTMLFormElement>("#word")!;
-  Object.assign(form.dataset, button.dataset, { trigger: button.id });
+  main.append(dialog);
+  const form = dialog.querySelector("form")!;
+  Object.assign(form.dataset, button.dataset);
   const file = form.querySelector<HTMLInputElement>("input[type=file]");
   if (file) file.onclick = () => {
     choosingFile = true;
     file.oncancel = file.onchange = () => { choosingFile = false };
   };
-  const cancel = () => {
-    (form.closest("tr") ?? form).remove();
-    (document.getElementById(button.id) ?? button).focus();
+  for (const close of form.querySelectorAll<HTMLButtonElement>("button[type=button]")) {
+    close.onclick = () => dialog.close();
+  }
+  dialog.onclose = () => {
+    dialog.remove();
+    button.focus({ preventScroll: true });
   };
-  form.querySelector("#cancel-word")!.addEventListener("click", cancel);
-  form.onkeydown = event => {
-    const { key } = event;
-    if (key === "Escape" && !event.isComposing) {
-      event.preventDefault();
-      cancel();
-    }
-  };
-  form.querySelector<HTMLElement>("input, textarea, select, button")!.focus();
+  form.querySelector<HTMLElement>("input, textarea, #cancel-word")!.autofocus = true;
+  dialog.showModal();
 }
 
 function dictionaryPage(s: AppState) {
   const c = s.config;
-  const hint = `${detail ? "この辞書" : "すべての辞書"}をよみ・表記で検索`;
   const groups = dictionaryGroups();
+  if (selectedGroup === undefined || !groups.has(selectedGroup)) selectGroup(groups.keys().next().value ?? "");
+  const hint = `「${esc(selectedGroup || unclassified)}」のよみ・単語を検索`;
   return `<div id="dictionary">
-    <label><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.75"/><path d="M15 15l6 6"/></svg>
-      <input type="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="${hint}" aria-label="${hint}" value="${esc(detail?.query ?? search)}">
+    <button id="new-group"><span aria-hidden="true">＋</span> 新しい辞書</button>
+    <label class="word-tools"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.75"/><path d="M15 15l6 6"/></svg>
+      <input type="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="${hint}" aria-label="${hint}" value="${esc(search)}">
     </label>
+    <div class="books" role="group" aria-label="辞書を選択">
+      ${[...groups].map(([group, count]) => `<button data-group="${esc(group)}" ${group === selectedGroup ? 'aria-current="true"' : ""}>
+        ${folder}<span>${esc(group || unclassified)}</span><small>${count}</small></button>`).join("")}
+    </div>
     <div id="entries">${dictionaryEntries()}</div>
     </div>
     ${loadError}
@@ -613,10 +617,11 @@ function render(navigate = false) {
     learning: () => learningPage(c),
     settings: () => settingsPage(current),
   };
-  const header = page === "dict" ? dictionaryHeader(c.user_dictionary) : `<h1>${pages[page][0]}</h1>`;
+  const header = page === "dict" ? dictionaryHeader() : `<h1>${pages[page][0]}</h1>`;
   main.innerHTML = `${header}
     <div id="update" role="status" aria-atomic="true"></div>${content[page]()}`;
   renderUpdate();
+  if (page === "dict") main.querySelector("[data-group][aria-current]")?.scrollIntoView({ block: "nearest" });
   main.scrollTop = position;
   if (!navigate && (focus instanceof HTMLInputElement || focus instanceof HTMLSelectElement) && focus.name) {
     const selected = focus.type === "radio" ? ":checked" : "";
@@ -637,8 +642,7 @@ function clearPersonal() {
   loadError = "";
   offset = 0;
   search = "";
-  opened = detail = undefined;
-  collapsedMatches.clear();
+  selectedGroup = undefined;
 }
 
 function showPage(next: Page) {
@@ -789,7 +793,7 @@ async function change(control: HTMLInputElement | HTMLSelectElement) {
 async function submitWord(form: HTMLFormElement, data: FormData, reading: string, surface: string) {
   const previous = state!.config;
   const view = document.getElementById("dictionary")!;
-  const { move, delete: remove, suggestion } = form.dataset;
+  const { edit, delete: remove, suggestion } = form.dataset;
   let group = String(data.get("group") ?? "");
   if (group === unclassified) {
     group = String(data.get("newGroup") ?? "").trim();
@@ -808,14 +812,14 @@ async function submitWord(form: HTMLFormElement, data: FormData, reading: string
       const file = form.querySelector<HTMLInputElement>("input[type=file]")!.files?.[0];
       if (!!text.trim() === !!file) return notify("単語の貼り付けかファイルの選択のどちらか一方を行ってください。", true);
       const tsv = file ? await file.text() : text;
-      if (!form.isConnected || state?.config !== previous) return;
+      if (!form.isConnected || !form.closest("dialog[open]") || state?.config !== previous) return;
       const added = await invoke<number>("import_tsv", { tsv, group, previous });
       message = added ? `${added} 語を読み込みました` : "追加は0件です。重複とよみ・表記の区切りを確認してください。";
       result = await invoke<AppState>("get_state");
     } else {
-      if (!move && !remove) {
+      if (!remove) {
         if (!reading || !surface) return notify("よみと表記を入力してください", true);
-        if (previous.user_dictionary.some(e => e.reading === reading && e.surface === surface)) {
+        if (previous.user_dictionary.some((e, i) => i !== Number(edit) && e.reading === reading && e.surface === surface)) {
           return notify("すでに登録されている単語です", true);
         }
       }
@@ -827,9 +831,9 @@ async function submitWord(form: HTMLFormElement, data: FormData, reading: string
         if (remove) {
           config.user_dictionary.splice(Number(remove), 1);
           message = "単語を削除しました";
-        } else if (move) {
-          config.user_dictionary[Number(move)].group = group;
-          message = "単語を移動しました";
+        } else if (edit) {
+          Object.assign(config.user_dictionary[Number(edit)], { reading, surface, group });
+          message = "変更を保存しました";
         } else config.user_dictionary.unshift({ reading, surface, group });
         result = await invoke<AppState>("save_config", { config, previous });
       }
@@ -845,22 +849,15 @@ async function submitWord(form: HTMLFormElement, data: FormData, reading: string
     return;
   }
   if (!view.isConnected || state?.config !== previous) return;
-  if (!remove && (!move || !detail) && result.config.user_dictionary.some(w => (w.group ?? "") === group)) {
-    opened!.add(group);
-    if (detail) Object.assign(detail, { group, page: 0, query: "" });
-    else search = "";
+  if (!remove && (!edit || selectedGroup !== group) && result.config.user_dictionary.some(w => (w.group ?? "") === group)) {
+    selectGroup(group);
   }
   generation++;
   state = result;
   render();
+  if (data.has("again")) editWord(main.querySelector<HTMLButtonElement>("#new-word")!, true);
+  else main.querySelector<HTMLInputElement>("input[type=search]")!.focus({ preventScroll: true });
   notify(message);
-  main.querySelector<HTMLInputElement>("input[type=search]")!.focus({ preventScroll: true });
-}
-
-function changeDictionaryPage(next: string) {
-  detail!.page = Number(next);
-  document.getElementById("entries")!.innerHTML = dictionaryEntries();
-  document.getElementById("dictionary-page")?.focus();
 }
 
 async function submit(form: HTMLFormElement) {
@@ -902,6 +899,10 @@ async function click(button: HTMLButtonElement) {
   const id = button.id;
   if (d.offset !== undefined) {
     offset = Number(d.offset);
+    if (page === "dict") {
+      document.getElementById("entries")!.innerHTML = dictionaryEntries();
+      return main.querySelector<HTMLButtonElement>(".pager [aria-current]")?.focus({ preventScroll: true });
+    }
     render();
     return main.querySelector("table")?.scrollIntoView({ block: "start" });
   }
@@ -915,34 +916,12 @@ async function click(button: HTMLButtonElement) {
   }
   if (page === "learning") return manageLearning(button);
   if (page === "dict") {
-    if (id === "new-word" || id === "batch" || d.move || d.delete) {
-      const form = main.querySelector<HTMLFormElement>("#word");
-      if (form) {
-        const same = id ? form.dataset.trigger === id
-          : d.move === form.dataset.move && d.delete === form.dataset.delete;
-        (form.closest("tr") ?? form).remove();
-        if (same) return button.focus();
-      }
-      return editWord(button);
-    }
-    if (d.page) return changeDictionaryPage(d.page);
-    if (d.more !== undefined) {
-      detail = { group: d.more, query: search, page: 0, scroll: main.scrollTop };
-      render(true);
-      return main.querySelector<HTMLInputElement>("input[type=search]")!.focus();
-    }
-    if (id === "back" && detail) {
-      const { scroll, group } = detail;
-      detail = undefined;
+    if (id === "new-word" || id === "new-group" || id === "batch" || d.edit || d.delete) return editWord(button);
+    if (d.group !== undefined) {
+      if (selectedGroup === d.group) return;
+      selectGroup(d.group);
       render();
-      main.scrollTop = scroll;
-      const target = [...main.querySelectorAll<HTMLElement>("[data-group]")].find(el => el.dataset.group === group);
-      return (target?.querySelector("summary") ?? main.querySelector<HTMLInputElement>("input[type=search]"))?.focus({ preventScroll: true });
-    }
-    if (id === "fold") {
-      const expand = !main.querySelector("details[open]");
-      for (const box of main.querySelectorAll("details")) box.open = expand;
-      return;
+      return main.querySelector<HTMLButtonElement>("[data-group][aria-current]")!.focus({ preventScroll: true });
     }
   }
   if (id === "copy") {
@@ -1023,7 +1002,6 @@ main.addEventListener("submit", event => {
 main.addEventListener("change", event => {
   const field = event.target;
   if (!(field instanceof HTMLSelectElement || field instanceof HTMLInputElement)) return;
-  if (field.id === "dictionary-page") return changeDictionaryPage(field.value);
   if (field.name === "group") {
     const input = field.form!.querySelector<HTMLInputElement>("[name=newGroup]")!;
     input.parentElement!.hidden = input.disabled = field.value !== unclassified;
@@ -1033,31 +1011,13 @@ main.addEventListener("change", event => {
   if (field.form || field.type === "search") return;
   void run(() => change(field), true);
 });
-main.addEventListener("toggle", event => {
-  const box = event.target;
-  if (!(box instanceof HTMLDetailsElement) || box.dataset.group === undefined) return;
-  const group = box.dataset.group;
-  if (search.trim()) {
-    if (box.open) collapsedMatches.delete(group);
-    else collapsedMatches.add(group);
-  } else if (box.open) opened!.add(group);
-  else opened!.delete(group);
-  if (!box.open) box.querySelector("#word")?.closest("tr")?.remove();
-  document.getElementById("fold")!.textContent = main.querySelector("details[open]") ? "すべて閉じる" : "すべて開く";
-}, true);
 main.addEventListener("compositionstart", () => { composing = true });
 main.addEventListener("compositionend", () => { composing = false });
 main.addEventListener("input", event => {
   const input = event.target;
   if (input instanceof HTMLInputElement && input.type === "search") {
-    if (detail) {
-      detail.query = input.value;
-      detail.page = 0;
-    } else {
-      search = input.value;
-      collapsedMatches.clear();
-      offset = 0;
-    }
+    search = input.value;
+    offset = 0;
     document.getElementById("entries")!.innerHTML = page === "dict" ? dictionaryEntries() : entries();
   }
 });
@@ -1219,12 +1179,16 @@ async function start() {
     if (!document.hidden) return void refresh();
     if (page === "learning" || page === "dict") {
       // Keep unfinished entries when hiding the window clears learning suggestions.
-      const drafts = main.querySelectorAll<HTMLFormElement>("#pack, main > #word");
+      const pack = main.querySelector("#pack");
+      const draft = busy ? null : main.querySelector<HTMLDialogElement>("#word-dialog[open]:not(:has([data-delete]))");
+      draft?.remove();
       clearPersonal();
       render();
-      for (const form of drafts) {
-        if (form.id === "word") document.getElementById("update")?.after(form);
-        else document.getElementById(form.id)?.replaceWith(form);
+      if (pack) document.getElementById("pack")?.replaceWith(pack);
+      if (draft) {
+        draft.removeAttribute("open");
+        main.append(draft);
+        draft.showModal();
       }
     }
   });

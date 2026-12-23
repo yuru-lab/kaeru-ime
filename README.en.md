@@ -100,7 +100,7 @@
 - **Half-width ASCII** — Press `F10` or `Ctrl + T` repeatedly on the same romaji input to cycle through `tesuto → TESUTO → Tesuto → tesuto`. This also works after Space converts the whole input.
 - **Short expressions** — Conversion favors kana for sentence-initial あと and どう？ and keeps the particle in 夢の. Use Space for other spellings.
 - **Register a word** — In **ユーザー辞書 → ＋ 単語を登録**, enter the spelling and reading, then choose the destination. Choose **＋ 新しい辞書** to create a dictionary. Existing entries start in **未分類**.
-  - Expand several dictionaries to compare up to three entries each. Open **すべてを見る** to search within a dictionary or browse ten words per page. Empty dictionaries disappear when their last entry moves or is removed.
+  - Select a dictionary on the left and search its readings and words on the right. Use the numbered buttons to browse ten entries per page. The pencil edits a word, its reading or its destination. Empty dictionaries disappear when their last entry moves or is removed.
   - TSV copy includes all words with reading, spelling and part of speech only. Saving settings in an older version may discard dictionary names.
 - **Toggle Live Conversion**: **Kaeru IME 設定 → 入力と変換 → 変換方式** *(Input & Conversion → Conversion Mode)*
 - **Switch AI Model**: **Kaeru IME 設定 → 入力と変換 → AI変換の設定 → 優先するモデル** *(AI Conversion → Preferred Model)*
