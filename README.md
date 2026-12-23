@@ -139,8 +139,8 @@ Hugging Face（[`Yurup/kaeru-models`](https://huggingface.co/Yurup/kaeru-models)
 | 対象 OS | コマンド | 出力（`dist/`） |
 | :--- | :--- | :--- |
 | macOS | `./kaeru.sh package` | `kaeru-ime-macos-<arch>.tar.gz` |
-| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-0.2.0-x64.exe` |
-| Linux | `./kaeru.sh package` | `kaeru-ime_0.2.0_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
+| Windows | `.\kaeru.ps1 installer` | `KaeruIME-Setup-<version>-x64.exe` |
+| Linux | `./kaeru.sh package` | `kaeru-ime_<version>_amd64.deb`, `kaeru-ime-linux-x64.tar.gz` |
 
 ### 追加モデルの取得（`medium` / `small`）
 

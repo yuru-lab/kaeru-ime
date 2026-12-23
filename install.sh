@@ -104,7 +104,10 @@ case "$OS" in
       else
         DEB_VER="${VERSION#v}"
       fi
-      DEB_VER="${DEB_VER:-0.2.0}"
+      if [[ -z "$DEB_VER" ]]; then
+        echo "Cannot determine the deb version from '$VERSION'. Check GitHub connectivity or specify a published KAERU_VERSION." >&2
+        exit 1
+      fi
       ASSET="kaeru-ime_${DEB_VER}_amd64.deb"
       SHA_ASSET="${ASSET}.sha256"
       echo "[Kaeru IME] Downloading ${ASSET}..."
