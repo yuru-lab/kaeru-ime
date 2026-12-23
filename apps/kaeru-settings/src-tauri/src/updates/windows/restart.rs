@@ -241,6 +241,15 @@ fn launcher_finds_medium_without_large_in_an_isolated_profile() {
     )
     .unwrap();
     let selected: Assets = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(selected.model, root.join("models/kaeru-medium-Q5_K_M.gguf"));
-    assert_eq!(selected.lexicon, root.join("lexicon"));
+    // PowerShell expands the short Windows TEMP path when resolving the script directory.
+    assert_eq!(
+        selected.model.canonicalize().unwrap(),
+        root.join("models/kaeru-medium-Q5_K_M.gguf")
+            .canonicalize()
+            .unwrap()
+    );
+    assert_eq!(
+        selected.lexicon.canonicalize().unwrap(),
+        root.join("lexicon").canonicalize().unwrap()
+    );
 }
