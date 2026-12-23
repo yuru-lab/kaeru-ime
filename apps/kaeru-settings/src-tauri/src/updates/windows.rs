@@ -80,11 +80,11 @@ fn match_record(
 }
 
 #[cfg(windows)]
-static NOTICE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 #[cfg(windows)]
-pub(super) fn inspect(version: &str) {
-    NOTICE.get_or_init(|| {
+pub(super) fn inspect(version: Option<&str>) {
+    let message = version.map(|version| {
         let guidance = match installed() {
             Some(WindowsSetup) => "Setup 版で更新してください。",
             Some(WindowsZip) => "ZIP 版で更新してください。",
@@ -92,12 +92,17 @@ pub(super) fn inspect(version: &str) {
         };
         format!("{version} が利用できます。{guidance}")
     });
+    if let Ok(mut notice) = NOTICE.lock() {
+        *notice = message;
+    }
 }
 
 #[cfg(windows)]
 pub(super) fn status() -> Option<serde_json::Value> {
     NOTICE
-        .get()
+        .lock()
+        .ok()?
+        .as_ref()
         .map(|message| serde_json::json!({"phase":"unavailable","message":message}))
 }
 

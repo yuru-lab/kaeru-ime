@@ -178,6 +178,10 @@ static FINISHED: Mutex<Option<Value>> = Mutex::new(None);
 static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn invalidate() {
     DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    clear_offer();
+}
+pub(super) fn clear_offer() {
+    UNAVAILABLE.store(false, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut slot) = OFFER.lock() {
         *slot = None;
     }
@@ -219,16 +223,16 @@ fn publish(dir: &Path, tx: &str, mut status: Value) -> Result<(), String> {
     status["transaction"] = json!(tx);
     save(&dir.join("status"), &status)
 }
+fn take_offer(slot: &mut Option<Offer>, token: &str) -> Result<Offer, String> {
+    slot.take_if(|offer| offer.token == token && now() < offer.expires)
+        .ok_or_else(|| BUSY.into())
+}
 pub(super) fn start(token: &str) -> Result<(), String> {
     let root = admission::root().ok_or(INVALID)?;
     let dir = root.join(".update");
     let lock = take_lock(&dir)?;
-    let offer = OFFER.lock().map_err(|_| BUSY)?.take().ok_or(BUSY)?;
-    if offer.token != token
-        || now() >= offer.expires
-        || current(&root)?.id != offer.id
-        || dir.join("pending").try_exists().map_err(disk)?
-    {
+    let offer = take_offer(&mut *OFFER.lock().map_err(|_| BUSY)?, token)?;
+    if current(&root)?.id != offer.id || dir.join("pending").try_exists().map_err(disk)? {
         return Err(BUSY.into());
     }
     save(&dir.join("request"), &offer)?;

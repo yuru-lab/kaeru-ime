@@ -20,6 +20,25 @@ fn example(channel: Channel) -> Request {
 }
 
 #[test]
+fn recheck_retires_only_unused_offers_and_dismissed_success() {
+    let mut offer = Session::Offered(example(Channel::LinuxDeb), Instant::now());
+    reset_offer(&mut offer);
+    assert!(
+        matches!(offer, Session::Idle),
+        "old offer blocked a recheck"
+    );
+    for phase in ["done", "error", "repair"] {
+        let mut state = Session::Finished(json!({"phase":phase}));
+        reset_offer(&mut state);
+        assert_eq!(
+            matches!(state, Session::Idle),
+            phase == "done",
+            "only dismissed success may release the {phase} result"
+        );
+    }
+}
+
+#[test]
 fn offer_is_single_use_and_bound_to_one_session() {
     let req = example(Channel::LinuxDeb);
     let click = req.plan.token.clone();
@@ -206,6 +225,11 @@ fn replacing_the_view_drops_only_the_pre_activation_pipe() {
         progress: json!({"phase":"waiting"}),
         ready: child.stdin.take(),
     };
+    reset_offer(&mut waiting);
+    assert!(
+        matches!(waiting, Session::Running { ready: Some(_), .. }),
+        "automatic opt-out dropped the active update handshake"
+    );
     invalidate_view(&mut waiting);
     assert!(matches!(waiting,Session::Finished(ref value) if value["phase"]=="error"));
     assert!(

@@ -1,10 +1,10 @@
 ; Kaeru IME Official Windows 11 Setup Script (Inno Setup 6)
-; Produces a standard, single-file GUI installer (`KaeruIME-Setup-0.3.0-x64.exe`)
+; Produces a standard, single-file GUI installer (`KaeruIME-Setup-0.3.1-x64.exe`)
 ; with Japanese/English wizard UI, Windows "Apps & Features" uninstall integration,
 ; TSF registration, Win+Space setup, and automatic Hugging Face model download.
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.3.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\..\dist\inno-stage"
@@ -47,6 +47,14 @@ Name: "japanese"; MessagesFile: "compiler:Languages\Japanese.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
+japanese.PendingUpdate=Kaeru IME の更新状態が一致しません。進行中の更新または復旧を完了してください。
+english.PendingUpdate=The Kaeru update state does not match. Finish the current update or recovery before retrying.
+japanese.UnsafeFolder=C:\ProgramData\KaeruIME の権限またはファイルを確認できません。元の導入方法とフォルダの所有者を確認してください。
+english.UnsafeFolder=Cannot verify permissions or files in C:\ProgramData\KaeruIME. Check the folder owner and original installation method.
+japanese.BackupFailed=以前のフォルダを退避できません。C:\ProgramData\KaeruIME を使用中のアプリを閉じて再試行してください。
+english.BackupFailed=Cannot preserve the previous folder. Close apps using C:\ProgramData\KaeruIME and retry.
+japanese.FilesBusy=Kaeru IME のファイルを置き換えられません。入力を確定し、Kaeru と使用中のアプリを閉じて再試行してください。
+english.FilesBusy=Cannot replace Kaeru files. Finish input, close Kaeru and affected apps, then retry.
 japanese.PostInstallStatus=TSF IME の登録および AI モデル (Kaeru Large / kaeru-large, CC-BY-SA 4.0) のセットアップを実行しています...
 english.PostInstallStatus=Registering Windows TSF IME and setting up neural model (kaeru-large, CC-BY-SA 4.0)...
 japanese.SettingsShortcut=Kaeru IME 設定
@@ -126,8 +134,18 @@ begin
   ExtractTemporaryFile('install-identity.ps1');
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{tmp}\install-identity.ps1" -Channel WindowsSetup -Root "{app}"') + Extra,
-      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    Result := Format('Installation check failed (PowerShell code %d). Finish input, close Kaeru and affected clients, and check the original installation method.', [ResultCode]);
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := SysErrorMessage(ResultCode)
+  else
+    case ResultCode of
+      0: Exit;
+      20: Result := CustomMessage('PendingUpdate');
+      21: Result := CustomMessage('UnsafeFolder');
+      22: Result := CustomMessage('BackupFailed');
+      23: Result := CustomMessage('FilesBusy');
+    else
+      Result := Format('Installation check failed (PowerShell code %d). Check the original installation method and TSF registration.', [ResultCode]);
+    end;
 end;
 
 procedure RegisterKaeru;

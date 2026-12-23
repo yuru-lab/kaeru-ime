@@ -96,7 +96,11 @@ In hiragana mode, try converting “はしをわたる” to “橋を渡る” 
 
 To convert as you type, open Kaeru Settings and select **ライブ変換** under **入力と変換**.
 
-Kaeru Settings checks GitHub for updates on launch. You can disable this under **詳細設定**.
+### Updates
+
+By default, Kaeru Settings checks GitHub once on launch for a stable release. Under **詳細設定**, you can use **更新を確認** even when automatic checks are off. Checks send no input, dictionaries, learning history or settings.
+
+When a new version is available, select **アップデート**. For recovery, the first upgrade can send the installed version to GitHub and download up to two versions.
 
 ## AI models
 

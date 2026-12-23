@@ -34,10 +34,10 @@ stateDiagram-v2
 | State | Event | Effect |
 |---|---|---|
 | Initial | No offer or lookup failure | No inspection or notice. |
-| Initial | A newer stable release | Inspect this running Settings installation once. |
+| Initial | A newer stable release | Inspect this running Settings installation once per check. |
 | Inspect | Read error, changed file, mismatched registration or unsupported location | Unknown, keep the official link. |
 | Inspect | All facts agree | Setup or Zip. Offer only if the protected worker, identity, key and exact release assets are available. |
-| Any terminal state | Read status again | Same guidance. Closing Settings drops it. |
+| Any terminal state | Read status again | Same guidance until a fresh [update check](settings-update.md) or closure. |
 
 Inspection is synchronous on the discovery worker. No installer runs and no
 lease survives it. Concurrent changes can invalidate the result. Only the worker can advance to Applying under the [upgrade contract](ime-update.md).
@@ -49,10 +49,23 @@ lease survives it. Concurrent changes can invalidate the result. Only the worker
 3. The installers leave clients running. Finish edits and close Kaeru and
    applications using the DLL before retrying a blocked manual installation.
 
-Native installer behavior is unverified. On separate disposable Windows 11
-machines install each distribution and check the notice, then exercise a
-locked DLL, denied elevation, conflicting registration and registration
-failure. Compare the prior machine record and running clients on rejection.
+On Windows 11 the Setup reinstall after a legacy uninstall passed TSF
+registration and a conversion via the installed server. ZIP uses the same
+preflight, tested separately on disposable NTFS directories. Denied elevation,
+multiple sessions and registration failure still need native verification.
+
+## Manual installation after a legacy uninstall
+
+A legacy uninstall can leave an administrator-owned folder inheriting Users
+write access from ProgramData. For a manual Setup or ZIP install with no
+installation record, Inno entry, TSF registration or core binaries, move that
+folder intact to a unique sibling (`KaeruIME.legacy-<guid>`) before creating a
+protected installation directory. Never copy back or execute its contents.
+Refuse linked roots, unexpected owners, other write grants and pending updates.
+If a move fails, stop before copying. If creation fails, keep the backup.
+Updates and registered installations still require protected paths. Setup
+distinguishes a pending update (20), an unsafe destination (21), a failed
+backup (22) and a busy file (23) before copying.
 
 ## Replacement under a machine lease
 
@@ -126,5 +139,6 @@ Inheriting a PowerShell 7 module path can break Get-Acl before any files are cop
 
 | Ground | Kind | Ref | Reconsider when |
 |---|---|---|---|
+| Legacy uninstall can leave a writable installation root | Windows 11 reproduction | [#64](https://github.com/yuru-lab/kaeru-ime/issues/64) | Legacy installs no longer share this path |
 | Both channels use the same location | Requirement | [#42](https://github.com/yuru-lab/kaeru-ime/issues/42) | Channels have separate installation roots |
 | Activation requires a verified recovery path | Rule | [Upgrade model](ime-update.md) | Native upgrade and recovery probes pass |
