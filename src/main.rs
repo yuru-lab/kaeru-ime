@@ -19,8 +19,9 @@ fn emit_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 }
 
 fn help() {
+    let version = kaeru_ime::VERSION;
     println!(
-        "kaeru-ime 0.2.0 • Local-first Japanese/Bilingual AI IME (Pure Rust FSM core)\n\n\
+        "kaeru-ime {version} • Local-first Japanese/Bilingual AI IME (Pure Rust FSM core)\n\n\
   kaeru-ime ibus       --model MODEL.gguf --lexicon-dir DIR --llama-dylib LIB\n\
   kaeru-ime tsf-server --model MODEL.gguf --lexicon-dir DIR --llama-dylib LIB\n\
   kaeru-ime ibus-stdio [--model ... | --demo-rules] [--user-config]\n\
@@ -477,7 +478,7 @@ fn bench() -> Result<(), String> {
                 .map(str::to_owned)
         });
     let result = json!({
-        "version": "0.2.0",
+        "version": kaeru_ime::VERSION,
         "engine": "demo_dictionary",
         "samples": timings.len(),
         "warmups": 100,

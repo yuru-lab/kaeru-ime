@@ -1,7 +1,7 @@
-# Build the official single-file Windows GUI Setup Installer (`dist\KaeruIME-Setup-0.2.0-x64.exe`)
+# Build the official single-file Windows GUI Setup Installer (`dist\KaeruIME-Setup-0.3.0-x64.exe`)
 # using Inno Setup 6. Bundles ONLY permissive-licensed binaries, lexicon, graph, and upstream licenses.
 param(
-    [string]$Version = "0.2.0",
+    [string]$Version = "0.3.0",
     [string]$LlamaDir = "",
     [string]$LexDir = ""
 )
