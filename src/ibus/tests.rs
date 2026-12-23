@@ -36,6 +36,83 @@ fn type_ascii(bridge: &mut IbusBridge, ctx: &str, s: &str) -> IbusAction {
     last.unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn update_waits_for_background_preedit_conversion_and_host_delivery() {
+    let mut bridge = make_bridge(false);
+    assert!(bridge.ready_for_update());
+    type_ascii(&mut bridge, "first", "ame");
+    bridge.focus_in("second");
+    assert!(
+        !bridge.ready_for_update(),
+        "check preedit outside the active context"
+    );
+    assert_eq!(bridge.focus_in("first").preedit.text, "あめ");
+    bridge
+        .process_key_event("first", IBUS_KEY_SPACE, 0, 0)
+        .unwrap();
+    assert!(
+        !bridge.ready_for_update(),
+        "wait for the user to finish selecting a candidate"
+    );
+    bridge.confirm_delivery = true;
+    let commit = bridge
+        .input_action("first", |b| {
+            b.process_key_event("first", IBUS_KEY_RETURN, 0, 0)
+        })
+        .unwrap();
+    assert!(
+        !bridge.ready_for_update(),
+        "wait for the host to receive the commit"
+    );
+    assert!(bridge.applied("first", commit.commit_id.unwrap(), true, false));
+    assert!(
+        bridge.ready_for_update(),
+        "release the idle engine after delivery"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn update_waits_for_the_learning_writer_even_after_disable() {
+    let mut bridge = make_bridge(false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = crate::learning::learning_path_for(&dir.path().join("config.json"));
+    let learning = &mut bridge.session.engine.learning;
+    learning.configure_storage(path.clone());
+    learning.set_enabled(true);
+    crate::vault::with_snapshot(&path.with_file_name("settings"), |_, _| {
+        assert!(bridge.session.engine.learning.learn(
+            vec![("あめ".into(), "雨".into())],
+            None,
+            Default::default(),
+        ));
+        assert!(
+            !bridge.ready_for_update(),
+            "writer is blocked on settings, keep the lease"
+        );
+        bridge.session.engine.learning.set_enabled(false);
+        assert!(
+            !bridge.ready_for_update(),
+            "detached writer still owns an accepted word"
+        );
+        Ok(())
+    })
+    .unwrap();
+    let start = std::time::Instant::now();
+    while !bridge.ready_for_update() {
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "writer did not release the lease, check vault publication"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        path.is_file(),
+        "expected published learning before releasing the lease"
+    );
+}
+
 #[test]
 fn romaji_incremental_and_finish() {
     assert_eq!(roman_to_kana("konnnichiha", true), "こんにちは");

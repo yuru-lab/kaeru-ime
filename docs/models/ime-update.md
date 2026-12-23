@@ -1,4 +1,4 @@
-# IME upgrade after a click (proposed)
+# IME upgrade after a click
 
 Settings offers a stable version. Only an explicit click can start an upgrade.
 Users can continue typing during download and verification. A failed installation
@@ -137,6 +137,83 @@ to finish or enter Repair. Retire only updater-owned temporary files.
 OS installers and external processes can fail between writes. Types alone cannot
 prove these properties. Recovery after a machine crash, existing client DLL behavior
 and multi-user readiness remain unverified until exercised in disposable OS sessions.
+
+## Linux archive implementation contract
+
+A private per-user XDG installation keeps `.update/runner` for recovery,
+`.update/state` for committed identity and receipt, and `current` for the
+active release tree. A transaction inherits an exclusive lock on `.update/lock`.
+Only the initiating Settings view may accept its expiring, single-use offer.
+The child owns preparation even when the view closes. It publishes a small
+status record keyed by the transaction token. No keyboard or configuration data
+goes into it. Direct IME and Settings starts hold shared leases. Before
+switching, persist `.update/pending` with the exact recovery generation and
+target, drain leases, then hold the exclusive lease through verification.
+Settings releases its lease only when the view is frozen and clean. The IBus
+daemon retires at idle and re-enters through the stable launcher after the gate.
+If another window remains busy the deadline cancels the change.
+
+A single atomic rename switches the symlink. Before the state commit, an
+interruption with a changed link requires verified rollback. After it, only
+the committed generation may be admitted. Never infer commit from the symlink.
+Recovery under the same lock is mandatory at launch while pending exists.
+Reopen ordinary input only after a verified outcome. An explicitly closed
+Settings window remains closed. A live view automatically re-execs Settings
+after the change. Recovering a completed transaction never triggers an update.
+
+### Enabling the Linux archive channel
+
+Build Settings with `KAERU_UPDATE_PUBLIC_KEY` set to the owner’s 32-byte
+Ed25519 public key encoded as 64 hex characters. The [signature
+procedure](../rules/update-index.md) applies to both releases. Never supply
+private material. Packaging marks an archive only if its Settings binary
+reports a pinned key. Fresh installs of marked archives use the managed layout.
+An older manual install stays manual. A missing key leaves the ordinary
+notification path intact. The deb, macOS and Windows channels still need their
+own activation implementations.
+
+Managed updates currently require x86-64 Linux, a matching registered IBus
+component, Python 3, GNU timeout, a graphical session, the bundled lexicon
+and the local large Q5_K_M model used by the release check. Other models
+can still be used for normal input. Without these prerequisites or unique
+release assets, use the official page. The isolated installer option
+`--no-system-ibus` deliberately omits system registration.
+
+The stable launcher checks the gate before reading configuration. The runner
+accepts only recovery. Installation records bind the leases and update lock to
+their original inodes. Waiting is durable before requesting retirement. A crash
+before Applying can release that gate without obtaining a lease from a busy
+view. During Applying, reserve room for both probes, release the target share
+before switching, and keep rollback workspace until the decision. The isolated
+Settings probe uses a synthetic profile and signals readiness only after
+rendering. A separate engine probe loads the packaged library, lexicon and
+local model and verifies a known conversion. A running IBus daemon re-enters
+the launcher on retirement. Settings checks its generation marker on relaunch.
+Idle installations stay idle until the next IBus launch.
+
+If recovery is blocked, stop Kaeru and close Settings. Keep the entire
+`$XDG_DATA_HOME/kaeru-ime` directory (default `~/.local/share/kaeru-ime`)
+as a backup by moving it to an unused sibling location. Keep the separate
+configuration directory and system keyring intact. Install a verified archive
+into the now vacant path. Restore needed personal files and models from that
+backup, leaving the fresh launchers, registration, release trees, lock records
+and update state intact. The uninstall script deletes the data directory and
+must be avoided during repair.
+
+### Isolated checks
+
+- `cargo test --workspace` covers signed staging, gate failures, interrupted
+  activation, invalid rollback evidence, and client leases.
+- Run `/usr/bin/python3 tests/test_ibus_admission.py target/debug/kaeru-ime`
+  after a workspace build. It uses a private IBus session and demo engine.
+- For the optional desktop check set `KAERU_TEST_TREE` to an unpacked initial
+  release tree, `KAERU_TEST_NEXT_BIN` to a directory holding the newer pair
+  of executables, and `KAERU_TEST_MODEL` to the large Q5_K_M file. Use absolute
+  paths and two builds with the same test public key. Run
+  `dbus-run-session -- xvfb-run -a cargo test -p kaeru-settings --lib signed_desktop_switch -- --ignored`.
+  It signs test archives with a transient test key and exercises the switch,
+  native Settings rendering and neural conversion in disposable storage.
+  This does not contact GitHub or replace a system installation.
 
 ## Why this shape
 

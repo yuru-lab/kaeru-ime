@@ -25,3 +25,9 @@ semver = "1"
 hex = "0.4"
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 kaeru-ime = { path = "../../.." }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+libc = "0.2"
+tempfile = "3"

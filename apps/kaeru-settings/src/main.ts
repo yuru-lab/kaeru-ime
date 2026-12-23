@@ -125,7 +125,21 @@ let generation = 0;
 let learning: Learning | undefined;
 let suggestions: UserDictEntry[] = [];
 let loadError = "";
-let releaseNotice = "";
+
+interface UpdateStatus {
+  phase: string;
+  token?: string;
+  percent?: number;
+  message?: string;
+}
+
+let managed = false;
+let latest = "";
+let update: UpdateStatus | null = null;
+let frozen = false;
+let composing = false;
+let choosingFile = false;
+let refreshing = 0;
 let openingRelease = false;
 
 function esc(value: string) {
@@ -422,10 +436,12 @@ function settingsPage(s: AppState) {
     date_weekday: "日付・曜日", calc: "計算・税・割引", number_format: "数値・和暦",
     symbols: "記号", unix_epoch: "UNIX時刻", uuid: "UUID生成", base_convert: "2進数・16進数",
   };
+  const discovery = "起動時に GitHub で更新を確認する";
+  const disclosure = "初回のアップデートでは復旧用に現在のバージョンも GitHub に伝え、最大2バージョン分をダウンロードします。";
   return `
     <div class="group">
       ${select("テーマ", "theme", c.theme, { system: "システムに合わせる", light: "ライト", dark: "ダーク" })}
-      ${toggle("起動時に GitHub で更新を確認する", "check_for_updates", c.check_for_updates)}
+      ${toggle(managed ? `<span>${discovery}<small>${disclosure}</small></span>` : discovery, "check_for_updates", c.check_for_updates)}
     </div>
     <div class="group">
       ${toggle("半角／全角キーでかな・英数を切り替え", "toggle_ascii_key", c.toggle_ascii_key)}
@@ -469,10 +485,9 @@ function render(navigate = false) {
     learning: () => learningPage(c),
     settings: () => settingsPage(current),
   };
-  if (!c.check_for_updates) releaseNotice = "";
   main.innerHTML = `<h1>${pages[page][0]}</h1>
-    <div id="update" role="status">${releaseNotice}</div>${content[page]()}`;
-  if (openingRelease) updateReleaseButton();
+    <div id="update" role="status" aria-atomic="true"></div>${content[page]()}`;
+  renderUpdate();
   main.scrollTop = position;
   if (!navigate && (focus instanceof HTMLInputElement || focus instanceof HTMLSelectElement) && focus.name) {
     const selected = focus.type === "radio" ? ":checked" : "";
@@ -503,18 +518,23 @@ function showPage(next: Page) {
   if (page !== "input") void refresh();
 }
 
+function hasDraft() {
+  return composing || [...main.querySelectorAll<HTMLInputElement>("form input, input[type=number]")]
+    .some(el => el.validity.badInput || el.value !== el.defaultValue);
+}
+
 function editing(fresh: UserConfig) {
   if (page === "input" && fresh.live_conversion_enabled !== state?.config.live_conversion_enabled) {
     // Only a number field can have an unfinished edit on this page.
     const number = main.querySelector<HTMLInputElement>("input[type=number]:focus");
     return number && (number.validity.badInput || number.value !== number.defaultValue);
   }
-  return main.querySelector("form:focus-within, input:focus, select:focus") ||
-    [...main.querySelectorAll<HTMLInputElement>("form input")].some(el => el.value !== el.defaultValue);
+  return main.querySelector("form:focus-within, input:focus, select:focus") || hasDraft();
 }
 
 async function refresh() {
-  if (!state || document.hidden) return;
+  if (!state || frozen || document.hidden) return;
+  refreshing++;
   let request = ++generation;
   let gotState = false;
   try {
@@ -544,7 +564,7 @@ async function refresh() {
       learning = result;
     } else if (page === "dict") {
       const result = await invoke<UserDictEntry[]>("get_suggestions");
-      if (request !== generation || (JSON.stringify(suggestions) === JSON.stringify(result) && !loadError)) return;
+      if (request !== generation || hasDraft() || (JSON.stringify(suggestions) === JSON.stringify(result) && !loadError)) return;
       suggestions = result;
     } else return;
     loadError = "";
@@ -566,6 +586,8 @@ async function refresh() {
     loadError = message;
     if (personal) render();
     else notify(String(error), true);
+  } finally {
+    refreshing--;
   }
 }
 
@@ -695,7 +717,12 @@ async function click(button: HTMLButtonElement) {
     }));
   }
   if (page === "learning") return manageLearning(button);
-  if (id === "import") return document.getElementById("file")!.click();
+  if (id === "import") {
+    const file = document.querySelector<HTMLInputElement>("#file")!;
+    choosingFile = true;
+    file.oncancel = file.onchange = () => { choosingFile = false };
+    return file.click();
+  }
   if (id === "copy") {
     await navigator.clipboard.writeText(await invoke<string>("export_tsv"));
     return notify("辞書をコピーしました");
@@ -742,6 +769,7 @@ async function click(button: HTMLButtonElement) {
 }
 
 async function run(action: () => Promise<void>, restore = false) {
+  if (frozen) return;
   if (busy) {
     if (restore) render();
     return notify("処理中です。完了後にもう一度お試しください");
@@ -763,8 +791,9 @@ async function run(action: () => Promise<void>, restore = false) {
 
 app.addEventListener("click", event => {
   const button = (event.target as Element).closest("button");
-  if (!state || !button || (button.form && button.type === "submit")) return;
+  if (!state || frozen || !button || (button.form && button.type === "submit")) return;
   if (button.closest("nav")) return showPage(button.value as Page);
+  if (button.id === "install") return void startUpdate();
   if (button.id === "releases") return void openReleasePage();
   void run(() => click(button));
 });
@@ -778,6 +807,8 @@ main.addEventListener("change", event => {
   if (field.form || field.type === "search") return;
   void run(() => change(field), true);
 });
+main.addEventListener("compositionstart", () => { composing = true });
+main.addEventListener("compositionend", () => { composing = false });
 main.addEventListener("input", event => {
   const input = event.target;
   if (input instanceof HTMLInputElement && input.type === "search") {
@@ -810,35 +841,151 @@ async function openReleasePage() {
   }
 }
 
+function freezeSettings(value: boolean) {
+  frozen = value;
+  for (const el of app.querySelectorAll<HTMLElement>("nav, main > :not(#update, h1)")) el.inert = value;
+}
+
+function renderUpdate() {
+  const slot = document.getElementById("update")!;
+  const phase = update?.phase;
+  if (!state!.config.check_for_updates) {
+    latest = "";
+    if (update) delete update.token;
+  }
+  const link = (text: string) => `<button class="primary" id="releases" role="link" title="公式リリースページを開く"
+    aria-description="公式リリースページを開く">${text}</button>`;
+  const install = (text: string) => `<button class="primary" id="install">${text}</button>`;
+  let title = "", action = "", style = "";
+  if (phase === "repair" || phase === "error" || (phase === "unavailable" && latest)) {
+    style = "error";
+    title = update?.message || "更新できません。公式ページをご確認ください。";
+    action = (update?.token ? install(latest ? `${esc(latest)} への更新を再試行` : "更新を再試行") : "") + link("公式ページ");
+  } else if (phase === "done") {
+    style = "done";
+    title = update?.message || "Kaeru IME を更新しました";
+  } else if (update && !["managed", "offer", "unavailable"].includes(update.phase)) {
+    style = "progress";
+    const labels: Record<string, string> = {
+      bootstrap: "復旧用ファイルを取得中…", download: "アップデートを取得中…", verify: "更新ファイルを検証中…",
+      waiting: frozen ? "入力の確定を待っています" : "編集中の設定を保存するか、入力を取り消してください",
+      applying: "アップデート中…", restarting: "Kaeru IME を再起動中…", restoring: "以前の版に戻しています…",
+    };
+    title = labels[update.phase] || "更新状況を確認中…";
+    const percent = update.percent;
+    if (["bootstrap", "download"].includes(update.phase) && typeof percent === "number" && percent >= 0 && percent <= 100) {
+      const meter = slot.querySelector<HTMLElement>("[role=progressbar]");
+      if (meter && slot.querySelector("strong")?.textContent === title) {
+        meter.setAttribute("aria-valuenow", String(percent));
+        meter.textContent = `${percent}%`;
+        return;
+      }
+      action = `<span role="progressbar" aria-label="ダウンロードの進み具合" aria-valuenow="${percent}">${percent}%</span>`;
+    }
+  } else if (latest) {
+    title = `Kaeru IME ${latest} が利用できます`;
+    action = update?.token ? install("アップデート") : link("アップデート");
+  }
+  const html = title ? `<div class="group tools ${style}"><strong>${esc(title)}</strong> ${action}</div>` : "";
+  if (slot.innerHTML !== html) slot.innerHTML = html;
+  if (openingRelease) updateReleaseButton();
+}
+
+async function followUpdate(status: UpdateStatus) {
+  if (!state) return;
+  update = status;
+  if (status.phase === "repair") {
+    freezeSettings(true);
+    renderUpdate();
+    return;
+  }
+  if (status.phase === "error" || status.phase === "done") {
+    freezeSettings(false);
+    renderUpdate();
+    if (status.phase === "done") window.setTimeout(() => {
+      if (!state) return;
+      latest = "";
+      update = null;
+      renderUpdate();
+    }, 2500);
+    return;
+  }
+  if (["applying", "restarting", "restoring"].includes(status.phase)) freezeSettings(true);
+  if (status.phase === "waiting" && !frozen && !busy && !refreshing && !choosingFile &&
+      !document.querySelector("dialog") && !hasDraft()) {
+    freezeSettings(true);
+    try {
+      await invoke("update_ready");
+    } catch (error) {
+      // The lease may already be released. Only a terminal reply can restore editing.
+      notify(`更新の準備を確認できません。更新結果をお待ちください。 ${error}`, true);
+    }
+  }
+  if (!state) return;
+  renderUpdate();
+  window.setTimeout(pollUpdate, 300);
+}
+
+async function pollUpdate() {
+  if (!state) return;
+  const status = await invoke<UpdateStatus | null>("update_status").catch(() => null);
+  await followUpdate(status ?? { phase: "checking" });
+}
+
+async function startUpdate() {
+  const token = update?.token;
+  if (!token || !state?.config.check_for_updates) return;
+  update = { phase: "checking" };
+  renderUpdate();
+  try {
+    await invoke("start_update", { token });
+  } catch (error) {
+    return followUpdate({ phase: "error", message: String(error) });
+  }
+  await pollUpdate();
+}
+
 async function checkForUpdates() {
-  const latest = await invoke<string | null>("check_for_updates");
-  if (!latest || !state?.config.check_for_updates) return;
-  releaseNotice = `<div class="group tools">
-    <strong>Kaeru IME ${esc(latest)} が利用できます</strong>
-    <button class="primary" id="releases" role="link" title="公式リリースページを開く"
-      aria-description="公式リリースページを開く">アップデート</button>
-  </div>`;
-  document.getElementById("update")!.innerHTML = releaseNotice;
+  const version = await invoke<string | null>("check_for_updates");
+  if (!version || !state?.config.check_for_updates) return;
+  const status = await invoke<UpdateStatus | null>("update_status");
+  if (!state?.config.check_for_updates) return;
+  latest = version;
+  if (status && !["offer", "unavailable", "managed"].includes(status.phase)) return followUpdate(status);
+  update = status;
+  renderUpdate();
 }
 
 async function start() {
   state = await invoke<AppState>("get_state");
+  const status = await invoke<UpdateStatus | null>("update_status")
+    .catch(error => ({ phase: "error", message: String(error) }));
+  managed = !!status;
   document.querySelector("nav")!.innerHTML = Object.entries(pages).map(([key, [label, icon]]) =>
     `<button value="${key}"><img src="/icons/${icon}.png" alt="">${label}</button>`).join("");
   render();
+  if (status?.phase === "probe") {
+    if (main.querySelector("h1") && main.querySelector("input")) await invoke("probe_ready");
+    return;
+  }
   darkMode.addEventListener("change", applyTheme);
   window.addEventListener("focus", refresh);
   document.addEventListener("visibilitychange", () => {
+    if (frozen) return;
     if (!document.hidden) return void refresh();
     if (page === "learning" || page === "dict") {
+      // Keep unfinished entries when hiding the window clears learning suggestions.
+      const drafts = main.querySelectorAll<HTMLFormElement>("#word, #pack");
       clearPersonal();
       render();
+      for (const form of drafts) document.getElementById(form.id)?.replaceWith(form);
     }
   });
   window.setInterval(refresh, 3000);
   const notice = sessionStorage.getItem("notice");
   sessionStorage.removeItem("notice");
   if (notice) notify(notice);
+  if (status && !["managed", "offer", "unavailable"].includes(status.phase)) return followUpdate(status);
   const c = state.config;
   if (c.check_for_updates) void checkForUpdates().catch(error => console.warn("更新を確認できません。", error));
   if (c.auto_update_dicts && c.dict_packs.some(pack => pack.enabled)) {
@@ -850,6 +997,7 @@ async function start() {
 }
 
 async function lockSettings(error: unknown) {
+  if (managed) void invoke("discard_update_offer").catch(() => {});
   clearPersonal();
   state = undefined;
   document.querySelector("nav")!.replaceChildren();

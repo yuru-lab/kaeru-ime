@@ -7,19 +7,36 @@
 const check = (ok, message) => { if (!ok) throw Error(message) };
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 const release = "0.2.10";
-let config = { private_enabled: false, check_for_updates: true, dict_packs: [], rewriters: {} };
+let config = { private_enabled: false, check_for_updates: true, dict_packs: [], user_dictionary: [], style_profiles: [], rewriters: {} };
 let checks, opens, finishOpen;
-async function launch(response) {
+let starts, ready, refreshes, saves, status, finishSave;
+async function launch(response, initial = null) {
   document.querySelector("iframe")?.remove();
   const frame = document.createElement("iframe");
   document.body.append(frame);
   const win = frame.contentWindow;
-  checks = opens = 0;
+  frame.width = "720";
+  starts = [];
+  checks = opens = ready = refreshes = saves = 0;
+  status = initial;
+  const snapshot = () => ({ config, plaintext: [], stats: {}, installed_assets: [] });
   win.ipc = (cmd, args) => {
+    if (cmd === "update_status") {
+      if (status instanceof Error) throw status;
+      return status;
+    }
+    if (cmd === "start_update") { starts.push(args); status = { phase: "bootstrap", percent: 0 }; return }
+    if (cmd === "update_ready") { ready++; return }
+    if (cmd === "get_suggestions") return [];
     if (cmd === "check_for_updates") { checks++; return response() }
     if (cmd === "open_releases") { opens++; return new Promise(resolve => { finishOpen = resolve }) }
-    if (cmd === "save_config") config = args.config;
-    if (cmd === "get_state" || cmd === "save_config") return { config, plaintext: [], stats: {} };
+    if (cmd === "get_state") { refreshes++; return snapshot() }
+    if (cmd === "save_config") {
+      saves++;
+      config = args.config;
+      if (finishSave) return new Promise(resolve => { finishSave = () => resolve(snapshot()) });
+      return snapshot();
+    }
     throw Error("Unexpected Settings IPC " + cmd);
   };
   win.document.body.innerHTML = '<div id="app"><nav></nav><main></main></div><div id="toast"></div>';
@@ -59,6 +76,8 @@ try {
     "Opening the official page must mark the action busy");
   $("nav [value=settings]").click();
   await tick();
+  check(!$("[name=check_for_updates]").closest("label").textContent.includes("初回"),
+    "Browser-only installs must not announce a recovery download");
   check($("#releases").disabled && $("#releases").getAttribute("aria-busy") === "true",
     "Navigation must keep the release action busy until the page opens");
   $("#releases").click();
@@ -92,6 +111,103 @@ try {
     await tick();
     check(config.private_enabled === !before, result + " blocked settings changes");
   }
+  const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  async function progress(next, text) {
+    status = next;
+    await pause(350);
+    const actual = $("#update").textContent;
+    check(actual.includes(text), "Expected " + text + " for " + next + ", got " + actual);
+  }
+  $ = await launch(() => {
+    status = { phase: "offer", token: "offer-1" };
+    return release;
+  }, { phase: "managed" });
+  check(checks === 1 && !starts.length && !opens && $("#install") && !$("#releases"),
+    "Expected one check and a local offer before activation, got " + $("#update").innerHTML);
+  check($("#update").textContent.trim().replace(/\s+/g, " ") === notice, "Managed offer must contain only the announcement and action");
+  $("nav [value=settings]").click();
+  await tick();
+  const disclosure = $("[name=check_for_updates]").closest("label").textContent;
+  check(["GitHub", "初回", "2", "バージョン"].every(t => disclosure.includes(t)), "Missing first-click disclosure in " + disclosure);
+  $("nav [value=dict]").click();
+  await tick();
+  $("#word [name=reading]").value = "かえる";
+  const offerHeight = height();
+  const button = $("#install");
+  button.click();
+  button.click();
+  await tick();
+  check(JSON.stringify(starts) === '[{"token":"offer-1"}]' && !opens && !$("#install"),
+    "Expected one token-only start and no browser, got " + JSON.stringify(starts) + " and opens=" + opens);
+  check($("[role=progressbar]")?.getAttribute("aria-valuenow") === "0", "Show measured zero progress during bootstrap");
+  await progress({ phase: "download", percent: 45 }, "45%");
+  const meter = $("[role=progressbar]");
+  await progress({ phase: "download", percent: 61 }, "61%");
+  check(meter === $("[role=progressbar]") && height() === offerHeight,
+    "Changing percentages must not restart the spinner or move settings");
+  await progress({ phase: "verify" }, "検証");
+  check(!$("[role=progressbar]") && height() === offerHeight, "Verification must keep height and remove measured progress");
+  await progress({ phase: "waiting" }, "保存");
+  check(!ready && $("#word [name=reading]").value === "かえる" && !$("#word").closest("[inert]"),
+    "Waiting must preserve editable drafts, readiness count=" + ready);
+  $("#word [name=surface]").value = "蛙";
+  finishSave = true;
+  $("#word button").click();
+  await pause(350);
+  check(!ready && saves === 1, "Expected pending save to block readiness, got saves=" + saves + ", ready=" + ready);
+  finishSave();
+  finishSave = undefined;
+  await progress({ phase: "waiting" }, "入力");
+  check(ready === 1 && $("#word").closest("[inert]") && config.user_dictionary[0]?.surface === "蛙",
+    "Expected saved word and exactly one readiness acknowledgement before switching, got " + ready);
+  const beforeFreeze = refreshes;
+  $("#word button").click();
+  $("nav [value=input]").click();
+  document.querySelector("iframe").contentWindow.dispatchEvent(new Event("focus"));
+  await progress({ phase: "waiting" }, "入力");
+  await progress({ phase: "applying" }, "アップデート");
+  await progress(new Error("IPC interrupted"), "確認");
+  await progress({ phase: "restarting" }, "再起動");
+  await progress({ phase: "restoring" }, "戻し");
+  check(ready === 1 && saves === 1 && refreshes === beforeFreeze && $("#word")?.closest("[inert]"),
+    "Frozen controls allowed extra operations, ready=" + ready + ", saves=" + saves + ", refreshes=" + (refreshes - beforeFreeze));
+  await progress({ phase: "error", message: "以前の版に戻しました" }, "以前の版に戻しました");
+  check(!$("#word").closest("[inert]") && $("#releases") && !$("#install") && height() === offerHeight,
+    "Restoration must restore editing and show a stable official link without reusing an offer");
+  $("nav [value=input]").click();
+  $("input[name=private_enabled]").click();
+  await tick();
+  check(saves === 2, "Expected editing after restoration, got saves=" + saves);
+
+  $ = await launch(() => {
+    status = { phase: "unavailable", message: "署名がありません" };
+    return release;
+  }, { phase: "managed" });
+  check($("#releases") && !$("#install") && $("#update").textContent.includes("署名がありません"),
+    "Missing signature requires reason and official link, got " + $("#update").innerHTML);
+
+  $ = await launch(() => release, { phase: "error", message: "通信を確認してください", token: "retry" });
+  check(!checks && !starts.length && $("#install") && $("#releases"),
+    "An error with a fresh offer must wait for an explicit retry, got " + $("#update").innerHTML);
+  $("#install").click();
+  await tick();
+  check(starts.length === 1 && starts[0].token === "retry", "Expected only the fresh retry token, got " + JSON.stringify(starts));
+  $("nav [value=dict]").click();
+  await tick();
+  $("#word input").dispatchEvent(new Event("compositionstart", { bubbles: true }));
+  await progress({ phase: "waiting" }, "保存");
+  check(!ready, "Composition before the first character must block readiness, got " + ready);
+  $("#word input").dispatchEvent(new Event("compositionend", { bubbles: true }));
+  await progress({ phase: "waiting" }, "入力");
+  check(ready === 1, "Composition ended without edits, expected one acknowledgement, got " + ready);
+
+  config.check_for_updates = false;
+  $ = await launch(() => release, { phase: "applying" });
+  check(!checks && !starts.length && $("input").closest("[inert]"), "Reconnect must skip discovery and keep replacement frozen");
+  $ = await launch(() => release, { phase: "done" });
+  check(!checks && !starts.length && $("#update").textContent.includes("更新しました"), "Expected success without another check or activation");
+  await pause(3100);
+  check(!$("#update").textContent.trim() && !$("input").closest("[inert]"), "Success must dismiss automatically and allow editing");
   document.querySelector("output").textContent = "PASS";
 } catch (error) {
   document.querySelector("output").textContent = "FAIL " + error;

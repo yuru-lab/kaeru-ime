@@ -55,27 +55,78 @@ if [[ ! -x "$BIN_IME" ]]; then
 fi
 
 echo "[1/5] Installing runtime files to $INSTALL_DIR..."
-mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib" "$INSTALL_DIR/data" "$INSTALL_DIR/licenses" "$LEX_DST" "$(dirname "$MODEL_DST")"
-cp -f "$BIN_IME" "$INSTALL_DIR/bin/kaeru-ime"
-chmod +x "$INSTALL_DIR/bin/kaeru-ime"
-if [[ -x "$BIN_SETTINGS" ]]; then
-  cp -f "$BIN_SETTINGS" "$INSTALL_DIR/bin/kaeru-settings"
-  chmod +x "$INSTALL_DIR/bin/kaeru-settings"
+UPDATE_DIR="$INSTALL_DIR/.update"
+if [[ -e "$UPDATE_DIR" || -L "$UPDATE_DIR" ]]; then
+  echo "Kaeru already has a managed installation. Use Settings to update it. For repair, close Kaeru and move the entire kaeru-ime data directory aside before reinstalling. Keep its models, lexicon and personal files. Never uninstall to repair." >&2
+  exit 1
 fi
-if [[ -f "$LIB_DIR/libllama.so" ]]; then
-  cp -a "$LIB_DIR"/libllama.so* "$LIB_DIR"/libggml*.so* "$INSTALL_DIR/lib/"
+MANAGED=0
+if [[ "$IS_RELEASE" == 1 && -f "$HERE/archive-version" && ! -e "$INSTALL_DIR/bin" ]]; then
+  [[ "$EUID" != 0 && ! -L "$INSTALL_DIR" && "$INSTALL_DIR" == /* ]] || {
+    echo "Expected a private absolute XDG directory. Run the archive installer as your desktop user." >&2
+    exit 1
+  }
+  VERSION="$("$BIN_SETTINGS" --kaeru-archive-version)"
+  [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$VERSION" == "$(cat "$HERE/archive-version")" && "$VERSION" == "$("$BIN_IME" --kaeru-version)" ]] || {
+    echo "The release and executable versions differ. Download the complete official archive." >&2
+    exit 1
+  }
+  MANAGED=1
+  mkdir -p "$LEX_DST" "$(dirname "$MODEL_DST")"
+  chmod 700 "$INSTALL_DIR"
+  (
+    umask 077
+    ID="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
+    TREE="$UPDATE_DIR/releases/$ID/tree"
+    mkdir -p "$TREE"
+    cp -a "$HERE/." "$TREE/"
+    chmod -R go-w "$TREE"
+    install -m 700 "$BIN_SETTINGS" "$UPDATE_DIR/runner"
+    for guard in lock leases; do
+      touch "$UPDATE_DIR/$guard"
+      stat -c %i "$UPDATE_DIR/$guard" > "$UPDATE_DIR/$guard.inode"
+    done
+    printf '{"id":"%s","version":"%s","generation":"%s","receipt":null}\n' "$ID" "$VERSION" "$ID" > "$UPDATE_DIR/state"
+    ln -s ".update/releases/$ID/tree" "$INSTALL_DIR/current"
+    for entry in bin lib data licenses uninstall.sh download-model.sh; do
+      ln -s "current/$entry" "$INSTALL_DIR/$entry"
+    done
+    cat > "$INSTALL_DIR/kaeru-ibus.sh" <<'LAUNCH'
+#!/bin/bash
+set -eu
+root="$(cd "$(dirname "$0")" && pwd)"
+if [[ -e "$root/.update/pending" ]]; then
+  "$root/.update/runner" --kaeru-recover
 fi
-for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
-  [[ -f "$DATA_SRC/$f" ]] && cp -f "$DATA_SRC/$f" "$INSTALL_DIR/data/"
-done
-[[ -d "$LIC_SRC" ]] && cp -f "$LIC_SRC"/* "$INSTALL_DIR/licenses/" 2>/dev/null || true
-cp -f "$HERE/kaeru-ibus.sh" "$INSTALL_DIR/kaeru-ibus.sh"
-[[ -f "$HERE/uninstall.sh" ]] && cp -f "$HERE/uninstall.sh" "$INSTALL_DIR/uninstall.sh"
-[[ -f "$HERE/uninstall-ibus.sh" ]] && cp -f "$HERE/uninstall-ibus.sh" "$INSTALL_DIR/uninstall.sh"
-[[ -f "$DL_SCRIPT" ]] && cp -f "$DL_SCRIPT" "$INSTALL_DIR/download-model.sh"
-chmod +x "$INSTALL_DIR/kaeru-ibus.sh"
-[[ -f "$INSTALL_DIR/uninstall.sh" ]] && chmod +x "$INSTALL_DIR/uninstall.sh"
-[[ -f "$INSTALL_DIR/download-model.sh" ]] && chmod +x "$INSTALL_DIR/download-model.sh"
+exec "$root/current/kaeru-ibus.sh" "$@"
+LAUNCH
+    chmod 700 "$INSTALL_DIR/kaeru-ibus.sh"
+    sha256sum < "$UPDATE_DIR/runner" | cut -d' ' -f1 > "$UPDATE_DIR/runner.sha256"
+    sha256sum < "$INSTALL_DIR/kaeru-ibus.sh" | cut -d' ' -f1 > "$UPDATE_DIR/launcher.sha256"
+  )
+else
+  mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib" "$INSTALL_DIR/data" "$INSTALL_DIR/licenses" "$LEX_DST" "$(dirname "$MODEL_DST")"
+  cp -f "$BIN_IME" "$INSTALL_DIR/bin/kaeru-ime"
+  chmod +x "$INSTALL_DIR/bin/kaeru-ime"
+  if [[ -x "$BIN_SETTINGS" ]]; then
+    cp -f "$BIN_SETTINGS" "$INSTALL_DIR/bin/kaeru-settings"
+    chmod +x "$INSTALL_DIR/bin/kaeru-settings"
+  fi
+  if [[ -f "$LIB_DIR/libllama.so" ]]; then
+    cp -a "$LIB_DIR"/libllama.so* "$LIB_DIR"/libggml*.so* "$INSTALL_DIR/lib/"
+  fi
+  for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
+    [[ -f "$DATA_SRC/$f" ]] && cp -f "$DATA_SRC/$f" "$INSTALL_DIR/data/"
+  done
+  [[ -d "$LIC_SRC" ]] && cp -f "$LIC_SRC"/* "$INSTALL_DIR/licenses/" 2>/dev/null || true
+  cp -f "$HERE/kaeru-ibus.sh" "$INSTALL_DIR/kaeru-ibus.sh"
+  [[ -f "$HERE/uninstall.sh" ]] && cp -f "$HERE/uninstall.sh" "$INSTALL_DIR/uninstall.sh"
+  [[ -f "$HERE/uninstall-ibus.sh" ]] && cp -f "$HERE/uninstall-ibus.sh" "$INSTALL_DIR/uninstall.sh"
+  [[ -f "$DL_SCRIPT" ]] && cp -f "$DL_SCRIPT" "$INSTALL_DIR/download-model.sh"
+  chmod +x "$INSTALL_DIR/kaeru-ibus.sh"
+  [[ -f "$INSTALL_DIR/uninstall.sh" ]] && chmod +x "$INSTALL_DIR/uninstall.sh"
+  [[ -f "$INSTALL_DIR/download-model.sh" ]] && chmod +x "$INSTALL_DIR/download-model.sh"
+fi
 
 echo "[2/5] Setting up lexicon & Micro-GraphRAG assets in $LEX_DST..."
 if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
@@ -151,6 +202,9 @@ TMP_XML="$(mktemp)"
 trap 'rm -f "$TMP_XML"' EXIT
 "$INSTALL_DIR/bin/kaeru-ime" ibus-xml --exec "$INSTALL_DIR/kaeru-ibus.sh --ibus" > "$TMP_XML"
 sudo install -m 0644 "$TMP_XML" "$COMP_XML"
+if [[ "$MANAGED" == 1 ]]; then
+  install -m 600 "$TMP_XML" "$UPDATE_DIR/registration"
+fi
 ibus write-cache || true
 command -v ibus >/dev/null 2>&1 && ibus restart || true
 
