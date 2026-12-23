@@ -291,6 +291,13 @@ fn validate_group(group: &str) -> Result<(), String> {
 #[tauri::command]
 fn save_config(mut config: UserConfig, previous: UserConfig) -> Result<AppState, String> {
     let current = unchanged_config(previous)?;
+    let mut names = std::collections::HashSet::new();
+    for group in &config.dictionary_groups {
+        validate_group(group)?;
+        if group.is_empty() || !names.insert(group) {
+            return Err("辞書を保存できません。空欄や重複のない辞書名を入力してください。".into());
+        }
+    }
     for entry in &config.user_dictionary {
         validate_group(&entry.group)?;
     }
@@ -428,15 +435,47 @@ fn add_entries(cfg: &mut UserConfig, tsv: &str, group: &str) -> usize {
 }
 
 #[tauri::command]
-fn export_tsv() -> Result<String, String> {
-    let handle = config_handle()?;
-    Ok(dictionary_tsv(handle.get()))
+fn export_tsv(group: Option<String>, previous: UserConfig) -> Result<String, String> {
+    let handle = unchanged_config(previous)?;
+    Ok(dictionary_tsv(handle.get(), group.as_deref()))
 }
 
-fn dictionary_tsv(config: &UserConfig) -> String {
+#[tauri::command]
+async fn save_tsv(
+    window: tauri::WebviewWindow,
+    group: Option<String>,
+    previous: UserConfig,
+) -> Result<bool, String> {
+    let Some(file) = rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .set_title("ユーザー辞書をエクスポート")
+        .set_file_name("kaeru-dictionary.tsv")
+        .add_filter("TSV", &["tsv"])
+        .save_file()
+        .await
+    else {
+        return Ok(false);
+    };
+    let tsv = export_tsv(group, previous)?;
+    write_tsv(file.path(), &tsv)
+        .map_err(|e| format!("辞書を保存できません（{e}）。保存先の権限と空き容量を確認してください。"))?;
+    Ok(true)
+}
+
+fn write_tsv(path: &std::path::Path, tsv: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    tmp.write_all(tsv.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn dictionary_tsv(config: &UserConfig, group: Option<&str>) -> String {
     config
         .user_dictionary
         .iter()
+        .filter(|e| group.is_none_or(|g| g == e.group))
         .map(|e| format!("{}\t{}\t名詞", e.reading, e.surface))
         .collect::<Vec<_>>()
         .join("\n")
@@ -734,6 +773,7 @@ pub fn run() {
             dismiss_suggestion,
             import_tsv,
             export_tsv,
+            save_tsv,
             update_dict_pack,
             update_all_dict_packs,
             load_learning,
@@ -827,11 +867,16 @@ mod tests {
             2
         );
         assert_eq!(
-            dictionary_tsv(&cfg),
+            dictionary_tsv(&cfg, None),
             "はし\t端\t名詞\nはし\t箸\t名詞\nはし\t橋\t名詞"
         );
         assert_eq!(cfg.user_dictionary[0].group, "仕事");
         assert_eq!(cfg.user_dictionary[2].group, "");
+        assert_eq!(dictionary_tsv(&cfg, Some("")), "はし\t橋\t名詞");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.tsv");
+        write_tsv(&file, &dictionary_tsv(&cfg, Some("仕事"))).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "はし\t端\t名詞\nはし\t箸\t名詞");
     }
 
     #[test]
@@ -895,7 +940,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert_eq!(roundtrip, cfg);
         assert!(!roundtrip.active_profile_rules().is_empty());
-        let exported = dictionary_tsv(&roundtrip);
+        let exported = dictionary_tsv(&roundtrip, None);
         assert!(exported.contains("せいりゅう\t聖竜"));
         assert!(exported.contains("ゆう\t悠佑"));
         assert!(exported.contains("かえる\tKaeru IME"));
@@ -1104,7 +1149,7 @@ mod tests {
             import_tsv("よみ,表記\nかえる,Kaeru IME\n".into(), "".into(), current).unwrap(),
             1
         );
-        let exported = export_tsv().unwrap();
+        let exported = export_tsv(None, get_state().unwrap().config).unwrap();
         assert!(exported.contains("せいりゅう\t聖竜"));
         assert!(exported.contains("ゆう\t悠佑"));
         assert!(exported.contains("かえる\tKaeru IME"));
@@ -1118,7 +1163,7 @@ mod tests {
         let empty = load_learning().unwrap();
         assert!(empty.words.is_empty());
         assert!(!empty.can_import);
-        assert_eq!(export_tsv().unwrap(), exported);
+        assert_eq!(export_tsv(None, get_state().unwrap().config).unwrap(), exported);
 
         let mut reader = config_handle().unwrap();
         let previous = get_state().unwrap().config;

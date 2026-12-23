@@ -125,6 +125,8 @@ pub struct UserConfig {
     pub candidate_cost_cutoff: i32,
     /// Number of top natural candidates reranked by AI (4..=64).
     pub max_candidates: usize,
+    /// Dictionaries created independently of their words survive when empty.
+    pub dictionary_groups: Vec<String>,
     /// Custom user dictionary entries (applied to both live prediction and conversion).
     pub user_dictionary: Vec<UserDictEntry>,
     /// Optional `zenz-v3.2` conversion profile/domain tag (`\u{ee03}{profile}`, e.g. `プログラミング`).
@@ -168,6 +170,7 @@ impl Default for UserConfig {
             style_rules: Vec::new(),
             candidate_cost_cutoff: 3800,
             max_candidates: 48,
+            dictionary_groups: Vec::new(),
             user_dictionary: Vec::new(),
             conversion_profile: String::new(),
             rewriters: kaeru_engine::RewriterConfig::default(),
@@ -1135,6 +1138,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let cfg = UserConfig {
+            dictionary_groups: vec!["空の合成辞書".into()],
             user_dictionary: vec![UserDictEntry {
                 group: "合成分類名".into(),
                 reading: "ひみつ".into(),
@@ -1147,10 +1151,12 @@ mod tests {
         let bootstrap = fs::read_to_string(&path).unwrap();
         assert!(!bootstrap.contains("合成秘密語"));
         assert!(!bootstrap.contains("合成分類名"));
+        assert!(!bootstrap.contains("空の合成辞書"));
         assert!(!bootstrap.contains("private_enabled"));
         let mut handle = UserConfigHandle::load(Some(path.clone()), None);
         assert_eq!(handle.get().user_dictionary[0].surface, "合成秘密語");
         assert_eq!(handle.get().user_dictionary[0].group, "合成分類名");
+        assert_eq!(handle.get().dictionary_groups, ["空の合成辞書"]);
         fs::remove_file(settings_path(&path)).unwrap();
         fs::write(&path, "{}").unwrap();
         assert!(handle.reload_if_changed());

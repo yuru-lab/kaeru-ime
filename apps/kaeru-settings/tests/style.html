@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<!-- npm run dev, then open /tests/style.html. Synthetic settings only. -->
+<div id="app"><aside><nav></nav></aside><main></main></div>
+<div id="toast"></div>
+<output></output>
+<script type="module">
+import { mockIPC } from "@tauri-apps/api/mocks";
+const $ = selector => document.querySelector(selector);
+const check = (ok, message) => { if (!ok) throw Error(message) };
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+const click = async selector => { $(selector).click(); await tick() };
+const submit = () => click("dialog[open] [type=submit]");
+let config = {
+  private_enabled: false, active_style_preset: "none", style_rules: [],
+  style_profiles: [{ id: "tech", name: "技術文書", rules: [{ from: "サーバ", to: "サーバー" }] }]
+};
+let fail = false;
+mockIPC((cmd, args) => {
+  if (cmd === "update_status") return null;
+  if (cmd === "save_config") {
+    if (fail) throw Error("保存できません");
+    check(JSON.stringify(args.previous) === JSON.stringify(config), "Expected the original settings snapshot");
+    config = args.config;
+  } else if (cmd !== "get_state") throw Error("Unexpected IPC " + cmd);
+  return { config: structuredClone(config), installed_assets: [] };
+});
+try {
+  await import("../src/main.ts");
+  await tick();
+  await click("nav [value=style]");
+  const select = "[name=active_style_preset]";
+  check(!$("#rules") && $(select).value === "none", "Off should hide the rules");
+  $(select).value = "tech";
+  $(select).dispatchEvent(new Event("change", { bubbles: true }));
+  await tick();
+  check(config.active_style_preset === "tech" && $("td:nth-child(2)").textContent === "サーバー", "Show the saved preset");
+  await click("#new-rule");
+  $("[name=from]").value = "サーバ";
+  $("[name=to]").value = "別表記";
+  await submit();
+  check($("#rule [role=status]").textContent.includes("既存") && config.style_profiles[0].rules.length === 1, "Reject duplicate sources");
+  $("[name=from]").value = "猫";
+  $("[name=to]").value = "ねこ";
+  await submit();
+  await click("[data-edit='0']");
+  $("[name=to]").value = "ネコ";
+  fail = true;
+  await submit();
+  check($("#rule [role=status]").textContent.includes("保存できません") && $("[name=to]").value === "ネコ", "Keep the draft after a failed save");
+  fail = false;
+  await submit();
+  check(config.style_profiles[0].rules[0].to === "ネコ", "Retry the edit on the same row");
+  check(document.activeElement === $("[data-edit='0']"), "Restore focus to the edited rule");
+  await click("[data-delete='0']");
+  check(document.activeElement === $("#cancel-remove-rule") && config.style_profiles[0].rules.length === 2, "Confirm rule deletion first");
+  await submit();
+  check($("td").textContent === "サーバ", "Keep the other rule");
+  await click("#new-style");
+  $("[name=name]").value = "ブログ";
+  await submit();
+  check($(select).selectedOptions[0].text === "ブログ" && $("#rules .empty"), "Select the new empty style");
+  await click("#rename-style");
+  $("[name=name]").value = "記事";
+  await submit();
+  check($(select).selectedOptions[0].text === "記事", "Show the saved name");
+  await click("#removeStyle");
+  await submit();
+  check(config.active_style_preset === "none" && config.style_profiles.length === 1, "Deleting a style should switch it off");
+  $("output").textContent = "PASS";
+} catch (error) {
+  $("output").textContent = "FAIL " + error;
+  throw error;
+}
+</script>
+</html>

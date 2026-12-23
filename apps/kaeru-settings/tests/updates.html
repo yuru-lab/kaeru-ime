@@ -128,10 +128,14 @@ try {
   await tick();
   check(manual === true && checks === 1 && $("#checkUpdates").disabled && $("#checkUpdates").textContent === "確認中…",
     "Expected one pending manual check across navigation, got " + checks + " and " + $("#checkUpdates").textContent);
+  const rowHeight = () => $("#checkUpdates").closest(".setting").getBoundingClientRect().height;
+  const pendingHeight = rowHeight();
   finish(null);
   await tick();
   check($("#checkResult").textContent === "最新バージョンです" && !$("#checkUpdates").disabled,
     "A verified current release should allow rechecking, got " + $("#checkResult").textContent);
+  check(rowHeight() === pendingHeight && $("#checkResult").getBoundingClientRect().right <= $("#checkUpdates").getBoundingClientRect().left,
+    "At 720px keep the result beside the button without growing the version row from " + pendingHeight + " to " + rowHeight());
   $("#checkUpdates").click();
   await tick();
   check($("#checkResult").textContent.includes("通信環境") && !$("#checkResult").textContent.includes("最新"),

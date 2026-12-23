@@ -18,6 +18,7 @@ at each edge, guards with their level, and *Why this shape*.
 | [japanese-preedit.md](japanese-preedit.md) | Japanese typing, prediction and live preview scheduling across the Rust controller and OS timers | Current |
 | [input-privacy.md](input-privacy.md) | Input permissions, session revocation and commit acknowledgements | Implemented in part |
 | [user-dictionary.md](user-dictionary.md) | Dictionary selection, search, paging and word editing | Current |
+| [style.md](style.md) | Style selection and rule editing | Current |
 | [personal-vault.md](personal-vault.md) | Key access, learning preferences, encrypted persistence, migration and recovery | Implemented in part |
 | [macos-update.md](macos-update.md) | Paired app installation and Homebrew ownership | Implemented in part |
 | [ime-update.md](ime-update.md) | User-initiated upgrade and recovery across installation channels | Proposed |

@@ -25,6 +25,7 @@ All binary release archives produced by `scripts/release/` bundle **only permiss
   - **Usage**: Compiled into `english_freq.tsv` and `english_bigram.tsv` for Pure-Rust English spell correction and contextual word completion (`crates/kaeru-engine/src/english.rs`).
 
 - **Rust & Desktop Dependencies** (`Cargo.toml` / `apps/kaeru-settings/` / `platforms/windows/kaeru-tsf/`)
+  - [`rfd`](licenses/rfd-MIT.txt): MIT, native save dialog for dictionary export.
   - `serde`, `serde_json`, `libc`, `tauri`, `windows`, `windows-core`: Dual-licensed under `MIT OR Apache-2.0`.
 
 ## Dynamically Loaded System Libraries (Not Redistributed)

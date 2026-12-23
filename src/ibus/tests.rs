@@ -1920,6 +1920,34 @@ fn direct_mode_english_inline_completion_typo_autocorrect_and_undo() {
 }
 
 #[test]
+fn style_selection_changes_conversion_and_commit_without_restart() {
+    use crate::config::{update_config, UserConfigHandle};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let load = || UserConfigHandle::load(Some(path.clone()), None);
+    let mut bridge = IbusBridge::new_with_user_config(make_bridge(false).session, load());
+    bridge.session.engine.dictionary_mut().add("さーば", "サーバ", "sample_dictionary");
+    bridge.focus_in("win");
+    for (preset, private, expected) in [
+        ("tech", false, "サーバー"),
+        ("tech", true, "サーバ"),
+        ("none", false, "サーバ"),
+    ] {
+        let current = load();
+        let mut next = current.get().clone();
+        next.active_style_preset = preset.into();
+        next.private_enabled = private;
+        update_config(&path, current.get(), &next).unwrap();
+        type_ascii(&mut bridge, "win", "sa-ba");
+        let converted = bridge.process_key_event("win", IBUS_KEY_SPACE, 0, 0).unwrap();
+        assert_eq!(converted.preedit.text, expected, "preset={preset}, private={private}");
+        let committed = bridge.process_key_event("win", IBUS_KEY_RETURN, 0, 0).unwrap();
+        assert_eq!(committed.commit_text.as_deref(), Some(expected), "preset={preset}, private={private}");
+    }
+}
+
+#[test]
 fn live_conversion_changes_on_the_next_input_without_restarting_the_host() {
     use crate::config::{update_config, UserConfigHandle};
     use kaeru_engine::ImeKey;
