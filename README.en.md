@@ -3,110 +3,76 @@
   <h1>Kaeru IME</h1>
   <p><a href="README.md">日本語</a> | English</p>
   <p><strong>AI-powered Japanese input that works offline</strong></p>
-  <p><a href="#macos">macOS</a> · <a href="#windows-11">Windows 11</a> · <a href="#linux">Linux</a>　｜　<a href="https://huggingface.co/Yurup/kaeru-models">Hugging Face</a></p>
+  <p><a href="#installation">Installation</a> · <a href="#try-it">Try it</a> · <a href="https://huggingface.co/Yurup/kaeru-models">Hugging Face</a></p>
 </div>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png" />
+    <img src="docs/images/settings-light.png" alt="Kaeru Settings with live conversion enabled and Kaeru Large selected." width="560" />
+  </picture>
+</p>
 
 - **Context-aware conversion** — Kaeru uses the words around はし to choose between 橋を渡る (cross a bridge) and 箸を使う (use chopsticks).
 - **Japanese and English** — Type `pythondekaku` and select “Pythonで書く” without switching input modes.
 
 ## Installation
 
-Choose **one** method for your OS. The installer sets up the dictionary and the default model, **Kaeru Large**.
+Choose **one** method for your OS. The installer sets up the dictionary and **Kaeru Large**.
 
-### macOS
+| OS | Requirements | After installation |
+| --- | --- | --- |
+| macOS | Apple Silicon, macOS 14 or later | Select **Kaeru** in the input menu. |
+| Windows 11 | x64 | Press `Win + Space` and select **Kaeru IME**. |
+| Linux | Ubuntu / Debian, x86_64, GNOME with IBus | Press `Super + Space` and select **Kaeru IME**. |
 
-Apple Silicon · macOS 14 or later
+If Kaeru is missing on macOS or Linux, add it under Settings → Keyboard → Input Sources.
 
-**Homebrew**
-
-1. Open a terminal.
-2. Run the following command.
-
-   ```bash
-   brew install --cask yuru-lab/tap/kaeru-ime
-   ```
-
-**Install script**
+### Terminal (macOS / Linux)
 
 1. Open a terminal.
-2. Run the following command.
+2. Run **one** of the following commands.
 
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/yuru-lab/kaeru-ime/main/install.sh | bash
-   ```
+**Homebrew (macOS)**
 
-**Manual install (tar.gz)**
+```bash
+brew install --cask yuru-lab/tap/kaeru-ime
+```
 
-1. Open the [latest release][release].
-2. Under **Assets**, download [`kaeru-ime-macos-arm64.tar.gz`][mac].
-3. Extract the archive.
-4. Run the following command in the extracted folder.
+**Install script (macOS / Linux)**
 
-   ```bash
-   ./install.sh
-   ```
+```bash
+curl -fsSL https://raw.githubusercontent.com/yuru-lab/kaeru-ime/main/install.sh | bash
+```
 
-**After installation** — Select **Kaeru** in the input menu. If it's missing, add it under System Settings → Keyboard → Input Sources.
-
-### Windows 11
-
-**Installer (x64 EXE)**
+### GitHub Releases
 
 1. Open the [latest release][release].
-2. Under **Assets**, download `KaeruIME-Setup-…-x64.exe`.
-3. Double-click the downloaded file.
-4. Follow the installer prompts.
+2. Under **Assets**, download one file for your OS.
+3. Follow the steps for that file.
 
-**ZIP archive (x64)**
+| OS | File | Steps |
+| --- | --- | --- |
+| Windows 11 | `KaeruIME-Setup-…-x64.exe` | Double-click the file and follow the installer prompts. |
+| Windows 11 | [`kaeru-ime-windows-x64.zip`][win] | Extract the ZIP and double-click `Install-KaeruIME.bat`. |
+| macOS / Linux | [`kaeru-ime-macos-arm64.tar.gz`][mac]<br>[`kaeru-ime-linux-x64.tar.gz`][linux] | Extract the archive and run the tar.gz command below. |
+| Linux | `kaeru-ime_…_amd64.deb` | Rename the file to `kaeru-ime.deb` and run the .deb command below. |
 
-1. Open the [latest release][release].
-2. Under **Assets**, download [`kaeru-ime-windows-x64.zip`][win].
-3. Extract the ZIP file.
-4. Double-click `Install-KaeruIME.bat` in the extracted folder.
+**tar.gz** — Run in the extracted folder.
 
-**After installation** — Press `Win + Space` and select **Kaeru IME**.
+```bash
+./install.sh
+```
 
-### Linux
+**.deb** — Run in the download folder.
 
-Ubuntu / Debian · x86_64 · GNOME with IBus
-
-**Install script**
-
-1. Open a terminal.
-2. Run the following command.
-
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/yuru-lab/kaeru-ime/main/install.sh | bash
-   ```
-
-**Debian package (.deb)**
-
-1. Open the [latest release][release].
-2. Under **Assets**, download `kaeru-ime_…_amd64.deb`.
-3. Rename the file to `kaeru-ime.deb`.
-4. Run the following command in the download folder.
-
-   ```bash
-   sudo apt install ./kaeru-ime.deb
-   ```
-
-**Manual install (tar.gz)**
-
-1. Open the [latest release][release].
-2. Under **Assets**, download [`kaeru-ime-linux-x64.tar.gz`][linux].
-3. Extract the archive.
-4. Run the following command in the extracted folder.
-
-   ```bash
-   ./install.sh
-   ```
-
-**After installation** — Press `Super + Space` and select **Kaeru IME**. If it's missing, add it under Settings → Keyboard → Input Sources.
+```bash
+sudo apt install ./kaeru-ime.deb
+```
 
 ### Install from source
 
-1. In a terminal, go to the repository root.
-2. Run the command for your OS.
+Run the command for your OS from the repository root.
 
 **macOS / Linux**
 
@@ -122,18 +88,13 @@ Ubuntu / Debian · x86_64 · GNOME with IBus
 
 ## Try it
 
-1. In hiragana mode, type `hashiwowataru`.
-2. Press `Space` to convert it to 橋を渡る.
-3. Press `Enter` to confirm.
+In hiragana mode, try converting “はしをわたる” to “橋を渡る” (cross a bridge). These screenshots show Linux with IBus.
+
+| 1. Type `hashiwowataru` | 2. Convert with `Space` | 3. Confirm with `Enter` |
+| :---: | :---: | :---: |
+| ![Hiragana input はしをわたる](docs/images/ibus-reading.png) | ![橋を渡る with 橋を selected](docs/images/ibus-conversion.png) | ![Confirmed text 橋を渡る](docs/images/ibus-commit.png) |
 
 To convert as you type, open Kaeru Settings and select **ライブ変換** under **入力と変換**.
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png" />
-    <img src="docs/images/settings-light.png" alt="Kaeru input settings with standard and live conversion modes and options for when to show suggestions." width="560" />
-  </picture>
-</p>
 
 Kaeru Settings checks GitHub for updates on launch. You can disable this under **詳細設定**.
 
