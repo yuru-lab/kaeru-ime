@@ -1925,8 +1925,9 @@ fn style_selection_changes_conversion_and_commit_without_restart() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
-    let load = || UserConfigHandle::load(Some(path.clone()), None);
-    let mut bridge = IbusBridge::new_with_user_config(make_bridge(false).session, load());
+    // Persist settings, but keep learning in memory so its writer cannot lock the next change.
+    let mut bridge = make_bridge(false);
+    bridge.config = UserConfigHandle::load(Some(path.clone()), None);
     bridge.session.engine.dictionary_mut().add("さーば", "サーバ", "sample_dictionary");
     bridge.focus_in("win");
     for (preset, private, expected) in [
@@ -1934,12 +1935,13 @@ fn style_selection_changes_conversion_and_commit_without_restart() {
         ("tech", true, "サーバ"),
         ("none", false, "サーバ"),
     ] {
-        let current = load();
-        let mut next = current.get().clone();
+        let current = bridge.config.get();
+        let mut next = current.clone();
         next.active_style_preset = preset.into();
         next.private_enabled = private;
-        update_config(&path, current.get(), &next).unwrap();
+        update_config(&path, current, &next).expect("the selected style must save before typing");
         type_ascii(&mut bridge, "win", "sa-ba");
+        assert_eq!(bridge.config.get(), &next, "the running IME must reload the saved settings");
         let converted = bridge.process_key_event("win", IBUS_KEY_SPACE, 0, 0).unwrap();
         assert_eq!(converted.preedit.text, expected, "preset={preset}, private={private}");
         let committed = bridge.process_key_event("win", IBUS_KEY_RETURN, 0, 0).unwrap();
