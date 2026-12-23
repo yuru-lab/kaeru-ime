@@ -89,8 +89,10 @@ and the worker check this identity. The installer lock excludes manual removal. 
 after an interruption. A running client holds its lease until it has finished.
 The worker cannot force a client to release it. A lock conflict aborts before
 replacement.
-On the first click the worker obtains both signed releases. It copies the
-verified standalone Settings executable to the private recovery directory
+On the first click the worker obtains both signed releases. During extraction
+it merges AppleDouble metadata for regular files and discards the sidecars
+of deferred framework links so macOS cannot create files at those link paths.
+It copies the verified standalone Settings executable to the private recovery directory
 before closing admission. The runner accepts only `--kaeru-mac-recover`
 and cannot issue a new offer. A committed receipt includes the exact index
 hash. Missing or inconsistent retained material stops later updates.
