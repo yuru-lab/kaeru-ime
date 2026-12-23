@@ -212,19 +212,21 @@ class SwitchTests(unittest.TestCase):
         pid = os.fork()
         if pid == 0:
             count = 0
-            rename = os.rename
-            replace = os.replace
+            # Python 3.9 pathlib caches the OS functions before the test can patch them.
+            rename = Path.rename
+            replace = Path.replace
 
             def cut(operation, src, dst):
                 nonlocal count
-                operation(src, dst)
+                result = operation(src, dst)
                 if Path(dst).name in (mac.IME, mac.SETTINGS, "previous.app", ".kaeru-receipt") and (self.im / ".kaeru-install/pending").exists():
                     count += 1
                     if count == boundary:
                         os._exit(77)
+                return result
 
-            with patch("os.rename", lambda src, dst: cut(rename, src, dst)), \
-                 patch("os.replace", lambda src, dst: cut(replace, src, dst)):
+            with patch.object(Path, "rename", lambda src, dst: cut(rename, src, dst)), \
+                 patch.object(Path, "replace", lambda src, dst: cut(replace, src, dst)):
                 try:
                     self.switch()
                 finally:
