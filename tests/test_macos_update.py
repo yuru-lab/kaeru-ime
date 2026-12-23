@@ -378,6 +378,15 @@ class SwitchTests(unittest.TestCase):
         mac.apply(self.home, self.stage, "0.3.0", "0.3.1", "a" * 32, self.identity,
                   self.phases.append, "Homebrew")
 
+    def test_brew_receives_transaction_and_recipe_hashes_even_when_it_filters_environment(self):
+        token, old, new = "c" * 32, "a" * 64, "b" * 64
+        with patch.object(mac.subprocess, "Popen") as start:
+            mac.cask_command(self.home, self.stage, token, [("old", {}, old), ("new", {}, new)])
+        self.assertEqual(start.call_args.args[0], [
+            mac.PREFIX / "bin/brew", "ruby", self.stage / "upgrade.rb", token, old, new,
+        ])
+        self.assertEqual(start.call_args.kwargs["env"]["HOMEBREW_NO_AUTO_UPDATE"], "1")
+
     def test_cask_commits_after_signed_pair_and_metadata(self):
         with patch.object(mac, "cask_command", side_effect=self.prepare_cask()):
             self.brew_switch()

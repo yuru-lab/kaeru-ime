@@ -154,8 +154,13 @@ remote, an untrusted tap or a lagging recipe disallows activation.
 | Checking | Probe fails | Reject the hook. Homebrew restores its prior installation record. Restore the bundle pair only after confirming the old Caskroom state. |
 | Active | Timeout, uncertain child state, interruption or mismatched records | Preserve the pending gate, receipts and backups. Recovery verifies the surviving Homebrew version before selecting a generation. Reject ambiguous states. |
 
-Homebrew supplies the Cask upgrade operation through `brew ruby`. An unavailable
-or incompatible Homebrew API stops the upgrade. The generated recipe template
+Homebrew strips custom environment variables when launching `brew ruby`.
+Pass the transaction ID and both signed recipe digests as arguments. The Ruby
+worker checks them before exporting the transaction ID to Cask hooks. Start the
+transaction through Homebrew’s own sandbox with network denied and limited write
+paths. Require inherited isolation before loading either recipe. A second macOS
+sandbox around the extractor fails on Apple Silicon. An unavailable or
+incompatible Homebrew API stops the upgrade. The generated recipe template
 is shared with the publisher. Earlier releases without transaction-aware hooks
 require manual installation. Native sandboxing, Caskroom transitions and
 signed desktop recovery require validation on a disposable macOS account.
