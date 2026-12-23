@@ -393,13 +393,9 @@ fn exhaustive_japanese_input_patterns_digits_symbols_numpad_and_shortcuts() {
 #[test]
 fn ibus_bridge_composing_converting_and_segment_editing() {
     let mut bridge = make_bridge(false);
-    // Idle ignores Space/Enter/Arrow keys
-    assert!(
-        !bridge
-            .process_key_event("win-1", IBUS_KEY_SPACE, 0, 0)
-            .unwrap()
-            .handled
-    );
+    let space = bridge.process_key_event("win-1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert!(space.handled);
+    assert_eq!(space.commit_text.as_deref(), Some("　"));
 
     // Type "kishanokisha" -> "きしゃのきしゃ" and verify multi-segment preedit updates during sentence navigation
     let pre_kisha = type_ascii(&mut bridge, "win-1", "kishanokisha");
@@ -604,10 +600,12 @@ fn live_prediction_tab_select_and_user_dictionary() {
         zero_query_prediction_enabled: false,
         user_dictionary: vec![
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "かえる".into(),
                 surface: "KaeruIME".into(),
             },
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "かえる".into(),
                 surface: "蛙".into(),
             },
@@ -685,6 +683,7 @@ fn tab_chain_bridge() -> IbusBridge {
         zero_query_prediction_enabled: true,
         private_enabled: false,
         user_dictionary: vec![crate::config::UserDictEntry {
+            group: String::new(),
             reading: "おつかれさまです".into(),
             surface: "お疲れ様です".into(),
         }],
@@ -735,6 +734,22 @@ fn failed_learning_write_preserves_only_independent_tab_completions() {
         assert!(!b.session.engine.learning_enabled());
         assert_eq!(b.session.engine.learning_len(), 0);
         assert!(!path.exists());
+    }
+}
+
+#[test]
+fn japanese_space_dismisses_post_commit_predictions() {
+    for (mask, expected) in [(0, "　"), (IBUS_SHIFT_MASK, " ")] {
+        let mut bridge = tab_chain_bridge();
+        let id = "space";
+        type_ascii(&mut bridge, id, "otsu");
+        let tab = bridge.process_key_event(id, IBUS_KEY_TAB, 0, 0).unwrap();
+        assert_eq!(tab.state.mode, InputModeKind::ZeroQuery { expanded: false });
+
+        let space = bridge.process_key_event(id, IBUS_KEY_SPACE, 0, mask).unwrap();
+        assert!(space.handled && space.dismiss_ui && !space.lookup.visible);
+        assert_eq!(space.commit_text.as_deref(), Some(expected));
+        assert_eq!(space.state.mode, InputModeKind::Idle);
     }
 }
 
@@ -853,10 +868,12 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
         zero_query_prediction_enabled: true,
         user_dictionary: vec![
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "おつかれさまです".into(),
                 surface: "お疲れ様です".into(),
             },
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "おつかれさまでした".into(),
                 surface: "おつかれさまでした".into(),
             },
@@ -888,10 +905,12 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
     let prefix_cfg = crate::config::UserConfig {
         user_dictionary: vec![
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "おつかれさまでした".into(),
                 surface: "おつかれさまでした".into(),
             },
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "おわりました。".into(),
                 surface: "終わりました。".into(),
             },
@@ -1044,15 +1063,161 @@ fn function_keys_ctrl_shortcuts_and_alt_grave_toggle() {
 }
 
 #[test]
+fn f10_cycles_and_commits_the_original_keys_once_even_after_conversion() {
+    let cases = ["tesuto", "TESUTO", "Tesuto", "tesuto"];
+    for live in [false, true] {
+        let mut bridge = make_bridge(false);
+        bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+            live_conversion_enabled: live,
+            zero_query_prediction_enabled: false,
+            ..Default::default()
+        });
+        bridge.set_learning(true);
+        bridge
+            .session
+            .set_test_convert(|_, _, _| vec!["テスト".into()]);
+        let id = "cycle";
+        for path in [
+            &[][..],
+            &[IBUS_KEY_SPACE],
+            &[IBUS_KEY_SPACE, IBUS_KEY_ESCAPE],
+        ] {
+            for (stage, &commit) in cases.iter().enumerate() {
+                let mut action = type_ascii(&mut bridge, id, "tesuto");
+                for &key in path {
+                    action = bridge.process_key_event(id, key, 0, 0).unwrap();
+                }
+                for &expected in &cases[..=stage] {
+                    let f10 = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+                    assert_eq!(f10.preedit.text, expected, "live={live} keys={path:?}");
+                    assert_eq!(f10.commit_text, None);
+                    assert_eq!(f10.poll_id, None);
+                }
+                if live && path.last() != Some(&IBUS_KEY_SPACE) {
+                    assert!(action.poll_id.is_some(), "expected live timer for {path:?}");
+                }
+                if let Some(old) = action.poll_id {
+                    assert!(!bridge.poll(id, Some(old)).unwrap().handled);
+                }
+                let enter = bridge.process_key_event(id, IBUS_KEY_RETURN, 0, 0).unwrap();
+                assert_eq!(enter.commit_text.as_deref(), Some(commit));
+                assert_eq!(enter.state.mode, InputModeKind::Idle);
+                type_ascii(&mut bridge, id, "nihongo");
+                let next = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+                assert_eq!(next.preedit.text, "nihongo");
+                assert_eq!(next.commit_text, None);
+                bridge.reset(id);
+            }
+        }
+        assert_eq!(bridge.session.engine.learning_entries_snapshot().len(), 0);
+    }
+}
+
+#[test]
+fn ascii_transforms_reset_on_width_change_other_transforms_release_and_edits() {
+    let mut bridge = make_bridge(false);
+    let id = "reset";
+    type_ascii(&mut bridge, id, "tesuto");
+    for (key, expected) in [
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_F6, "てすと"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_F7, "テスト"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_F8, "ﾃｽﾄ"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_F9, "ｔｅｓｕｔｏ"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_ESCAPE, "てすと"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_BACKSPACE, "てすと"),
+        (IBUS_KEY_BACKSPACE, "てす"),
+        (IBUS_KEY_F10, "tesu"),
+        (IBUS_KEY_F9, "ｔｅｓｕ"),
+    ] {
+        let action = bridge.process_key_event(id, key, 0, 0).unwrap();
+        assert_eq!(action.preedit.text, expected, "key={key:#x}");
+    }
+}
+
+#[test]
+fn f10_resets_across_contexts_and_preserves_an_interior_edit() {
+    let mut bridge = make_bridge(false);
+    let id = "edit";
+    type_ascii(&mut bridge, id, "tesuto");
+    bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    bridge.focus_in("other");
+    bridge.focus_in(id);
+    let restart = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    assert_eq!(restart.preedit.text, "tesuto");
+    bridge.process_key_event(id, IBUS_KEY_LEFT, 0, 0).unwrap();
+    type_ascii(&mut bridge, id, "na");
+    bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+    let edited = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    assert_eq!(edited.preedit.text, "tesunato");
+}
+
+#[test]
+fn full_and_half_width_cycle_independently_after_deletion_and_conversion() {
+    let mut bridge = make_bridge(false);
+    let id = "width";
+    for convert in [false, true] {
+        type_ascii(&mut bridge, id, "tesuto");
+        bridge
+            .process_key_event(id, IBUS_KEY_BACKSPACE, 0, 0)
+            .unwrap();
+        if convert {
+            bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+        }
+        for (key, mods, expected) in [
+            (IBUS_KEY_F9, 0, "ｔｅｓｕ"),
+            (b'p' as u32, IBUS_CONTROL_MASK, "ＴＥＳＵ"),
+            (IBUS_KEY_F9, 0, "Ｔｅｓｕ"),
+            (IBUS_KEY_F9, 0, "ｔｅｓｕ"),
+            (IBUS_KEY_F10, 0, "tesu"),
+            (b't' as u32, IBUS_CONTROL_MASK, "TESU"),
+            (b'p' as u32, IBUS_CONTROL_MASK, "ｔｅｓｕ"),
+            (IBUS_KEY_F9, 0, "ＴＥＳＵ"),
+        ] {
+            let action = bridge.process_key_event(id, key, 0, mods).unwrap();
+            assert_eq!(
+                action.preedit.text, expected,
+                "convert={convert}, key={key:#x}"
+            );
+            assert_eq!(action.commit_text, None);
+        }
+        let enter = bridge.process_key_event(id, IBUS_KEY_RETURN, 0, 0).unwrap();
+        assert_eq!(enter.commit_text.as_deref(), Some("ＴＥＳＵ"));
+    }
+}
+
+#[test]
+fn f10_never_reuses_whole_input_for_a_segment_or_uncommitted_tail() {
+    let mut bridge = make_bridge(false);
+    let id = "segments";
+    type_ascii(&mut bridge, id, "kyouhahare");
+    bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+    bridge.process_key_event(id, IBUS_KEY_RIGHT, 0, 0).unwrap();
+    let focused = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    assert_eq!(focused.preedit.text, "今日ははれ");
+    bridge.process_key_event(id, IBUS_KEY_LEFT, 0, 0).unwrap();
+    let partial = bridge
+        .process_key_event(id, IBUS_KEY_RETURN, 0, IBUS_SHIFT_MASK)
+        .unwrap();
+    assert_eq!(partial.commit_text.as_deref(), Some("今日は"));
+    let tail = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    assert_eq!(tail.preedit.text, "はれ");
+}
+
+#[test]
 fn shift_space_inline_cursor_surrounding_and_reconvert() {
     let mut bridge = make_bridge(false);
 
-    // Shift+Space commits fullwidth space while Idle
     let sp = bridge
         .process_key_event("win-p", IBUS_KEY_SPACE, 0, IBUS_SHIFT_MASK)
         .unwrap();
     assert!(sp.handled);
-    assert_eq!(sp.commit_text.as_deref(), Some("　"));
+    assert_eq!(sp.commit_text.as_deref(), Some(" "));
 
     // Surrounding text captures both left_context and right_context
     bridge.set_surrounding_text("win-p", "前文。後文。", 3);
@@ -1237,14 +1402,44 @@ fn temp_ascii_shift_multiword_and_converting_chain() {
 }
 
 #[test]
+fn temp_ascii_f10_replaces_the_whole_phrase_once() {
+    let mut bridge = make_bridge(false);
+    configure_auto_ascii_bridge(&mut bridge, "chip", vec![]);
+    let id = "phrase";
+    for (key, expected) in [
+        (IBUS_KEY_RETURN, "Github co"),
+        (IBUS_KEY_TAB, "Github co"),
+        (IBUS_KEY_SPACE, "Github co "),
+    ] {
+        type_text_with_shift(&mut bridge, id, "GitHub Co");
+        for preview in ["github co", "GITHUB CO", "Github co"] {
+            let action = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+            assert_eq!(
+                action.preedit.text, preview,
+                "F10 transforms the whole phrase"
+            );
+        }
+        if key != IBUS_KEY_RETURN {
+            let action = bridge.process_key_event(id, key, 0, 0).unwrap();
+            assert_eq!(action.commit_text, None);
+            assert_eq!(action.preedit.text, expected, "key={key:#x}");
+        }
+        let enter = bridge.process_key_event(id, IBUS_KEY_RETURN, 0, 0).unwrap();
+        assert_eq!(enter.commit_text.as_deref(), Some(expected), "key={key:#x}");
+    }
+}
+
+#[test]
 fn temp_ascii_english_tab_completion_and_ghost_mode() {
     let mut bridge = make_bridge(false);
     let dict = vec![
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "typescript".into(),
             surface: "TypeScript".into(),
         },
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "copilot".into(),
             surface: "Copilot".into(),
         },
@@ -1311,6 +1506,7 @@ fn temp_ascii_english_tab_completion_and_ghost_mode() {
 fn temp_ascii_uppercase_mixed_japanese_chip_tab_vs_enter() {
     let mut bridge = make_bridge(false);
     let dict = vec![crate::config::UserDictEntry {
+        group: String::new(),
         reading: "げんご".into(),
         surface: "言語".into(),
     }];
@@ -1365,18 +1561,38 @@ fn temp_ascii_uppercase_mixed_japanese_chip_tab_vs_enter() {
 }
 
 #[test]
+fn inserting_a_trigger_before_existing_kana_keeps_the_cursor_and_suffix() {
+    let mut bridge = make_bridge(false);
+    configure_auto_ascii_bridge(&mut bridge, "chip", vec![]);
+    for prefix in ["/", "@"] {
+        let id = "insert-trigger";
+        type_ascii(&mut bridge, id, "tesuto");
+        bridge.process_key_event(id, IBUS_KEY_HOME, 0, 0).unwrap();
+        let inserted = type_ascii(&mut bridge, id, prefix);
+        assert_eq!(inserted.preedit.cursor_chars, 1, "after inserting {prefix}");
+        type_ascii(&mut bridge, id, "ka");
+        let action = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+        assert_eq!(action.preedit.text, format!("{prefix}katesuto"));
+        bridge.reset(id);
+    }
+}
+
+#[test]
 fn auto_ascii_url_path_command_mention_triggers_and_guards() {
     let mut bridge = make_bridge(false);
     let dict = vec![
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "example".into(),
             surface: "example-org".into(),
         },
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "kaeru".into(),
             surface: "kaeru-tool".into(),
         },
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "yu".into(),
             surface: "yuta".into(),
         },
@@ -1434,6 +1650,7 @@ fn auto_ascii_url_path_command_mention_triggers_and_guards() {
 fn zero_query_cursor_move_dismissal_via_surrounding_text() {
     let mut bridge = make_bridge(false);
     let dict = vec![crate::config::UserDictEntry {
+        group: String::new(),
         reading: "おつかれさまです".into(),
         surface: "お疲れ様です".into(),
     }];
@@ -1915,10 +2132,12 @@ fn short_reading_keeps_a_distinct_completion_before_neural_continuations() {
         live_conversion_enabled: false,
         user_dictionary: vec![
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "こんに".into(),
                 surface: "今に".into(),
             },
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "こんにちは".into(),
                 surface: "こんにちは".into(),
             },
@@ -2416,6 +2635,7 @@ fn zero_query_click_requires_a_visible_unexpired_row_and_cannot_replay() {
         zero_query_prediction_enabled: true,
         private_enabled: false,
         user_dictionary: vec![crate::config::UserDictEntry {
+            group: String::new(),
             reading: "おつかれさまです".into(),
             surface: "お疲れ様です".into(),
         }],
@@ -2691,6 +2911,7 @@ fn space_never_learns_a_completion_under_its_prefix() {
             private_enabled: false,
             prediction_enabled: true,
             user_dictionary: vec![crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "はしもと".into(),
                 surface: "橋本".into(),
             }],
@@ -2809,6 +3030,7 @@ fn private_scope_never_uses_registered_words_or_host_text_even_on_the_first_key(
         let config = crate::config::UserConfig {
             private_enabled: manual,
             user_dictionary: vec![crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "はし".into(),
                 surface: "非公開の登録".into(),
             }],

@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<!-- npm run dev, then open /tests/dictionary.html. Synthetic settings only. -->
+<div id="app"><aside><nav></nav></aside><main></main></div>
+<div id="toast"></div>
+<output></output>
+<script type="module">
+import { mockIPC } from "@tauri-apps/api/mocks";
+const $ = selector => document.querySelector(selector);
+const all = selector => [...document.querySelectorAll(selector)];
+const equal = (actual, expected, message) => {
+  if (actual !== expected) throw Error(message + ": expected " + expected + ", got " + actual);
+};
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+async function click(selector) {
+  if (!$(selector)) throw Error("Missing control " + selector + " in " + $("h1").textContent);
+  $(selector).click();
+  await tick();
+}
+function input(selector, value, event = "input") {
+  $(selector).value = value;
+  $(selector).dispatchEvent(new Event(event, { bubbles: true }));
+}
+const search = value => input("input[type=search]", value);
+const choose = value => input("#word select", value, "change");
+const submit = () => click("#word [type=submit]");
+const current = () => $("[data-group][aria-current]").dataset.group;
+const firstWord = () => $("tbody td:nth-child(2)").textContent;
+async function cancel() {
+  const closed = new Promise(resolve => $("#word-dialog").addEventListener("close", resolve, { once: true }));
+  await click("#cancel-word");
+  await closed;
+}
+const words = Array.from({ length: 1000 }, (_, i) => ({
+  reading: "よみ" + i, surface: "単語" + i, ...(i < 12 ? {} : { group: i < 112 ? "仕事" : "人名" })
+}));
+let config = { private_enabled: false, user_dictionary: words, dict_packs: [], style_profiles: [] };
+let suggestions = [{ reading: "かえる", surface: "蛙" }];
+let writes = 0, conflicts = 0, fail = false, offline = false, imports, approved, delayed;
+const snapshot = () => ({ config: structuredClone(config), installed_assets: [] });
+mockIPC((cmd, args) => {
+  if (cmd === "update_status") return null;
+  if (cmd === "get_state") return snapshot();
+  if (cmd === "get_suggestions") {
+    if (offline) throw Error("一時的な候補取得エラー");
+    return suggestions;
+  }
+  if (JSON.stringify(args.previous) !== JSON.stringify(config)) {
+    conflicts++;
+    throw Error("別画面で更新済み");
+  }
+  if (cmd === "import_tsv") { imports = args; return 0 }
+  if (cmd === "approve_suggestion") {
+    approved = args;
+    suggestions = [];
+    return snapshot();
+  }
+  if (cmd !== "save_config") throw Error("Unexpected IPC " + cmd);
+  config = args.config;
+  writes++;
+  if (delayed) return new Promise((resolve, reject) => {
+    delayed = () => fail ? reject(Error("書込後の読込失敗")) : resolve(snapshot());
+  });
+  return snapshot();
+});
+try {
+  await import("../src/main.ts");
+  await tick();
+  await click("nav [value=dict]");
+  equal(all("[data-group] small").map(el => el.textContent).join(), "100,888,12", "Count 1,000 words with legacy entries last");
+  equal(current(), "仕事", "Select the first named dictionary");
+  equal($(".books").getBoundingClientRect().top, $(".word-table").getBoundingClientRect().top, "Align dictionaries and word table");
+  equal($("#new-group").getBoundingClientRect().top, $("input[type=search]").getBoundingClientRect().top, "Align the controls");
+  equal(all("tbody tr").length, 10, "Show ten entries");
+  equal(all(".pager button").map(b => b.textContent).join(""), "123410", "Show nearby page numbers and the last page");
+  equal($(".pager button").disabled, true, "Cannot go back before the first page");
+  search("単語112");
+  equal(all("tbody tr").length, 0, "Exclude matches from other dictionaries");
+  equal($(".pager button"), null, "Hide page controls for an empty search");
+  await click('[data-group=""]');
+  equal($("input[type=search]").value, "", "Clear search on switch");
+  equal(firstWord(), "単語0", "Show legacy entries");
+  await click('[data-group="仕事"]');
+  search("よみ111");
+  equal(firstWord(), "単語111", "Search by reading");
+  equal($("[data-edit]").dataset.edit, "111", "A filtered edit targets the original index");
+  search("");
+  await click("#new-group");
+  equal($("#word [name=newGroup]").disabled, false, "New dictionary opens with name input");
+  await cancel();
+  equal(writes, 0, "Cancel does not create an empty dictionary");
+  await click("#new-word");
+  equal(document.activeElement, $("#word [name=surface]"), "Focus the spelling first");
+  input("#word [name=reading]", "あまがえる");
+  offline = true;
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  offline = false;
+  equal($("#word [name=reading]")?.value, "あまがえる", "Keep registration drafts on suggestion failure");
+  equal($("#word select").value, "仕事", "Default to the current dictionary");
+  await cancel();
+  equal(document.activeElement, $("#new-word"), "Return focus to the dialog trigger");
+  await click('[aria-label="10ページ目"]');
+  equal($(".pager [aria-current]").textContent, "10", "Mark the last page");
+  equal($('[aria-label="次のページ"]').disabled, true, "Cannot go beyond the last page");
+  equal(firstWord(), "単語102", "Jump to page ten");
+  await click('[aria-label="7ページ目"]');
+  equal(all(".pager [aria-hidden=true]").filter(el => el.textContent === "…").length, 2, "Mark gaps on both sides of the middle pages");
+  equal(document.activeElement, $(".pager [aria-current]"), "Keep focus on the new page number");
+  await click('[aria-label="1ページ目"]');
+  await click('[aria-label="次のページ"]');
+  await click("[data-edit]");
+  equal($("#word [name=surface]").value, "単語22", "Edit the first entry on page two");
+  choose("人名");
+  await submit();
+  equal($("#toast").textContent, "変更を保存しました", "Keep dictionary names out of persistent notices");
+  equal(config.user_dictionary[22].group, "人名", "Move page two's first entry by original index");
+  equal(config.user_dictionary.map(w => w.surface).join(), words.map(w => w.surface).join(), "Move preserves priority");
+  equal(current(), "人名", "Select the destination after a move");
+  await click('[data-group="仕事"]');
+  await click('[aria-label="2ページ目"]');
+  await click("[data-delete]");
+  equal(document.activeElement, $("#cancel-word"), "Confirmation defaults to cancel");
+  equal(writes, 1, "Deletion requires confirmation");
+  await submit();
+  equal(config.user_dictionary[23].surface, "単語24", "Delete the next entry, not the moved one");
+  equal(config.user_dictionary.length, 999, "Delete exactly one");
+  await click("[data-delete]");
+  config = { ...config, user_dictionary: config.user_dictionary.slice(1) };
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  await submit();
+  equal(conflicts, 1, "Use the original snapshot during confirmation");
+  equal(config.user_dictionary.length, 998, "Reject stale deletion");
+  equal($("#toast").textContent.includes("再試行"), true, "Guide recovery after conflict");
+  fail = delayed = true;
+  await click("[data-delete]");
+  await submit();
+  $("input[type=search]").focus();
+  search("単語24");
+  delayed();
+  delayed = false;
+  await tick();
+  fail = false;
+  equal($("#toast").textContent.includes("書込後の読込失敗"), true, "Explain a failed save after search replaces the rows");
+  equal(all("tbody td:nth-child(2)").some(word => word.textContent === "単語24"), false, "Reconcile even with focused search");
+  search("");
+  await click('[aria-label="次のページ"]');
+  equal(firstWord(), "単語25", "Refresh after a reported failure that already wrote the deletion");
+  await click("#new-word");
+  input("#word [name=reading]", "よみ22");
+  input("#word [name=surface]", "単語22");
+  await submit();
+  equal(writes, 3, "Reject duplicate across groups");
+  input("#word [name=reading]", "てすと");
+  input("#word [name=surface]", "テスト");
+  choose("未分類");
+  input("#word [name=newGroup]", "あ".repeat(25));
+  await submit();
+  equal(writes, 3, "Reject names longer than 24 characters");
+  input("#word [name=newGroup]", "図鑑<虫>");
+  await submit();
+  equal($("[data-group][aria-current] span").textContent, "図鑑<虫>", "Display a new dictionary name as text");
+  await click("#batch");
+  input("#word textarea", "かえる,蛙");
+  await submit();
+  equal(imports.group, "図鑑<虫>", "Batch registration keeps the selected group");
+  equal(imports.tsv, "かえる,蛙", "Use existing import parser");
+  input("[data-suggestion] select", "仕事", "change");
+  await click("[data-suggestion] button");
+  equal(approved.group, "仕事", "Approve a suggestion into the chosen dictionary");
+  equal($("[data-suggestion]"), null, "Clear approved suggestion");
+  await click("#batch");
+  choose("人名");
+  const transfer = new DataTransfer();
+  transfer.items.add(new File(["みず,水"], "file.csv"));
+  const file = $("#word input[type=file]");
+  file.files = transfer.files;
+  let finish;
+  file.files[0].text = () => new Promise(resolve => { finish = resolve });
+  await submit();
+  config = { ...config, user_dictionary: words.slice(0, 12) };
+  finish("みず,水");
+  await tick();
+  equal(conflicts, 2, "File import compares the settings from before file reading began");
+  equal(imports.tsv, "かえる,蛙", "A stale file must not reach the import parser");
+  config = { ...config, private_enabled: true };
+  await click("nav [value=dict]");
+  equal(current(), "", "Select unclassified when there are no named dictionaries");
+  equal($("[data-suggestion]"), null, "Do not show suggestions under Private");
+  await click("[data-edit]");
+  equal($("#word select").value, "", "Editing a legacy word keeps its original group");
+  choose("未分類");
+  input("#word [name=newGroup]", "新規");
+  await submit();
+  equal(config.user_dictionary[0].group, "新規", "Move a legacy word to a new dictionary");
+  equal(all("[data-group]").length, 2, "Show both dictionaries after a move");
+  equal(current(), "新規", "Open the newly named dictionary");
+  await click("[data-delete]");
+  delayed = true;
+  await submit();
+  await click("nav [value=input]");
+  delayed();
+  delayed = false;
+  await tick();
+  equal($("h1").textContent, "入力と変換", "A late save cannot reopen the dictionary");
+  await click("nav [value=dict]");
+  equal($('[data-group="新規"]'), null, "Do not keep a dictionary after removing its last word");
+  await click("#new-group");
+  input("#word [name=surface]", "締切日");
+  input("#word [name=reading]", "しめきり");
+  input("#word [name=newGroup]", "予定");
+  $("#word [name=again]").click();
+  await submit();
+  equal($("#word select").value, "予定", "Repeat registration into the new dictionary");
+  equal($("#word [name=surface]").value, "", "Clear spelling for next entry");
+  equal($("#word [name=reading]").value, "", "Clear reading for next entry");
+  equal($("#word [name=again]").checked, true, "Keep repeat enabled");
+  input("#word [name=surface]", "会議");
+  input("#word [name=reading]", "かいぎ");
+  $("#word [name=again]").click();
+  await submit();
+  equal($("#word"), null, "Finish continuous registration");
+  search("締切日");
+  await click("[data-edit]");
+  input("#word [name=surface]", "会議");
+  input("#word [name=reading]", "かいぎ");
+  await submit();
+  equal($("#word [role=status]").textContent.includes("登録されている"), true, "Show duplicate errors inside the edit dialog");
+  input("#word [name=surface]", "期限");
+  input("#word [name=reading]", "きげん");
+  await submit();
+  equal(config.user_dictionary[1].surface, "期限", "Edit a filtered spelling in place");
+  equal(config.user_dictionary[1].reading, "きげん", "Edit a filtered reading in place");
+  equal(config.user_dictionary[0].surface, "会議", "Keep the other entry intact");
+  equal(all("tbody tr").length, 0, "Reapply the active filter after editing");
+  config = { ...config, user_dictionary: words.slice(0, 60).map((w, i) => ({ ...w, group: "辞書" + Math.min(i, 49) })) };
+  await click("nav [value=dict]");
+  const last = '[data-group="辞書49"]';
+  $(last).scrollIntoView({ block: "nearest" });
+  await click(last);
+  equal($(last).getBoundingClientRect().bottom <= $(".books").getBoundingClientRect().bottom + 1, true, "Keep selected dictionary visible in long lists");
+  await click('[aria-label="2ページ目"]');
+  await click("[data-delete]");
+  await submit();
+  equal(firstWord(), "単語49", "Clamp to the previous page after deleting the only row on the last page");
+  equal($(".pager button"), null, "Hide page controls once only ten records remain");
+  config = { ...config, user_dictionary: [] };
+  await click("nav [value=dict]");
+  equal(current(), "", "An empty dictionary starts in unclassified");
+  equal($("[data-group] small").textContent, "0", "An empty dictionary reports zero entries");
+  equal($(".word-table .empty").textContent, "登録した単語がここに表示されます", "Explain how an empty table will fill");
+  $("output").textContent = "PASS";
+} catch (error) {
+  $("output").textContent = "FAIL " + error;
+  throw error;
+}
+</script>
+</html>

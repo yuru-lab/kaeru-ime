@@ -201,6 +201,41 @@ def run_ibus_e2e(installed=False, unclassified=False):
             assert len(mpids) == 0, f"Kaeru v2 must be 100% Mozc-free, found mozc pids: {mpids}"
             passed.append(f"1. 100% Mozc-free process verified (kaeru pid={kpids[0]}, mozc=0)")
 
+            # Each key must deliver exactly one space through IBus.
+            for mask, expected in [(0, "　"), (1, " ")]:
+                before = len(state["commits"])
+                handled = ctx.process_key_event(0x0020, 0, mask)
+                pump(40)
+                actual = state["commits"][before:]
+                assert handled and actual == [expected], (
+                    f"Idle Space (mask={mask}) expected one {expected!a}, got {actual!a}, "
+                    f"handled={handled}. Check the Japanese Space mapping and IBus delivery."
+                )
+            passed.append("Idle Space and Shift+Space commit full-width and half-width spaces once")
+
+            before = len(state["commits"])
+            type_str("tesuto")
+            for key, expected in [
+                (IBus.KEY_BackSpace, "てす"),
+                (IBus.KEY_F9, "ｔｅｓｕ"),
+                (IBus.KEY_F9, "ＴＥＳＵ"),
+                (IBus.KEY_F9, "Ｔｅｓｕ"),
+                (IBus.KEY_F10, "tesu"),
+                (IBus.KEY_F10, "TESU"),
+            ]:
+                handled = ctx.process_key_event(key, 0, 0)
+                pump(40)
+                assert handled and state["preedit"] == expected, (
+                    f"After editing tesuto, key {key:#x} expected {expected!r}, got "
+                    f"{state['preedit']!r}, handled={handled}. Check key spans and width cycling."
+                )
+            ctx.process_key_event(IBus.KEY_Return, 0, 0)
+            pump(40)
+            assert state["commits"][before:] == ["TESU"], (
+                f"Expected only TESU on Enter, got {state['commits'][before:]!r}. Check transform delivery."
+            )
+            passed.append("F9 and F10 preserve the edited spelling and commit once")
+
             # 1b. Default 2nd-Space candidate popup mode: 1st Space converts inline (lookup hidden), 2nd Space shows popup!
             type_str("sennyou")
             pump(40)

@@ -2,6 +2,7 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 
 interface UserDictEntry {
+  group?: string;
   reading: string;
   surface: string;
 }
@@ -121,6 +122,7 @@ let toastTimer: number;
 let ruleIndex = -1;
 let search = "";
 let offset = 0;
+let selectedGroup: string | undefined;
 let generation = 0;
 let learning: Learning | undefined;
 let suggestions: UserDictEntry[] = [];
@@ -147,6 +149,12 @@ function esc(value: string) {
 }
 
 function notify(message: string, error = false) {
+  const status = main.querySelector<HTMLElement>("#word-dialog[open] [role=status]");
+  if (status) {
+    status.textContent = message;
+    status.classList.toggle("error", error);
+    return;
+  }
   clearTimeout(toastTimer);
   toast.textContent = message;
   toast.classList.toggle("error", error);
@@ -210,25 +218,149 @@ function textField(name: string, label: string, value = "", optional = false) {
   return `<input name="${name}" aria-label="${label}" placeholder="${label}" value="${esc(value)}" ${optional ? "" : "required"}>`;
 }
 
+const unclassified = "未分類";
+const chevron = '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="m6 3 6 6-6 6"/></svg>';
+const folder = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/><path d="M2 10h20"/></svg>';
+
+function selectGroup(group: string) {
+  selectedGroup = group;
+  search = "";
+  offset = 0;
+}
+
+function destination(groups: Map<string, number>, needsName = false) {
+  return `<label>登録先の辞書<select name="group">
+    ${[...groups.keys()].map(g =>
+      `<option value="${esc(g)}" ${g === selectedGroup && !needsName ? "selected" : ""}>${esc(g || unclassified)}</option>`).join("")}
+    <option value="${unclassified}" ${needsName ? "selected" : ""}>＋ 新しい辞書</option>
+  </select></label>
+  <label ${needsName ? "" : "hidden"}>新しい辞書名<input name="newGroup" placeholder="例　趣味" ${needsName ? "" : "disabled"} required></label>`;
+}
+
+function dictionaryHeader() {
+  return `<header><h1>${pages.dict[0]}</h1>
+      <button id="batch">一括登録</button>
+      <button class="primary" id="new-word"><span aria-hidden="true">＋</span> 単語を登録</button>
+    </header>`;
+}
+
+function dictionaryEntries() {
+  const size = 10;
+  const hits: number[] = [];
+  const words = state!.config.user_dictionary;
+  const query = search.trim().toLowerCase();
+  words.forEach(({ group = "", reading, surface }, index) => {
+    if (group !== selectedGroup) return;
+    if (reading.toLowerCase().includes(query) || surface.toLowerCase().includes(query)) hits.push(index);
+  });
+  const count = hits.length;
+  const pages = Math.ceil(count / size);
+  offset = Math.max(0, Math.min(offset, (pages - 1) * size));
+  const end = Math.min(offset + size, count);
+  const summary = count ? `${query ? "一致 " : "全"}${count}件中 ${offset + 1}〜${end}件` : "0件";
+  const current = offset / size + 1;
+  const numbers = pages <= 7 ? Array.from({ length: pages }, (_, i) => i + 1)
+    : current <= 3 ? [1, 2, 3, 4, 0, pages]
+    : current >= pages - 2 ? [1, 0, pages - 3, pages - 2, pages - 1, pages]
+    : [1, 0, current - 1, current, current + 1, 0, pages];
+  const tools = pages > 1 ? `<div role="group" aria-label="ページ移動">
+    <button aria-label="前のページ" data-offset="${offset - size}" ${offset ? "" : "disabled"}>${chevron}</button>
+    ${numbers.map(n => n ?
+      `<button data-offset="${(n - 1) * size}" aria-label="${n}ページ目" ${current === n ? 'aria-current="page"' : ""}>${n}</button>`
+      : '<span aria-hidden="true">…</span>').join("")}
+    <button aria-label="次のページ" data-offset="${end}" ${end === count ? "disabled" : ""}>${chevron}</button>
+  </div>` : "";
+  const rows = hits.slice(offset, end).map(i => {
+    const { reading, surface } = words[i];
+    return `<tr><td>${esc(reading)}</td><td>${esc(surface)}</td><td>
+      <button data-edit="${i}" aria-label="${esc(surface)}を編集"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6 4 4M4 20l4.5-1L20 7.5a2.8 2.8 0 0 0-4-4L4.9 15Z"/></svg></button>
+      <button data-delete="${i}" aria-label="${esc(surface)}を削除"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 14h12l1-14M10 10v6m4-6v6"/></svg></button>
+    </td></tr>`;
+  }).join("");
+  return `<div class="word-table"><table aria-label="登録単語"><thead><tr><th>よみ</th><th>単語</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>
+    ${rows ? "" : `<p class="empty">${query ? "一致する単語がありません" : "登録した単語がここに表示されます"}</p>`}</div>
+    <div class="pager"><span aria-live="polite">${summary}</span>${tools}</div>`;
+}
+
+function dictionaryGroups() {
+  const groups = new Map<string, number>();
+  let other = 0;
+  for (const { group } of state!.config.user_dictionary) {
+    if (group) groups.set(group, (groups.get(group) ?? 0) + 1);
+    else other++;
+  }
+  return groups.set("", other);
+}
+
+function editWord(button: HTMLButtonElement, again = false) {
+  const { edit, delete: remove } = button.dataset;
+  const index = edit ?? remove;
+  const item = index === undefined ? undefined : state!.config.user_dictionary[Number(index)];
+  const batch = button.id === "batch";
+  const title = remove ? "単語の削除" : edit ? "単語の編集" : batch ? "単語の一括登録" : "単語の登録";
+  const fields = batch ? `<label class="wide">貼り付ける単語（よみ・表記をタブかカンマで区切る）
+      <textarea rows="3" name="tsv" placeholder="かいぎ,定例会議"></textarea></label>
+      <label class="wide">またはファイルから読み込む（TSV・CSV）<input type="file" accept=".txt,.tsv,.csv"></label>`
+    : remove ? `<p>「${esc(item!.surface)}」を「${esc(item!.group || unclassified)}」から削除しますか？</p>`
+    : `<label>単語<input name="surface" placeholder="例　締切日" value="${esc(item?.surface ?? "")}" required></label>
+      <label>よみ<input name="reading" placeholder="例　しめきり" value="${esc(item?.reading ?? "")}" required></label>`;
+  const dialog = document.createElement("dialog");
+  dialog.id = "word-dialog";
+  dialog.setAttribute("aria-labelledby", "word-title");
+  dialog.innerHTML = `<form id="word" autocomplete="off">
+    <div><h2 id="word-title">${title}</h2><button type="button" aria-label="閉じる"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    ${fields}${remove ? "" : destination(dictionaryGroups(), button.id === "new-group")}
+    ${item || batch ? "" : `<label class="repeat"><input type="checkbox" name="again" ${again ? "checked" : ""}>続けて登録する</label>`}
+    <span role="status"></span>
+    <div><button type="button" id="cancel-word">キャンセル</button>
+      <button type="submit" class="${remove ? "danger" : "primary"}">${remove ? "削除" : edit ? "保存" : "登録"}</button></div>
+    </form>`;
+  main.append(dialog);
+  const form = dialog.querySelector("form")!;
+  Object.assign(form.dataset, button.dataset);
+  const file = form.querySelector<HTMLInputElement>("input[type=file]");
+  if (file) file.onclick = () => {
+    choosingFile = true;
+    file.oncancel = file.onchange = () => { choosingFile = false };
+  };
+  for (const close of form.querySelectorAll<HTMLButtonElement>("button[type=button]")) {
+    close.onclick = () => dialog.close();
+  }
+  dialog.onclose = () => {
+    dialog.remove();
+    button.focus({ preventScroll: true });
+  };
+  form.querySelector<HTMLElement>("input, textarea, #cancel-word")!.autofocus = true;
+  dialog.showModal();
+}
+
 function dictionaryPage(s: AppState) {
   const c = s.config;
-  return `
-    <form class="group" id="word">
-      ${textField("reading", "よみ（かえる）")}${textField("surface", "表記（蛙）")}
-      <button class="primary">登録</button>
-    </form>
-    ${listSection("辞書")}
+  const groups = dictionaryGroups();
+  if (selectedGroup === undefined || !groups.has(selectedGroup)) selectGroup(groups.keys().next().value ?? "");
+  const hint = `「${esc(selectedGroup || unclassified)}」のよみ・単語を検索`;
+  return `<div id="dictionary">
+    <button id="new-group"><span aria-hidden="true">＋</span> 新しい辞書</button>
+    <label class="word-tools"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.75"/><path d="M15 15l6 6"/></svg>
+      <input type="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="${hint}" aria-label="${hint}" value="${esc(search)}">
+    </label>
+    <div class="books" role="group" aria-label="辞書を選択">
+      ${[...groups].map(([group, count]) => `<button data-group="${esc(group)}" ${group === selectedGroup ? 'aria-current="true"' : ""}>
+        ${folder}<span>${esc(group || unclassified)}</span><small>${count}</small></button>`).join("")}
+    </div>
+    <div id="entries">${dictionaryEntries()}</div>
+    </div>
     ${loadError}
     ${suggestions.length ? `<section><h2>登録候補</h2><div class="group">
       ${suggestions.map((item, i) => `
         <form data-suggestion="${i}">
           ${textField("reading", "よみ", item.reading)}${textField("surface", "表記", item.surface)}
+          ${destination(groups)}
           <button class="primary">登録</button><button type="button" data-dismiss="${i}">見送る</button>
         </form>`).join("")}</div></section>` : ""}
     <section><h2>辞書の管理</h2><div class="group">
       <div class="tools">
-        <input hidden type="file" id="file" accept=".txt,.tsv,.csv">
-        <button id="import">TSV・CSVを読み込む</button><button id="copy">TSVをコピー</button>
+        <button id="copy">全単語をTSVでコピー</button><small>よみ・表記・品詞の3列です。辞書名は含みません。</small>
       </div>
       ${toggle("単語の登録を提案", "suggest_compounds", c.suggest_compounds)}
       ${c.suggest_compounds ? numberField("登録候補の上限", "suggestion_limit", 1, 50) : ""}
@@ -254,22 +386,22 @@ function dictionaryPage(s: AppState) {
     </div></section>` : ""}`;
 }
 
-function listSection(title: string) {
-  return `<section class="group list"><input type="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="よみ・表記で検索" aria-label="${title}を検索" value="${esc(search)}">
+function learningList() {
+  return `<section class="group list"><input type="search" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="よみ・表記で検索" aria-label="学習した単語を検索" value="${esc(search)}">
     <div id="entries">${entries()}</div></section>`;
 }
 
 function entries() {
-  const items: (Word | UserDictEntry)[] = learning?.words ?? state!.config.user_dictionary;
+  const items = learning!.words;
   const results = items.map((item, index) => ({ item, index }))
     .filter(({ item }) => item.reading.includes(search) || item.surface.includes(search));
   const size = 10;
   const total = results.length;
-  if (!total) return `<p class="empty">${search ? "一致する単語がありません" : learning ? "学習した単語はまだありません" : "登録した単語がここに表示されます"}</p>`;
+  if (!total) return `<p class="empty">${search ? "一致する単語がありません" : "学習した単語はまだありません"}</p>`;
   offset = Math.min(offset, Math.floor((total - 1) / size) * size);
-  return `<table><thead><tr><th>よみ</th><th>表記</th>${learning ? "<th>使用回数</th><th>最終使用</th>" : ""}<th>${total} 件</th></tr></thead>
+  return `<table><thead><tr><th>よみ</th><th>表記</th><th>使用回数</th><th>最終使用</th><th>${total} 件</th></tr></thead>
     <tbody>${results.slice(offset, offset + size).map(({ item, index }) => `
-      <tr><td>${esc(item.reading)}</td>${"next" in item ? wordCells(item) : `<td><b>${esc(item.surface)}</b></td>`}
+      <tr><td>${esc(item.reading)}</td>${wordCells(item)}
       <td><button class="danger" data-delete="${index}" aria-label="${esc(item.surface)}を削除">削除</button></td></tr>`).join("")}</tbody>
     </table>${total > size ? `<div class="pager">
       <button data-offset="${offset - size}" ${!offset ? "disabled" : ""}>前へ</button>
@@ -295,7 +427,7 @@ function learningPage(c: UserConfig) {
     <p>よく使う単語とそのつながりを、この端末での変換や予測に使います。</p>
     ${learning.legacy ? `<div class="group"><div class="setting">旧版の履歴が平文で残っています。
       ${learning.can_import ? '<button id="preview">移行内容を確認</button>' : ""}</div></div>` : ""}
-    ${listSection("学習した単語")}
+    ${learningList()}
     <section><div class="group"><div class="setting"><span>学習のリセット</span>
       <button id="reset-learning" class="danger" ${learning.words.length ? "" : "disabled"}>すべてリセット</button>
     </div></div></section>`;
@@ -485,9 +617,11 @@ function render(navigate = false) {
     learning: () => learningPage(c),
     settings: () => settingsPage(current),
   };
-  main.innerHTML = `<h1>${pages[page][0]}</h1>
+  const header = page === "dict" ? dictionaryHeader() : `<h1>${pages[page][0]}</h1>`;
+  main.innerHTML = `${header}
     <div id="update" role="status" aria-atomic="true"></div>${content[page]()}`;
   renderUpdate();
+  if (page === "dict") main.querySelector("[data-group][aria-current]")?.scrollIntoView({ block: "nearest" });
   main.scrollTop = position;
   if (!navigate && (focus instanceof HTMLInputElement || focus instanceof HTMLSelectElement) && focus.name) {
     const selected = focus.type === "radio" ? ":checked" : "";
@@ -508,6 +642,7 @@ function clearPersonal() {
   loadError = "";
   offset = 0;
   search = "";
+  selectedGroup = undefined;
 }
 
 function showPage(next: Page) {
@@ -519,7 +654,9 @@ function showPage(next: Page) {
 }
 
 function hasDraft() {
-  return composing || [...main.querySelectorAll<HTMLInputElement>("form input, input[type=number]")]
+  return composing || [...main.querySelectorAll<HTMLSelectElement>("form select")]
+    .some(el => el.selectedIndex !== Math.max(0, [...el.options].findIndex(o => o.defaultSelected))) ||
+    [...main.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("form input, form textarea, input[type=number]")]
     .some(el => el.validity.badInput || el.value !== el.defaultValue);
 }
 
@@ -529,7 +666,11 @@ function editing(fresh: UserConfig) {
     const number = main.querySelector<HTMLInputElement>("input[type=number]:focus");
     return number && (number.validity.badInput || number.value !== number.defaultValue);
   }
-  return main.querySelector("form:focus-within, input:focus, select:focus") || hasDraft();
+  return main.querySelector("#word, form:focus-within, input:focus, select:focus") || hasDraft();
+}
+
+function editingDictionary() {
+  return page === "dict" && (main.querySelector("#word") || hasDraft());
 }
 
 async function refresh() {
@@ -563,8 +704,9 @@ async function refresh() {
       }
       learning = result;
     } else if (page === "dict") {
+      if (editingDictionary()) return;
       const result = await invoke<UserDictEntry[]>("get_suggestions");
-      if (request !== generation || hasDraft() || (JSON.stringify(suggestions) === JSON.stringify(result) && !loadError)) return;
+      if (request !== generation || editingDictionary() || (JSON.stringify(suggestions) === JSON.stringify(result) && !loadError)) return;
       suggestions = result;
     } else return;
     loadError = "";
@@ -572,8 +714,10 @@ async function refresh() {
   } catch (error) {
     if (request !== generation) return;
     if (!gotState) return lockSettings(error);
+    if (editingDictionary()) return;
     const personal = page === "learning" || page === "dict";
     const message = personal ? await explain("learning", error) : "";
+    if (editingDictionary()) return;
     if (message === undefined) {
       notify(recreated.learning);
       if (request === generation) showPage(page);
@@ -611,13 +755,6 @@ async function change(control: HTMLInputElement | HTMLSelectElement) {
   const c = structuredClone(state.config);
   const key = control.name;
   const value = control.value;
-  if (control instanceof HTMLInputElement && control.type === "file") {
-    const file = control.files?.[0];
-    if (!file) return;
-    const added = await invoke<number>("import_tsv", { tsv: await file.text() });
-    if (!await updateState("get_state")) return;
-    return notify(`${added} 語を読み込みました`);
-  }
   if (control instanceof HTMLInputElement && control.type === "checkbox") {
     if (control.dataset.pack !== undefined) {
       c.dict_packs[Number(control.dataset.pack)].enabled = control.checked;
@@ -653,29 +790,86 @@ async function change(control: HTMLInputElement | HTMLSelectElement) {
   if (restart && !await invoke<boolean>("restart_ibus_engine")) notify("反映するには変換エンジンを再起動してください");
 }
 
-async function submit(form: HTMLFormElement) {
-  if (!state) return;
-  const c = structuredClone(state.config);
-  const data = new FormData(form);
-  const field = (name: string) => String(data.get(name) ?? "").trim();
-  const reading = field("reading"), surface = field("surface"), name = field("name");
-  const active = profile(c);
-  if (form.dataset.suggestion !== undefined || form.id === "word") {
-    if (!reading || !surface) return notify("よみと表記を入力してください", true);
-    if (form.dataset.suggestion !== undefined) {
-      if (!await updateState("approve_suggestion", { original: suggestions[Number(form.dataset.suggestion)], reading, surface })) return;
-      return notify("単語を登録しました");
+async function submitWord(form: HTMLFormElement, data: FormData, reading: string, surface: string) {
+  const previous = state!.config;
+  const view = document.getElementById("dictionary")!;
+  const { edit, delete: remove, suggestion } = form.dataset;
+  let group = String(data.get("group") ?? "");
+  if (group === unclassified) {
+    group = String(data.get("newGroup") ?? "").trim();
+    if (!group || [...group].length > 24 || /\p{Cc}/u.test(group)) {
+      return notify("辞書名は制御文字を除き、1〜24文字で入力してください。", true);
     }
-    if (c.user_dictionary.some(e => e.reading === reading && e.surface === surface)) {
-      return notify("すでに登録されている単語です", true);
+    if (group === unclassified || dictionaryGroups().has(group)) {
+      return notify("同じ名前の辞書があります。既存の辞書を選んでください。", true);
     }
-    c.user_dictionary.unshift({ reading, surface });
-    search = "";
-    offset = 0;
-    await save(c, "単語を登録しました");
-    main.querySelector<HTMLInputElement>("#word input")?.focus();
+  }
+  let message = "単語を登録しました";
+  let result: AppState;
+  try {
+    if (data.has("tsv")) {
+      const text = String(data.get("tsv"));
+      const file = form.querySelector<HTMLInputElement>("input[type=file]")!.files?.[0];
+      if (!!text.trim() === !!file) return notify("単語の貼り付けかファイルの選択のどちらか一方を行ってください。", true);
+      const tsv = file ? await file.text() : text;
+      if (!form.isConnected || !form.closest("dialog[open]") || state?.config !== previous) return;
+      const added = await invoke<number>("import_tsv", { tsv, group, previous });
+      message = added ? `${added} 語を読み込みました` : "追加は0件です。重複とよみ・表記の区切りを確認してください。";
+      result = await invoke<AppState>("get_state");
+    } else {
+      if (!remove) {
+        if (!reading || !surface) return notify("よみと表記を入力してください", true);
+        if (previous.user_dictionary.some((e, i) => i !== Number(edit) && e.reading === reading && e.surface === surface)) {
+          return notify("すでに登録されている単語です", true);
+        }
+      }
+      if (suggestion !== undefined) {
+        const original = suggestions[Number(suggestion)];
+        result = await invoke<AppState>("approve_suggestion", { original, reading, surface, group, previous });
+      } else {
+        const config = structuredClone(previous);
+        if (remove) {
+          config.user_dictionary.splice(Number(remove), 1);
+          message = "単語を削除しました";
+        } else if (edit) {
+          Object.assign(config.user_dictionary[Number(edit)], { reading, surface, group });
+          message = "変更を保存しました";
+        } else config.user_dictionary.unshift({ reading, surface, group });
+        result = await invoke<AppState>("save_config", { config, previous });
+      }
+    }
+  } catch (error) {
+    if (!view.isConnected || state?.config !== previous) return;
+    try {
+      if (!await updateState("get_state")) return;
+      notify(`保存結果を一覧で確認してから再試行してください。 ${error}`, true);
+    } catch (reloadError) {
+      await lockSettings(reloadError);
+    }
     return;
   }
+  if (!view.isConnected || state?.config !== previous) return;
+  if (!remove && (!edit || selectedGroup !== group) && result.config.user_dictionary.some(w => (w.group ?? "") === group)) {
+    selectGroup(group);
+  }
+  generation++;
+  state = result;
+  render();
+  if (data.has("again")) editWord(main.querySelector<HTMLButtonElement>("#new-word")!, true);
+  else main.querySelector<HTMLInputElement>("input[type=search]")!.focus({ preventScroll: true });
+  notify(message);
+}
+
+async function submit(form: HTMLFormElement) {
+  if (!state || !form.isConnected) return;
+  const data = new FormData(form);
+  const field = (name: string) => String(data.get(name) ?? "").trim();
+  if (form.dataset.suggestion !== undefined || form.id === "word") {
+    return submitWord(form, data, field("reading"), field("surface"));
+  }
+  const c = structuredClone(state.config);
+  const name = field("name");
+  const active = profile(c);
   if (form.id === "pack") {
     const url = field("url");
     if (!name || !url.startsWith("https://")) return notify("辞書名と https:// のURLを入力してください", true);
@@ -705,6 +899,10 @@ async function click(button: HTMLButtonElement) {
   const id = button.id;
   if (d.offset !== undefined) {
     offset = Number(d.offset);
+    if (page === "dict") {
+      document.getElementById("entries")!.innerHTML = dictionaryEntries();
+      return main.querySelector<HTMLButtonElement>(".pager [aria-current]")?.focus({ preventScroll: true });
+    }
     render();
     return main.querySelector("table")?.scrollIntoView({ block: "start" });
   }
@@ -717,11 +915,14 @@ async function click(button: HTMLButtonElement) {
     }));
   }
   if (page === "learning") return manageLearning(button);
-  if (id === "import") {
-    const file = document.querySelector<HTMLInputElement>("#file")!;
-    choosingFile = true;
-    file.oncancel = file.onchange = () => { choosingFile = false };
-    return file.click();
+  if (page === "dict") {
+    if (id === "new-word" || id === "new-group" || id === "batch" || d.edit || d.delete) return editWord(button);
+    if (d.group !== undefined) {
+      if (selectedGroup === d.group) return;
+      selectGroup(d.group);
+      render();
+      return main.querySelector<HTMLButtonElement>("[data-group][aria-current]")!.focus({ preventScroll: true });
+    }
   }
   if (id === "copy") {
     await navigator.clipboard.writeText(await invoke<string>("export_tsv"));
@@ -729,10 +930,6 @@ async function click(button: HTMLButtonElement) {
   }
   const c = structuredClone(state.config);
   const active = profile(c);
-  if (d.delete !== undefined && page === "dict") {
-    c.user_dictionary.splice(Number(d.delete), 1);
-    return save(c, "単語を削除しました");
-  }
   if (d.remove !== undefined) {
     if (!confirm("このオンライン辞書を削除しますか？")) return;
     c.dict_packs.splice(Number(d.remove), 1);
@@ -791,7 +988,7 @@ async function run(action: () => Promise<void>, restore = false) {
 
 app.addEventListener("click", event => {
   const button = (event.target as Element).closest("button");
-  if (!state || !button || (button.form && button.type === "submit")) return;
+  if (!state || !button?.isConnected || (button.form && button.type === "submit")) return;
   if (button.id === "releases") return void openReleasePage();
   if (frozen) return;
   if (button.closest("nav")) return showPage(button.value as Page);
@@ -805,6 +1002,12 @@ main.addEventListener("submit", event => {
 main.addEventListener("change", event => {
   const field = event.target;
   if (!(field instanceof HTMLSelectElement || field instanceof HTMLInputElement)) return;
+  if (field.name === "group") {
+    const input = field.form!.querySelector<HTMLInputElement>("[name=newGroup]")!;
+    input.parentElement!.hidden = input.disabled = field.value !== unclassified;
+    if (!input.disabled) input.focus();
+    return;
+  }
   if (field.form || field.type === "search") return;
   void run(() => change(field), true);
 });
@@ -815,7 +1018,7 @@ main.addEventListener("input", event => {
   if (input instanceof HTMLInputElement && input.type === "search") {
     search = input.value;
     offset = 0;
-    document.getElementById("entries")!.innerHTML = entries();
+    document.getElementById("entries")!.innerHTML = page === "dict" ? dictionaryEntries() : entries();
   }
 });
 
@@ -976,10 +1179,17 @@ async function start() {
     if (!document.hidden) return void refresh();
     if (page === "learning" || page === "dict") {
       // Keep unfinished entries when hiding the window clears learning suggestions.
-      const drafts = main.querySelectorAll<HTMLFormElement>("#word, #pack");
+      const pack = main.querySelector("#pack");
+      const draft = busy ? null : main.querySelector<HTMLDialogElement>("#word-dialog[open]:not(:has([data-delete]))");
+      draft?.remove();
       clearPersonal();
       render();
-      for (const form of drafts) document.getElementById(form.id)?.replaceWith(form);
+      if (pack) document.getElementById("pack")?.replaceWith(pack);
+      if (draft) {
+        draft.removeAttribute("open");
+        main.append(draft);
+        draft.showModal();
+      }
     }
   });
   window.setInterval(refresh, 3000);

@@ -131,6 +131,7 @@ try {
   check(["GitHub", "初回", "2", "バージョン"].every(t => disclosure.includes(t)), "Missing first-click disclosure in " + disclosure);
   $("nav [value=dict]").click();
   await tick();
+  $("#new-word").click();
   $("#word [name=reading]").value = "かえる";
   const offerHeight = height();
   const button = $("#install");
@@ -152,16 +153,16 @@ try {
     "Waiting must preserve editable drafts, readiness count=" + ready);
   $("#word [name=surface]").value = "蛙";
   finishSave = true;
-  $("#word button").click();
+  $("#word [type=submit]").click();
   await pause(350);
   check(!ready && saves === 1, "Expected pending save to block readiness, got saves=" + saves + ", ready=" + ready);
   finishSave();
   finishSave = undefined;
   await progress({ phase: "waiting" }, "入力");
-  check(ready === 1 && $("#word").closest("[inert]") && config.user_dictionary[0]?.surface === "蛙",
+  check(ready === 1 && $("#new-word").closest("[inert]") && config.user_dictionary[0]?.surface === "蛙",
     "Expected saved word and exactly one readiness acknowledgement before switching, got " + ready);
   const beforeFreeze = refreshes;
-  $("#word button").click();
+  $("#new-word").click();
   $("nav [value=input]").click();
   document.querySelector("iframe").contentWindow.dispatchEvent(new Event("focus"));
   await progress({ phase: "waiting" }, "入力");
@@ -169,10 +170,10 @@ try {
   await progress(new Error("IPC interrupted"), "確認");
   await progress({ phase: "restarting" }, "再起動");
   await progress({ phase: "restoring" }, "戻し");
-  check(ready === 1 && saves === 1 && refreshes === beforeFreeze && $("#word")?.closest("[inert]"),
+  check(ready === 1 && saves === 1 && refreshes === beforeFreeze && $("#new-word")?.closest("[inert]"),
     "Frozen controls allowed extra operations, ready=" + ready + ", saves=" + saves + ", refreshes=" + (refreshes - beforeFreeze));
   await progress({ phase: "error", message: "以前の版に戻しました" }, "以前の版に戻しました");
-  check(!$("#word").closest("[inert]") && $("#releases") && !$("#install") && height() === offerHeight,
+  check(!$("#new-word").closest("[inert]") && $("#releases") && !$("#install") && height() === offerHeight,
     "Restoration must restore editing and show a stable official link without reusing an offer");
   $("nav [value=input]").click();
   $("input[name=private_enabled]").click();
@@ -194,10 +195,14 @@ try {
   check(starts.length === 1 && starts[0].token === "retry", "Expected only the fresh retry token, got " + JSON.stringify(starts));
   $("nav [value=dict]").click();
   await tick();
-  $("#word input").dispatchEvent(new Event("compositionstart", { bubbles: true }));
+  $("#new-word").click();
+  await progress({ phase: "waiting" }, "保存");
+  check(!ready, "An open registration dialog must delay replacement even before typing");
+  $("#cancel-word").click();
+  $("#pack input").dispatchEvent(new Event("compositionstart", { bubbles: true }));
   await progress({ phase: "waiting" }, "保存");
   check(!ready, "Composition before the first character must block readiness, got " + ready);
-  $("#word input").dispatchEvent(new Event("compositionend", { bubbles: true }));
+  $("#pack input").dispatchEvent(new Event("compositionend", { bubbles: true }));
   await progress({ phase: "waiting" }, "入力");
   check(ready === 1, "Composition ended without edits, expected one acknowledgement, got " + ready);
 

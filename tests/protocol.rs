@@ -102,6 +102,43 @@ fn ibus_stdio_and_xml_protocol() {
     assert!(committed["commit_text"].as_str().is_some());
     assert_eq!(committed["state"]["mode"]["kind"], "idle");
 
+    // Both native shortcuts share the cycle after Space, including leading punctuation.
+    for (key, expected) in [
+        (json!({"kind":"char","value":"3"}), "３"),
+        (json!({"kind":"char","value":"-"}), "３ー"),
+        (json!({"kind":"char","value":"j"}), "３ーj"),
+        (json!({"kind":"char","value":"i"}), "３ーじ"),
+        (json!({"kind":"space"}), ""),
+        (
+            json!({"kind":"fn_kana","value":"fullwidth_ascii"}),
+            "３－ｊｉ",
+        ),
+        (json!({"kind":"char","value":"p"}), "３－ＪＩ"),
+        (
+            json!({"kind":"fn_kana","value":"fullwidth_ascii"}),
+            "３－Ｊｉ",
+        ),
+        (json!({"kind":"fn_kana","value":"halfwidth_ascii"}), "3-ji"),
+        (json!({"kind":"char","value":"t"}), "3-JI"),
+        (json!({"kind":"fn_kana","value":"halfwidth_ascii"}), "3-Ji"),
+    ] {
+        let ctrl = key["value"] == "t" || key["value"] == "p";
+        line.clear();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"type":"ime_key_event","context_id":"win-a","key":key,"mods":{"ctrl":ctrl}})
+        )
+        .unwrap();
+        reader.read_line(&mut line).unwrap();
+        let action: Value = serde_json::from_str(&line).unwrap();
+        if key["kind"] == "space" {
+            assert_eq!(action["state"]["mode"]["kind"], "converting");
+        } else {
+            assert_eq!(action["preedit"]["text"], expected, "key={key}");
+        }
+    }
+
     // 2. OS-agnostic `ime_key_event` path (used by Windows TSF & future macOS IMK)
     for ch in "sennyou".chars() {
         line.clear();

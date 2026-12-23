@@ -292,6 +292,19 @@ fn romaji_map() -> &'static HashMap<String, String> {
     MAP.get_or_init(build_romaji_map)
 }
 
+/// Editing inside a digraph (e.g. き|ゃ) separates two kana that shared one spelling.
+/// Choose deterministically among aliases, preferring short forms and x-prefixed small kana.
+pub(crate) fn single_kana_keys(ch: char) -> &'static str {
+    let mut bytes = [0; 4];
+    let kana = ch.encode_utf8(&mut bytes);
+    romaji_map()
+        .iter()
+        .filter(|(_, value)| value.as_str() == kana)
+        .map(|(key, _)| key.as_str())
+        .min_by_key(|key| (key.len(), !key.starts_with('x'), *key))
+        .expect("each half of a romaji digraph must also have its own spelling")
+}
+
 /// Tokenizes `input` into aligned `(raw, kana, is_dangling_ascii)` pieces.
 pub fn tokenize_romaji(input: &str, finish: bool) -> Vec<RomajiToken> {
     let map = romaji_map();
@@ -400,7 +413,27 @@ pub fn roman_to_kana(input: &str, finish: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::roman_to_kana;
+    use super::{romaji_map, roman_to_kana, single_kana_keys};
+
+    #[test]
+    fn digraphs_can_be_edited_one_kana_at_a_time() {
+        for (raw, kana) in romaji_map() {
+            let len = kana.chars().count();
+            assert!(
+                (1..=2).contains(&len),
+                "update preedit spans for {raw} → {kana}"
+            );
+            if len == 2 {
+                for ch in kana.chars() {
+                    assert_eq!(
+                        roman_to_kana(single_kana_keys(ch), true),
+                        ch.to_string(),
+                        "split {raw}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn z_symbol_shortcuts_work_like_standard_ime() {

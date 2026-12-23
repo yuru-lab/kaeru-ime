@@ -91,12 +91,20 @@
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Space` | Convert / cycle candidates |
+| `Space` | In hiragana mode, insert a full-width space when idle, convert pending text, or cycle candidates during conversion |
+| `Shift + Space` | Insert a half-width space when idle in hiragana mode |
 | `Shift + Left / Right` | Resize bunsetsu segment |
 | `Tab` | Accept inline prediction *(auto-suppressed in terminals & IDEs)* |
 | `F6`–`F10` / `Ctrl + U/I/O/P/T` | Hiragana / Katakana / width transforms |
 | `Alt + Z` / `Ctrl + Shift + R` | Retroactively fix previous homophone using following context |
 
+- **ASCII conversion** — Use `F9` / `Ctrl + P` for full width or `F10` / `Ctrl + T` for half width. Repeat at the same width to cycle through lowercase, uppercase and initial capital. This also works after edits and whole-input conversion with `Space`. Switching widths or starting a new input resets the cycle to lowercase.
+- **Short expressions** — Conversion favors kana for sentence-initial あと and どう？ and keeps the particle in 夢の. Use `Space` for other spellings. Explicit user dictionary entries take priority.
+- **User dictionaries** — In **ユーザー辞書**, select a dictionary on the left to see ten words per page on the right. Search by reading or spelling and use the numbered buttons below the table to change pages.
+  - Choose **＋ 単語を登録** and enter the spelling and reading. The selected dictionary is the default destination. Check **続けて登録する** to keep adding words to that dictionary.
+  - Choose **＋ 新しい辞書** to name a dictionary and register its first word. Select the pencil icon to edit the spelling, reading or destination.
+  - A named dictionary disappears when you move or delete its last word. Words without a dictionary name appear in **未分類**, which stays visible even when empty.
+  - TSV copy exports the reading, spelling and part of speech for every word across all dictionaries. It omits dictionary names. Saving settings in a version without dictionary grouping can discard those names.
 - **Toggle Live Conversion**: **Kaeru IME 設定 → 入力と変換 → 変換方式** *(Input & Conversion → Conversion Mode)*
 - **Switch AI Model**: **Kaeru IME 設定 → 入力と変換 → AI変換の設定 → 優先するモデル** *(AI Conversion → Preferred Model)*
   - Optional `medium` / `small` models can be downloaded from [Hugging Face](https://huggingface.co/Yurup/kaeru-models) (or via the download script in the developer section below).

@@ -135,7 +135,7 @@ pub fn needs_async_edit_session(request_result: Result<i32, i32>) -> bool {
 /// Protects both explicit local recovery commits (`explicit_only_if_composing`) and server commits
 /// scheduled against an active non-ghost composition (`has_commit_text && has_active_composition &&
 /// !async_commit_queued`). When an async commit is already queued (`async_commit_queued`), a rapid
-/// subsequent `Idle` literal commit (e.g. `Shift+Space` -> `"　"`) still returns `false` so it
+/// subsequent `Idle` literal commit (e.g. `Space` -> `"　"`) still returns `false` so it
 /// inserts cleanly after the queued composition commit finishes.
 pub fn commit_requires_existing_composition(
     explicit_only_if_composing: bool,

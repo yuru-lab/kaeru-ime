@@ -152,3 +152,5 @@ stateDiagram-v2
 | 明示した学習 OFF を移行で失わない | 要件 | [学習の要件](../requirements/input-security.md#利用者が確認できること) | 設定の保存方式が変わる |
 | 個人機能の停止時も入力を維持する | 要件 | [保護対象と復旧](../requirements/input-security.md) | 利用者が全面停止を要求する |
 | 単語に加え、独立して続けて確定した二語の関係を残す | 試作の実測 | [同じ語集計での次語再現](../BENCHMARKS.md#next-word-recall) | 競合候補や入力位置の確認を含む試験で精度が下がる |
+
+- [ユーザー辞書](user-dictionary.md)の辞書名は暗号化設定内の登録語に `group` として保存する。起動設定とTSVには含めない。[設定保存](../../src/config.rs)
