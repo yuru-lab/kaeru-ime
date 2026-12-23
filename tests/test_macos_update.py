@@ -276,6 +276,27 @@ class SwitchTests(unittest.TestCase):
         framework = tree / "Contents/Frameworks"
         self.assertEqual((framework / "libllama.dylib").resolve(strict=True), (framework / "libllama.1.0.dylib").resolve(strict=True))
 
+    def test_link_sidecar_cannot_create_a_regular_file_before_linking(self):
+        archive = self.stage / "target" / mac.PACKAGE
+        prefix = f"{mac.BASE}/{mac.IME}/Contents/Frameworks/"
+        with tarfile.open(archive, "w:gz") as tar:
+            for name in ("lib.dylib", "._lib.dylib", "._alias.dylib"):
+                tar.addfile(tarfile.TarInfo(prefix + name))
+            link = tarfile.TarInfo(prefix + "alias.dylib")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "lib.dylib"
+            tar.addfile(link)
+
+        def merge(tool, option, root):
+            frameworks = root / "Contents/Frameworks"
+            self.assertTrue((frameworks / "._lib.dylib").exists())
+            self.assertFalse((frameworks / "._alias.dylib").exists())
+
+        with patch.object(mac.sys, "platform", "darwin"), patch.object(mac.shutil, "which", return_value="dot_clean"), patch.object(mac, "run", side_effect=merge) as clean:
+            tree = mac.unpack(archive, self.stage)
+            clean.assert_called_once()
+            self.assertTrue((tree / "Contents/Frameworks/alias.dylib").is_symlink())
+
     def test_framework_link_cannot_leave_frameworks(self):
         archive = self.stage / "target" / mac.PACKAGE
         with tarfile.open(archive, "w:gz") as tar:

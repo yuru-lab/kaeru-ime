@@ -97,6 +97,10 @@ def unpack(archive, destination, brew=False):
                 path.chmod(0o600 | (entry.mode & 0o155))
     # Apple tar stores the signed launcher's extended attributes in AppleDouble files.
     if sys.platform == "darwin" and any(root.rglob("._*")):
+        # dot_clean creates an empty file for an orphan sidecar. Framework links
+        # must stay absent until all regular files have been written.
+        for path, _ in links:
+            path.with_name("._" + path.name).unlink(missing_ok=True)
         tool = shutil.which("dot_clean", path="/usr/bin:/usr/sbin")
         require(tool, "Missing dot_clean. Restore macOS system tools before updating.")
         run(tool, "--keep=dotbar", root)
