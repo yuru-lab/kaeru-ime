@@ -2,10 +2,13 @@
 
 Settings checks GitHub once on launch by default. On every OS a newer stable
 release normally shows just the new version announcement and **アップデート**.
-On eligible Linux installs the button starts the [IME update](ime-update.md).
+On eligible installations the button starts the [IME update](ime-update.md)
+using the original channel. Linux supports archives and deb, Windows supports
+Setup and ZIP, and macOS supports direct archives and the official Homebrew Cask.
 The preference explains that the first click can download two versions and send
-the installed version to GitHub. Other platforms keep the official release
-link, with its destination in the tooltip and accessible description.
+the installed version to GitHub. Without a trusted key or a supported installation,
+keep the official release link, with its destination in the tooltip and
+accessible description.
 Discovery never installs anything.
 
 See the [notice](../images/settings-update.png), [progress](../images/settings-archive-progress.png) and [preference](../images/settings-update-preference.png)
@@ -132,5 +135,5 @@ Network and UI event order depend on external input, so types alone cannot verif
 | Ground | Kind | Ref | Overturned if |
 |---|---|---|---|
 | A launch checks once, users choose how to update | Requirement | [#11](https://github.com/yuru-lab/kaeru-ime/issues/11) | Automatic installation or periodic checks are requested |
-| A user click can start a Linux update and requires a safe handoff | Requirement | [#41](https://github.com/yuru-lab/kaeru-ime/issues/41) | The installation no longer replaces Settings |
+| One click must preserve the installation channel and restart Settings | Requirement | [#37](https://github.com/yuru-lab/kaeru-ime/issues/37) | The installation no longer replaces Settings |
 | The root package determines the release tag | Rule | [release verification](https://github.com/yuru-lab/kaeru-ime/blob/dfc9e1174347ccdb3f88693c71b0bc5471629647/scripts/release_assets.py#L124-L127) | Settings ships independently |

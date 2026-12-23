@@ -214,10 +214,11 @@ procedure](../rules/update-index.md) applies to both releases. Never supply
 private material. Packaging marks an archive only if its Settings binary
 reports a pinned key. Fresh installs of marked archives use the managed layout.
 An older manual install stays manual. A missing key leaves the ordinary
-notification path intact. The deb, macOS and Windows channels still need their
-own activation implementations.
+notification path intact. The [deb](deb-update.md), [macOS](macos-update.md)
+and [Windows](windows-update.md) workers have separate admission and recovery
+rules. Each distribution needs native acceptance evidence before release.
 
-Managed updates currently require x86-64 Linux, a matching registered IBus
+Managed Linux archive updates require x86-64 Linux, a matching registered IBus
 component, Python 3, GNU timeout, a graphical session, the bundled lexicon
 and the local large Q5_K_M model used by the release check. Other models
 can still be used for normal input. Without these prerequisites or unique

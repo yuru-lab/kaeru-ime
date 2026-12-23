@@ -1,4 +1,4 @@
-//! No network or package-manager invocation. Inputs come from the signed native worker.
+//! The native worker supplies signed inputs. The coordinator runs Homebrew offline for Casks.
 use super::{native::verify_pair, Plan};
 use crate::update_index::{self, Channel, Purpose, Receipt};
 use kaeru_ime::VERSION;
