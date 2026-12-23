@@ -2,6 +2,7 @@ use super::{
     archive::{self, INDEX, PACKAGE, SIGNATURE},
     Asset,
 };
+use super::{key, native::token};
 use crate::update_index::{Purpose, Receipt};
 use kaeru_ime::{admission, VERSION};
 use serde::{Deserialize, Serialize};
@@ -37,15 +38,6 @@ fn size(assets: &[Asset]) -> Option<u64> {
     one(PACKAGE, 1 << 32)
 }
 
-fn key() -> Result<[u8; 32], String> {
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(
-        option_env!("KAERU_UPDATE_PUBLIC_KEY").unwrap_or(""),
-        &mut bytes,
-    )
-    .map_err(|_| INVALID)?;
-    Ok(bytes)
-}
 fn disk(e: io::Error) -> String {
     format!("更新ファイルを利用できません ({e})。権限と空き容量を確認してください。")
 }
@@ -179,14 +171,6 @@ fn current(root: &Path) -> Result<Installed, String> {
 fn valid_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
-fn token() -> Result<String, String> {
-    use ring::rand::SecureRandom;
-    let mut bytes = [0; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut bytes)
-        .map_err(|_| BUSY)?;
-    Ok(hex::encode(bytes))
-}
 #[derive(Serialize, Deserialize)]
 struct Offer {
     token: String,
@@ -197,7 +181,7 @@ struct Offer {
 }
 static UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
-static LEASE: Mutex<Option<File>> = Mutex::new(None);
+pub(super) static LEASE: Mutex<Option<File>> = Mutex::new(None);
 static ACTIVE: Mutex<Option<String>> = Mutex::new(None);
 static FINISHED: Mutex<Option<Value>> = Mutex::new(None);
 static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -310,7 +294,9 @@ fn phase(dir: &Path) -> Result<Value, String> {
 
 pub(super) fn status() -> Result<Option<Value>, String> {
     let Some(root) = admission::root() else {
-        return Ok(DEB_NOTICE.get().map(|message| json!({"phase":"unavailable","message":message})));
+        return Ok(DEB_NOTICE
+            .get()
+            .map(|message| json!({"phase":"unavailable","message":message})));
     };
     let dir = root.join(".update");
     if let Some(done) = FINISHED.lock().map_err(|_| BUSY)?.take() {
@@ -372,22 +358,6 @@ fn lock_file(dir: &Path, name: &str) -> Result<File, String> {
     f.lock().map_err(disk)?;
     Ok(f)
 }
-mod synthetic {
-    use super::*;
-    #[tauri::command(rename = "get_state")]
-    pub(super) fn probe_state() -> Value {
-        json!({"config":kaeru_ime::config::UserConfig::default(),"stats":{},"plaintext":[],"installed_assets":[],"preset_rules":[]})
-    }
-    #[tauri::command(rename = "update_status")]
-    pub(super) fn probe_status() -> Value {
-        json!({"phase":"probe"})
-    }
-    #[tauri::command]
-    pub(super) fn probe_ready() {
-        println!("{VERSION}");
-        std::process::exit(0)
-    }
-}
 pub(crate) fn startup() -> Result<(), String> {
     let arg = env::args_os().nth(1);
     if env::current_exe()
@@ -398,22 +368,6 @@ pub(crate) fn startup() -> Result<(), String> {
         return Err(INVALID.into());
     }
     match arg.as_ref().and_then(|a| a.to_str()) {
-        Some("--kaeru-probe") => {
-            key()?;
-            let mut ctx = tauri::generate_context!();
-            for window in &mut ctx.config_mut().app.windows {
-                window.visible = false;
-            }
-            tauri::Builder::default()
-                .invoke_handler(tauri::generate_handler![
-                    synthetic::probe_state,
-                    synthetic::probe_status,
-                    synthetic::probe_ready
-                ])
-                .run(ctx)
-                .map_err(|_| INVALID)?;
-            return Err(INVALID.into());
-        }
         Some("--kaeru-archive-version") => {
             key()?;
             println!("{VERSION}");
@@ -750,9 +704,26 @@ fn activate(
 }
 
 fn probe(root: &Path, state: &Installed) -> Result<(), String> {
-    const FAILED: &str = "新しい版の起動と変換を確認できませんでした。";
     let tree = state.path(root).join("tree");
-    let tmp = tempfile::tempdir_in(root.join(".update")).map_err(disk)?;
+    probe_tree(
+        &root.join(".update"),
+        &tree.join("bin"),
+        &tree.join("lib"),
+        &tree.join("lexicon"),
+        &root.join("models/kaeru-large-Q5_K_M.gguf"),
+        &state.version,
+    )
+}
+pub(super) fn probe_tree(
+    profile_parent: &Path,
+    bin: &Path,
+    lib: &Path,
+    lexicon: &Path,
+    model: &Path,
+    version: &str,
+) -> Result<(), String> {
+    const FAILED: &str = "新しい版の起動と変換を確認できませんでした。";
+    let tmp = tempfile::tempdir_in(profile_parent).map_err(disk)?;
     let profile = tmp.path();
     let isolated = |name: &Path| {
         let mut cmd = Command::new(name);
@@ -764,14 +735,14 @@ fn probe(root: &Path, state: &Installed) -> Result<(), String> {
             .env("XDG_CONFIG_HOME", profile)
             .env("XDG_CACHE_HOME", profile)
             .env("XDG_STATE_HOME", profile)
-            .env("LD_LIBRARY_PATH", tree.join("lib"));
+            .env("LD_LIBRARY_PATH", lib);
         cmd
     };
     let ime = profile.join("kaeru-ime");
-    fs::copy(tree.join("bin/kaeru-ime"), &ime).map_err(disk)?;
+    fs::copy(bin.join("kaeru-ime"), &ime).map_err(disk)?;
     for (name, arg) in [
         (&ime, "--kaeru-version"),
-        (&tree.join("bin/kaeru-settings"), "--kaeru-probe"),
+        (&bin.join("kaeru-settings"), "--kaeru-probe"),
     ] {
         let out = isolated(Path::new("/usr/bin/timeout"))
             .arg("30")
@@ -779,7 +750,7 @@ fn probe(root: &Path, state: &Installed) -> Result<(), String> {
             .arg(arg)
             .output()
             .map_err(disk)?;
-        if !out.status.success() || out.stdout != format!("{}\n", state.version).as_bytes() {
+        if !out.status.success() || out.stdout != format!("{}\n", version).as_bytes() {
             return Err(FAILED.into());
         }
     }
@@ -793,17 +764,16 @@ fn probe(root: &Path, state: &Installed) -> Result<(), String> {
         include_str!("../../../../../scripts/smoke-engine.py"),
     )
     .map_err(disk)?;
-    let model = root.join("models/kaeru-large-Q5_K_M.gguf");
     let result = isolated(Path::new("/usr/bin/python3"))
         .args(["-E", "-s", "smoke.py", "--"])
         .arg(ime)
         .arg("ibus-stdio")
         .arg("--llama-dylib")
-        .arg(tree.join("lib/libllama.so"))
+        .arg(lib.join("libllama.so"))
         .arg("--model")
         .arg(model)
         .arg("--lexicon-dir")
-        .arg(tree.join("lexicon"))
+        .arg(lexicon)
         .stdout(Stdio::null())
         .status()
         .map_err(disk)?;

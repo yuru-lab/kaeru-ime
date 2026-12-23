@@ -1,10 +1,82 @@
+use kaeru_ime::VERSION;
 use semver::Version;
 use serde::Deserialize;
+#[cfg(target_os = "linux")]
+use serde::Serialize;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 mod archive;
+#[cfg(target_os = "linux")]
+mod deb;
+#[cfg(target_os = "linux")]
+mod native;
+#[cfg(target_os = "linux")]
+mod transfer;
+#[cfg(target_os = "linux")]
+pub(crate) use native::startup;
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn startup() -> Result<(), String> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--kaeru-probe")) {
+        return probe();
+    }
+    Ok(())
+}
+const INVALID: &str = "更新の確認に失敗しました。設定を開き直してください。";
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    pub channel: crate::update_index::Channel,
+    pub id: String,
+    pub installed: String,
+    pub target: String,
+    pub token: String,
+}
+fn key() -> Result<[u8; 32], String> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(
+        option_env!("KAERU_UPDATE_PUBLIC_KEY").unwrap_or(""),
+        &mut bytes,
+    )
+    .map_err(|_| INVALID)?;
+    Ok(bytes)
+}
+mod synthetic {
+    use super::*;
+    #[tauri::command(rename = "get_state")]
+    pub(super) fn probe_state() -> Value {
+        json!({"config":kaeru_ime::config::UserConfig::default(),"stats":{},"plaintext":[],"installed_assets":[],"preset_rules":[]})
+    }
+    #[tauri::command(rename = "update_status")]
+    pub(super) fn probe_status() -> Value {
+        json!({"phase":"probe"})
+    }
+    #[tauri::command]
+    pub(super) fn probe_ready() {
+        println!("{VERSION}");
+        std::process::exit(0)
+    }
+}
+fn probe() -> Result<(), String> {
+    key()?;
+    let mut ctx = tauri::generate_context!();
+    for window in &mut ctx.config_mut().app.windows {
+        window.visible = false;
+    }
+    tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            synthetic::probe_state,
+            synthetic::probe_status,
+            synthetic::probe_ready
+        ])
+        .run(ctx)
+        .map_err(|_| INVALID)?;
+    Err(INVALID.into())
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 #[cfg(any(windows, all(test, target_os = "linux")))]
@@ -59,12 +131,12 @@ fn newer_release(current: &str, mut response: ureq::http::Response<ureq::Body>) 
         && latest.pre.is_empty()
         && latest.cmp_precedence(&installed).is_gt())
     .then(|| latest.to_string());
-    #[cfg(target_os = "linux")]
     if let Some(version) = &available {
+        #[cfg(target_os = "linux")]
+        native::offer(version, &release.assets);
+        #[cfg(target_os = "linux")]
         linux::offer(version, &release.assets);
-    }
-    #[cfg(windows)]
-    if let Some(version) = &available {
+        #[cfg(windows)]
         windows::inspect(version);
     }
     available
@@ -132,39 +204,57 @@ mod tests;
 
 #[tauri::command]
 pub(super) async fn update_status() -> Result<Option<serde_json::Value>, String> {
-    #[cfg(target_os = "linux")]
-    return tauri::async_runtime::spawn_blocking(linux::status)
-        .await
-        .map_err(|_| "更新状態を確認できません。設定を開き直してください。")?;
-    #[cfg(windows)]
-    return Ok(windows::status());
-    #[cfg(not(any(target_os = "linux", windows)))]
-    Ok(None)
+    tauri::async_runtime::spawn_blocking(|| {
+        #[cfg(target_os = "linux")]
+        if let Some(value) = native::status()? {
+            return Ok(Some(value));
+        }
+        #[cfg(target_os = "linux")]
+        return linux::status();
+        #[cfg(windows)]
+        return Ok(windows::status());
+        #[cfg(target_os = "macos")]
+        Ok(None)
+    })
+    .await
+    .map_err(|_| "更新状態を確認できません。設定を開き直してください。")?
 }
 
 #[tauri::command]
 pub(super) fn start_update(token: String) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        let config = super::config_handle()?;
-        if config.path().is_some() && config.get().check_for_updates {
-            return linux::start(&token);
-        }
+    let config = super::config_handle()?;
+    if config.path().is_none() || !config.get().check_for_updates {
+        return Err("更新の確認が無効です。詳細設定を確認してください。".into());
     }
-    let _ = token;
-    Err("更新の確認が無効です。詳細設定を確認してください。".into())
+    #[cfg(target_os = "linux")]
+    if kaeru_ime::admission::root().is_some() {
+        return linux::start(&token);
+    }
+    #[cfg(target_os = "linux")]
+    return native::start(&token);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = token;
+        Err(INVALID.into())
+    }
 }
 
 #[tauri::command]
 pub(super) fn update_ready() -> Result<(), String> {
     #[cfg(target_os = "linux")]
-    return linux::ready();
+    if kaeru_ime::admission::root().is_some() {
+        return linux::ready();
+    }
+    #[cfg(target_os = "linux")]
+    return native::ready();
     #[cfg(not(target_os = "linux"))]
-    Err("更新処理がありません。設定を開き直してください。".into())
+    Err(INVALID.into())
 }
 
 #[tauri::command]
-pub(super) fn discard_update_offer() {
+pub(crate) fn discard_update_offer() {
+    #[cfg(target_os = "linux")]
+    native::invalidate();
     #[cfg(target_os = "linux")]
     linux::invalidate();
 }

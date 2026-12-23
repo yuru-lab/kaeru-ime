@@ -364,11 +364,22 @@ mod native_ibus {
     static NATIVE_STATE: OnceLock<Mutex<NativeDaemonState>> = OnceLock::new();
 
     #[cfg(target_os = "linux")]
+    fn deb_root() -> &'static std::path::Path {
+        std::path::Path::new("/usr/lib/kaeru-ime")
+    }
+
+    #[cfg(target_os = "linux")]
     impl NativeDaemonState {
         fn pending(&self) -> bool {
             self.install
                 .as_ref()
-                .is_some_and(|root| crate::admission::pending(root).unwrap_or(false))
+                .is_some_and(|root| {
+                    if root == deb_root() {
+                        crate::admission::deb::pending()
+                    } else {
+                        crate::admission::pending(root).unwrap_or(false)
+                    }
+                })
         }
     }
 
@@ -402,6 +413,9 @@ mod native_ibus {
             .lock()
             .map_err(|_| Cause::IbusUnavailable)?;
         if let Some(root) = st.install.take() {
+            if root == deb_root() {
+                return Ok(st.retiring.then_some(root));
+            }
             match std::fs::remove_file(root.join(".update/ibus-ready")) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1343,7 +1357,11 @@ mod native_ibus {
             let comp_add_engine = ffi.ibus_component_add_engine;
             let main_loop = ffi.ibus_main;
             #[cfg(target_os = "linux")]
-            let install = crate::admission::root();
+            let install = crate::admission::root().or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                (exe == std::path::Path::new(crate::admission::deb::IME))
+                    .then(|| deb_root().to_owned())
+            });
             #[cfg(target_os = "linux")]
             let timeout = ffi.g_timeout_add;
 
@@ -1408,7 +1426,9 @@ mod native_ibus {
                 {
                     return Err(Cause::IbusRegistration);
                 }
-                crate::admission::registered(&root).map_err(|e| Cause::from_io(&e))?;
+                if root != deb_root() {
+                    crate::admission::registered(&root).map_err(|e| Cause::from_io(&e))?;
+                }
             }
             Ok(main_loop)
         }

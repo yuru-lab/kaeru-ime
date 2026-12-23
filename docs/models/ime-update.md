@@ -138,6 +138,31 @@ OS installers and external processes can fail between writes. Types alone cannot
 prove these properties. Recovery after a machine crash, existing client DLL behavior
 and multi-user readiness remain unverified until exercised in disposable OS sessions.
 
+## Native package worker
+
+Native package updates use an isolated Settings process.
+Only a locally attested installation with a recovery route may offer it.
+A package record alone is insufficient. The OS adapter must confirm
+eligibility before discovery, before download and again at the handoff.
+
+| State | Trigger | Action |
+|---|---|---|
+| Manual | Missing key, unsupported install, missing native prerequisite | Keep the official update link. Never invoke an installer. |
+| Offered | Discovery supplies the exact stable version and unique assets | Bind a short-lived token to this installation and sizes. Discard on opt-out or a view reload. |
+| Preparing | Click with that token | Consume once. Pass the immutable plan over a private pipe. Fetch signed rollback material and the exact target into private staging. No URL, command or path comes from the UI. |
+| Waiting | Both versions verified | Keep edits available until clean. Freeze the initiating view and release its lease before acknowledging. Loss of the view or a timeout before acknowledgement cancels the handoff. |
+| Applying | Worker receives acknowledgement | Recheck both versions and the installation. The OS adapter independently authorizes the operation, drains other clients and owns persistent recovery. Disconnecting the UI cannot cancel a mutation. |
+| Restarting | The OS adapter verifies activation and restarts the IME | Relaunch an open Settings window once at its original path. Suppress another discovery on the first page. |
+| Error | Preparation stopped or the old installation is healthy | Restore admission before edits. A new offer requires a fresh launch. |
+| Repair | Uncertain outcome after handoff or failed admission | Keep edits blocked and the official recovery link available. |
+
+A private download directory is never privileged staging. Machine installers
+must independently establish current package identity and version, lock the
+installation, import bounded bytes into protected storage and repeat signature
+verification. A platform without these guarantees stays on manual updates.
+The initial bootstrap requires fresh signatures for both versions. A retained
+installation must never silently revert to bootstrap.
+
 ## Linux archive implementation contract
 
 A private per-user XDG installation keeps `.update/runner` for recovery,

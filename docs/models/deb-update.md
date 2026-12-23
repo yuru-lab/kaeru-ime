@@ -60,6 +60,48 @@ user. The test uses synthetic payloads, a private dpkg root, redirected
 hook paths and desktop stand-ins. OS authorization, full desktop sessions
 and reboot recovery remain unverified by this package test.
 
+## Protected transaction
+
+The release package does not yet ship the separate privileged executable.
+Keep the manual update notice until a disposable desktop has verified
+authorization, recovery after reboot and real session restarts. The helper
+is reachable only at a fixed, package-owned executable path. The desktop
+process sends bounded bytes over pipes and runs the isolated probes. Only
+the helper can create the installation's protected transaction directory.
+
+| State | Event | Work and result |
+|---|---|---|
+| Preparing | Authorized process with matching installation | Receive only the plan and the six expected files. Reverify both signatures, exact packages and package status before publishing the gate. |
+| Preparing | Rejected request or broken connection | Discard incomplete staging. No package operation. |
+| Waiting | Pending directory published | Refuse new clients. Each running daemon flushes its own input at idle and re-enters the launcher in its own session. A competing lease stops the switch on timeout. |
+| Waiting | Exclusive lease, successful preflight | Persist intent before calling dpkg for exactly the new deb. |
+| Applying | dpkg exits, package status and isolated user probe pass | Preserve the verified target and reopen admission by rename. The desktop process relaunches Settings. |
+| Applying | Failure or authorized restart with intent | Check package status. Restore only the protected prior package and verify the original installation and probe. |
+| Waiting | Restart without intent or readiness timeout | Reopen admission without mutating packages. |
+| Restoring | Recovery check fails, installer state uncertain or probe unavailable | Leave the gate and evidence intact for repair. |
+| Any | Duplicate writer or different identity | Reject the operation. The first writer owns its journal through the final decision. |
+
+The helper holds an OFD write lock on dpkg’s frontend lock and checks
+the database lock for a surviving dpkg before mutation or recovery.
+The protected plan and both signed indexes are bound by a SHA-256 record.
+A rename of `pending` to `retained` publishes the terminal decision.
+Until automatic reuse is implemented, a retained transaction makes the
+installation ineligible. Both signatures must still be fresh on recovery.
+An expired index keeps the gate closed for repair.
+
+On a test installation with the helper, an operator can request recovery
+with `/usr/bin/kaeru-settings --kaeru-deb-recover`. OS authorization is
+required. The request has no package or path arguments. Only the protected
+transaction can select the previous package. An absent or unavailable
+helper requires administrator repair. Automatic reboot recovery, caller
+authentication beyond pkexec, package space reservation and unattended
+retained-package reuse remain unverified.
+
+Run `cargo test -p kaeru-settings --lib updates::deb` on amd64 Ubuntu or
+Debian to check the frame limits, package identities and real isolated
+dpkg transactions including successful restoration and denied recovery.
+The fixture supplies simulated probe and verification results.
+
 ## Why this shape
 
 | Ground | Kind | Ref | Reconsider when |

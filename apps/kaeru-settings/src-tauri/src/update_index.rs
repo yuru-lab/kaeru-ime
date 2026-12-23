@@ -27,7 +27,10 @@ const CHANNELS: [Channel; 6] = [
 ];
 
 impl Channel {
-    fn target(self, version: &str) -> (&'static str, &'static str, &'static str, String) {
+    pub(crate) fn target(
+        self,
+        version: &str,
+    ) -> (&'static str, &'static str, &'static str, String) {
         match self {
             LinuxArchive => (
                 "linux",

@@ -4,91 +4,21 @@ use ring::digest;
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, BufReader, Read, Seek, Write},
+    io::{self, BufReader, Read, Seek},
     os::unix::fs::{symlink, MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 
-pub(super) const INDEX: &str = "update-index.json";
-pub(super) const SIGNATURE: &str = "update-index.sig";
+use super::transfer::INDEX_LIMIT;
+pub(super) use super::transfer::{INDEX, SIGNATURE};
 pub(super) const PACKAGE: &str = "kaeru-ime-linux-x64.tar.gz";
-const INDEX_LIMIT: u64 = 16 * 1024;
 const EXPANDED_LIMIT: u64 = 8 << 30;
 const MEMBER_LIMIT: usize = 1024;
 const INVALID: &str =
     "配布物の構成が公式アーカイブと一致しません。公式ページから再導入してください。";
-const NETWORK: &str = "GitHub から配布物を取得できません。通信環境を確認して再試行してください。";
-
 fn disk(e: io::Error) -> String {
     format!("更新ファイルを確認できません ({e})。権限と空き容量を確認してください。")
-}
-
-fn allowed_redirect(location: &str) -> bool {
-    location.parse::<ureq::http::Uri>().is_ok_and(|uri| {
-        uri.scheme_str() == Some("https")
-            && matches!(
-                uri.authority().map(|a| a.as_str()),
-                Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-            )
-    })
-}
-
-fn download(
-    dir: &Path,
-    tag: &str,
-    name: &str,
-    limit: u64,
-    progress: &impl Fn(u64, u64),
-    request: impl Fn(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-) -> Result<(), String> {
-    let get = |url: &str| request(url).map_err(|_| NETWORK);
-    let mut response = get(&format!(
-        "https://github.com/yuru-lab/kaeru-ime/releases/download/{tag}/{name}"
-    ))?;
-    if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-        let location = response
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok())
-            .filter(|url| allowed_redirect(url))
-            .ok_or(NETWORK)?;
-        response = get(location)?;
-    }
-    if response.status() != 200 || response.body().content_length().is_some_and(|n| n > limit) {
-        return Err(NETWORK.into());
-    }
-    let mut source = response.body_mut().as_reader().take(limit + 1);
-    let mut file = File::options()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join(name))
-        .map_err(disk)?;
-    let mut buffer = [0; 65536];
-    let mut total = 0;
-    if name == PACKAGE {
-        progress(0, limit);
-    }
-    loop {
-        let n = source.read(&mut buffer).map_err(|_| NETWORK)?;
-        if n == 0 {
-            break;
-        }
-        let next = total + n as u64;
-        if next > limit {
-            return Err(INVALID.into());
-        }
-        file.write_all(&buffer[..n]).map_err(disk)?;
-        if name == PACKAGE && next * 100 / limit != total * 100 / limit {
-            progress(next, limit);
-        }
-        total = next;
-    }
-    if name != INDEX && total != limit {
-        return Err(NETWORK.into());
-    }
-    file.sync_all().map_err(disk)
 }
 
 pub(super) fn fetch(
@@ -110,19 +40,7 @@ pub(super) fn fetch(
         return Err(INVALID.into());
     }
     let tag = format!("v{target}");
-    let get = |name: &str, limit| {
-        download(dir, &tag, name, limit, &progress, |url| {
-            let seconds = if name == PACKAGE { 600 } else { 30 };
-            ureq::get(url)
-                .header("User-Agent", "kaeru-settings")
-                .config()
-                .https_only(true)
-                .max_redirects(0)
-                .timeout_global(Some(Duration::from_secs(seconds)))
-                .build()
-                .call()
-        })
-    };
+    let get = |name: &str, limit| super::transfer::get(dir, &tag, name, limit, &progress);
     get(INDEX, INDEX_LIMIT)?;
     get(SIGNATURE, 64)?;
     let now = UNIX_EPOCH

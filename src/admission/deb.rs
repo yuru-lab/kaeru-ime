@@ -2,7 +2,7 @@
 use super::{fs, inspect, io, File, MetadataExt, OpenOptionsExt, Path, Read};
 
 const STATE: &str = "/var/lib/kaeru-ime";
-const IME: &str = "/usr/lib/kaeru-ime/kaeru-ime";
+pub(crate) const IME: &str = "/usr/lib/kaeru-ime/kaeru-ime";
 const SETTINGS: &str = "/usr/lib/kaeru-ime/kaeru-settings";
 const INVALID: &str = "deb 版の更新記録を確認できません。管理者がパッケージを修復してください。";
 const BUSY: &str = "deb 版の更新が完了していません。完了後に Kaeru を起動してください。";
@@ -11,7 +11,16 @@ pub fn is_settings(exe: &Path) -> bool {
     exe == Path::new(SETTINGS)
 }
 
+pub(crate) fn pending() -> bool {
+    Path::new(STATE).join("pending").symlink_metadata().is_ok()
+}
+
 pub(super) fn enter(exe: &Path) -> Result<Option<File>, String> {
+    if exe == Path::new("/usr/lib/kaeru-ime/kaeru-ime (deleted)")
+        || exe == Path::new("/usr/lib/kaeru-ime/kaeru-settings (deleted)")
+    {
+        return Err(BUSY.into());
+    }
     if !is_settings(exe) && exe != Path::new(IME) {
         return Ok(None);
     }
@@ -30,6 +39,33 @@ fn lock(file: &File, kind: libc::c_short) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn writer(path: &Path) -> io::Result<File> {
+    let file = File::options()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    lock(&file, libc::F_WRLCK as _)?;
+    Ok(file)
+}
+
+/// Take the writer side of the same lease that each desktop client holds.
+pub fn exclusive() -> io::Result<File> {
+    let lease = writer(&Path::new(STATE).join("leases"))?;
+    let record = fs::read_to_string(Path::new(STATE).join("leases.inode"))?;
+    if record != format!("{}\n", lease.metadata()?.ino()) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(lease)
+}
+
+/// Hold dpkg's frontend lock from the final state check through the decision.
+pub fn frontend_lock() -> io::Result<File> {
+    let frontend = writer(Path::new("/var/lib/dpkg/lock-frontend"))?;
+    // An orphaned dpkg can still hold the database lock after its frontend died.
+    drop(writer(Path::new("/var/lib/dpkg/lock"))?);
+    Ok(frontend)
 }
 
 fn acquire(dir: &Path, uid: u32) -> Result<Option<File>, String> {

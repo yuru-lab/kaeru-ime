@@ -525,7 +525,6 @@ fn run() -> Result<(), String> {
         .skip(1)
         .map(|arg| arg.into_string().map_err(|_| "invalid_options"))
         .collect::<Result<_, _>>()?;
-    #[cfg(target_os = "linux")]
     if args == ["--kaeru-version"] {
         println!("{}", kaeru_ime::VERSION);
         return Ok(());
