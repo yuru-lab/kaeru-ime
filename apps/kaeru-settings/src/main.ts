@@ -94,6 +94,7 @@ interface InstalledAssetInfo {
 }
 
 interface AppState {
+  version: string;
   encrypted_settings: boolean;
   plaintext: string[];
   config: UserConfig;
@@ -136,7 +137,8 @@ interface UpdateStatus {
 }
 
 let managed = false;
-let latest = "";
+let checking = false;
+let discovery: { manual: boolean; latest?: string; message?: string } | undefined;
 let update: UpdateStatus | null = null;
 let frozen = false;
 let composing = false;
@@ -568,12 +570,18 @@ function settingsPage(s: AppState) {
     date_weekday: "日付・曜日", calc: "計算・税・割引", number_format: "数値・和暦",
     symbols: "記号", unix_epoch: "UNIX時刻", uuid: "UUID生成", base_convert: "2進数・16進数",
   };
-  const discovery = "起動時に GitHub で更新を確認する";
+  const automatic = "起動時に自動で更新を確認";
   const disclosure = "初回のアップデートでは復旧用に現在のバージョンも GitHub に伝え、最大2バージョン分をダウンロードします。";
   return `
     <div class="group">
+      <div class="setting">
+        <span><strong>Kaeru IME</strong><small>バージョン ${esc(s.version)}</small><small id="checkResult" role="status"></small></span>
+        <button id="checkUpdates" title="GitHub で安定版を確認">更新を確認</button>
+      </div>
+      ${toggle(managed ? `<span>${automatic}<small>${disclosure}</small></span>` : automatic, "check_for_updates", c.check_for_updates)}
+    </div>
+    <div class="group">
       ${select("テーマ", "theme", c.theme, { system: "システムに合わせる", light: "ライト", dark: "ダーク" })}
-      ${toggle(managed ? `<span>${discovery}<small>${disclosure}</small></span>` : discovery, "check_for_updates", c.check_for_updates)}
     </div>
     <div class="group">
       ${toggle("半角／全角キーでかな・英数を切り替え", "toggle_ascii_key", c.toggle_ascii_key)}
@@ -992,6 +1000,7 @@ app.addEventListener("click", event => {
   if (button.id === "releases") return void openReleasePage();
   if (frozen) return;
   if (button.closest("nav")) return showPage(button.value as Page);
+  if (button.id === "checkUpdates") return void checkForUpdates(true);
   if (button.id === "install") return void startUpdate();
   void run(() => click(button));
 });
@@ -1022,7 +1031,22 @@ main.addEventListener("input", event => {
   }
 });
 
-function updateReleaseButton() {
+function hasTransaction(status: UpdateStatus) {
+  return !["managed", "offer", "unavailable"].includes(status.phase);
+}
+
+function canCheckUpdates() {
+  return !checking && !openingRelease && !frozen && !(update && hasTransaction(update));
+}
+
+function updateReleaseButtons() {
+  const button = document.querySelector<HTMLButtonElement>("#checkUpdates");
+  if (button) {
+    button.disabled = !canCheckUpdates();
+    button.setAttribute("aria-busy", String(checking));
+    button.textContent = checking ? "確認中…" : "更新を確認";
+    document.getElementById("checkResult")!.textContent = discovery?.message ?? "";
+  }
   const link = document.querySelector<HTMLButtonElement>("#releases");
   if (!link) return;
   link.disabled = openingRelease;
@@ -1034,14 +1058,14 @@ function updateReleaseButton() {
 async function openReleasePage() {
   if (openingRelease) return;
   openingRelease = true;
-  updateReleaseButton();
+  updateReleaseButtons();
   try {
     await invoke("open_releases");
   } catch (error) {
     if (document.getElementById("releases")) notify(String(error), true);
   } finally {
     openingRelease = false;
-    updateReleaseButton();
+    updateReleaseButtons();
   }
 }
 
@@ -1053,10 +1077,11 @@ function freezeSettings(value: boolean) {
 function renderUpdate() {
   const slot = document.getElementById("update")!;
   const phase = update?.phase;
-  if (!state!.config.check_for_updates) {
-    latest = "";
+  if (!state!.config.check_for_updates && !discovery?.manual) {
+    discovery = undefined;
     if (update) delete update.token;
   }
+  const latest = discovery?.latest;
   const link = (text: string) => `<button class="primary" id="releases" role="link" title="公式リリースページを開く"
     aria-description="公式リリースページを開く">${text}</button>`;
   const install = (text: string) => `<button class="primary" id="install">${text}</button>`;
@@ -1068,7 +1093,7 @@ function renderUpdate() {
   } else if (phase === "done") {
     style = "done";
     title = update?.message || "Kaeru IME を更新しました";
-  } else if (update && !["managed", "offer", "unavailable"].includes(update.phase)) {
+  } else if (update && hasTransaction(update)) {
     style = "progress";
     const labels: Record<string, string> = {
       bootstrap: "復旧用ファイルを取得中…", download: "アップデートを取得中…", verify: "更新ファイルを検証中…",
@@ -1092,7 +1117,7 @@ function renderUpdate() {
   }
   const html = title ? `<div class="group tools ${style}"><strong>${esc(title)}</strong> ${action}</div>` : "";
   if (slot.innerHTML !== html) slot.innerHTML = html;
-  if (openingRelease) updateReleaseButton();
+  updateReleaseButtons();
 }
 
 async function followUpdate(status: UpdateStatus) {
@@ -1108,7 +1133,7 @@ async function followUpdate(status: UpdateStatus) {
     renderUpdate();
     if (status.phase === "done") window.setTimeout(() => {
       if (!state) return;
-      latest = "";
+      discovery = undefined;
       update = null;
       renderUpdate();
     }, 2500);
@@ -1138,7 +1163,7 @@ async function pollUpdate() {
 
 async function startUpdate() {
   const token = update?.token;
-  if (!token || !state?.config.check_for_updates) return;
+  if (!token || !state || checking || (!discovery?.manual && !state.config.check_for_updates)) return;
   update = { phase: "checking" };
   renderUpdate();
   try {
@@ -1149,15 +1174,31 @@ async function startUpdate() {
   await pollUpdate();
 }
 
-async function checkForUpdates() {
-  const version = await invoke<string | null>("check_for_updates");
-  if (!version || !state?.config.check_for_updates) return;
-  const status = await invoke<UpdateStatus | null>("update_status");
-  if (!state?.config.check_for_updates) return;
-  latest = version;
-  if (status && !["offer", "unavailable", "managed"].includes(status.phase)) return followUpdate(status);
-  update = status;
+async function checkForUpdates(manual: boolean) {
+  if (!state || !canCheckUpdates()) return;
+  checking = true;
+  discovery = { manual };
+  update = null;
   renderUpdate();
+  try {
+    const version = await invoke<string | null>("check_for_updates", { manual });
+    if (!state || !discovery) return;
+    if (version === null) {
+      if (manual) discovery.message = "最新バージョンです";
+      return;
+    }
+    const status = await invoke<UpdateStatus | null>("update_status");
+    if (!state || !discovery) return;
+    discovery.latest = version;
+    if (status && hasTransaction(status)) return followUpdate(status);
+    update = status;
+  } catch (error) {
+    if (manual && discovery) discovery.message = String(error);
+    else console.warn("更新を確認できません。", error);
+  } finally {
+    checking = false;
+    if (state) renderUpdate();
+  }
 }
 
 async function start() {
@@ -1196,9 +1237,9 @@ async function start() {
   const notice = sessionStorage.getItem("notice");
   sessionStorage.removeItem("notice");
   if (notice) notify(notice);
-  if (status && !["managed", "offer", "unavailable"].includes(status.phase)) return followUpdate(status);
+  if (status && hasTransaction(status)) return followUpdate(status);
   const c = state.config;
-  if (c.check_for_updates) void checkForUpdates().catch(error => console.warn("更新を確認できません。", error));
+  if (c.check_for_updates) void checkForUpdates(false);
   if (c.auto_update_dicts && c.dict_packs.some(pack => pack.enabled)) {
     notify("オンライン辞書を更新しています…");
     await run(async () => {
@@ -1208,7 +1249,8 @@ async function start() {
 }
 
 async function lockSettings(error: unknown) {
-  if (managed) void invoke("discard_update_offer").catch(() => {});
+  if (managed || discovery) void invoke("discard_update_offer").catch(() => {});
+  discovery = undefined;
   clearPersonal();
   state = undefined;
   document.querySelector("nav")!.replaceChildren();

@@ -19,7 +19,7 @@ async function launch(response, initial = null) {
   starts = [];
   checks = opens = ready = refreshes = saves = 0;
   status = initial;
-  const snapshot = () => ({ config, plaintext: [], stats: {}, installed_assets: [] });
+  const snapshot = () => ({ version: "0.2.9", config, plaintext: [], stats: {}, installed_assets: [] });
   win.ipc = (cmd, args) => {
     if (cmd === "update_status") {
       if (status instanceof Error) throw status;
@@ -28,7 +28,7 @@ async function launch(response, initial = null) {
     if (cmd === "start_update") { starts.push(args); status = { phase: "bootstrap", percent: 0 }; return }
     if (cmd === "update_ready") { ready++; return }
     if (cmd === "get_suggestions") return [];
-    if (cmd === "check_for_updates") { checks++; return response() }
+    if (cmd === "check_for_updates") { checks++; return response(args?.manual) }
     if (cmd === "open_releases") { opens++; return new Promise(resolve => { finishOpen = resolve }) }
     if (cmd === "get_state") { refreshes++; return snapshot() }
     if (cmd === "save_config") {
@@ -76,6 +76,8 @@ try {
     "Opening the official page must mark the action busy");
   $("nav [value=settings]").click();
   await tick();
+  check($("#checkUpdates")?.disabled && $("main").textContent.includes("バージョン 0.2.9"),
+    "Expected the installed version and a disabled check button while opening the release page");
   check(!$("[name=check_for_updates]").closest("label").textContent.includes("初回"),
     "Browser-only installs must not announce a recovery download");
   check($("#releases").disabled && $("#releases").getAttribute("aria-busy") === "true",
@@ -92,6 +94,7 @@ try {
   check(checks === 1, "Relaunch must start a fresh check, got " + checks);
   $("nav [value=settings]").click();
   await tick();
+  check($("#checkUpdates").disabled, "Manual checks must wait for the automatic request to finish");
   $("[name=check_for_updates]").click();
   await tick();
   check(config.check_for_updates === false, "Settings must save off even during the request");
@@ -101,8 +104,65 @@ try {
   config.auto_update_dicts = true;
   $ = await launch(() => release);
   check(checks === 0, "Off must survive restart independently of dictionary updates, got " + checks);
+  $("nav [value=settings]").click();
+  $("#checkUpdates").click();
+  await tick();
+  check(checks === 1 && $("#releases") && !opens && !saves,
+    "Manual discovery with automatic checks off should offer the link without opening it, got " + $("#update").textContent);
+
+  let manual;
+  $ = await launch(source => {
+    manual = source;
+    if (checks === 1) return new Promise(resolve => { finish = resolve });
+    if (checks === 2) throw Error("通信環境を確認してください");
+    status = { phase: "offer", token: "manual" };
+    return release;
+  }, { phase: "managed" });
+  $("nav [value=settings]").click();
+  $("#checkUpdates").click();
+  $("#checkUpdates").click();
+  $("nav [value=input]").click();
+  $("nav [value=settings]").click();
+  await tick();
+  check(manual === true && checks === 1 && $("#checkUpdates").disabled && $("#checkUpdates").textContent === "確認中…",
+    "Expected one pending manual check across navigation, got " + checks + " and " + $("#checkUpdates").textContent);
+  finish(null);
+  await tick();
+  check($("#checkResult").textContent === "最新バージョンです" && !$("#checkUpdates").disabled,
+    "A verified current release should allow rechecking, got " + $("#checkResult").textContent);
+  $("#checkUpdates").click();
+  await tick();
+  check($("#checkResult").textContent.includes("通信環境") && !$("#checkResult").textContent.includes("最新"),
+    "A failed recheck must replace the current-version claim with a retry hint, got " + $("#checkResult").textContent);
+  $("#checkUpdates").click();
+  await tick();
+  $("[name=toggle_ascii_key]").click();
+  await tick();
+  check(checks === 3 && !config.check_for_updates && saves === 1 && $("#install") && !starts.length,
+    "An unrelated save must preserve the manual offer without installing, got " + $("#update").textContent);
+  $("#install").click();
+  await tick();
+  check(starts.length === 1 && starts[0].token === "manual" && $("#checkUpdates").disabled,
+    "Expected token-only installation with automatic checks off and no recheck during download");
 
   config.check_for_updates = true;
+  $ = await launch(() => new Promise(resolve => { finish = resolve }));
+  $("nav [value=settings]").click();
+  for (let i = 0; i < 2; i++) {
+    $("[name=check_for_updates]").click();
+    await tick();
+  }
+  finish(release);
+  await tick();
+  check(checks === 1 && !$("#releases") && !$("#checkUpdates").disabled && config.check_for_updates,
+    "Re-enabling must not revive a discarded reply or send another automatic check, got " + checks);
+  $ = await launch(source => { manual = source; return source ? null : release });
+  $("nav [value=settings]").click();
+  check(manual === false && $("#releases"), "Expected automatic discovery before a manual recheck");
+  $("#checkUpdates").click();
+  await tick();
+  check(manual === true && checks === 2 && !$("#releases") && $("#checkResult").textContent.includes("最新"),
+    "Rechecking after launch must replace the previous offer, got " + $("#update").textContent);
   for (const result of ["offline", "timeout", "invalid"]) {
     $ = await launch(() => { if (result === "invalid") return null; throw Error(result) });
     check(!$("#releases") && !$("main").textContent.includes("最新版"), result + " must make no version claim");

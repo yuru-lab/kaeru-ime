@@ -32,7 +32,7 @@ The installer records a stable installation identity, ownership, channel and
 the initial installed version. This record grants no authority to restore.
 Use the same two-item offer on first and subsequent updates. Document the
 extra download and version disclosure beside the update preference.
-Startup discovery still uses the [existing request](settings-update.md).
+Startup and manual discovery use the [same request](settings-update.md).
 Only an accepted click can send the installed version to GitHub.
 
 During Preparing the independent updater owns the recovery files. Under the
@@ -148,7 +148,7 @@ eligibility before discovery, before download and again at the handoff.
 | State | Trigger | Action |
 |---|---|---|
 | Manual | Missing key, unsupported install, missing native prerequisite | Keep the official update link. Never invoke an installer. |
-| Offered | Discovery supplies the exact stable version and unique assets | Bind a short-lived token to this installation and sizes. Discard on opt-out or a view reload. |
+| Offered | Discovery supplies the exact stable version and unique assets | Bind a short-lived token to this installation and sizes. Retire on recheck or view reload. Automatic opt-out discards automatic offers only. A stale click cannot consume a replacement offer. |
 | Preparing | Click with that token | Consume once. Pass the immutable plan over a private pipe. Fetch signed rollback material and the exact target into private staging. No URL, command or path comes from the UI. |
 | Waiting | Both versions verified | Keep edits available until clean. Freeze the initiating view and release its lease before acknowledging. Loss of the view or a timeout before acknowledgement cancels the handoff. |
 | Applying | Worker receives acknowledgement | Recheck both versions and the installation. The OS adapter independently authorizes the operation, drains other clients and owns persistent recovery. Disconnecting the UI cannot cancel a mutation. |
@@ -266,6 +266,6 @@ must be avoided during repair.
 | Ground | Kind | Ref | Reconsider when |
 |---|---|---|---|
 | Keep the user's install method and require a click | Requirement | [#37](https://github.com/yuru-lab/kaeru-ime/issues/37) | The supported channels change |
-| The updating process must survive replacing Settings | Installer behavior | [Windows Setup](https://github.com/yuru-lab/kaeru-ime/blob/0ef16bdcff3cffcffbb0f98a9647c58732ad50d3/platforms/windows/scripts/install-identity.ps1#L96-L110) | The OS provides an atomic whole-IME replacement |
+| The updating process must survive replacing Settings | Installer behavior | [Windows Setup](https://github.com/yuru-lab/kaeru-ime/blob/20335609464ad5fd45fa029bfa14f331173644bb/platforms/windows/scripts/install-identity.ps1#L98-L112) | The OS provides an atomic whole-IME replacement |
 | Package verification precedes publication, local activation still needs evidence | Release policy | [Release verification](release-quality.md) | Distribution supplies equivalent installation and rollback guarantees |
 | Linux can acquire its original package only after an explicit click when it was not retained | Owner decision | [#41](https://github.com/yuru-lab/kaeru-ime/issues/41#issuecomment-7964829514) | Both installers provide verified recovery bytes |
