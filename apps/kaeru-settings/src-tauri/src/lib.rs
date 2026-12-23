@@ -615,10 +615,13 @@ fn restart_ibus_engine() -> bool {
     }
 }
 
-#[cfg(any(windows, all(test, target_os = "linux")))]
+#[cfg(any(windows, target_os = "macos", all(test, target_os = "linux")))]
 fn live_conversion_exit(args: &[std::ffi::OsString]) -> Option<i32> {
     let target = match args {
         [] => return None,
+        // Finder may supply a process serial number on a normal app launch.
+        #[cfg(target_os = "macos")]
+        [arg] if arg.to_string_lossy().starts_with("-psn_") => return None,
         [arg] if arg == "--live-conversion-read" => None,
         [arg] if arg == "--live-conversion-on" => Some(true),
         [arg] if arg == "--live-conversion-off" => Some(false),
@@ -648,7 +651,7 @@ fn live_conversion_exit(args: &[std::ffi::OsString]) -> Option<i32> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(code) = live_conversion_exit(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);
     }

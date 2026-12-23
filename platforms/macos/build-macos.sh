@@ -183,7 +183,8 @@ else
 fi
 rm -rf "$TMP_ICON_DIR"
 
-# 4. Localized display names so macOS Menu Bar shows clean `[か] Kaeru` / `[A] Kaeru`
+# 4. Localized names: both modes are `Kaeru` and the か / A icons tell them apart.
+#    Both are listed under Japanese in Add Input Source.
 cat > "$APP_DIR/Contents/Resources/ja.lproj/InfoPlist.strings" <<'EOF'
 CFBundleName = "Kaeru";
 CFBundleDisplayName = "Kaeru";

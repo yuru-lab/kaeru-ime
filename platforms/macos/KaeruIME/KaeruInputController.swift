@@ -379,9 +379,23 @@ final class KaeruInputController: IMKInputController {
 
     // MARK: - Input Menu (Strongly retained so InputMethodKit's cached menu reference never deallocates!)
 
+    private lazy var liveConversionItem: NSMenuItem = {
+        let item = NSMenuItem(
+            title: "ライブ変換",
+            action: #selector(toggleLiveConversion(_:)),
+            keyEquivalent: ""
+        )
+        item.target = self
+        item.isEnabled = false
+        return item
+    }()
+
     private lazy var inputMenu: NSMenu = {
         let menu = NSMenu(title: "Kaeru")
         menu.autoenablesItems = false
+
+        menu.addItem(self.liveConversionItem)
+        menu.addItem(NSMenuItem.separator())
 
         let settingsItem = NSMenuItem(
             title: "Kaeru IME 設定を開く...",
@@ -405,7 +419,28 @@ final class KaeruInputController: IMKInputController {
     }()
 
     override func menu() -> NSMenu! {
+        updateLiveConversion()
         return inputMenu
+    }
+
+    @objc func toggleLiveConversion(_ sender: Any?) {
+        guard liveConversionItem.isEnabled else { return }
+        updateLiveConversion(liveConversionItem.state != .on)
+    }
+
+    private func updateLiveConversion(_ target: Bool? = nil) {
+        let helper = "Kaeru Settings.app/Contents/MacOS/kaeru-settings"
+        guard let executable = Bundle.main.resourceURL?.appendingPathComponent(helper),
+              let enabled = LiveConversionSetting.request(target, executable: executable) else {
+            liveConversionItem.isEnabled = false
+            liveConversionItem.state = .off
+            liveConversionItem.title = "ライブ変換（設定を確認してください）"
+            if target != nil { NSSound.beep() }
+            return
+        }
+        liveConversionItem.title = "ライブ変換"
+        liveConversionItem.state = enabled ? .on : .off
+        liveConversionItem.isEnabled = true
     }
 
     @objc func openSettings(_ sender: Any?) {

@@ -1,6 +1,41 @@
 import Foundation
 import Carbon
 
+enum LiveConversionSetting {
+    // A timed-out write can still finish. Keep its slot until Settings exits.
+    private static let slot = DispatchSemaphore(value: 1)
+
+    static func request(_ target: Bool? = nil, executable: URL) -> Bool? {
+        guard slot.wait(timeout: .now()) == .success else { return nil }
+        let deadline = DispatchTime.now() + .milliseconds(500)
+        var result: Bool?
+        let work = DispatchWorkItem {
+            defer { LiveConversionSetting.slot.signal() }
+            guard DispatchTime.now() < deadline else { return }
+            let process = Process()
+            process.executableURL = executable
+            let operation = target.map { $0 ? "on" : "off" } ?? "read"
+            process.arguments = ["--live-conversion-\(operation)"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            do {
+                try process.run()
+            } catch {
+                return
+            }
+            process.waitUntilExit()
+            guard process.terminationReason == .exit,
+                  [10, 11].contains(process.terminationStatus) else { return }
+            let enabled = process.terminationStatus == 11
+            if target == nil || target == enabled { result = enabled }
+        }
+        DispatchQueue.global(qos: .userInitiated).async(execute: work)
+        guard work.wait(timeout: deadline) == .success else { return nil }
+        return result
+    }
+}
+
 // MARK: - Rust `ibus-stdio` Wire Types (100% parity with `src/ibus/protocol.rs` & `kaeru_engine::input_fsm`)
 
 struct KaeruPreeditSpan: Decodable {

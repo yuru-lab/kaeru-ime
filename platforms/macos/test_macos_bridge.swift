@@ -9,6 +9,24 @@ import Foundation
 struct TestMacOSBridge {
     static func main() {
         let args = CommandLine.arguments
+        // Stand in for Settings without touching a real user vault.
+        if args.count > 1, args[1].hasPrefix("--") {
+            guard args.count == 2 else { exit(1) }
+            switch args[1] {
+            case "--live-conversion-read", "--live-conversion-off": exit(10)
+            case "--live-conversion-on": exit(11)
+            default: exit(1)
+            }
+        }
+        guard let stub = Bundle.main.executableURL,
+              LiveConversionSetting.request(executable: stub.appendingPathComponent("missing")) == nil,
+              LiveConversionSetting.request(executable: stub) == false,
+              LiveConversionSetting.request(true, executable: stub) == true,
+              LiveConversionSetting.request(false, executable: stub) == false,
+              LiveConversionSetting.request(executable: URL(fileURLWithPath: "/usr/bin/true")) == nil else {
+            fputs("FAIL: expected Settings read/off=10, on=11 and unknown status rejected. Check the menu helper.\n", stderr)
+            exit(1)
+        }
         guard args.count >= 2 else {
             fputs("Usage: test_macos_bridge <path-to-kaeru-macos-engine.sh>\n", stderr)
             exit(2)

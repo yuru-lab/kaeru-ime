@@ -2788,7 +2788,7 @@ fn delivery_ack_is_bound_to_the_pipe_and_cannot_change_learning_settings() {
         false
     );
     assert_eq!(b.session.engine.learning_len(), 0);
-    for command in ["history", "status", "shutdown"] {
+    for command in ["history", "status", "shutdown", "get_live_conversion", "set_live_conversion"] {
         let request = serde_json::json!({"type":command, "enabled":false});
         assert!(other.dispatch(&mut b, &request.to_string()).is_err());
     }
