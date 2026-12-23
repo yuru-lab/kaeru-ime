@@ -1,3 +1,4 @@
+use crate::update_index::Channel;
 use super::*;
 use ring::{
     digest,

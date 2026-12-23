@@ -27,6 +27,14 @@ const CHANNELS: [Channel; 6] = [
 ];
 
 impl Channel {
+    pub(crate) fn max_size(self) -> u64 {
+        if self == Homebrew {
+            1 << 20
+        } else {
+            1 << 32
+        }
+    }
+
     pub(crate) fn target(
         self,
         version: &str,
@@ -217,7 +225,7 @@ pub fn verify(
                 )
             })?;
         let file = artifacts.swap_remove(i);
-        let max = if kind == Homebrew { 1 << 20 } else { 1 << 32 };
+        let max = kind.max_size();
         if !(1..=max).contains(&file.size)
             || file.sha256.len() != 64
             || !file

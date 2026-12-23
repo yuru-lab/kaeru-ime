@@ -86,7 +86,7 @@ cannot authorize a commit. Unknown outcomes leave the gate closed.
 | Preparing | Both packages copied and independently verified in private storage, matching installation | Record the plan and exact package fingerprints before Applying. |
 | Applying | Successful installer exit | Check registration and isolated startup and conversion. |
 | Applying or checking | Definite failure | Restore only the exact prior package under the same lease and verify it. |
-| Applying or restoring | Unknown child state or interruption | Repair. Keep the journal, refuse concurrent installation and reconcile the child first. |
+| Applying or restoring | Installer still running after five minutes, unknown child state or interruption | Repair. Leave the installer running, keep the journal and refuse another installation until the child has exited. |
 | Restoring | Changed recovery evidence, failed registration or failed health check | Repair. Keep admission closed. |
 | Checking or restoring | Healthy | Durably record the terminal version before requesting a single restart. Restart failure cannot repeat an install. |
 | Any existing transaction | Repeated request | Reject without launching a second process. |
