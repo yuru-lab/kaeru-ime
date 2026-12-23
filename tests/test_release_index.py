@@ -1,4 +1,4 @@
-"""Exercise the offline publisher with synthetic packages shared with the Rust verifier."""
+"""Exercise the publisher with synthetic packages shared with the Rust verifier."""
 import hashlib
 import os
 from pathlib import Path
@@ -37,7 +37,7 @@ class IndexTests(unittest.TestCase):
 
     def test_publisher_matches_the_verifiers_six_targets(self):
         result = self.generate()
-        self.assertEqual(result.returncode, 0, f"Expected an offline index and Cask from five valid packages: {result.stderr}")
+        self.assertEqual(result.returncode, 0, f"Expected an index and Cask from five valid packages: {result.stderr}")
         for name in ["update-index.json", "kaeru-ime.rb"]:
             expected = (FIXTURES / name).read_bytes().replace(b"2000000000", self.expiry.encode())
             self.assertEqual((self.output / name).read_bytes(), expected, name)
@@ -45,6 +45,33 @@ class IndexTests(unittest.TestCase):
         retry = self.generate()
         self.assertNotEqual(retry.returncode, 0, "Must not overwrite a previously signed index")
         self.assertIn("update-assets", retry.stderr)
+
+    def test_signing_requires_the_build_key_and_covers_exact_bytes(self):
+        self.assertEqual(self.generate().returncode, 0)
+        pem = subprocess.check_output(["openssl", "genpkey", "-algorithm", "Ed25519"])
+        public = subprocess.check_output(["openssl", "pkey", "-pubout", "-outform", "DER"], input=pem)
+        signature = self.output / "update-index.sig"
+        index = self.output / "update-index.json"
+
+        def sign(pin, key=pem):
+            return subprocess.run(
+                [sys.executable, str(ROOT / "scripts/release/sign-update.py")], cwd=self.root,
+                env=dict(os.environ, KAERU_UPDATE_PUBLIC_KEY=pin, KAERU_UPDATE_SIGNING_KEY=key.decode()),
+                capture_output=True,
+            )
+
+        pin = public[-32:].hex()
+        self.assertNotEqual(sign(pin, b"").returncode, 0)
+        self.assertNotEqual(sign("00" * 32).returncode, 0)
+        self.assertFalse(signature.exists())
+        result = sign(pin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(signature.stat().st_size, 64)
+        verify = ["openssl", "pkeyutl", "-verify", "-rawin", "-inkey", "/dev/stdin",
+                  "-pubin", "-keyform", "DER", "-sigfile", signature, "-in", index]
+        subprocess.run(verify, input=public, check=True, capture_output=True)
+        index.write_bytes(index.read_bytes().rstrip())
+        self.assertNotEqual(subprocess.run(verify, input=public, capture_output=True).returncode, 0)
 
     def test_bad_inputs_never_produce_a_signable_index(self):
         def reject(reason, expiry=None):

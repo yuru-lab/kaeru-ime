@@ -29,45 +29,32 @@ the receipt before mutation, permit recovery only for the active transaction,
 recheck the staged bytes at the privilege boundary and retire recovery authority
 after commit or verified restoration. The verifier does no installation or storage.
 
-## Offline release procedure (owner)
+## Release signing
 
-1. Use a trusted, clean checkout of the exact reviewed release revision on a
-   disconnected Linux or macOS host with Python 3.10+, Bash and OpenSSL 3+.
-   Confirm the [quality checks](../models/release-quality.md) passed for this
-   revision. Transfer the five packages and their five checksum files into
-   `release-assets/` from that build, checking their provenance independently.
-   Keep the inputs read-only. Adjacent checksums alone do not prove origin.
-2. From the checkout root, set `VERSION` to the Cargo version without the tag
-   prefix and `EXPIRES_UNIX` to a future UTC timestamp in seconds. Start with
-   no `update-assets/` directory. Stop on any failure and use a new workspace
-   for a retry. Review the resulting tag, expiry, six names, sizes, digests
-   and Cask contents including its archive digest before signing.
+The publication job requires `yuru-lab/kaeru-ime` on main and `yuru-lab` as
+both the original [Release](../../.github/workflows/release.yml) dispatcher
+and the triggering actor, including reruns. Only trusted editors may change
+workflows that can access repository secrets.
+The reviewed workflow pins the raw Ed25519 public key as 64 hex characters
+in `KAERU_UPDATE_PUBLIC_KEY` for all three builds. A trial with `publish=false`
+stops before production update signing. Apple signing and notarization remain
+independent.
 
-   ```sh
-   VERSION="$VERSION" python3 scripts/release_assets.py index --expires-unix "$EXPIRES_UNIX"
-   ```
+After all three builds and their quality reports pass, the publication job
+checks the five packages and their checksum files, then generates the Cask
+and index. The index expires after 365 days. A first update after that window
+requires reinstalling a current package if no fresh bootstrap index exists.
 
-3. Only the owner signs. Keep the private key offline and outside the checkout.
-   Use [OpenSSL pkeyutl](https://docs.openssl.org/3.5/man1/openssl-pkeyutl/)
-   with Ed25519 over the original bytes, including the final LF. The variables
-   below name files. The trusted public PEM must correspond to the 32 raw
-   public key bytes pinned for [ring](https://docs.rs/ring/0.17.14/ring/signature/index.html)
-   in the updater build. Check that binding independently before enabling updates.
+Only the signing step receives the Actions secret `KAERU_UPDATE_SIGNING_KEY`
+(Ed25519 PKCS#8 PEM). OpenSSL 3 signs the exact index bytes including the final
+LF, then verifies the result with the build pin. A missing or mismatched key
+blocks publication. Restrict workflow edits and repository write access to
+trusted maintainers. Deleting or replacing the key breaks continuity for
+installed clients. Plan a migration before changing the pin.
 
-   ```sh
-   openssl pkeyutl -sign -rawin -inkey "$OFFLINE_KEY" \
-     -in update-assets/update-index.json -out update-assets/update-index.sig
-   openssl pkeyutl -verify -rawin -pubin -inkey "$TRUSTED_PUBLIC_PEM" \
-     -in update-assets/update-index.json -sigfile update-assets/update-index.sig
-   ```
-
-4. Require successful verification (exit status zero). Transfer only the three
-   public files in `update-assets/`. Re-run the verification command on the
-   publication host against the independently trusted public key. Attach those
-   files unchanged to the matching release alongside the original packages.
-   Publish the same `kaeru-ime.rb` bytes to the official tap. Check the published
-   signature, payloads and tap against the reviewed originals. Leave updates
-   unavailable if evidence is missing or stale. These are separate owner actions.
+Create a new release with the ten original files and the three public files
+in `update-assets/`. The owner copies the exact published `kaeru-ime.rb` to the
+official tap. Until it matches, Homebrew updates stop before replacement.
 
 ## Regression checks
 
@@ -80,5 +67,5 @@ basenames, the Cask is data only, and Rust generates ephemeral test signatures.
 
 | Ground | Kind | Ref | Reconsider when |
 |---|---|---|---|
-| A single offline signature covers every distribution channel and recipe | Approved design | [#37](https://github.com/yuru-lab/kaeru-ime/issues/37) | Distribution changes the package set |
+| A single signature covers every distribution channel and recipe | Approved design | [#37](https://github.com/yuru-lab/kaeru-ime/issues/37) | Distribution changes the package set |
 | Recovery outlives offer expiry but cannot select an arbitrary downgrade | Safety invariant | [#40](https://github.com/yuru-lab/kaeru-ime/issues/40) | The OS enforces equivalent rollback rules |
