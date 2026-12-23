@@ -658,6 +658,14 @@ impl ConversionPipelineFsm {
         // Populate PrimaryExact + clean runner-up beams into CandidatePool
         if !ctx.exact_beams.is_empty() {
             let best_score = ctx.exact_beams[0].score;
+            if let Some(index) = preferred_short_beam(
+                &ctx.norm,
+                &ctx.effective_req.left_context,
+                &ctx.exact_beams,
+                |reading| engine.lexical.lexicon.exact_lookup(reading, 8),
+            ) {
+                ctx.exact_beams[..=index].rotate_right(1);
+            }
             for (idx, item) in ctx.exact_beams.drain(..).enumerate() {
                 if idx == 0 {
                     ctx.pool.push(CandidateLayer::PrimaryExact, item);
@@ -1565,5 +1573,104 @@ impl ConversionPipelineFsm {
                 }
             }
         }
+    }
+}
+
+fn preferred_short_beam(
+    reading: &str,
+    left: &str,
+    beams: &[CandidateItem],
+    lookup: impl Fn(&str) -> Vec<crate::lexicon::LexiconEntry>,
+) -> Option<usize> {
+    let exact = |item: &CandidateItem| {
+        item.source == "cursor_beam" && item.reading_verified && item.edit_kind == EditKind::Exact
+    };
+    let top = beams.first()?;
+    if beams.len() < 2 || !exact(top) {
+        return None;
+    }
+    let word = reading.trim_end_matches(['、', '。', '？', '！']);
+    let kanji = top.text.strip_suffix(&reading[word.len()..])?;
+    if kanji.chars().count() != 1 || !crate::reading_cursor::is_kanji(kanji.chars().next()?) {
+        return None;
+    }
+    // A rare longer reading of a noun can consume a separately typed particle.
+    if let Some(stem) = reading.strip_suffix('の') {
+        let index = beams.iter().position(|b| {
+            exact(b) && b.text.strip_suffix('の') == Some(kanji) && top.score - b.score <= 4.
+        })?;
+        let noun_cost = |key: &str| {
+            lookup(key)
+                .into_iter()
+                .find(|e| e.surface == kanji && e.pos_cat == 1)
+                .map(|e| e.cost)
+        };
+        return (noun_cost(stem)? < noun_cost(reading)?).then_some(index);
+    }
+    // At sentence start only, a common kana spelling can compete with a noun.
+    if !left.is_empty() || word.chars().count() != 2 {
+        return None;
+    }
+    let index = beams
+        .iter()
+        .position(|b| exact(b) && b.text == reading && top.score - b.score <= 2.5)?;
+    let words = lookup(word);
+    let noun = words
+        .iter()
+        .find(|e| e.surface == kanji && e.pos_cat == 1)?;
+    let kana = words
+        .iter()
+        .find(|e| e.surface == word && matches!(e.pos_cat, 1 | 5))?;
+    (kana.cost <= 5500 && kana.cost <= noun.cost.saturating_add(500)).then_some(index)
+}
+
+#[test]
+fn short_beams_need_both_a_verified_alternative_and_dictionary_support() {
+    let lookup = |reading: &str| {
+        let words = match reading {
+            "ゆめの" => vec![("夢", 8789)],
+            "ゆめ" => vec![("夢", 4589), ("ゆめ", 7629)],
+            "にえ" | "にえの" => vec![("贄", 7865)],
+            "あと" => vec![("跡", 2851), ("後", 4900), ("あと", 5195)],
+            _ => vec![],
+        };
+        words
+            .into_iter()
+            .map(|(text, cost)| crate::lexicon::LexiconEntry {
+                surface: text.into(),
+                cost,
+                pos_cat: 1,
+                flags: 0,
+            })
+            .collect()
+    };
+    let beam = |text: &str, score| CandidateItem {
+        text: text.into(),
+        source: "cursor_beam".into(),
+        score,
+        edit_kind: EditKind::Exact,
+        reading_verified: true,
+    };
+    for (reading, left, top, alt, gap, expected) in [
+        ("ゆめの", "夢", "夢", "夢の", 0.6, Some(1)),
+        ("ゆめの", "", "夢", "夢野", 0.6, None),
+        ("ゆめの", "", "夢", "夢の", 5., None),
+        ("にえの", "", "贄", "贄の", 0.2, None),
+        ("もの", "", "物", "物の", 0.2, None),
+        ("あと、", "", "後、", "あと、", 2.1, Some(1)),
+        ("あと、", "", "後、", "あと", 0.2, None),
+        ("あと", "", "跡", "あと", 0.2, None),
+        ("あと", "その", "後", "あと", 0.5, None),
+        ("あと", "", "後", "あと", 3., None),
+        ("ゆめ", "", "夢", "ゆめ", 0.4, None),
+    ] {
+        let mut beams = [beam(top, 0.), beam(alt, -gap)];
+        let select = |items: &[CandidateItem]| preferred_short_beam(reading, left, items, lookup);
+        assert_eq!(select(&beams), expected, "{left}|{reading} gap {gap}");
+        beams[1].reading_verified = false;
+        assert_eq!(select(&beams), None, "unverified {alt} must not lead");
+        beams[1].reading_verified = true;
+        beams[1].edit_kind = EditKind::CommonSlip;
+        assert_eq!(select(&beams), None, "repair {alt} must not lead");
     }
 }
