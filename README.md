@@ -7,10 +7,8 @@
 </div>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png" />
-    <img src="docs/images/settings-light.png" alt="Kaeru IME 設定の「入力と変換」でライブ変換を選び、優先するモデルを Kaeru Large に設定した画面" width="560" />
-  </picture>
+  <img src="docs/images/settings-light.png" alt="ライトテーマの「入力と変換」画面。ライブ変換と Kaeru Large を選択" width="384" />
+  <img src="docs/images/settings-dark.png" alt="ダークテーマの「入力と変換」画面。ライブ変換と Kaeru Large を選択" width="384" />
 </p>
 
 - **文脈で変換**　同じ「はし」でも「橋を渡る」「箸を使う」と書き分けます。

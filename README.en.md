@@ -7,10 +7,8 @@
 </div>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/settings-dark.png" />
-    <img src="docs/images/settings-light.png" alt="Kaeru Settings with live conversion enabled and Kaeru Large selected." width="560" />
-  </picture>
+  <img src="docs/images/settings-light.png" alt="Light theme in Kaeru Settings with live conversion enabled and Kaeru Large selected." width="384" />
+  <img src="docs/images/settings-dark.png" alt="Dark theme in Kaeru Settings with live conversion enabled and Kaeru Large selected." width="384" />
 </p>
 
 - **Context-aware conversion** — Kaeru uses the words around はし to choose between 橋を渡る (cross a bridge) and 箸を使う (use chopsticks).
