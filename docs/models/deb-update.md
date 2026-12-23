@@ -60,6 +60,73 @@ user. The test uses synthetic payloads, a private dpkg root, redirected
 hook paths and desktop stand-ins. OS authorization, full desktop sessions
 and reboot recovery remain unverified by this package test.
 
+## Protected transaction
+
+The package declares the OpenMP runtime for conversion, Python for the
+isolated conversion probe and pkexec for administrator consent. It installs
+a fixed root-owned copy of Settings as
+`/usr/lib/kaeru-ime/kaeru-deb-update`. It has no setuid bit. Only the
+authorized pkexec process with an installed desktop worker as its parent
+can enter the transaction. Match the invoking UID, executable and operation
+before reading the package stream. No desktop path or command line can select
+a file to run as root. Without the publisher key the package stays manual.
+The desktop process sends bounded bytes over pipes and runs the isolated
+probes. Only the helper can create the protected transaction directory.
+
+| State | Event | Work and result |
+|---|---|---|
+| Preparing | Authorized process with matching installation | Receive only the plan and the six expected files. Reverify both signatures, exact packages, space and package status before publishing the gate. |
+| Preparing | Rejected request or broken connection | Discard incomplete staging. No package operation. |
+| Waiting | Pending directory published | Refuse new clients. Each running daemon flushes its own input at idle and re-enters the launcher in its own session. A competing lease stops the switch on timeout. |
+| Waiting | Exclusive lease, successful preflight | Persist intent before calling dpkg for exactly the new deb. |
+| Applying | dpkg exits, package status and isolated user probe pass | Preserve the verified target and reopen admission by rename. The desktop process relaunches Settings. |
+| Applying | Failure or authorized restart with intent | Check package status. Restore only the protected prior package and verify the original installation and probe. |
+| Waiting | Restart without intent or readiness timeout | Reopen admission without mutating packages. |
+| Restoring | Recovery check fails, installer state uncertain or probe unavailable | Leave the gate and evidence intact for repair. |
+| Any | Duplicate writer or different identity | Reject the operation. The first writer owns its journal through the final decision. |
+
+The helper holds an OFD write lock on dpkg’s frontend lock and checks
+the database lock for a surviving dpkg before mutation or recovery.
+The protected plan and both signed indexes are bound by a SHA-256 record.
+A rename of `pending` to `retained` publishes the terminal decision.
+Only the committed package, signature, index and installation-bound
+receipt need desktop read access. The helper seals the selected side and its
+index digest before publication. It can retire the previous cache while the
+complete new transaction still closes admission. A persistent marker prevents
+a missing cache being treated as a fresh installation. Damaged evidence stops
+the update before any new download. Expiry never authorizes a new offer or
+first acquisition. Recovery can use the exact pair captured by the journal.
+
+Before publication the helper copies its verified executable out of dpkg's
+replacement path, checks that the destination is executable and durably
+publishes it with the gate. Only the recovery binary is executable by
+desktop users inside pending. Both package directories and the plan stay
+private during replacement. Each desktop probe must acknowledge its own
+version within three minutes. A late target reply cannot confirm restoration.
+A failed target acknowledgement triggers restoration. An unconfirmed prior
+startup leaves the gate closed until a new authorized recovery.
+
+Retirement remembers whether Kaeru was the selected IBus engine in that
+session. After re-registration, restore the selection asynchronously only
+if no engine is selected. Never replace another input method chosen during
+the update. Verify a new client's first conversion without reselecting Kaeru.
+
+On restart, opening Settings with a pending transaction requests fresh OS
+authorization before reopening the installed program. An operator can also
+run `/var/lib/kaeru-ime/pending/recover --kaeru-deb-recover` even if dpkg
+interrupted the replacement of Settings. Only that surviving binary can
+request elevated recovery. On success it reopens installed Settings.
+No package or path arguments
+are accepted. A duplicate request cannot pass the writer lock. An absent or
+unavailable helper requires administrator repair. Desktop authorization,
+several simultaneous users and recovery across a physical reboot remain
+unverified until exercised in disposable desktop sessions.
+
+Run `cargo test -p kaeru-settings --lib updates::deb` on amd64 Ubuntu or
+Debian to check the frame limits, package identities and real isolated
+dpkg transactions including successful restoration and denied recovery.
+The fixture supplies simulated probe and verification results.
+
 ## Why this shape
 
 | Ground | Kind | Ref | Reconsider when |

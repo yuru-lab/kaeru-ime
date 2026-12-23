@@ -27,7 +27,18 @@ const CHANNELS: [Channel; 6] = [
 ];
 
 impl Channel {
-    fn target(self, version: &str) -> (&'static str, &'static str, &'static str, String) {
+    pub(crate) fn max_size(self) -> u64 {
+        if self == Homebrew {
+            1 << 20
+        } else {
+            1 << 32
+        }
+    }
+
+    pub(crate) fn target(
+        self,
+        version: &str,
+    ) -> (&'static str, &'static str, &'static str, String) {
         match self {
             LinuxArchive => (
                 "linux",
@@ -94,6 +105,24 @@ pub struct Receipt {
     channel: Channel,
     version: String,
     index_sha256: String,
+}
+
+#[cfg(unix)]
+impl Receipt {
+    /// Values must come from the committed local installation record.
+    pub(crate) fn retained(
+        install_id: &str,
+        channel: Channel,
+        version: &str,
+        index_sha256: &str,
+    ) -> Self {
+        Self {
+            install_id: install_id.into(),
+            channel,
+            version: version.into(),
+            index_sha256: index_sha256.into(),
+        }
+    }
 }
 
 pub enum Purpose<'a> {
@@ -197,7 +226,7 @@ pub fn verify(
                 )
             })?;
         let file = artifacts.swap_remove(i);
-        let max = if kind == Homebrew { 1 << 20 } else { 1 << 32 };
+        let max = kind.max_size();
         if !(1..=max).contains(&file.size)
             || file.sha256.len() != 64
             || !file

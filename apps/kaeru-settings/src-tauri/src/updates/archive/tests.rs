@@ -1,3 +1,4 @@
+use super::super::transfer::{allowed_redirect, download};
 use super::*;
 use flate2::{write::GzEncoder, Compression};
 use ring::signature::{Ed25519KeyPair, KeyPair};

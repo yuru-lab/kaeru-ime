@@ -34,6 +34,17 @@ mod native_ibus {
         ibus_quit: unsafe extern "C" fn(),
         #[cfg(target_os = "linux")]
         flush: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> c_int,
+        #[cfg(target_os = "linux")]
+        global_engine: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        #[cfg(target_os = "linux")]
+        engine_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+        #[cfg(target_os = "linux")]
+        unref: unsafe extern "C" fn(*mut c_void),
+        #[cfg(target_os = "linux")]
+        select_engine: unsafe extern "C" fn(
+            *mut c_void, *const c_char, c_int, *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void)>, *mut c_void,
+        ),
         ibus_bus_new: unsafe extern "C" fn() -> *mut c_void,
         ibus_bus_is_connected: unsafe extern "C" fn(*mut c_void) -> c_int,
         ibus_bus_get_connection: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
@@ -146,6 +157,14 @@ mod native_ibus {
             ibus_quit: load_sym(ibus, "ibus_quit")?,
             #[cfg(target_os = "linux")]
             flush: load_sym(ibus, "g_dbus_connection_flush_sync")?,
+            #[cfg(target_os = "linux")]
+            global_engine: load_sym(ibus, "ibus_bus_get_global_engine")?,
+            #[cfg(target_os = "linux")]
+            engine_name: load_sym(ibus, "ibus_engine_desc_get_name")?,
+            #[cfg(target_os = "linux")]
+            unref: load_sym(gobj, "g_object_unref")?,
+            #[cfg(target_os = "linux")]
+            select_engine: load_sym(ibus, "ibus_bus_set_global_engine_async")?,
             ibus_bus_new: load_sym(ibus, "ibus_bus_new")?,
             ibus_bus_is_connected: load_sym(ibus, "ibus_bus_is_connected")?,
             ibus_bus_get_connection: load_sym(ibus, "ibus_bus_get_connection")?,
@@ -348,6 +367,8 @@ mod native_ibus {
 
     struct NativeDaemonState {
         ffi: IbusFfi,
+        #[cfg(target_os = "linux")]
+        bus: usize,
         connection: usize,
         engine_seq: u64,
         #[cfg(target_os = "linux")]
@@ -364,11 +385,36 @@ mod native_ibus {
     static NATIVE_STATE: OnceLock<Mutex<NativeDaemonState>> = OnceLock::new();
 
     #[cfg(target_os = "linux")]
+    fn deb_root() -> &'static std::path::Path {
+        std::path::Path::new("/usr/lib/kaeru-ime")
+    }
+
+    #[cfg(target_os = "linux")]
     impl NativeDaemonState {
+        fn kaeru_selected(&self) -> Option<bool> {
+            // SAFETY: the bus stays live until exec. The descriptor owns its name.
+            unsafe {
+                let engine = (self.ffi.global_engine)(self.bus as *mut c_void);
+                if engine.is_null() {
+                    return None;
+                }
+                let name = (self.ffi.engine_name)(engine);
+                let selected = !name.is_null() && CStr::from_ptr(name) == c"kaeru-ime";
+                (self.ffi.unref)(engine);
+                Some(selected)
+            }
+        }
+
         fn pending(&self) -> bool {
             self.install
                 .as_ref()
-                .is_some_and(|root| crate::admission::pending(root).unwrap_or(false))
+                .is_some_and(|root| {
+                    if root == deb_root() {
+                        crate::admission::deb::pending()
+                    } else {
+                        crate::admission::pending(root).unwrap_or(false)
+                    }
+                })
         }
     }
 
@@ -395,20 +441,22 @@ mod native_ibus {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn retired_install() -> Result<Option<std::path::PathBuf>, Cause> {
+    pub(super) fn retired_install() -> Result<Option<(std::path::PathBuf, bool)>, Cause> {
         let mut st = NATIVE_STATE
             .get()
             .ok_or(Cause::IbusUnavailable)?
             .lock()
             .map_err(|_| Cause::IbusUnavailable)?;
         if let Some(root) = st.install.take() {
-            match std::fs::remove_file(root.join(".update/ibus-ready")) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Cause::from_io(&e)),
+            if root != deb_root() {
+                match std::fs::remove_file(root.join(".update/ibus-ready")) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Cause::from_io(&e)),
+                }
             }
             if st.retiring {
-                return Ok(Some(root));
+                return Ok(Some((root, st.kaeru_selected() == Some(true))));
             }
         }
         Ok(None)
@@ -1343,12 +1391,18 @@ mod native_ibus {
             let comp_add_engine = ffi.ibus_component_add_engine;
             let main_loop = ffi.ibus_main;
             #[cfg(target_os = "linux")]
-            let install = crate::admission::root();
+            let install = crate::admission::root().or_else(|| {
+                let exe = std::env::current_exe().ok()?;
+                (exe == std::path::Path::new(crate::admission::deb::IME))
+                    .then(|| deb_root().to_owned())
+            });
             #[cfg(target_os = "linux")]
             let timeout = ffi.g_timeout_add;
 
             let _ = NATIVE_STATE.set(Mutex::new(NativeDaemonState {
                 ffi,
+                #[cfg(target_os = "linux")]
+                bus: bus as usize,
                 connection: conn as usize,
                 engine_seq: 0,
                 #[cfg(target_os = "linux")]
@@ -1408,7 +1462,19 @@ mod native_ibus {
                 {
                     return Err(Cause::IbusRegistration);
                 }
-                crate::admission::registered(&root).map_err(|e| Cause::from_io(&e))?;
+                if std::env::var_os("KAERU_RESTORE_IBUS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                    let state = NATIVE_STATE.get().ok_or(Cause::IbusUnavailable)?
+                        .lock().map_err(|_| Cause::IbusUnavailable)?;
+                    if state.kaeru_selected().is_none() {
+                        // The factory can answer CreateEngine only after we enter the main loop.
+                        (state.ffi.select_engine)(
+                            bus, c"kaeru-ime".as_ptr(), 5000, std::ptr::null_mut(), None, std::ptr::null_mut(),
+                        );
+                    }
+                }
+                if root != deb_root() {
+                    crate::admission::registered(&root).map_err(|e| Cause::from_io(&e))?;
+                }
             }
             Ok(main_loop)
         }
@@ -1613,7 +1679,7 @@ mod native_ibus {
 }
 
 /// Returns the installation to relaunch only after an idle retirement.
-pub fn run_ibus_daemon_component(bridge: IbusBridge) -> Result<Option<std::path::PathBuf>, Cause> {
+pub fn run_ibus_daemon_component(bridge: IbusBridge) -> Result<Option<(std::path::PathBuf, bool)>, Cause> {
     let start = std::time::Instant::now();
     #[cfg(unix)]
     let result = native_ibus::start(bridge);

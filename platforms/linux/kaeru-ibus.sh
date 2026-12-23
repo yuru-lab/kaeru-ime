@@ -4,6 +4,17 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# A retiring system daemon re-enters here in its original desktop session.
+if [[ "$HERE" == /usr/lib/kaeru-ime && -e /var/lib/kaeru-ime/pending ]]; then
+  until [[ ! -e /var/lib/kaeru-ime/pending ]]; do
+    if (( SECONDS >= 300 )); then
+      echo "Kaeru IME: deb update still pending. Check package recovery before relaunching." >&2
+      exit 1
+    fi
+    sleep 0.2
+  done
+  exec "$HERE/kaeru-ibus.sh" "$@"
+fi
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/kaeru-ime"
 CFG_PATH="${KAERU_IME_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/kaeru-ime/config.json}"
 

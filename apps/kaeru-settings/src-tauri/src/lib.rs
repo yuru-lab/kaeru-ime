@@ -286,9 +286,8 @@ fn save_config(mut config: UserConfig, previous: UserConfig) -> Result<AppState,
     }
     sync_existing_packs(path, current.get(), &mut config);
     update_config(path, current.get(), &config)?;
-    #[cfg(target_os = "linux")]
     if !config.check_for_updates {
-        updates::linux::invalidate();
+        updates::discard_update_offer();
     }
     get_state()
 }
@@ -656,8 +655,7 @@ fn live_conversion_exit(args: &[std::ffi::OsString]) -> Option<i32> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(target_os = "linux")]
-    if let Err(error) = updates::linux::startup() {
+    if let Err(error) = updates::startup() {
         eprintln!("{error}");
         std::process::exit(1);
     }
@@ -666,14 +664,13 @@ pub fn run() {
         std::process::exit(code);
     }
     let builder = tauri::Builder::default();
-    #[cfg(target_os = "linux")]
     let builder = builder.on_page_load(|_, payload| {
         use std::sync::atomic::{AtomicBool, Ordering};
         static LOADED: AtomicBool = AtomicBool::new(false);
         if payload.event() == tauri::webview::PageLoadEvent::Started
             && LOADED.swap(true, Ordering::SeqCst)
         {
-            updates::linux::invalidate();
+            updates::discard_update_offer();
         }
     });
     builder
