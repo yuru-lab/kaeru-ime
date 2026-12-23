@@ -792,7 +792,8 @@ function updateReleaseButton() {
   if (!link) return;
   link.disabled = openingRelease;
   link.setAttribute("aria-busy", String(openingRelease));
-  link.textContent = openingRelease ? "公式ページを開いています…" : "アップデート";
+  if (openingRelease) link.setAttribute("aria-label", "公式ページを開いています…");
+  else link.removeAttribute("aria-label");
 }
 
 async function openReleasePage() {

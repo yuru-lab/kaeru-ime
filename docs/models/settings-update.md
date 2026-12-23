@@ -54,7 +54,7 @@ stateDiagram-v2
 | Loading | Startup reads on | Checking | Start command. Repeated calls, disabled or inaccessible settings cannot send a request |
 | Checking | Reply has a newer stable version and the preference is still on | Notice | Insert notice without rebuilding the form |
 | Checking | Other reply, including timeout, invalid response or failure | Quiet | No version claim |
-| Notice | Activate link | Opening | Ask the OS to open the fixed release page once. Show a spinner only while the launch is pending. |
+| Notice | Activate link | Opening | Ask the OS to open the fixed release page once. Show a spinner inside the same button without moving the surrounding settings while launch is pending. |
 | Opening | Duplicate activation or navigation | Opening | Keep the link disabled across renders. |
 | Opening | Launch finishes | Notice | Enable the link again. Report launch errors. |
 | Opening | Save or refresh reads off | Quiet | Discard the notice and any late result. |

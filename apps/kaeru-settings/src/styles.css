@@ -57,10 +57,10 @@ main > section:not(.group) { margin-top: 28px }
 [data-theme=dark] #update .tools { background: #1d304a; border-color: #344d70 }
 #update strong { font-size: 1.08rem; overflow-wrap: anywhere }
 #releases { padding: 10px 18px; border-radius: 10px }
-#releases:disabled { opacity: 1; white-space: normal; cursor: progress }
+#releases:disabled { position: relative; opacity: 1; color: transparent; cursor: progress }
 #releases:disabled::before {
-  content: ""; display: inline-block; width: .85em; height: .85em; margin-right: .55em;
-  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; vertical-align: -.12em;
+  content: ""; position: absolute; inset: 0; margin: auto; width: 1em; height: 1em; color: white;
+  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
 }
 @media (prefers-reduced-motion: no-preference) {
   #releases:disabled::before { animation: spin .8s linear infinite }

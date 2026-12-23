@@ -47,8 +47,14 @@ try {
     $("#releases").getAttribute("role") === "link" && $("#releases").title.includes("公式リリースページ") &&
     $("#releases").getAttribute("aria-description") === $("#releases").title,
     "The only action must identify the official release page as its destination");
+  const frame = document.querySelector("iframe");
+  frame.width = "720";
+  const height = () => $("#update").getBoundingClientRect().height;
+  const beforeOpening = height();
   $("#releases").click();
   await tick();
+  check(height() === beforeOpening,
+    "Opening the release page shifted the notice from " + beforeOpening + " to " + height() + "px");
   check($("#releases").disabled && $("#releases").getAttribute("aria-busy") === "true",
     "Opening the official page must mark the action busy");
   $("nav [value=settings]").click();
