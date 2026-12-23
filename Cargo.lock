@@ -1974,6 +1974,7 @@ dependencies = [
  "tauri-build",
  "tempfile",
  "ureq",
+ "winreg",
 ]
 
 [[package]]

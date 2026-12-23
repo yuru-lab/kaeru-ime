@@ -44,4 +44,12 @@ if ($PurgeData) {
     }
 }
 
+$Key = "HKLM:\SOFTWARE\KaeruIME"
+if ((Test-Path $Key) -and -not (Test-Path $InstallDir)) {
+    $Record = (Get-ItemProperty -LiteralPath $Key).Installation | ConvertFrom-Json
+    if ($Record.channel -eq "WindowsZip" -and $Record.root -eq $InstallDir) {
+        Remove-ItemProperty -LiteralPath $Key -Name Installation
+    }
+}
+
 Write-Host "[OK] Kaeru IME uninstalled cleanly."

@@ -1,4 +1,5 @@
 # Post-install hook executed by KaeruIME-Setup-x64.exe (Inno Setup)
+param([string]$Version)
 $ErrorActionPreference = "Stop"
 
 $InstallDir = $PSScriptRoot
@@ -12,9 +13,9 @@ $LegacyModel = Join-Path $env:LOCALAPPDATA "KaeruIME\models\kaeru-large-Q5_K_M.g
 & icacls.exe $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)" "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
 
 # 2. Register COM / Windows 11 TSF Japanese IME profile
-& regsvr32.exe /s $DllPath
-if ($LASTEXITCODE -ne 0) {
-    throw "regsvr32 failed with exit code $LASTEXITCODE"
+$Registration = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -ArgumentList '/s', "`"$DllPath`"" -Wait -PassThru
+if ($Registration.ExitCode -ne 0) {
+    throw "TSF registration exited with $($Registration.ExitCode), expected 0. Check administrator access and retry the original installer."
 }
 
 # 3. Add Kaeru IME to Windows 11 Win+Space language list
@@ -48,3 +49,4 @@ if (-not (Test-Path $ModelDst)) {
 # Re-apply read permissions after downloading model
 & icacls.exe $ModelDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
 
+& (Join-Path $InstallDir "install-identity.ps1") -Channel WindowsSetup -Root $InstallDir -Version $Version

@@ -21,3 +21,11 @@ try {
 if (Test-Path $DllPath) {
     & regsvr32.exe /u /s $DllPath
 }
+
+$Key = "HKLM:\SOFTWARE\KaeruIME"
+if (Test-Path $Key) {
+    $Record = (Get-ItemProperty -LiteralPath $Key).Installation | ConvertFrom-Json
+    if ($Record.channel -eq "WindowsSetup" -and $Record.root -eq $InstallDir) {
+        Remove-ItemProperty -LiteralPath $Key -Name Installation
+    }
+}
