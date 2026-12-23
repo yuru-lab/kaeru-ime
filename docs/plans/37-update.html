@@ -10,17 +10,23 @@
 body{height:100dvh;display:grid;grid-template-rows:minmax(0,1fr) auto}
 #app{height:100%;min-height:0}
 nav button:disabled{cursor:default;opacity:.76}
-#update{--ink:var(--accent);background:#eef5ff;border:1px solid #cfe1ff;padding:18px;display:flex;align-items:center;gap:14px;min-height:82px}
+#slot{display:grid;grid-template-rows:1fr}
+#slot>div{overflow:hidden}
+#slot[inert]{grid-template-rows:0fr;opacity:0}
+@media(prefers-reduced-motion:no-preference){
+ #slot[inert]{transition:opacity .15s,grid-template-rows .3s ease .12s}
+}
+#update{--ink:var(--accent);background:#eef5ff;border:1px solid #cfe1ff;padding:12px 18px;display:flex;align-items:center;gap:14px;min-height:calc(3.5rem + 26px)}
 [data-theme="dark"] #update{background:#1d304a;border-color:#344d70}
 #update[data-state=done]{--ink:#167044;background:#edf9f1;border-color:#c6e8d0}
 [data-theme="dark"] #update[data-state=done]{--ink:#79dfaa;background:#183829;border-color:#2e6045}
 #update[data-state=error]{--ink:var(--danger);background:#fff4ee;border-color:#f3d7c6}
 [data-theme="dark"] #update[data-state=error]{background:#402b25;border-color:#684235}
 #update h2{margin:0;font-size:1.08rem;line-height:1.5}
-#update small{margin-top:4px;line-height:1.55}
+#update small{margin-top:2px;line-height:1.5}
 #update small:empty{display:none}
 #action{flex:none;margin-left:auto;padding:10px 18px;border-radius:10px}
-#percent{margin-left:auto;color:var(--ink);font-variant-numeric:tabular-nums;font-weight:600}
+#percent{margin-left:auto;min-width:4.5ch;text-align:right;color:var(--ink);font-variant-numeric:tabular-nums;font-weight:600}
 #update:is([data-state=busy],[data-state=switching])::before{
  content:"";flex:none;width:22px;height:22px;border:3px solid var(--ink);border-right-color:transparent;
  border-radius:50%;animation:spin .8s linear infinite
@@ -33,17 +39,20 @@ footer select,footer button{border:1px solid var(--edge);background:var(--bg);te
 footer span{color:var(--muted)}
 footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
 @media(max-width:840px){
- #update{padding:14px;gap:0 10px}
+ #update{padding-inline:14px;gap:10px}
  #update h2{font-size:1rem}
  #action{padding:9px 12px}
 }
 @media(max-width:700px){
  footer{gap:6px;padding:8px}
  footer span{width:100%;text-align:center}
- #update:is([data-state=offer],[data-state=error]){align-items:start;flex-direction:column}
- #action{margin:12px 0 0}
  main{padding:16px}
  nav button:disabled{display:none}
+}
+@media(max-width:480px){
+ #update{min-height:calc(6.5rem + 36px)}
+ #update:is([data-state=offer],[data-state=error]){align-items:start;justify-content:center;flex-direction:column}
+ #action{margin:0}
 }
 </style>
 <div id="app">
@@ -60,11 +69,13 @@ footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
   </aside>
   <main>
     <h1>入力と変換</h1>
+    <div id="slot"><div>
     <div class="group" id="update">
       <div role="status" aria-atomic="true"><h2 id="status"></h2><small id="detail"></small></div>
       <button id="action" class="primary"></button>
       <span id="percent" role="progressbar" aria-label="ダウンロードの進み具合" hidden></span>
     </div>
+    </div></div>
     <div class="group">
       <label class="setting"><span>Private<small>オンにすると、学習データを使わず、新しい入力からも学習しません。</small></span>
         <input type="checkbox" role="switch" aria-label="Private"></label>
@@ -106,7 +117,7 @@ if (location.hash === "#linux-deb") platform.selectedIndex = 4;
 if (location.hash === "#linux-archive") platform.selectedIndex = 5;
 function show(state, title, label = "", detail = "") {
   $("#update").dataset.state = state;
-  for (const section of document.querySelectorAll("main > :not(#update, h1)")) {
+  for (const section of document.querySelectorAll("main > :not(#slot, h1)")) {
     section.inert = state === "switching";
   }
   $("#status").textContent = title;
@@ -118,7 +129,7 @@ function show(state, title, label = "", detail = "") {
 }
 function offer() {
   clearTimeout(timer);
-  $("#update").hidden = false;
+  $("#slot").inert = false;
   $("#bootstrap").hidden = platform.selectedIndex < 4;
   needsCurrent = !$("#bootstrap").hidden && $("#first").checked;
   show("offer", "Kaeru IME 0.2.10 が利用できます", "アップデート");
@@ -128,7 +139,7 @@ function restart() {
   timer = setTimeout(() => {
     show("done", "Kaeru IME 0.2.10 に更新しました", "", platform.selectedIndex < 2
       ? "開いていたアプリは、開き直すと新版に切り替わります。" : "");
-    timer = setTimeout(() => { $("#update").hidden = true; }, 2500);
+    timer = setTimeout(() => { $("#slot").inert = true; }, 2500);
   }, 1400);
 }
 function install() {
@@ -138,7 +149,7 @@ function install() {
     show("switching", "以前の版に戻しています…");
     timer = setTimeout(() => {
       needsCurrent = false;
-      show("error", "以前の版に戻しました", "0.2.10 への更新を再試行");
+      show("error", "以前の版に戻しました", "0.2.10 への更新を再試行", "新版で変換できませんでした。");
     }, 1600);
   }, 1200);
 }

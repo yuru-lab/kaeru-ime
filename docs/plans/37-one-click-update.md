@@ -25,6 +25,8 @@ consent when required. If composing, wait for the user to finish or cancel.
 After verification, installation and a successful startup check, automatically
 [restart Kaeru IME and Settings](37-ui/restart.png) in the same session.
 [Confirm success](37-ui/done.png) briefly and clear the notice automatically.
+Reserve space for two lines throughout so the settings below stay in place.
+Collapse the notice smoothly unless reduced motion is enabled.
 No second app confirmation, OS reboot or forced input commit.
 On Windows, explain that applications still using the old DLL must reopen to pick
 up the change. Never close another application.
