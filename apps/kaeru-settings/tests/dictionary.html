@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<!-- npm run dev, then open /tests/dictionary.html. Synthetic settings only. -->
+<div id="app"><aside><nav></nav></aside><main></main></div>
+<div id="toast"></div>
+<output></output>
+<script type="module">
+import { mockIPC } from "@tauri-apps/api/mocks";
+const $ = selector => document.querySelector(selector);
+const all = selector => [...document.querySelectorAll(selector)];
+const equal = (actual, expected, message) => {
+  if (actual !== expected) throw Error(message + ": expected " + expected + ", got " + actual);
+};
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+async function click(selector) {
+  if (!$(selector)) throw Error("Missing control " + selector + " in " + $("h1").textContent);
+  $(selector).click();
+  await tick();
+}
+function input(selector, value, event = "input") {
+  $(selector).value = value;
+  $(selector).dispatchEvent(new Event(event, { bubbles: true }));
+}
+const search = value => input("input[type=search]", value);
+const choose = value => input("#word select", value, "change");
+const submit = () => click("#word [type=submit]");
+const words = Array.from({ length: 1000 }, (_, i) => ({
+  reading: "よみ" + i, surface: "単語" + i, ...(i < 12 ? {} : { group: i < 112 ? "仕事" : "人名" })
+}));
+let config = { private_enabled: false, user_dictionary: words, dict_packs: [], style_profiles: [] };
+let suggestions = [{ reading: "かえる", surface: "蛙" }];
+let writes = 0, conflicts = 0, fail = false, offline = false, imports, approved, delayed;
+const snapshot = () => ({ config: structuredClone(config), installed_assets: [] });
+mockIPC((cmd, args) => {
+  if (cmd === "update_status") return null;
+  if (cmd === "get_state") return snapshot();
+  if (cmd === "get_suggestions") {
+    if (offline) throw Error("一時的な候補取得エラー");
+    return suggestions;
+  }
+  if (JSON.stringify(args.previous) !== JSON.stringify(config)) {
+    conflicts++;
+    throw Error("別画面で更新済み");
+  }
+  if (cmd === "import_tsv") { imports = args; return 0 }
+  if (cmd === "approve_suggestion") {
+    approved = args;
+    suggestions = [];
+    return snapshot();
+  }
+  if (cmd !== "save_config") throw Error("Unexpected IPC " + cmd);
+  config = args.config;
+  writes++;
+  if (delayed) return new Promise((resolve, reject) => {
+    delayed = () => fail ? reject(Error("書込後の読込失敗")) : resolve(snapshot());
+  });
+  return snapshot();
+});
+try {
+  await import("../src/main.ts");
+  await tick();
+  await click("nav [value=dict]");
+  equal(all("summary").length, 3, "Group all 1,000 words by dictionary, including legacy words");
+  equal(all("details[open]").length, 0, "Multiple dictionaries start closed");
+  await click('[data-group=""] summary');
+  await click('[data-group="仕事"] summary');
+  equal(all("details[open] tbody tr").length, 6, "Two open previews show three rows each");
+  search("単語1");
+  equal(all("details[open]").length, 3, "Open matches in every dictionary");
+  $("main").scrollTop = 80;
+  const before = $("main").scrollTop;
+  await click('[data-group="仕事"] [data-more]');
+  equal($("h1").textContent, "仕事", "Enter the selected dictionary");
+  equal($("input[type=search]").value, "単語1", "Carry search to detail");
+  search("");
+  equal(all("tbody tr").length, 10, "Detail shows ten entries");
+  equal(all("#dictionary-page option").length, 10, "100 words need 10 pages");
+  await click("#new-word");
+  equal(document.activeElement, $("#word [name=surface]"), "Focus the spelling first");
+  input("#word [name=reading]", "あまがえる");
+  offline = true;
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  offline = false;
+  equal($("#word [name=reading]")?.value, "あまがえる", "Keep registration drafts on suggestion failure");
+  equal($("#word select").value, "仕事", "Default to the current dictionary");
+  $("#word input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  equal(document.activeElement, $("#new-word"), "Escape returns focus to registration");
+  input("#dictionary-page", "9", "change");
+  equal($("tbody b").textContent, "単語102", "Jump to page ten");
+  await click("#back");
+  equal($("main").scrollTop, before, "Restore initial scroll");
+  equal($("input[type=search]").value, "単語1", "Restore original search");
+  search("");
+  equal(all("details[open]").length, 2, "Restore expansion after clearing search");
+  await click('[data-group="仕事"] [data-more]');
+  await click('[aria-label="次のページ"]');
+  await click("[data-move]");
+  choose("人名");
+  await submit();
+  equal($("#toast").textContent, "単語を移動しました", "Keep dictionary names out of persistent notices");
+  equal(config.user_dictionary[22].group, "人名", "Move page two's first entry by original index");
+  equal(config.user_dictionary.map(w => w.surface).join(), words.map(w => w.surface).join(), "Move preserves priority");
+  await click("[data-delete]");
+  equal(writes, 1, "Deletion requires confirmation");
+  await submit();
+  equal(config.user_dictionary[23].surface, "単語24", "Delete the next entry, not the moved one");
+  equal(config.user_dictionary.length, 999, "Delete exactly one");
+  await click("[data-delete]");
+  config = { ...config, user_dictionary: config.user_dictionary.slice(1) };
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  await submit();
+  equal(conflicts, 1, "Use the original snapshot during confirmation");
+  equal(config.user_dictionary.length, 998, "Reject stale deletion");
+  equal($("#toast").textContent.includes("再試行"), true, "Guide recovery after conflict");
+  fail = delayed = true;
+  await click("[data-delete]");
+  await submit();
+  $("input[type=search]").focus();
+  search("単語24");
+  delayed();
+  await tick();
+  fail = delayed = false;
+  equal($("#toast").textContent.includes("書込後の読込失敗"), true, "Explain a failed save after search replaces the form");
+  equal(all("tbody b").some(word => word.textContent === "単語24"), false, "Reconcile even with focused search");
+  search("");
+  await click('[aria-label="次のページ"]');
+  equal($("tbody b").textContent, "単語25", "Refresh after a reported failure that already wrote the deletion");
+  await click("#new-word");
+  input("#word [name=reading]", "よみ22");
+  input("#word [name=surface]", "単語22");
+  await submit();
+  equal(writes, 3, "Reject duplicate across groups");
+  input("#word [name=reading]", "てすと");
+  input("#word [name=surface]", "テスト");
+  choose("未分類");
+  input("#word [name=newGroup]", "あ".repeat(25));
+  await submit();
+  equal(writes, 3, "Reject names longer than 24 characters");
+  input("#word [name=newGroup]", "図鑑<虫>");
+  await submit();
+  equal($("h1").textContent, "図鑑<虫>", "Display a new dictionary name as text");
+  await click("#batch");
+  input("#word textarea", "かえる,蛙");
+  await submit();
+  equal(imports.group, "図鑑<虫>", "Batch registration keeps the selected group");
+  equal(imports.tsv, "かえる,蛙", "Use existing import parser");
+  await click("#back");
+  input("[data-suggestion] select", "仕事", "change");
+  await click("[data-suggestion] button");
+  equal(approved.group, "仕事", "Approve a suggestion into the chosen dictionary");
+  equal($("[data-suggestion]"), null, "Clear approved suggestion");
+  await click("#batch");
+  choose("人名");
+  const transfer = new DataTransfer();
+  transfer.items.add(new File(["みず,水"], "file.csv"));
+  const file = $("#word input[type=file]");
+  file.files = transfer.files;
+  let finish;
+  file.files[0].text = () => new Promise(resolve => { finish = resolve });
+  await submit();
+  config = { ...config, user_dictionary: words.slice(0, 12) };
+  finish("みず,水");
+  await tick();
+  equal(conflicts, 2, "File import compares the settings from before file reading began");
+  equal(imports.tsv, "かえる,蛙", "A stale file must not reach the import parser");
+  config = { ...config, private_enabled: true };
+  await click("nav [value=dict]");
+  equal(all("details[open]").length, 1, "Auto-open the only dictionary");
+  equal($("[data-suggestion]"), null, "Do not show suggestions under Private");
+  await click("[data-move]");
+  equal($("#word [name=newGroup]").disabled, false, "Offer immediate naming when no other dictionary exists");
+  input("#word [name=newGroup]", "新規");
+  await submit();
+  equal(config.user_dictionary[0].group, "新規", "Move a legacy word to a new dictionary");
+  equal(all("[data-group]").length, 2, "Show both dictionaries after a move");
+  await click('[data-group="新規"] [data-delete]');
+  delayed = true;
+  await submit();
+  await click("nav [value=input]");
+  delayed();
+  await tick();
+  equal($("h1").textContent, "入力と変換", "A late save cannot reopen the dictionary");
+  await click("nav [value=dict]");
+  equal($('[data-group="新規"]'), null, "Do not keep a dictionary after removing its last word");
+  $("output").textContent = "PASS";
+} catch (error) {
+  $("output").textContent = "FAIL " + error;
+  throw error;
+}
+</script>
+</html>

@@ -264,11 +264,30 @@ fn visible_config(config: &UserConfig) -> UserConfig {
     visible
 }
 
-#[tauri::command]
-fn save_config(mut config: UserConfig, previous: UserConfig) -> Result<AppState, String> {
+fn unchanged_config(previous: UserConfig) -> Result<UserConfigHandle, String> {
     let current = config_handle()?;
     if visible_config(current.get()) != previous {
         return Err(CHANGED.into());
+    }
+    Ok(current)
+}
+
+fn validate_group(group: &str) -> Result<(), String> {
+    if group == "未分類"
+        || group.trim() != group
+        || group.chars().count() > 24
+        || group.chars().any(char::is_control)
+    {
+        return Err("辞書名を保存できません。「未分類」は予約名です。前後の空白と制御文字を除き、24文字以内で指定してください。".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn save_config(mut config: UserConfig, previous: UserConfig) -> Result<AppState, String> {
+    let current = unchanged_config(previous)?;
+    for entry in &config.user_dictionary {
+        validate_group(&entry.group)?;
     }
     let path = current.path().ok_or(NO_CONFIG)?;
     for pack in &mut config.dict_packs {
@@ -329,10 +348,15 @@ fn approve_suggestion(
     original: UserDictEntry,
     reading: String,
     surface: String,
+    group: String,
+    previous: UserConfig,
 ) -> Result<AppState, String> {
-    let (path, handle) = learning_profile()?;
+    validate_group(&group)?;
+    let handle = unchanged_config(previous)?;
+    let path = handle.path().ok_or(NO_CONFIG)?;
     let mut cfg = handle.get().clone();
     let item = UserDictEntry {
+        group,
         reading: reading.trim().to_string(),
         surface: surface.trim().to_string(),
     };
@@ -346,9 +370,13 @@ fn approve_suggestion(
     {
         return Err(CHANGED.into());
     }
-    if !cfg.user_dictionary.contains(&item) {
+    if !cfg
+        .user_dictionary
+        .iter()
+        .any(|e| e.reading == item.reading && e.surface == item.surface)
+    {
         cfg.user_dictionary.insert(0, item);
-        update_config(&path, handle.get(), &cfg)?;
+        update_config(path, handle.get(), &cfg)?;
     }
     config_handle()?
         .with_learning(|p| learning::dismiss_suggestion(p, &original.reading, &original.surface))
@@ -366,27 +394,36 @@ fn dismiss_suggestion(original: UserDictEntry) -> Result<AppState, String> {
 }
 
 #[tauri::command]
-fn import_tsv(tsv: String) -> Result<usize, String> {
-    let handle = config_handle()?;
+fn import_tsv(tsv: String, group: String, previous: UserConfig) -> Result<usize, String> {
+    validate_group(&group)?;
+    let handle = unchanged_config(previous)?;
     let mut cfg = handle.get().clone();
-    let added = add_entries(&mut cfg, &tsv);
-    update_config(handle.path().ok_or(NO_CONFIG)?, handle.get(), &cfg)?;
+    let added = add_entries(&mut cfg, &tsv, &group);
+    if added > 0 {
+        update_config(handle.path().ok_or(NO_CONFIG)?, handle.get(), &cfg)?;
+    }
     Ok(added)
 }
 
-fn add_entries(cfg: &mut UserConfig, tsv: &str) -> usize {
-    let mut added = 0usize;
-    for entry in parse_dictionary_text(tsv) {
-        if !cfg
-            .user_dictionary
-            .iter()
-            .any(|e| e.reading == entry.reading && e.surface == entry.surface)
-        {
-            cfg.user_dictionary.insert(0, entry);
-            added += 1;
+fn add_entries(cfg: &mut UserConfig, tsv: &str, group: &str) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for entry in &cfg.user_dictionary {
+        seen.insert((&entry.reading, &entry.surface));
+    }
+    let parsed = parse_dictionary_text(tsv);
+    let mut added = Vec::new();
+    for entry in &parsed {
+        if seen.insert((&entry.reading, &entry.surface)) {
+            added.push(UserDictEntry {
+                group: group.into(),
+                ..entry.clone()
+            });
         }
     }
-    added
+    let count = added.len();
+    // The last imported word has always had the highest registration priority.
+    cfg.user_dictionary.splice(..0, added.into_iter().rev());
+    count
 }
 
 #[tauri::command]
@@ -759,6 +796,28 @@ mod tests {
     }
 
     #[test]
+    fn importing_preserves_group_and_order_across_duplicates() {
+        for bad in ["未分類", " 仕事", "人名 ", "例\n語", &"あ".repeat(25)] {
+            assert!(
+                validate_group(bad).is_err(),
+                "Rejected name accepted: {bad:?}"
+            );
+        }
+        let mut cfg = UserConfig::default();
+        assert_eq!(add_entries(&mut cfg, "はし,橋", ""), 1);
+        assert_eq!(
+            add_entries(&mut cfg, "はし,橋\nはし,箸\nはし,端\nはし,箸", "仕事"),
+            2
+        );
+        assert_eq!(
+            dictionary_tsv(&cfg),
+            "はし\t端\t名詞\nはし\t箸\t名詞\nはし\t橋\t名詞"
+        );
+        assert_eq!(cfg.user_dictionary[0].group, "仕事");
+        assert_eq!(cfg.user_dictionary[2].group, "");
+    }
+
+    #[test]
     fn private_denies_learning_commands_and_keeps_personal_data_out_of_app_state() {
         let _guard = ENV_LOCK.lock().unwrap();
         let dir =
@@ -799,14 +858,22 @@ mod tests {
         cfg.show_candidates_on_second_space = false;
         cfg.zero_query_prediction_enabled = false;
         cfg.user_dictionary.push(UserDictEntry {
+            group: String::new(),
             reading: "ゆう".into(),
             surface: "悠佑".into(),
         });
         assert_eq!(
-            add_entries(&mut cfg, "せいりゅう\t聖竜\t名詞\nゆう\t悠佑\t名詞\n"),
+            add_entries(
+                &mut cfg,
+                "せいりゅう\t聖竜\t名詞\nゆう\t悠佑\t名詞\n",
+                "仕事"
+            ),
             1
         );
-        assert_eq!(add_entries(&mut cfg, "よみ,表記\nかえる,Kaeru IME\n"), 1);
+        assert_eq!(
+            add_entries(&mut cfg, "よみ,表記\nかえる,Kaeru IME\n", ""),
+            1
+        );
         let roundtrip: UserConfig =
             serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert_eq!(roundtrip, cfg);
@@ -852,6 +919,7 @@ mod tests {
         let mut config = UserConfig::default();
         config.dict_packs.push(kaeru_ime::config::DictPackSource {
             entries: vec![UserDictEntry {
+                group: String::new(),
                 reading: "かえる".into(),
                 surface: "蛙".into(),
             }],
@@ -975,22 +1043,43 @@ mod tests {
         let suggestions = get_suggestions().unwrap();
         assert_eq!(suggestions.len(), 1);
         let original = UserDictEntry {
+            group: String::new(),
             reading: suggestions[0].reading.clone(),
             surface: suggestions[0].surface.clone(),
         };
-        let approved = approve_suggestion(original, "ゆう".into(), "悠佑".into()).unwrap();
+        let approved = approve_suggestion(
+            original,
+            "ゆう".into(),
+            "悠佑".into(),
+            "人名".into(),
+            get_state().unwrap().config,
+        )
+        .unwrap();
         assert!(get_suggestions().unwrap().is_empty());
         assert!(approved
             .config
             .user_dictionary
             .iter()
-            .any(|e| e.reading == "ゆう" && e.surface == "悠佑"));
+            .any(|e| e.reading == "ゆう" && e.surface == "悠佑" && e.group == "人名"));
         assert_eq!(
-            import_tsv("せいりゅう\t聖竜\t名詞\nゆう\t悠佑\t名詞\n".into()).unwrap(),
+            import_tsv(
+                "せいりゅう\t聖竜\t名詞\nゆう\t悠佑\t名詞\n".into(),
+                "仕事".into(),
+                approved.config.clone(),
+            )
+            .unwrap(),
             1
         );
+        assert!(import_tsv("てすと,試験".into(), "".into(), approved.config).is_err());
+        let mut current = get_state().unwrap().config;
+        assert_eq!(current.user_dictionary[0].group, "仕事");
+        assert_eq!(current.user_dictionary[1].group, "人名");
+        let stale = current.clone();
+        current.user_dictionary[0].group = "固有名詞".into();
+        save_config(current.clone(), stale.clone()).unwrap();
+        assert!(save_config(stale.clone(), stale).is_err());
         assert_eq!(
-            import_tsv("よみ,表記\nかえる,Kaeru IME\n".into()).unwrap(),
+            import_tsv("よみ,表記\nかえる,Kaeru IME\n".into(), "".into(), current).unwrap(),
             1
         );
         let exported = export_tsv().unwrap();

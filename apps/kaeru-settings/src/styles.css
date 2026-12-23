@@ -166,3 +166,47 @@ main:has(#reset-learning) h1 { margin-bottom: 6px }
 main:has(#reset-learning) > p { margin-block: 0 20px }
 main:has(#reset-learning) :is(th, td):nth-child(3) { text-align: right; white-space: nowrap }
 main:has(#reset-learning) :is(th, td):nth-child(4) { min-width: 7em }
+
+main > header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 22px }
+header h1 { flex: 1 1 7em; margin: 0; overflow-wrap: anywhere }
+.link { border: 0; color: var(--accent); font-size: .85rem; padding: 6px 7px }
+.link.danger { color: var(--danger) }
+#back { display: block; width: 100%; text-align: left; padding: 0 0 10px }
+#dictionary > label { display: block; position: relative }
+#dictionary svg { width: 19px; height: 19px; stroke: currentColor; stroke-width: 1.9; stroke-linejoin: round; stroke-linecap: round; fill: none; flex: none }
+#dictionary > label svg { position: absolute; left: 13px; top: 50%; transform: translateY(-50%); color: var(--muted) }
+#dictionary input[type=search] { padding: 10px 10px 10px 40px; margin: 0; border-radius: 10px }
+#dictionary .pager { font-size: .85rem; font-variant-numeric: tabular-nums; margin: 12px 2px 8px }
+#dictionary .pager div { display: flex; align-items: center; gap: 6px }
+#dictionary .pager [data-page] { padding: 0 10px; font-size: 22px; line-height: 1.3 }
+#dictionary-page { font-size: inherit; min-height: 0; padding: 5px 8px; max-width: none }
+#dictionary .group { margin-bottom: 10px }
+#dictionary summary { display: flex; align-items: center; list-style: none; gap: 10px; padding: 14px var(--inset); margin-inline: calc(-1 * var(--inset)); border-radius: 13px; min-height: 52px; overflow-wrap: anywhere }
+#dictionary summary:hover { background: var(--hover) }
+#dictionary summary::-webkit-details-marker { display: none }
+#dictionary summary svg:first-child { color: var(--muted); width: 15px }
+#dictionary summary svg+svg { color: var(--accent); width: 20px; height: 20px; stroke-width: 1.7 }
+#dictionary details[open] summary svg:first-child { transform: rotate(90deg) }
+#dictionary summary span { margin-left: auto; font-size: .85rem; font-weight: 500; color: var(--muted); white-space: nowrap }
+#dictionary details table { border-top: 1px solid var(--line) }
+#dictionary td { padding: 5px 2px }
+#dictionary th { font-size: .8rem; padding: 7px 2px }
+#dictionary th:first-child { width: 38% }
+#dictionary [data-more] { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; border-radius: 0; border-top: 1px solid var(--line); padding-block: 11px; font-size: .9rem }
+#dictionary [data-more] svg { width: 14px }
+#dictionary td[colspan] { text-align: left; white-space: normal }
+#word, [data-suggestion] { gap: 10px; align-items: end }
+#word > :is(div, strong, .wide) { flex-basis: 100%; overflow-wrap: anywhere }
+#word > div { display: flex; gap: 8px; justify-content: flex-end }
+#word label:not([hidden]), [data-suggestion] label:not([hidden]) { display: grid; gap: 5px; flex: 1 1 130px; font-size: .85rem; font-weight: 550; min-width: 0 }
+#word label.wide, #word[data-trigger=new-word] label { flex-basis: 100% }
+#word[data-trigger=new-word] label { grid-template-columns: 7.5em 1fr; align-items: center }
+#dictionary #word { padding: 0; margin: 5px 0 }
+#word :is(input, textarea, select), [data-suggestion] label :is(input, select), #dictionary-page {
+  font: inherit; font-weight: 400; text-align: left; text-align-last: left; color: var(--text); background: var(--bg);
+  border: 1px solid var(--edge); border-radius: 8px; min-width: 0; max-width: 100%;
+}
+#word :is(input, textarea, select), [data-suggestion] label :is(input, select) { font-size: 1rem; width: 100%; padding: 8px 10px }
+@media (pointer: coarse) {
+  #dictionary :is(button, select), #word :is(input, select, button) { min-width: 44px; min-height: 44px }
+}

@@ -543,6 +543,7 @@ fn registration_beats_learning_and_style_across_conversion_and_prediction() {
     let mut cfg = crate::config::UserConfig {
         private_enabled: false,
         user_dictionary: vec![crate::config::UserDictEntry {
+            group: "食器".into(),
             reading: "ハシ".into(),
             surface: "箸".into(),
         }],

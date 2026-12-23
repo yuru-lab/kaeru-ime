@@ -604,10 +604,12 @@ fn live_prediction_tab_select_and_user_dictionary() {
         zero_query_prediction_enabled: false,
         user_dictionary: vec![
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "かえる".into(),
                 surface: "KaeruIME".into(),
             },
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "かえる".into(),
                 surface: "蛙".into(),
             },
@@ -685,6 +687,7 @@ fn tab_chain_bridge() -> IbusBridge {
         zero_query_prediction_enabled: true,
         private_enabled: false,
         user_dictionary: vec![crate::config::UserDictEntry {
+            group: String::new(),
             reading: "おつかれさまです".into(),
             surface: "お疲れ様です".into(),
         }],
@@ -853,10 +856,12 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
         zero_query_prediction_enabled: true,
         user_dictionary: vec![
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "おつかれさまです".into(),
                 surface: "お疲れ様です".into(),
             },
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "おつかれさまでした".into(),
                 surface: "おつかれさまでした".into(),
             },
@@ -888,10 +893,12 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
     let prefix_cfg = crate::config::UserConfig {
         user_dictionary: vec![
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "おつかれさまでした".into(),
                 surface: "おつかれさまでした".into(),
             },
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "おわりました。".into(),
                 surface: "終わりました。".into(),
             },
@@ -1241,10 +1248,12 @@ fn temp_ascii_english_tab_completion_and_ghost_mode() {
     let mut bridge = make_bridge(false);
     let dict = vec![
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "typescript".into(),
             surface: "TypeScript".into(),
         },
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "copilot".into(),
             surface: "Copilot".into(),
         },
@@ -1311,6 +1320,7 @@ fn temp_ascii_english_tab_completion_and_ghost_mode() {
 fn temp_ascii_uppercase_mixed_japanese_chip_tab_vs_enter() {
     let mut bridge = make_bridge(false);
     let dict = vec![crate::config::UserDictEntry {
+        group: String::new(),
         reading: "げんご".into(),
         surface: "言語".into(),
     }];
@@ -1369,14 +1379,17 @@ fn auto_ascii_url_path_command_mention_triggers_and_guards() {
     let mut bridge = make_bridge(false);
     let dict = vec![
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "example".into(),
             surface: "example-org".into(),
         },
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "kaeru".into(),
             surface: "kaeru-tool".into(),
         },
         crate::config::UserDictEntry {
+            group: String::new(),
             reading: "yu".into(),
             surface: "yuta".into(),
         },
@@ -1434,6 +1447,7 @@ fn auto_ascii_url_path_command_mention_triggers_and_guards() {
 fn zero_query_cursor_move_dismissal_via_surrounding_text() {
     let mut bridge = make_bridge(false);
     let dict = vec![crate::config::UserDictEntry {
+        group: String::new(),
         reading: "おつかれさまです".into(),
         surface: "お疲れ様です".into(),
     }];
@@ -1915,10 +1929,12 @@ fn short_reading_keeps_a_distinct_completion_before_neural_continuations() {
         live_conversion_enabled: false,
         user_dictionary: vec![
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "こんに".into(),
                 surface: "今に".into(),
             },
             crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "こんにちは".into(),
                 surface: "こんにちは".into(),
             },
@@ -2416,6 +2432,7 @@ fn zero_query_click_requires_a_visible_unexpired_row_and_cannot_replay() {
         zero_query_prediction_enabled: true,
         private_enabled: false,
         user_dictionary: vec![crate::config::UserDictEntry {
+            group: String::new(),
             reading: "おつかれさまです".into(),
             surface: "お疲れ様です".into(),
         }],
@@ -2691,6 +2708,7 @@ fn space_never_learns_a_completion_under_its_prefix() {
             private_enabled: false,
             prediction_enabled: true,
             user_dictionary: vec![crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "はしもと".into(),
                 surface: "橋本".into(),
             }],
@@ -2809,6 +2827,7 @@ fn private_scope_never_uses_registered_words_or_host_text_even_on_the_first_key(
         let config = crate::config::UserConfig {
             private_enabled: manual,
             user_dictionary: vec![crate::config::UserDictEntry {
+                group: String::new(),
                 reading: "はし".into(),
                 surface: "非公開の登録".into(),
             }],

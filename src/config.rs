@@ -11,6 +11,8 @@ use std::time::SystemTime;
 pub struct UserDictEntry {
     pub reading: String,
     pub surface: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -510,7 +512,11 @@ pub fn parse_dictionary_text(raw: &str) -> Vec<UserDictEntry> {
 
         if let Some((reading, surface)) = pair {
             if !reading.is_empty() && !surface.is_empty() {
-                out.push(UserDictEntry { reading, surface });
+                out.push(UserDictEntry {
+                    reading,
+                    surface,
+                    group: String::new(),
+                });
             }
         }
     }
@@ -931,6 +937,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dictionary_groups_keep_legacy_entries_and_registration_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let words = serde_json::json!([
+            {"reading":"はし", "surface":"箸"},
+            {"reading":"はし", "surface":"橋"}
+        ]);
+        fs::write(
+            &path,
+            serde_json::json!({"user_dictionary": words}).to_string(),
+        )
+        .unwrap();
+        let legacy = UserConfigHandle::load(Some(path.clone()), None);
+        let mut next = legacy.get().clone();
+        assert_eq!(serde_json::to_value(&next.user_dictionary).unwrap(), words);
+        let mut dictionary = crate::dictionary::Dictionary::demo();
+        dictionary.replace_user_entries(&next.dictionary_entries());
+        let before = dictionary.lookup("はし");
+        next.user_dictionary[1].group = "地名".into();
+        update_config(&path, legacy.get(), &next).unwrap();
+        let restored = UserConfigHandle::load(Some(path), None);
+        assert_eq!(restored.get().user_dictionary, next.user_dictionary);
+        dictionary.replace_user_entries(&restored.get().dictionary_entries());
+        assert_eq!(dictionary.lookup("はし"), before,
+            "Grouping changed homophone order after restart. Check dictionary_entries and registration order.");
+    }
+
+    #[test]
     fn parse_dictionary_supports_tsv_mozc_csv_and_sudachi() {
         let sample = "\u{feff}# comment\n\
             !MS-IME comment\n\
@@ -1102,6 +1136,7 @@ mod tests {
         let path = dir.path().join("config.json");
         let cfg = UserConfig {
             user_dictionary: vec![UserDictEntry {
+                group: "合成分類名".into(),
                 reading: "ひみつ".into(),
                 surface: "合成秘密語".into(),
             }],
@@ -1111,9 +1146,11 @@ mod tests {
         update_config(&path, &UserConfig::default().sanitized(), &cfg).unwrap();
         let bootstrap = fs::read_to_string(&path).unwrap();
         assert!(!bootstrap.contains("合成秘密語"));
+        assert!(!bootstrap.contains("合成分類名"));
         assert!(!bootstrap.contains("private_enabled"));
         let mut handle = UserConfigHandle::load(Some(path.clone()), None);
         assert_eq!(handle.get().user_dictionary[0].surface, "合成秘密語");
+        assert_eq!(handle.get().user_dictionary[0].group, "合成分類名");
         fs::remove_file(settings_path(&path)).unwrap();
         fs::write(&path, "{}").unwrap();
         assert!(handle.reload_if_changed());
