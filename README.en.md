@@ -20,7 +20,7 @@
 
 Choose **one** method for your OS. The installer sets up the dictionary and **Kaeru Large**.
 
-| OS | Requirements | After installation |
+| OS | System | Switch input |
 | --- | --- | --- |
 | macOS | Apple Silicon, macOS 14 or later | Select **Kaeru** in the input menu. |
 | Windows 11 | x64 | Press `Win + Space` and select **Kaeru IME**. |
@@ -51,12 +51,12 @@ curl -fsSL https://raw.githubusercontent.com/yuru-lab/kaeru-ime/main/install.sh 
 2. Under **Assets**, download one file for your OS.
 3. Follow the steps for that file.
 
-| OS | File | Steps |
-| --- | --- | --- |
-| Windows 11 | `KaeruIME-Setup-…-x64.exe` | Double-click the file and follow the installer prompts. |
-| Windows 11 | [`kaeru-ime-windows-x64.zip`][win] | Extract the ZIP and double-click `Install-KaeruIME.bat`. |
-| macOS / Linux | [`kaeru-ime-macos-arm64.tar.gz`][mac]<br>[`kaeru-ime-linux-x64.tar.gz`][linux] | Extract the archive and run the tar.gz command below. |
-| Linux | `kaeru-ime_…_amd64.deb` | Rename the file to `kaeru-ime.deb` and run the .deb command below. |
+| File | Steps |
+| --- | --- |
+| **Windows 11**<br>`KaeruIME-Setup-…-x64.exe` | Double-click the file and follow the installer prompts. |
+| **Windows 11**<br>[`kaeru-ime-windows-x64.zip`][win] | Extract the ZIP and double-click `Install-KaeruIME.bat`. |
+| **macOS / Linux**<br>[`kaeru-ime-macos-arm64.tar.gz`][mac]<br>[`kaeru-ime-linux-x64.tar.gz`][linux] | Extract the archive and run the tar.gz command below. |
+| **Linux**<br>`kaeru-ime_…_amd64.deb` | Rename the file to `kaeru-ime.deb` and run the .deb command below. |
 
 **tar.gz** — Run in the extracted folder.
 
@@ -90,9 +90,11 @@ Run the command for your OS from the repository root.
 
 In hiragana mode, try converting “はしをわたる” to “橋を渡る” (cross a bridge). These screenshots show Linux with IBus.
 
-| 1. Type `hashiwowataru` | 2. Convert with `Space` | 3. Confirm with `Enter` |
-| :---: | :---: | :---: |
-| ![Hiragana input はしをわたる](docs/images/ibus-reading.png) | ![橋を渡る with 橋を selected](docs/images/ibus-conversion.png) | ![Confirmed text 橋を渡る](docs/images/ibus-commit.png) |
+| Action | Text field |
+| --- | --- |
+| 1. Type `hashiwowataru` | ![Hiragana input はしをわたる](docs/images/ibus-reading.png) |
+| 2. Convert with `Space` | ![橋を渡る with 橋を selected](docs/images/ibus-conversion.png) |
+| 3. Confirm with `Enter` | ![Confirmed text 橋を渡る](docs/images/ibus-commit.png) |
 
 To convert as you type, open Kaeru Settings and select **ライブ変換** under **入力と変換**.
 

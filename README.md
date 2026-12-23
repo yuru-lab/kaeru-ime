@@ -51,12 +51,12 @@ curl -fsSL https://raw.githubusercontent.com/yuru-lab/kaeru-ime/main/install.sh 
 2. **Assets** からお使いの OS に合うファイルを1つダウンロードします。
 3. ファイルに応じて、表の手順でインストールします。
 
-| OS | ファイル | 手順 |
-| --- | --- | --- |
-| Windows 11 | `KaeruIME-Setup-…-x64.exe` | ダブルクリックし、画面の案内に従う |
-| Windows 11 | [`kaeru-ime-windows-x64.zip`][win] | 展開して `Install-KaeruIME.bat` をダブルクリック |
-| macOS / Linux | [`kaeru-ime-macos-arm64.tar.gz`][mac]<br>[`kaeru-ime-linux-x64.tar.gz`][linux] | 展開して下の tar.gz 用コマンドを実行 |
-| Linux | `kaeru-ime_…_amd64.deb` | `kaeru-ime.deb` に名前を変えて下の .deb 用コマンドを実行 |
+| ファイル | 手順 |
+| --- | --- |
+| **Windows 11**<br>`KaeruIME-Setup-…-x64.exe` | ダブルクリックし、画面の案内に従う |
+| **Windows 11**<br>[`kaeru-ime-windows-x64.zip`][win] | 展開して `Install-KaeruIME.bat` をダブルクリック |
+| **macOS / Linux**<br>[`kaeru-ime-macos-arm64.tar.gz`][mac]<br>[`kaeru-ime-linux-x64.tar.gz`][linux] | 展開して下の tar.gz 用コマンドを実行 |
+| **Linux**<br>`kaeru-ime_…_amd64.deb` | `kaeru-ime.deb` に名前を変えて下の .deb 用コマンドを実行 |
 
 **tar.gz**　展開したフォルダで実行します。
 
@@ -90,9 +90,11 @@ sudo apt install ./kaeru-ime.deb
 
 ひらがな入力で「はしをわたる」を「橋を渡る」に変換してみましょう。画面は Linux（IBus）の例です。
 
-| 1. `hashiwowataru` と入力 | 2. `Space` で変換 | 3. `Enter` で確定 |
-| :---: | :---: | :---: |
-| ![入力中の「はしをわたる」](docs/images/ibus-reading.png) | ![変換中の「橋を渡る」。「橋を」が選択された状態](docs/images/ibus-conversion.png) | ![確定した「橋を渡る」](docs/images/ibus-commit.png) |
+| 操作 | 入力欄 |
+| --- | --- |
+| 1. `hashiwowataru` と入力 | ![入力中の「はしをわたる」](docs/images/ibus-reading.png) |
+| 2. `Space` で変換 | ![変換中の「橋を渡る」。「橋を」が選択された状態](docs/images/ibus-conversion.png) |
+| 3. `Enter` で確定 | ![確定した「橋を渡る」](docs/images/ibus-commit.png) |
 
 入力しながら変換するには、設定の「入力と変換」で **ライブ変換** を選びます。
 
