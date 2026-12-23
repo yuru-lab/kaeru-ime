@@ -76,6 +76,7 @@ try {
   search("");
   equal(all("tbody tr").length, 10, "Detail shows ten entries");
   equal(all("#dictionary-page option").length, 10, "100 words need 10 pages");
+  equal($("#dictionary-page option:checked").textContent, "1/10", "Show the compact current/total page count");
   await click("#new-word");
   equal(document.activeElement, $("#word [name=surface]"), "Focus the spelling first");
   input("#word [name=reading]", "あまがえる");
@@ -88,6 +89,7 @@ try {
   $("#word input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   equal(document.activeElement, $("#new-word"), "Escape returns focus to registration");
   input("#dictionary-page", "9", "change");
+  equal($("#dictionary-page option:checked").textContent, "10/10", "Update the compact count on the last page");
   equal($("tbody b").textContent, "単語102", "Jump to page ten");
   await click("#back");
   equal($("main").scrollTop, before, "Restore initial scroll");

@@ -265,7 +265,7 @@ function dictionaryEntries() {
   const tools = detail && pages > 1 ? `<div>
     <button aria-label="前のページ" data-page="${detail.page - 1}" ${start ? "" : "disabled"}>‹</button>
     <select id="dictionary-page" aria-label="ページを選択">${Array.from({ length: pages }, (_, i) =>
-      `<option value="${i}" ${i === detail!.page ? "selected" : ""}>${i + 1} / ${pages} ページ</option>`).join("")}</select>
+      `<option value="${i}" ${i === detail!.page ? "selected" : ""}>${i + 1}/${pages}</option>`).join("")}</select>
     <button aria-label="次のページ" data-page="${detail.page + 1}" ${start + 10 >= count ? "disabled" : ""}>›</button></div>`
     : !detail && count ? `<button class="link" id="fold">${matches.some(([g]) => expanded(g)) ? "すべて閉じる" : "すべて開く"}</button>` : "";
   const list = matches.map(([name, { hits, total }]) => {
