@@ -5,6 +5,12 @@ enum LiveConversionSetting {
     // A timed-out write can still finish. Keep its slot until Settings exits.
     private static let slot = DispatchSemaphore(value: 1)
 
+    static var isIdle: Bool {
+        guard slot.wait(timeout: .now()) == .success else { return false }
+        slot.signal()
+        return true
+    }
+
     static func request(_ target: Bool? = nil, executable: URL) -> Bool? {
         guard slot.wait(timeout: .now()) == .success else { return nil }
         let deadline = DispatchTime.now() + .milliseconds(500)
@@ -114,6 +120,7 @@ final class KaeruBridge {
 
     private let lock = NSLock()
     private let bgQueue = DispatchQueue(label: "dev.kaeru.ime.bridge.bg", qos: .userInteractive)
+    private let replies = DispatchGroup()
     private var process: Process?
     private var stdinHandle: FileHandle?
     private var stdoutHandle: FileHandle?
@@ -168,28 +175,40 @@ final class KaeruBridge {
         }
     }
 
-    func shutdown() {
+    // Admission is already closed. Wait for polls to reach the client before retiring their session.
+    func retire(completion: @escaping (Bool) -> Void) {
+        replies.notify(queue: bgQueue) {
+            let clean = self.shutdown()
+            DispatchQueue.main.async { completion(clean) }
+        }
+    }
+
+    @discardableResult
+    func shutdown() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if let stdin = stdinHandle {
-            if let data = "{\"type\":\"shutdown\"}\n".data(using: .utf8) {
-                try? stdin.write(contentsOf: data)
-            }
+        guard let child = process else { return true }
+        // ibus-stdio exits on EOF. Keep stdout open until the engine finishes its writes.
+        do {
+            try stdinHandle?.close()
+        } catch {
+            return false
         }
+        stdinHandle = nil
+        child.waitUntilExit()
         stopLocked()
+        return child.terminationReason == .exit && child.terminationStatus == 0
     }
 
     /// Off-main-thread async action (used for debounced typing-pause AI candidate lookup).
     func sendActionAsync(_ payload: [String: Any], session: UUID, timer: DispatchWorkItem,
                          completion: @escaping (KaeruAction?) -> Void) {
-        bgQueue.async { [weak self] in
-            guard let self = self else {
-                completion(nil)
-                return
-            }
+        replies.enter()
+        bgQueue.async { [self] in
             let act = self.sendAction(payload, session: session, timer: timer)
             DispatchQueue.main.async {
                 completion(self.currentSession == session ? act : nil)
+                self.replies.leave()
             }
         }
     }

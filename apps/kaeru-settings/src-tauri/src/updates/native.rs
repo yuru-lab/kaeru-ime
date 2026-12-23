@@ -26,6 +26,8 @@ pub(super) fn token() -> Result<String, String> {
 }
 #[cfg(target_os = "linux")]
 use super::deb as platform;
+#[cfg(target_os = "macos")]
+use super::macos as platform;
 
 fn disk(e: io::Error) -> String {
     format!("更新の準備に失敗しました（{e}）。権限と空き容量を確認してください。")
@@ -89,7 +91,17 @@ fn package_index(
     };
     let tag = format!("v{}", plan.target);
     let now = UNIX_EPOCH.elapsed().map_err(|_| INVALID)?.as_secs();
-    let purpose = if prior {
+    #[cfg(target_os = "macos")]
+    let retained = if prior && plan.channel == Channel::MacArchive {
+        platform::prior_receipt(plan)?
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let retained: Option<update_index::Receipt> = None;
+    let purpose = if let Some(record) = &retained {
+        Purpose::Recovery { prior: record }
+    } else if prior {
         Purpose::Bootstrap {
             installed: &plan.installed,
             now,
@@ -227,6 +239,8 @@ fn worker() -> Result<(), String> {
         event["transaction"] = json!(plan.token);
         let _ = writeln!(io::stdout().lock(), "{event}");
     };
+    #[cfg(target_os = "macos")]
+    let retained = platform::retained()?;
     #[cfg(target_os = "linux")]
     let retained: Option<PathBuf> = None;
     fetch(
@@ -439,6 +453,8 @@ fn acquire() -> Result<(), String> {
     {
         *super::linux::LEASE.lock().map_err(|_| INVALID)? = kaeru_ime::admission::enter()?;
     }
+    #[cfg(target_os = "macos")]
+    platform::acquire()?;
     Ok(())
 }
 
@@ -453,6 +469,8 @@ pub(super) fn ready() -> Result<(), String> {
     let tx = progress["transaction"].as_str().ok_or(INVALID)?;
     #[cfg(target_os = "linux")]
     super::linux::LEASE.lock().map_err(|_| INVALID)?.take();
+    #[cfg(target_os = "macos")]
+    platform::release()?;
     ready
         .take()
         .ok_or(INVALID)?

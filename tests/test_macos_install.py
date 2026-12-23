@@ -37,6 +37,7 @@ class InstallTests(unittest.TestCase):
 
         for cmd in ("pkill", "pgrep", "killall", "swift", "open", "python3", "xattr", "lsregister"):
             self.stub(cmd, 'echo "$0" >> "$HOME/calls"; exit 1')
+        self.stub("stat", 'stat_args="${!#}"; /usr/bin/stat -c "%d:%i" "$stat_args" || /usr/bin/stat -f "%d:%i" "$stat_args"')
         self.stub("plutil", 'grep "^$2 " "$4" | cut -d" " -f2')
         self.stub("codesign", '''
 if [[ "$1" == -d ]]; then
@@ -95,6 +96,13 @@ exec /bin/mv "$@"''')
         for app in [self.ime, self.settings]:
             self.assertIn("0.3.0", (app / "Contents/Info.plist").read_text())
             self.assertFalse((app / "previous").exists(), app)
+
+    def test_replaced_client_lock_stops_manual_upgrade(self):
+        self.invoke()
+        lock = self.ime.parent / ".kaeru-clients"
+        lock.rename(lock.with_suffix(".old"))
+        lock.touch(mode=0o600)
+        self.assertIn("Client lock changed", self.invoke(fail=True))
 
     def test_direct_does_not_replace_or_uninstall_a_cask(self):
         self.invoke(brew=True)
@@ -185,3 +193,38 @@ fi''')
         self.invoke(action="uninstall")
         self.assertIn("active or interrupted", (self.home / "concurrent").read_text())
         self.assertFalse((self.ime.parent / ".kaeru-install").exists())
+
+    def test_committed_signature_receipt_supports_manual_install_and_removal(self):
+        self.invoke()
+        self.receipt.write_text(f"archive 0.2.10 {CASK[2]}\n")
+        self.invoke()
+        self.receipt.write_text(f"archive 0.2.10 {CASK[2]}\n")
+        self.invoke(action="uninstall")
+        self.assertFalse(self.ime.exists())
+
+    def test_source_tree_install_keeps_ordinary_source_channel(self):
+        repo = self.home / "repo"
+        mac = repo / "platforms/macos"
+        mac.mkdir(parents=True)
+        shutil.copy(self.direct / "install.sh", mac / "install-macos.sh")
+        shutil.copytree(self.direct / self.ime.name, repo / "dist" / self.ime.name)
+        result = subprocess.run(["bash", mac / "install-macos.sh", "--skip-model-download"],
+                                env=dict(HOME=str(self.home), PATH=f"{self.home}:/usr/bin:/bin"),
+                                capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.receipt.read_text(), "source 0.2.10\n")
+        self.assertFalse((self.ime.parent / ".kaeru-clients").exists())
+
+    def test_installed_launcher_prefers_bundled_lexicon_and_framework(self):
+        self.invoke()
+        contents = self.ime / "Contents"
+        launcher = contents / "MacOS/kaeru-macos-engine.sh"
+        shutil.copy(ROOT / "platforms/macos" / launcher.name, launcher)
+        (contents / "Frameworks").mkdir()
+        (contents / "Frameworks/libllama.dylib").touch()
+        (launcher.parent / "kaeru-ime").write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+        result = subprocess.run(["bash", launcher], env=dict(HOME=str(self.home), PATH="/usr/bin:/bin",
+                                KAERU_MODEL="synthetic.gguf"), check=True, capture_output=True, text=True)
+        args = result.stdout.splitlines()
+        for option, path in [("--lexicon-dir", "Resources/lexicon"), ("--llama-dylib", "Frameworks/libllama.dylib")]:
+            self.assertEqual(Path(args[args.index(option)+1]), contents / path)

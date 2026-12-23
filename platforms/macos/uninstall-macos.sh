@@ -35,6 +35,9 @@ if [[ -e "$RECEIPT" || -L "$RECEIPT" ]]; then
   else
     [[ "$channel" == archive || "$channel" == source ]] || fail "Expected an archive or source receipt"
     expected="$channel $version"
+    if [[ "$channel" == archive && "$checksum" =~ ^[a-f0-9]{64}$ ]]; then
+      expected="$expected $checksum"
+    fi
   fi
   printf '%s\n' "$expected" | cmp -s - "$RECEIPT" || fail "Malformed or mismatched receipt"
 fi

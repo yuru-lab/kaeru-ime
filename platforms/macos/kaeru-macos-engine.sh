@@ -74,7 +74,7 @@ if [[ -x "$HERE/kaeru-ime" && -d "$HERE/../Resources" ]]; then
   WORK_DIR="$CONTENTS/Resources"
   BIN="$HERE/kaeru-ime"
   LLAMA_DIR="$(find_first_dir_with libllama.dylib "$CONTENTS/Frameworks" "$APP_SUPPORT/lib" || echo "$CONTENTS/Frameworks")"
-  LEX_DIR="$(find_first_dir_with vocab_trie.klex "$APP_SUPPORT/lexicon" "$CONTENTS/Resources/lexicon" || echo "$APP_SUPPORT/lexicon")"
+  LEX_DIR="$(find_first_dir_with vocab_trie.klex "$CONTENTS/Resources/lexicon" "$APP_SUPPORT/lexicon" || echo "$APP_SUPPORT/lexicon")"
   V2_MODEL="${KAERU_MODEL:-$(find_first_model "$APP_SUPPORT/models" "$CONTENTS/Resources/models" "$HOME/.local/share/kaeru-ime/models" || true)}"
   if [[ -z "$V2_MODEL" && -x "$APP_SUPPORT/download-model.sh" ]]; then
     "$APP_SUPPORT/download-model.sh" large "$APP_SUPPORT/models/kaeru-large-Q5_K_M.gguf" || true

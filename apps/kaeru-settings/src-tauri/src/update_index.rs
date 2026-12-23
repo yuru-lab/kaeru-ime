@@ -99,6 +99,24 @@ pub struct Receipt {
     index_sha256: String,
 }
 
+#[cfg(target_os = "macos")]
+impl Receipt {
+    /// Values must come from the committed local installation record.
+    pub(crate) fn retained(
+        install_id: &str,
+        channel: Channel,
+        version: &str,
+        index_sha256: &str,
+    ) -> Self {
+        Self {
+            install_id: install_id.into(),
+            channel,
+            version: version.into(),
+            index_sha256: index_sha256.into(),
+        }
+    }
+}
+
 pub enum Purpose<'a> {
     Bootstrap {
         installed: &'a str,

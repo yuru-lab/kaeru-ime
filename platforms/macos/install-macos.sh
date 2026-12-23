@@ -156,9 +156,12 @@ if [[ -e "$APP_DST" || -e "$SETTINGS_DST" || -e "$RECEIPT" ]]; then
     read -r method installed checksum < "$RECEIPT"
     [[ "$method" == "$CHANNEL" && "$installed" == "$VERSION" ]] ||
       fail "Recorded $method $installed, expected $CHANNEL $VERSION"
-    if [[ "$CHANNEL" == homebrew && ! "$checksum" =~ ^[a-f0-9]{64}$ ]]; then
-      fail "Homebrew receipt missing archive checksum"
+    expected="$method $installed"
+    if [[ "$CHANNEL" == homebrew || ( "$CHANNEL" == archive && -n "$checksum" ) ]]; then
+      [[ "$checksum" =~ ^[a-f0-9]{64}$ ]] || fail "Invalid $method receipt checksum"
+      expected="$expected $checksum"
     fi
+    printf '%s\n' "$expected" | cmp -s - "$RECEIPT" || fail "Malformed installation receipt"
   elif [[ "$CHANNEL" == homebrew ]]; then
     fail "Cannot establish Homebrew ownership of existing bundles"
   fi
@@ -175,6 +178,14 @@ if [[ -e "$APP_DST" || -e "$SETTINGS_DST" || -e "$RECEIPT" ]]; then
 fi
 
 echo "[2/4] Installing Kaeru IME and Settings..."
+if [[ "$CHANNEL" == archive ]]; then
+  clients="$IM_DIR/.kaeru-clients"
+  if [[ ! -e "$clients" && ! -e "$clients.id" ]]; then
+    (umask 077; set -C; : > "$clients"; stat -f '%d:%i' "$clients" > "$clients.id")
+  fi
+  [[ -f "$clients" && ! -L "$clients" && -O "$clients" && -f "$clients.id" && ! -L "$clients.id" && -O "$clients.id" ]] &&
+    stat -f '%d:%i' "$clients" | cmp -s - "$clients.id" || fail "Client lock changed. Check the original installation before repair"
+fi
 applying=1
 if [[ -d "$APP_DST" ]]; then mv "$APP_DST" "$IME_STAGE/previous.app"; fi
 mv "$IME_STAGE/new.app" "$APP_DST"
