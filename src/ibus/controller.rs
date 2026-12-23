@@ -22,11 +22,28 @@ struct ComposingState {
     temp_ascii_mixed_mode: bool,
 }
 
+impl ComposingState {
+    fn completing_ascii_word(&self) -> bool {
+        self.temp_ascii && !self.temp_ascii_mixed_mode && !self.prediction.is_transform()
+    }
+
+    fn apply_ascii_choice(&mut self, idx: usize) {
+        let Some(text) = self.prediction.words().get(idx) else {
+            return;
+        };
+        if self.prediction.is_transform() {
+            self.buf = PreeditBuffer::from_raw_ascii(text.clone());
+        } else if self.completing_ascii_word() {
+            self.buf.replace_current_word_before_cursor(text);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ConvertingState {
     view_id: u64,
-    reading: String,
-    raw_ascii: String,
+    // finish() resolves the entire reading into kana_prefix without losing valid keystrokes.
+    buf: PreeditBuffer,
     revision: u64,
     snapshot: Value,
     selected: usize,
@@ -211,7 +228,7 @@ impl ContextState {
         let typed = match &self.mode {
             ContextMode::Composing(c) => !c.temp_ascii && !c.buf.raw_ascii().is_empty(),
             ContextMode::Converting(c) => {
-                !c.raw_ascii.is_empty() && c.snapshot["detail"] != "temp_ascii_mixed"
+                !c.buf.raw_ascii().is_empty() && c.snapshot["detail"] != "temp_ascii_mixed"
             }
             ContextMode::Idle => false,
         };
@@ -250,7 +267,7 @@ impl ContextState {
             ContextMode::Converting(conv) => {
                 self.composition_id = self.composition_id.wrapping_add(1);
                 self.mode = ContextMode::Composing(ComposingState {
-                    buf: PreeditBuffer::from_kana(conv.reading.clone()),
+                    buf: PreeditBuffer::from_kana(conv.buf.kana_prefix().to_owned()),
                     ..Default::default()
                 });
             }
@@ -844,7 +861,7 @@ impl IbusBridge {
 
     fn selected_pred_preview(comp: &ComposingState, idx: usize) -> Option<String> {
         let word = comp.prediction.words().get(idx)?;
-        if comp.temp_ascii && !comp.temp_ascii_mixed_mode {
+        if comp.completing_ascii_word() {
             Some(format!(
                 "{}{}",
                 comp.buf.ascii_prefix_before_current_word(),
@@ -1165,6 +1182,9 @@ impl IbusBridge {
         let ContextMode::Composing(comp) = &mut ctx.mode else {
             unreachable!()
         };
+        if matches!(event, Event::Transform(..)) {
+            comp.temp_ascii_mixed_mode = false;
+        }
         comp.prediction.step(event, Instant::now());
         let cancel = comp.prediction.job().is_none();
         let action =
@@ -1558,7 +1578,7 @@ impl IbusBridge {
             .as_array()
             .and_then(|a| a.get(idx).or_else(|| a.first()))
             .and_then(|c| c["text"].as_str())
-            .unwrap_or(&conv.reading)
+            .unwrap_or(conv.buf.kana_prefix())
             .to_string()
     }
 
@@ -1642,7 +1662,7 @@ impl IbusBridge {
             let surface = candidates
                 .get(selected)
                 .cloned()
-                .unwrap_or_else(|| conv.reading.clone());
+                .unwrap_or_else(|| conv.buf.kana_prefix().to_owned());
             cursor_chars = surface.chars().count() as u32;
             spans.push(PreeditSpan {
                 text: surface,
@@ -1727,7 +1747,7 @@ impl IbusBridge {
         };
         let has_preds = !comp.prediction.words().is_empty();
         let cur_word = comp.buf.current_ascii_word_before_cursor();
-        let top_compare = if comp.temp_ascii && !comp.temp_ascii_mixed_mode {
+        let top_compare = if comp.completing_ascii_word() {
             cur_word
         } else {
             user_text.as_str()
@@ -1761,15 +1781,10 @@ impl IbusBridge {
             if let Some(top) = top_pred {
                 let ghost_suffix =
                     if cfg.inline_prediction_style == "ghost" && cursor_chars == user_len {
-                        let base = if comp.temp_ascii && !comp.temp_ascii_mixed_mode {
-                            cur_word
-                        } else {
-                            user_text.as_str()
-                        };
-                        if base.is_empty() {
+                        if top_compare.is_empty() {
                             None
                         } else {
-                            top.strip_prefix(base).filter(|s| !s.is_empty())
+                            top.strip_prefix(top_compare).filter(|s| !s.is_empty())
                         }
                     } else {
                         None
@@ -2389,7 +2404,7 @@ impl IbusBridge {
             let reading = self
                 .session
                 .can_learn_choice(&text)
-                .then_some(conv.reading.as_str());
+                .then_some(conv.buf.kana_prefix());
             self.record_accepted_commit(
                 context_id,
                 &text,
@@ -3159,8 +3174,7 @@ impl IbusBridge {
                             .selected()
                             .unwrap_or(0)
                             .min(comp.prediction.words().len() - 1);
-                        let word = comp.prediction.words()[idx].clone();
-                        comp.buf.replace_current_word_before_cursor(&word);
+                        comp.apply_ascii_choice(idx);
                         comp.prediction.step(Event::Clear, Instant::now());
                         comp.temp_ascii_mixed_mode = false;
                         let comp_id = self.contexts.get(context_id).unwrap().composition_id;
@@ -3201,7 +3215,7 @@ impl IbusBridge {
                 };
                 let transformed =
                     apply_kana_transform(tf, &comp.buf.clone().finish(), comp.buf.raw_ascii());
-                self.select_prediction(context_id, Event::Transform(transformed))
+                self.select_prediction(context_id, Event::Transform(tf, transformed))
             }
             InputCommand::ComposingStartConvert => {
                 let ContextMode::Composing(mut comp) =
@@ -3211,8 +3225,9 @@ impl IbusBridge {
                 };
                 let prepared = self.take_full(&comp);
                 self.invalidate(context_id, Event::Convert);
-                let raw_ascii = comp.buf.raw_ascii().to_string();
-                let reading = comp.buf.clone().finish();
+                let mut buf = comp.buf.clone();
+                let reading = buf.finish();
+                let raw_ascii = buf.raw_ascii();
                 if reading.trim().is_empty() {
                     self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Idle;
                     return Ok(self.empty_action(context_id, true, None));
@@ -3232,18 +3247,17 @@ impl IbusBridge {
                             comp.prediction.words().to_vec()
                         } else {
                             self.session
-                                .convert_uppercase_mixed(&raw_ascii, &left_ctx, private)
+                                .convert_uppercase_mixed(raw_ascii, &left_ctx, private)
                         };
                     if !mixed_cands.is_empty() {
-                        if !mixed_cands.iter().any(|c| c == &raw_ascii) {
-                            mixed_cands.push(raw_ascii.clone());
+                        if !mixed_cands.iter().any(|c| c == raw_ascii) {
+                            mixed_cands.push(raw_ascii.to_owned());
                         }
                         let candidates_json: Vec<Value> =
                             mixed_cands.iter().map(|t| json!({"text": t})).collect();
                         let conv = ConvertingState {
                             view_id: fresh(),
-                            reading,
-                            raw_ascii,
+                            buf: PreeditBuffer::from_kana(reading),
                             revision: 0,
                             snapshot: json!({
                                 "phase": "base",
@@ -3268,12 +3282,12 @@ impl IbusBridge {
                 }
                 let snapshot = match self.session.submit_inner_options(
                     Request {
-                        reading: reading.clone(),
+                        reading,
                         context: combined_context,
                         kind: InputKind::Normal,
                         private,
                     },
-                    &raw_ascii,
+                    raw_ascii,
                     false,
                     true,
                     prepared,
@@ -3301,8 +3315,7 @@ impl IbusBridge {
                 }
                 let conv = ConvertingState {
                     view_id: fresh(),
-                    reading,
-                    raw_ascii,
+                    buf,
                     revision,
                     snapshot,
                     selected: 0,
@@ -3349,11 +3362,7 @@ impl IbusBridge {
                     return Ok(self.empty_action(context_id, false, None));
                 };
                 if let Some(idx) = comp.prediction.selected() {
-                    if !comp.temp_ascii_mixed_mode {
-                        if let Some(word) = comp.prediction.words().get(idx).cloned() {
-                            comp.buf.replace_current_word_before_cursor(&word);
-                        }
-                    }
+                    comp.apply_ascii_choice(idx);
                 }
                 comp.buf.push_raw_ascii(' ');
                 self.edit(context_id, &mut comp, false);
@@ -3381,7 +3390,7 @@ impl IbusBridge {
                 };
                 self.session.cancel();
                 let mut comp = ComposingState {
-                    buf: PreeditBuffer::from_kana(conv.reading),
+                    buf: conv.buf,
                     ..ComposingState::default()
                 };
                 self.edit(context_id, &mut comp, false);
@@ -3425,7 +3434,9 @@ impl IbusBridge {
                 } else {
                     &conv.snapshot
                 };
-                let reading = selection["reading"].as_str().unwrap_or(&conv.reading);
+                let reading = selection["reading"]
+                    .as_str()
+                    .unwrap_or(conv.buf.kana_prefix());
                 let surface = selection["candidates"][conv.selected]["text"].as_str();
                 if !surface.is_some_and(|s| self.session.delete_learning_entry(reading, s)) {
                     return Ok(Self::build_converting_action(
@@ -3467,13 +3478,14 @@ impl IbusBridge {
                     return Ok(self.show_segment_edit(context_id, conv, snapshot));
                 }
                 self.session.cancel();
-                let transformed = apply_kana_transform(tf, &conv.reading, &conv.raw_ascii);
+                let transformed =
+                    apply_kana_transform(tf, conv.buf.kana_prefix(), conv.buf.raw_ascii());
                 let mut comp = ComposingState {
-                    buf: PreeditBuffer::from_kana(conv.reading),
+                    buf: conv.buf,
                     ..ComposingState::default()
                 };
                 comp.prediction
-                    .step(Event::Transform(transformed), Instant::now());
+                    .step(Event::Transform(tf, transformed), Instant::now());
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let action = Self::build_composing_action(context_id, comp_id, &comp, None, &cfg);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Composing(comp);
@@ -3622,8 +3634,7 @@ impl IbusBridge {
                 let next_rev = next_snap["revision"].as_u64().unwrap_or(0);
                 let next_conv = ConvertingState {
                     view_id: fresh(),
-                    reading: tail_reading,
-                    raw_ascii: String::new(),
+                    buf: PreeditBuffer::from_kana(tail_reading),
                     revision: next_rev,
                     snapshot: next_snap,
                     selected: 0,
@@ -3700,8 +3711,7 @@ impl IbusBridge {
         let rev = snap["revision"].as_u64().unwrap_or(0);
         let conv = ConvertingState {
             view_id: fresh(),
-            reading,
-            raw_ascii: String::new(),
+            buf: PreeditBuffer::from_kana(reading),
             revision: rev,
             snapshot: snap,
             selected: 0,

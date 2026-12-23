@@ -13,8 +13,8 @@
 | 事実 | 唯一の書き手 | 読み手と寿命 |
 |---|---|---|
 | 入力先・モード・composition_id・アクセス許可 | 親コントローラ | 遷移への入力。対象の差し替え前に旧編集へ Clear または End を送る |
-| 生のキー列、かな、カーソル | 親の `ComposingState.buf`（`PreeditBuffer`） | キー判定・描画・確定。親が編集後の読みと末尾の状態を渡す |
-| 表示世代、表示用の先頭、現在の候補、選択位置 | `Prediction::step` | 表示・キー判定は射影。選択位置は Selecting だけが持つ |
+| 生のキー列、かな、カーソル | 親の `PreeditBuffer`（編集中は `ComposingState`、本変換中は `ConvertingState` が所有） | キー判定・描画・確定。親が編集後の読みと末尾の状態を渡す |
+| 表示世代、表示用の先頭、現在の候補、選択位置、半角英字の変形段階 | `Prediction::step` | 表示・キー判定は射影。選択位置は Selecting だけが持つ |
 | 予約・期限・候補生成開始時刻・必要な仕事 | `Prediction::step` | OS のタイマーは予約の写し。OS は仕事の有効性を決めない |
 | 本変換の候補と選択位置 | 探索中は `CandidatePool` が候補を集約し、結果を受け取った親の `ConvertingState` が表示と選択を管理する | 単漢字・異体字は順位付きの索引から取得する。探索側は選択・確定状態を持たない |
 | モデルと KV キャッシュ、物理的な実行・結果置き場 | セッションの推論実行先 | 依頼の不変な写しを読み、仕事 ID 付きの結果を返す。編集状態に書き込めない |
@@ -68,6 +68,7 @@ stateDiagram-v2
         Editing --> Selecting: Select or Transform
         Waiting --> Selecting: Select or Transform
         Running --> Selecting: Select or Transform
+        Selecting --> Selecting: Transform
         Selecting --> Editing: Release
     }
     Active --> Closed: Commit, Convert or End
@@ -108,6 +109,19 @@ stateDiagram-v2
 **キー分類の優先順**　選択中の文字追加は上記の確定、選択中の Backspace は解除、Delete は編集。private の通常 Tab は予測のない場合は原文を確定する。その他の通常 Tab はインラインのみで候補があれば直接採用、それ以外は選択。ライブの通常 Tab は候補数によらず本変換、Shift+Tab は逆巡回。↑ は未選択なら Keep、先頭なら Release、途中なら Select で一つ前を選択する。通常の通過キーや編集中の PageUp/Down は Keep。未知のコマンドを Keep に丸めず、新しい列挙子には明示的な分類を要する。
 
 **確定の優先順**　有効なクリック先または直接採用対象、手動選択、ライブの全文一致候補、許可された未一致時の本変換、原文の順。未一致時は未完成の末尾も含む確定読みと生キー列を渡し、失敗・空なら原文。通常の未選択 Enter は原文。クリックは表示した候補集合の識別子と位置を照合し、失効していれば無操作。学習は親が確定した読みと表記に対して許可時のみ行う。日本語の補完は確定時に辞書・かな・読み照合から全文の読みを確認する。確認できない続きを入力途中の読みで学習しない。補正由来の表記は非同期の表示候補と一緒に受け渡し、手動選択・解除で推論の予約を失効させた後も、手動変形と同様にその読みで学習しない。
+
+### 手動変形の範囲と連打
+
+本変換には末尾を解決した入力バッファを渡す。全文の変形または Esc・Backspace で編集へ戻るときはそのバッファを引き継ぐ。途中編集やかなの削除で対応を失った打鍵は使わない。再変換と部分確定後の残りは読みだけから始める。複数文節の編集中は選択文節の読みだけを変形し、全文の打鍵を使わない。
+
+一時英数入力でも手動変形は空白を含む全文を対象とする。Enter は表示どおりに確定し、Tab は変形結果を全文に反映して編集を続ける。Space は反映後に空白を一つ加える。英単語の補完だけがカーソル直前の単語を置き換える。
+
+| 入力 | 変形段階と効果 |
+|---|---|
+| 全文の F10・Ctrl+T | 元打鍵の ASCII 英字を小文字 → 大文字 → 先頭の英字だけ大文字 → 小文字と巡回する。数字・記号は維持し、毎回原文から生成する。打鍵がない場合は読みを使う |
+| F6〜F9 と対応するショートカット | 指定した変形に置き換え、次の F10 は小文字から始める |
+| 解除、編集、消去、確定、本変換、終了 | 段階を捨てる。入力先を替えても連打を引き継がない |
+| 選択、保持、遅着した回収・登録失敗 | 段階を進めない。変形候補は学習しない |
 
 ### 親の確定処理
 
@@ -270,6 +284,7 @@ stateDiagram-v2
 | 3 | Poll から確定・学習しない。古い仕事や予約は現編集を変えない | 自動更新が返せる効果を制限（1）。世代違い・順序入替・同期限を各状態で検査（2） |
 | 4 | 自動計算が遅くても通常の追加・削除は推論ロックを待たない | 実行を止めたテストで次の打鍵応答を検査（4）。外部 FFI の所要時間は型だけでは保証できない |
 | 5 | 未完了の本変換で Space の候補を置き換えない | デコードの失敗・時間超過を検出。入力・設定・個人索引を照合し、全候補と再推論回数を実モデルで検査（4） |
+| 6 | 半角英字の巡回は選択中の同一原文だけに適用する | 手動変形候補に段階を持たせる（1）。通常・ライブで本変換の前後、解除・編集・文節操作と確定を検査（3） |
 
 6 状態 × 11 イベントの遷移、期限と完了の競合、実行中の追記・削除、再接続、選択と確定は Rust のテストで検査する。[計測結果](../BENCHMARKS.md#japanese-preedit) を参照。**unverified**　実機での各 OS の再描画と GPU の中断遅延。
 
@@ -291,5 +306,6 @@ stateDiagram-v2
 | G12 | CPU が競合すると同期の待ち時間だけで変換期限を超え得る。完了した本変換を補完のロック待ちに戻さない | measurement | [負荷試験](../BENCHMARKS.md#cpu-contention)、[初回推論と復帰](../BENCHMARKS.md#cpu-team-recovery)、[並列数の遷移](https://github.com/yuru-lab/kaeru-ime/blob/08c1d9b0a8bb5a4df0e7238cb549e02462243f0a/crates/kaeru-engine/src/parallelism.rs#L4-L79)、[補完の分岐](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/completion.rs#L78-L213)、[補完の選択](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/crates/kaeru-engine/src/decoder.rs#L3830-L3878)、[個別推論との比較](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L1474-L1499)、[引き取りの検査](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/interaction/tests.rs#L419-L502) | CPU 構成、推論ランタイム、待機設定の変更 |
 | G13 | 先読みは並列数が上限にあるときだけ使い、通常の探索と一致した行だけを採用する | measurement | [速度と精度](../BENCHMARKS.md#verified-kana-tails)、[容量制限](https://github.com/yuru-lab/kaeru-ime/blob/d3b4f092d19c106b8c7addba26499e41d75570d0/crates/kaeru-engine/src/llama_ffi.rs#L748-L763)、[照合](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/crates/kaeru-engine/src/decoder.rs#L2584-L2599)、[実モデル比較](https://github.com/yuru-lab/kaeru-ime/blob/bcb81fc3023ecc1f0f6ed0335b68276deb5c64a2/crates/kaeru-engine/src/llama_ffi.rs#L1418-L1470) | モデル、トークナイザ、バッチ処理、CPU 構成の変更 |
 | G14 | 確定操作の違いで学習回数を変えない。入力先・辞書・権限が変わったとき、以前の推論や選択を次の入力に使わない | rule | [確定経路](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/tests.rs#L2154-L2257)、[辞書・履歴更新](https://github.com/yuru-lab/kaeru-ime/blob/c0854a5c6f5b12e4ec043f0e68790ce0f3706693/src/ibus/tests.rs#L2431-L2504)、[実測](../BENCHMARKS.md#commit-and-dictionary-isolation) | 確定方法・設定監視・候補識別子の変更 |
+| G15 | Space からかなだけで編集を再開すると、再度 F10 を押しても元打鍵を取り出せない | incident | [変形からの復帰](https://github.com/yuru-lab/kaeru-ime/blob/8511c1bbf11ed130e6535e68c35790ff2b55f522/src/ibus/controller.rs#L3469-L3476)、[かなからの生成](https://github.com/yuru-lab/kaeru-ime/blob/8511c1bbf11ed130e6535e68c35790ff2b55f522/crates/kaeru-engine/src/input_fsm.rs#L172-L180) | 打鍵の保持範囲や変形対象を変更するとき |
 
 **除外した設計**　独立した予約フラグの併用（G1）、Swift 側の応答破棄だけに頼る方式（G2、G4）、表示用の先頭を候補として共有する方式（G3）。

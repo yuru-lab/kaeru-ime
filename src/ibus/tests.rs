@@ -1051,6 +1051,118 @@ fn function_keys_ctrl_shortcuts_and_alt_grave_toggle() {
 }
 
 #[test]
+fn f10_cycles_and_commits_the_original_keys_once_even_after_conversion() {
+    let cases = ["tesuto", "TESUTO", "Tesuto", "tesuto"];
+    for live in [false, true] {
+        let mut bridge = make_bridge(false);
+        bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+            live_conversion_enabled: live,
+            zero_query_prediction_enabled: false,
+            ..Default::default()
+        });
+        bridge.set_learning(true);
+        bridge
+            .session
+            .set_test_convert(|_, _, _| vec!["テスト".into()]);
+        let id = "cycle";
+        for path in [
+            &[][..],
+            &[IBUS_KEY_SPACE],
+            &[IBUS_KEY_SPACE, IBUS_KEY_ESCAPE],
+        ] {
+            for (stage, &commit) in cases.iter().enumerate() {
+                let mut action = type_ascii(&mut bridge, id, "tesuto");
+                for &key in path {
+                    action = bridge.process_key_event(id, key, 0, 0).unwrap();
+                }
+                for &expected in &cases[..=stage] {
+                    let f10 = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+                    assert_eq!(f10.preedit.text, expected, "live={live} keys={path:?}");
+                    assert_eq!(f10.commit_text, None);
+                    assert_eq!(f10.poll_id, None);
+                }
+                if live && path.last() != Some(&IBUS_KEY_SPACE) {
+                    assert!(action.poll_id.is_some(), "expected live timer for {path:?}");
+                }
+                if let Some(old) = action.poll_id {
+                    assert!(!bridge.poll(id, Some(old)).unwrap().handled);
+                }
+                let enter = bridge.process_key_event(id, IBUS_KEY_RETURN, 0, 0).unwrap();
+                assert_eq!(enter.commit_text.as_deref(), Some(commit));
+                assert_eq!(enter.state.mode, InputModeKind::Idle);
+                type_ascii(&mut bridge, id, "nihongo");
+                let next = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+                assert_eq!(next.preedit.text, "nihongo");
+                assert_eq!(next.commit_text, None);
+                bridge.reset(id);
+            }
+        }
+        assert_eq!(bridge.session.engine.learning_entries_snapshot().len(), 0);
+    }
+}
+
+#[test]
+fn f10_resets_on_other_transforms_release_and_edits() {
+    let mut bridge = make_bridge(false);
+    let id = "reset";
+    type_ascii(&mut bridge, id, "tesuto");
+    for (key, expected) in [
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_F6, "てすと"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_F7, "テスト"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_F8, "ﾃｽﾄ"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_F9, "ｔｅｓｕｔｏ"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_ESCAPE, "てすと"),
+        (IBUS_KEY_F10, "tesuto"),
+        (IBUS_KEY_BACKSPACE, "てすと"),
+        (IBUS_KEY_BACKSPACE, "てす"),
+        (IBUS_KEY_F10, "てす"),
+    ] {
+        let action = bridge.process_key_event(id, key, 0, 0).unwrap();
+        assert_eq!(action.preedit.text, expected, "key={key:#x}");
+    }
+}
+
+#[test]
+fn f10_resets_across_contexts_and_drops_raw_keys_after_an_interior_edit() {
+    let mut bridge = make_bridge(false);
+    let id = "edit";
+    type_ascii(&mut bridge, id, "tesuto");
+    bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    bridge.focus_in("other");
+    bridge.focus_in(id);
+    let restart = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    assert_eq!(restart.preedit.text, "tesuto");
+    bridge.process_key_event(id, IBUS_KEY_LEFT, 0, 0).unwrap();
+    type_ascii(&mut bridge, id, "na");
+    bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+    let edited = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    assert_eq!(edited.preedit.text, "てすなと");
+}
+
+#[test]
+fn f10_never_reuses_whole_input_for_a_segment_or_uncommitted_tail() {
+    let mut bridge = make_bridge(false);
+    let id = "segments";
+    type_ascii(&mut bridge, id, "kyouhahare");
+    bridge.process_key_event(id, IBUS_KEY_SPACE, 0, 0).unwrap();
+    bridge.process_key_event(id, IBUS_KEY_RIGHT, 0, 0).unwrap();
+    let focused = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    assert_eq!(focused.preedit.text, "今日ははれ");
+    bridge.process_key_event(id, IBUS_KEY_LEFT, 0, 0).unwrap();
+    let partial = bridge
+        .process_key_event(id, IBUS_KEY_RETURN, 0, IBUS_SHIFT_MASK)
+        .unwrap();
+    assert_eq!(partial.commit_text.as_deref(), Some("今日は"));
+    let tail = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+    assert_eq!(tail.preedit.text, "はれ");
+}
+
+#[test]
 fn shift_space_inline_cursor_surrounding_and_reconvert() {
     let mut bridge = make_bridge(false);
 
@@ -1241,6 +1353,34 @@ fn temp_ascii_shift_multiword_and_converting_chain() {
         .process_key_event("win-ta2", IBUS_KEY_RETURN, 0, 0)
         .unwrap();
     assert_eq!(ent.commit_text.as_deref(), Some("Rust"));
+}
+
+#[test]
+fn temp_ascii_f10_replaces_the_whole_phrase_once() {
+    let mut bridge = make_bridge(false);
+    configure_auto_ascii_bridge(&mut bridge, "chip", vec![]);
+    let id = "phrase";
+    for (key, expected) in [
+        (IBUS_KEY_RETURN, "Github co"),
+        (IBUS_KEY_TAB, "Github co"),
+        (IBUS_KEY_SPACE, "Github co "),
+    ] {
+        type_text_with_shift(&mut bridge, id, "GitHub Co");
+        for preview in ["github co", "GITHUB CO", "Github co"] {
+            let action = bridge.process_key_event(id, IBUS_KEY_F10, 0, 0).unwrap();
+            assert_eq!(
+                action.preedit.text, preview,
+                "F10 transforms the whole phrase"
+            );
+        }
+        if key != IBUS_KEY_RETURN {
+            let action = bridge.process_key_event(id, key, 0, 0).unwrap();
+            assert_eq!(action.commit_text, None);
+            assert_eq!(action.preedit.text, expected, "key={key:#x}");
+        }
+        let enter = bridge.process_key_event(id, IBUS_KEY_RETURN, 0, 0).unwrap();
+        assert_eq!(enter.commit_text.as_deref(), Some(expected), "key={key:#x}");
+    }
 }
 
 #[test]

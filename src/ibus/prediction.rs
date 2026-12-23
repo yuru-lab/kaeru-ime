@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::interaction::{Delivery, Prepared};
 use kaeru_engine::llama_ffi::GenerationGate;
+use kaeru_engine::KanaTransform;
 
 const AMBIGUOUS_PAUSE: Duration = Duration::from_millis(110);
 
@@ -64,6 +65,13 @@ impl From<Vec<String>> for Output {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum AsciiCase {
+    Lower,
+    Upper,
+    Initial,
+}
+
 #[derive(Clone, Debug, Default)]
 enum Choices {
     #[default]
@@ -71,7 +79,7 @@ enum Choices {
     Light(Vec<String>, Vec<f32>),
     Popup(Output),
     Live(Output),
-    Transform(String),
+    Transform(String, Option<AsciiCase>),
 }
 
 impl Choices {
@@ -80,7 +88,7 @@ impl Choices {
             Self::None => &[],
             Self::Light(items, _) => items,
             Self::Popup(out) | Self::Live(out) => &out.words,
-            Self::Transform(word) => std::slice::from_ref(word),
+            Self::Transform(word, _) => std::slice::from_ref(word),
         }
     }
 }
@@ -128,7 +136,7 @@ pub(super) enum Event {
     Select {
         reverse: bool,
     },
-    Transform(String),
+    Transform(KanaTransform, String),
     Release,
     Commit,
     Convert,
@@ -157,9 +165,12 @@ impl Prediction {
     pub fn words(&self) -> &[String] {
         self.choices().words()
     }
+    pub fn is_transform(&self) -> bool {
+        matches!(self.choices(), Choices::Transform(..))
+    }
     pub fn can_learn(&self, text: &str) -> bool {
         match self.choices() {
-            Choices::Transform(_) => false,
+            Choices::Transform(..) => false,
             Choices::Popup(out) | Choices::Live(out) => !out.repairs.iter().any(|t| t == text),
             Choices::None | Choices::Light(..) => true,
         }
@@ -354,9 +365,31 @@ impl Prediction {
                 self.reading.clear();
                 Phase::Editing(Choices::None)
             }
-            Event::Transform(text) => {
+            Event::Transform(kind, mut text) => {
                 self.prefix = None;
-                Phase::Selecting(Choices::Transform(text), 0)
+                let case = if kind == KanaTransform::HalfwidthAscii {
+                    use AsciiCase::*;
+                    Some(match self.choices() {
+                        Choices::Transform(_, Some(Lower)) => {
+                            text.make_ascii_uppercase();
+                            Upper
+                        }
+                        Choices::Transform(_, Some(Upper)) => {
+                            text.make_ascii_lowercase();
+                            if let Some(i) = text.find(|ch: char| ch.is_ascii_alphabetic()) {
+                                text[i..=i].make_ascii_uppercase();
+                            }
+                            Initial
+                        }
+                        _ => {
+                            text.make_ascii_lowercase();
+                            Lower
+                        }
+                    })
+                } else {
+                    None
+                };
+                Phase::Selecting(Choices::Transform(text, case), 0)
             }
             Event::Select { reverse } => {
                 let n = self.words().len();
@@ -375,7 +408,10 @@ impl Prediction {
                 let Phase::Selecting(choices, _) = &self.phase else {
                     return;
                 };
-                Phase::Editing(choices.clone())
+                Phase::Editing(match choices {
+                    Choices::Transform(text, _) => Choices::Transform(text.clone(), None),
+                    _ => choices.clone(),
+                })
             }
             Event::Commit | Event::Convert | Event::End => {
                 self.reading.clear();
@@ -683,7 +719,10 @@ mod tests {
         }
         p.step(edit("ふんいき", None, true), now);
         assert!(p.can_learn("雰囲気"));
-        p.step(Event::Transform("フンイキ".into()), now);
+        p.step(
+            Event::Transform(KanaTransform::Katakana, "フンイキ".into()),
+            now,
+        );
         assert!(!p.can_learn("フンイキ"));
     }
 
@@ -727,7 +766,10 @@ mod tests {
                 (edit("いち", Some(Request::Normal), true), "WWWWWC"),
                 (Event::Clear, "EEEEEC"),
                 (Event::Select { reverse: true }, "SSSSSC"),
-                (Event::Transform("イチ".into()), "SSSSSC"),
+                (
+                    Event::Transform(KanaTransform::Katakana, "イチ".into()),
+                    "SSSSSC",
+                ),
                 (Event::Release, "EWRDEC"),
                 (Event::Commit, "CCCCCC"),
                 (Event::Convert, "CCCCCC"),
