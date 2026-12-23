@@ -10,17 +10,24 @@ installer wizard or browser on the successful path.
 
 Open [the interactive preview](37-update.html) in a browser from a checkout.
 Choose an installation channel and scenario in the footer, then press
-**アップデート**. Try **再試行** after a simulated failure. **最初から** resets
-the demo. The versions, 128 MB download, release notes, timing and end of
-composition are simulated. The preview controls are outside the proposed app.
+**アップデート**. Try **0.2.10 への更新を再試行** after a simulated failure. **最初から** resets
+the demo. Versions, timing, composition and restart are simulated.
+The preview controls are outside the proposed app.
 No installer, personal data, network or OS authorization is involved.
 
 Extend [the Settings notice](https://github.com/yuru-lab/kaeru-ime/pull/33).
-For example, show **Kaeru IME 0.2.10 が利用できます** with the installed version
-and **アップデート**. Keep release notes as a separate link. Report the package size
-and any required permission before the click. Show ダウンロード中 → 検証中 →
-更新中 → 更新しました after the new version passes its startup check.
-If input is in progress, show 入力の確定を待っています. Never commit it for the user.
+Every eligible offer has just **Kaeru IME 0.2.10 が利用できます** and
+**アップデート**, including first use and installs requiring OS authorization.
+Keep the installed version, byte counts and release notes out of the banner.
+After the click, replace the button with a spinner and a short status. Show
+a [percentage](37-ui/download.png) only for measured downloads. Request OS
+consent when required. If composing, wait for the user to finish or cancel.
+After verification, installation and a successful startup check, automatically
+[restart Kaeru IME and Settings](37-ui/restart.png) in the same session.
+[Confirm success](37-ui/done.png) briefly and clear the notice automatically.
+Reserve space for two lines throughout so the settings below stay in place.
+Collapse the notice smoothly unless reduced motion is enabled.
+No second app confirmation, OS reboot or forced input commit.
 On Windows, explain that applications still using the old DLL must reopen to pick
 up the change. Never close another application.
 
@@ -43,8 +50,10 @@ prevents activation. A checksum next to a replaceable download cannot establish
 publisher identity on its own.
 
 The first updater-enabled version must be installed by the existing method.
-It records its channel and retains verified recovery material for that version.
-Never infer ownership from the presence of a package manager. Only enable an
+It records its channel. On [Linux](../models/ime-update.md#linux-recovery-material),
+first acquire verified recovery material after the first update click.
+Other platforms retain verified recovery material on installation.
+Never infer ownership from the presence of a package manager. Only apply an
 upgrade when both the target and recovery path are available on that machine.
 
 ## Design and inventory
@@ -61,8 +70,9 @@ index to the exact stable tag shown, repository, OS, architecture, channel,
 asset name, byte count and SHA-256. Limit metadata, download size and time.
 For new offers reject duplicate entries, mismatched or expired metadata and
 non-increasing versions. Construct only versioned official asset URLs. Restrict HTTPS redirects
-to approved GitHub asset hosts. Send no user data or local settings. Verify
-before unpacking. Reject traversal, escaping links and special files. Bound
+to approved GitHub asset hosts. Send no user data or local settings. On Linux,
+the first update requests the installed release by version only after activation.
+Verify before unpacking. Reject traversal, escaping links and special files. Bound
 expanded size. Revalidate from protected staging before any privileged change.
 
 | Existing installation | Identification and replacement boundary |
@@ -97,9 +107,9 @@ the Homebrew install and uninstall hooks before enabling those channels.
 
 ## Evidence and limits
 
-At `d554b95`, [publication](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/.github/workflows/release.yml#L324-L334)
+At `dfc9e11`, [publication](https://github.com/yuru-lab/kaeru-ime/blob/dfc9e1174347ccdb3f88693c71b0bc5471629647/.github/workflows/release.yml#L384-L394)
 checks five packages and checksums. The public v0.2.0 release lists five packages
-and five checksum files. [Homebrew](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/scripts/release/generate-homebrew-cask.sh#L21-L43)
+and five checksum files. [Homebrew](https://github.com/yuru-lab/kaeru-ime/blob/dfc9e1174347ccdb3f88693c71b0bc5471629647/scripts/release/generate-homebrew-cask.sh#L27-L48)
 delegates to the [macOS installer](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/macos/install-macos.sh#L42-L61).
 [Setup](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/windows/installer/kaeru-ime.iss#L19-L43)
 and [ZIP](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/platforms/windows/scripts/install-tsf.ps1#L8-L14)
@@ -122,7 +132,7 @@ A channel ships only after both the upgrade and recovery tests pass.
    outputs and the Homebrew recipe. No production signing in tests.
 2. **First complete upgrade on Linux.** After 1 and the notification feature, implement
    the shared Settings action, handoff, recovery and Linux deb and archive paths.
-   Test the user and privileged boundaries separately.
+   Deliver the user and privileged boundaries separately under #41.
 3. **Windows Setup and ZIP.** Reuse the transaction from 2. Verify UAC refusal,
    TSF registration, a loaded old DLL and a fresh client after upgrade and recovery.
 4. **macOS direct and Homebrew.** Reuse the transaction from 2 independently of 3.
