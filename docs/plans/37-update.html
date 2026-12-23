@@ -10,40 +10,38 @@
 body{height:100dvh;display:grid;grid-template-rows:minmax(0,1fr) auto}
 #app{height:100%;min-height:0}
 nav button:disabled{cursor:default;opacity:.76}
-#update{--ink:var(--accent);background:#eef5ff;border:1px solid #cfe1ff;padding:18px;display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:0 14px}
+#update{--ink:var(--accent);background:#eef5ff;border:1px solid #cfe1ff;padding:18px;display:flex;align-items:center;gap:14px;min-height:82px}
 [data-theme="dark"] #update{background:#1d304a;border-color:#344d70}
 #update[data-state=done]{--ink:#167044;background:#edf9f1;border-color:#c6e8d0}
 [data-theme="dark"] #update[data-state=done]{--ink:#79dfaa;background:#183829;border-color:#2e6045}
 #update[data-state=error]{--ink:var(--danger);background:#fff4ee;border-color:#f3d7c6}
 [data-theme="dark"] #update[data-state=error]{background:#402b25;border-color:#684235}
-#update svg{width:40px;height:40px;align-self:center;color:var(--ink);margin-top:2px}
 #update h2{margin:0;font-size:1.08rem;line-height:1.5}
 #update small{margin-top:4px;line-height:1.55}
-#update small:empty,#update[data-state=offer] svg,#update[data-state=error] svg{display:none}
-#update:is([data-state=offer],[data-state=error]){display:flex;justify-content:space-between}
-#action{flex:none;padding:10px 18px;border-radius:10px}
-#meter{grid-column:2/-1;margin-top:12px;display:flex;align-items:center;gap:12px;color:var(--muted);font-size:.87rem;font-variant-numeric:tabular-nums}
-progress{display:block;width:100%;height:8px;border:0;border-radius:8px;overflow:hidden;margin:0;background:var(--line)}
-progress::-webkit-progress-bar{background:var(--line)}
-progress::-webkit-progress-value{background:var(--solid);border-radius:8px}
-#copy{grid-column:2/-1}
-#copy:has(+ #action:not([hidden])){grid-column:2}
+#update small:empty{display:none}
+#action{flex:none;margin-left:auto;padding:10px 18px;border-radius:10px}
+#percent{margin-left:auto;color:var(--ink);font-variant-numeric:tabular-nums;font-weight:600}
+#update:is([data-state=busy],[data-state=switching])::before{
+ content:"";flex:none;width:22px;height:22px;border:3px solid var(--ink);border-right-color:transparent;
+ border-radius:50%;animation:spin .8s linear infinite
+}
+@keyframes spin{to{transform:rotate(1turn)}}
+@media(prefers-reduced-motion:reduce){#update::before{animation:none!important}}
+#update[data-state=done]::before{content:"✓";color:var(--ink);font-size:1.4rem;font-weight:bold}
 footer{display:flex;align-items:center;justify-content:center;gap:8px 16px;flex-wrap:wrap;border-top:1px solid var(--line);padding:10px 12px;font-size:.85rem;background:var(--group)}
 footer select,footer button{border:1px solid var(--edge);background:var(--bg);text-align:left;max-width:none;font-size:inherit;padding:5px 8px;min-height:34px}
 footer span{color:var(--muted)}
 footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
 @media(max-width:840px){
  #update{padding:14px;gap:0 10px}
- #update svg{width:30px;height:30px}
  #update h2{font-size:1rem}
  #action{padding:9px 12px}
 }
 @media(max-width:700px){
  footer{gap:6px;padding:8px}
  footer span{width:100%;text-align:center}
- #copy:has(+ #action:not([hidden])){grid-column:2/-1}
  #update:is([data-state=offer],[data-state=error]){align-items:start;flex-direction:column}
- #action{grid-column:2/-1;margin-top:12px;justify-self:start}
+ #action{margin:12px 0 0}
  main{padding:16px}
  nav button:disabled{display:none}
 }
@@ -63,18 +61,9 @@ footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
   <main>
     <h1>入力と変換</h1>
     <div class="group" id="update">
-      <svg aria-hidden="true" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="20" cy="20" r="17.5"/>
-        <path id="mark"/>
-      </svg>
-      <div id="copy">
-        <div role="status" aria-atomic="true"><h2 id="status"></h2><small id="detail"></small></div>
-      </div>
+      <div role="status" aria-atomic="true"><h2 id="status"></h2><small id="detail"></small></div>
       <button id="action" class="primary"></button>
-      <div id="meter" hidden>
-        <progress value="0" max="100" aria-label="ダウンロードの進み具合"></progress>
-        <span id="percent"></span>
-      </div>
+      <span id="percent" role="progressbar" aria-label="ダウンロードの進み具合" hidden></span>
     </div>
     <div class="group">
       <label class="setting"><span>Private<small>オンにすると、学習データを使わず、新しい入力からも学習しません。</small></span>
@@ -94,7 +83,7 @@ footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
   </main>
 </div>
 <footer aria-label="プレビュー操作">
-  <span>画面案 · 実際の通信や更新はありません</span>
+  <span>画面案 · 実際の通信・更新・再起動はありません</span>
   <select id="platform" aria-label="導入方法">
     <option>Windows · Setup</option><option>Windows · ZIP</option>
     <option>macOS · Homebrew</option><option>macOS · 直接導入</option>
@@ -111,92 +100,82 @@ footer label{display:flex;gap:6px;align-items:center;cursor:pointer}
 <script>
 const $ = selector => document.querySelector(selector);
 const action = $("#action"), platform = $("#platform"), example = $("#example");
-const symbols = {
-  busy: "M20 10v10l7 4",
-  done: "m11 20 6 6 12-12",
-};
+const percent = $("#percent");
 let timer, needsCurrent;
 if (location.hash === "#linux-deb") platform.selectedIndex = 4;
 if (location.hash === "#linux-archive") platform.selectedIndex = 5;
-function show(state, title, detail, label = "") {
+function show(state, title, label = "", detail = "") {
   $("#update").dataset.state = state;
   for (const section of document.querySelectorAll("main > :not(#update, h1)")) {
     section.inert = state === "switching";
   }
-  $("#mark").setAttribute("d", symbols[state] ?? symbols.busy);
   $("#status").textContent = title;
   $("#detail").textContent = detail;
-  $("#meter").hidden = true;
+  percent.hidden = true;
+  percent.removeAttribute("aria-valuenow");
   action.textContent = label;
   action.hidden = !label;
-  action.classList.toggle("primary", state !== "done");
 }
 function offer() {
   clearTimeout(timer);
   $("#update").hidden = false;
   $("#bootstrap").hidden = platform.selectedIndex < 4;
   needsCurrent = !$("#bootstrap").hidden && $("#first").checked;
-  show("offer", "Kaeru IME 0.2.10 が利用できます", "", "アップデート");
+  show("offer", "Kaeru IME 0.2.10 が利用できます", "アップデート");
+}
+function restart() {
+  show("switching", "Kaeru IME を再起動中…");
+  timer = setTimeout(() => {
+    show("done", "Kaeru IME 0.2.10 に更新しました", "", platform.selectedIndex < 2
+      ? "開いていたアプリは、開き直すと新版に切り替わります。" : "");
+    timer = setTimeout(() => { $("#update").hidden = true; }, 2500);
+  }, 1400);
 }
 function install() {
-  show("switching", "Kaeru IME を更新中…", "新しい版に切り替えて、変換を確認しています。");
+  show("switching", "アップデート中…");
   timer = setTimeout(() => {
-    if (example.value === "restore") {
-      show("switching", "以前の版に戻しています…", "新しい版で変換を確認できませんでした。");
-      timer = setTimeout(() => {
-        needsCurrent = false;
-        show("error", "以前の版に戻しました", "", "0.2.10 への更新を再試行");
-      }, 1600);
-      return;
-    }
-    show("done", "Kaeru IME 0.2.10 に更新しました", platform.selectedIndex < 2
-      ? "更新前から開いていたアプリは、開き直すと新版に切り替わります。"
-      : "新しいバージョンで入力できます。", "閉じる");
-  }, 1800);
+    if (example.value !== "restore") return restart();
+    show("switching", "以前の版に戻しています…");
+    timer = setTimeout(() => {
+      needsCurrent = false;
+      show("error", "以前の版に戻しました", "0.2.10 への更新を再試行");
+    }, 1600);
+  }, 1200);
 }
 function verify() {
-  show("busy", "更新ファイルを検証中…", "配布元の署名とファイルの内容を確認しています。");
+  show("busy", "更新ファイルを検証中…");
   timer = setTimeout(() => {
     if (example.value !== "wait") return install();
-    show("busy", "入力の確定を待っています", "変換中の文字を確定または取り消すと、自動で更新を続けます。");
+    show("busy", "入力の確定を待っています");
     timer = setTimeout(install, 3000);
-  }, 1300);
-}
-function start() {
-  if ($("#update").dataset.state === "done") {
-    $("#update").hidden = true;
-    $("#reset").focus();
-    return;
-  }
-  download(needsCurrent);
+  }, 800);
 }
 function download(recovery) {
-  const title = recovery ? "復旧用ファイルをダウンロード中…" : "Kaeru IME 0.2.10 をダウンロード中…";
-  show("busy", title, "このまま入力を続けられます。");
-  $("#meter").hidden = false;
-  let percent = 0;
+  show("busy", recovery ? "復旧用ファイルを取得中…" : "アップデートを取得中…");
+  percent.hidden = false;
+  let value = 0;
   function tick() {
-    $("progress").value = percent;
-    $("#percent").textContent = percent + "%";
-    if (percent === 100) {
+    percent.setAttribute("aria-valuenow", value);
+    percent.textContent = value + "%";
+    if (value === 100) {
       if (!recovery) return verify();
-      show("busy", "復旧用ファイルを検証中…", "以前の版に戻せることを確認しています。");
-      timer = setTimeout(() => download(false), 900);
+      show("busy", "復旧用ファイルを検証中…");
+      timer = setTimeout(() => download(false), 800);
       return;
     }
-    if (example.value === "offline" && percent === 40) {
+    if (example.value === "offline" && value === 40) {
       return show("error", recovery ? "復旧用ファイルを取得できませんでした" : "ダウンロードできませんでした",
-        "", "0.2.10 への更新を再試行");
+        "0.2.10 への更新を再試行");
     }
-    percent += 2;
-    timer = setTimeout(tick, 80);
+    value += 2;
+    timer = setTimeout(tick, 50);
   }
   tick();
 }
 action.onclick = () => {
   if (action.hidden) return;
   if ($("#update").dataset.state === "error") example.value = "normal";
-  start();
+  download(needsCurrent);
 };
 $("#reset").onclick = platform.onchange = $("#first").onchange = example.onchange = offer;
 $("#theme").onclick = event => {

@@ -2,11 +2,7 @@
 
 Settings checks GitHub once on launch by default. A newer stable release adds a notice
 with both versions and a link. On macOS the notice also gives the Homebrew command.
-The check never blocks editing or installs anything. The planned
-[Linux upgrade](ime-update.md#linux-recovery-material) shows only the new
-version announcement and the update button for eligible installs. Explain
-the first recovery download and version disclosure beside the update
-preference. The startup request never includes the installed version.
+The check never blocks editing or installs anything.
 
 See the [notice](../images/settings-update.png) and [preference](../images/settings-update-preference.png)
 captured in Chromium with a simulated macOS reply and example versions.
@@ -92,4 +88,4 @@ Network and UI event order depend on external input, so types alone cannot verif
 | Ground | Kind | Ref | Overturned if |
 |---|---|---|---|
 | A launch checks once, users choose how to update | Requirement | [#11](https://github.com/yuru-lab/kaeru-ime/issues/11) | Automatic installation or periodic checks are requested |
-| The root package determines the release tag | Rule | [release verification](https://github.com/yuru-lab/kaeru-ime/blob/dfc9e1174347ccdb3f88693c71b0bc5471629647/scripts/release_assets.py#L124-L127) | Settings ships independently |
+| The root package determines the release tag | Rule | [release verification](https://github.com/yuru-lab/kaeru-ime/blob/d554b95ea48d697559a5ee5c4ee861dadd629480/scripts/release_assets.py#L80-L83) | Settings ships independently |

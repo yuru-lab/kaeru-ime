@@ -11,7 +11,7 @@ installer wizard or browser on the successful path.
 Open [the interactive preview](37-update.html) in a browser from a checkout.
 Choose an installation channel and scenario in the footer, then press
 **アップデート**. Try **0.2.10 への更新を再試行** after a simulated failure. **最初から** resets
-the demo. The version, timing and end of composition are simulated.
+the demo. Versions, timing, composition and restart are simulated.
 The preview controls are outside the proposed app.
 No installer, personal data, network or OS authorization is involved.
 
@@ -19,9 +19,13 @@ Extend [the Settings notice](https://github.com/yuru-lab/kaeru-ime/pull/33).
 Every eligible offer has just **Kaeru IME 0.2.10 が利用できます** and
 **アップデート**, including first use and installs requiring OS authorization.
 Keep the installed version, byte counts and release notes out of the banner.
-After the click, show progress as a percentage and request OS consent when
-required. Show ダウンロード中 → 検証中 → 更新中 → 更新しました after the new version passes its startup check.
-If input is in progress, show 入力の確定を待っています. Never commit it for the user.
+After the click, replace the button with a spinner and a short status. Show
+a [percentage](37-ui/download.png) only for measured downloads. Request OS
+consent when required. If composing, wait for the user to finish or cancel.
+After verification, installation and a successful startup check, automatically
+[restart Kaeru IME and Settings](37-ui/restart.png) in the same session.
+[Confirm success](37-ui/done.png) briefly and clear the notice automatically.
+No second app confirmation, OS reboot or forced input commit.
 On Windows, explain that applications still using the old DLL must reopen to pick
 up the change. Never close another application.
 

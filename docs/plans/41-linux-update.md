@@ -14,7 +14,7 @@ Requiring the installer to receive those files separately would exclude users
 who installed a single deb or unpacked a tarball.
 
 Open the [preview](37-update.html#linux-deb), select a Linux channel and toggle
-**初回**. [Example capture](41-ui/first.png). Timers and failures are simulated.
+**初回**. [Example capture](41-ui/first.png). Downloads, restart and failures are simulated.
 
 1. Keep the existing opt-out and single startup request. Use its release asset
    metadata to check sizes internally and detect missing or ambiguous assets.
@@ -32,7 +32,7 @@ Open the [preview](37-update.html#linux-deb), select a Linux channel and toggle
    verify freshness and download the exact signed package. Then obtain the
    new version with the same checks and require a strictly newer tag and
    signed size matching the offer. Use [#40](../rules/update-index.md) and the download limits in
-   [#37](37-one-click-update.md#design-and-inventory). Show progress per file.
+   [#37](37-one-click-update.md#design-and-inventory). Show a spinner with measured progress per file.
 4. If either verification fails, keep the installed version running. Explain
    whether retry or a fresh installation from the official release is needed.
    An expired installed release cannot establish its first receipt. On later
@@ -64,7 +64,7 @@ Each delivery includes a complete path with tests and a reversible rollout.
   with a durable generation change. Preserve models and user data outside it.
 - Coordinate `src/ibus/linux_ffi.rs`, `controller.rs`, Settings edits and
   pending learning writes. Hold admission through the isolated health probe.
-  Restart only Kaeru in the original user session. Never forcibly commit text,
+  Automatically restart Kaeru IME and Settings in the original session. Never forcibly commit text,
   kill other clients or restart the whole IBus bus.
 - Demonstrate the acceptance matrix below in a disposable XDG installation.
   A failed update reactivates the recorded generation after verification.
@@ -108,6 +108,7 @@ and model contents before and after. No production keys or publication.
 |---|---|
 | Off, on, ineligible, repeated clicks | Zero requests when off. One metadata request on launch when on. Zero package requests before activation. No transaction for an invalid offer, one for two racing clicks. |
 | First and subsequent updates | Only the new version announcement and update button appear. One click plus OS consent if required. First fetches N and N+1, next fetches only N+2. Confirm package, running engine and Settings versions, and conversion in a fresh IBus client. |
+| Successful update and relaunch failure | Keep the spinner through checks and restart. Relaunch Kaeru automatically once, without another click. Clear success automatically. If relaunch fails after commit, show how to reopen Kaeru without reinstalling. |
 | Missing, expired or substituted bytes, downgrade, interrupted download, low space | No mutation. No expiry exception for first acquisition. No arbitrary recovery target. |
 | Retry after interrupted first download or verified restoration | Issue a fresh single-use offer before enabling retry. Require a new click before downloading either package. After verified restoration reuse the retained package and fetch only the target. |
 | Composition, unsaved edits, pending writes, late client, lost lease | Wait or stop before mutation. No lost input. No entry while admission is closed. |

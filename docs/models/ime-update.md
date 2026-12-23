@@ -98,6 +98,13 @@ stateDiagram-v2
 | Any active phase | Updater interrupted, then restarted | Reacquire the lock via a surviving recovery entry point. Before mutation stop safely. From Applying or Checking reconcile the installer and restore unless committed. From Restoring resume idempotently. Never run two installers. |
 | Any state | Duplicate click, stale reply or unexpected event | Ignore without side effects. A new check after a terminal result creates a distinct offer. |
 
+After durable commit, automatically relaunch Kaeru IME and Settings once in
+the original desktop session. Preserve edits, respect an explicitly closed
+window and never restart the OS or unrelated apps. Show a spinner until the
+new processes are ready, then briefly confirm success and clear the notice.
+If relaunch fails, explain how to reopen Kaeru. Never repeat the update or
+use a consumed recovery receipt.
+
 During replacement and checking, neither installers nor probe processes may
 write user data, accept edits, run startup migrations or trigger background
 updates. Use synthetic fixtures for probes, including restoration probes.
