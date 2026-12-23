@@ -6,6 +6,8 @@ param(
     [switch]$RequireRecord
 )
 $ErrorActionPreference = "Stop"
+# Setup runs Windows PowerShell 5.1 even when launched by PowerShell 7.
+if ($Channel -eq "WindowsSetup") { $env:PSModulePath = "$PSHOME\Modules" }
 if (-not [Environment]::Is64BitProcess -or $Root -ne "C:\ProgramData\KaeruIME") {
     throw "Expected 64-bit PowerShell and C:\ProgramData\KaeruIME. Use the standard x64 installer."
 }

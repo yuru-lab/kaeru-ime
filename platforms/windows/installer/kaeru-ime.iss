@@ -127,7 +127,7 @@ begin
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{tmp}\install-identity.ps1" -Channel WindowsSetup -Root "{app}"') + Extra,
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    Result := 'Installation check failed. Finish input, close Kaeru and affected clients, and check the original installation method.';
+    Result := Format('Installation check failed (PowerShell code %d). Finish input, close Kaeru and affected clients, and check the original installation method.', [ResultCode]);
 end;
 
 procedure RegisterKaeru;

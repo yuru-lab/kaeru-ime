@@ -55,6 +55,12 @@ class WindowsInstallers(unittest.TestCase):
         self.assertLess(archive.index("if ($UpdateOnly)"), archive.index('Write-Host "[3/6]'))
         self.assertIn("return", archive.split("if ($UpdateOnly)")[-1].split('Write-Host "[3/6]')[0])
 
+    def test_setup_loads_only_windows_powershell_modules_before_preflight_and_registration(self):
+        for script, first_use in (("scripts/install-identity.ps1", "Get-Acl"),
+                                  ("installer/post-install.ps1", "Get-WinUserLanguageList")):
+            source = (WIN / script).read_text()
+            self.assertLess(source.index(r'$env:PSModulePath = "$PSHOME\Modules"'), source.index(first_use))
+
     def test_worker_is_machine_owned_and_preflight_rejects_competing_installers(self):
         identity = (WIN / "scripts/install-identity.ps1").read_text()
         self.assertIn(r"C:\Program Files\KaeruIME Updater", identity)

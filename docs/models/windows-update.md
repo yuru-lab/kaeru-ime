@@ -119,6 +119,9 @@ machine record and verifies a single restart. Windows also exercises pipe
 ownership and exclusive access to disposable files. Actual UAC, cross-session
 admission, native TSF conversion and recovery after reboot remain unverified.
 
+Setup uses Windows PowerShell 5.1 system modules for preflight and registration.
+Inheriting a PowerShell 7 module path can break Get-Acl before any files are copied.
+
 ## Why this shape
 
 | Ground | Kind | Ref | Reconsider when |

@@ -1,6 +1,8 @@
 # Post-install hook executed by KaeruIME-Setup-x64.exe (Inno Setup)
 param([string]$Version, [switch]$UpdateOnly)
 $ErrorActionPreference = "Stop"
+# Setup runs Windows PowerShell 5.1 even when launched by PowerShell 7.
+$env:PSModulePath = "$PSHOME\Modules"
 
 $InstallDir = $PSScriptRoot
 $DllPath = Join-Path $InstallDir "kaeru_tsf.dll"
