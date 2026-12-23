@@ -35,7 +35,7 @@ async function cancel() {
 const words = Array.from({ length: 1000 }, (_, i) => ({
   reading: "よみ" + i, surface: "単語" + i, ...(i < 12 ? {} : { group: i < 112 ? "仕事" : "人名" })
 }));
-let config = { private_enabled: false, user_dictionary: words, dict_packs: [], style_profiles: [] };
+let config = { private_enabled: false, user_dictionary: words, dictionary_groups: [], dict_packs: [] };
 let suggestions = [{ reading: "かえる", surface: "蛙" }];
 let exported, saveFile = false, copied;
 Object.defineProperty(navigator, "clipboard", { value: { writeText(text) { copied = text } } });
@@ -122,6 +122,15 @@ try {
   await click("#import");
   await cancel();
   equal(document.activeElement, $(menu), "Return focus to the visible trigger after cancelling import");
+  await click(menu);
+  await click("#import");
+  const closed = new Promise(resolve => $("#word-dialog").addEventListener("close", resolve, { once: true }));
+  $("#cancel-word").click();
+  $("#new-word").click();
+  equal(all("#word").length, 1, "Only the new form should remain before the previous close event");
+  await closed;
+  equal(document.activeElement, $("#word [name=surface]"), "A late close must not steal focus from registration");
+  await cancel();
   await click(menu);
   await click("#export");
   equal($("#dictionary-menu").open, false, "Hide the menu behind the dialog");
@@ -211,6 +220,9 @@ try {
   await click(menu);
   await click("#import");
   equal($("#word textarea").disabled, true, "Default to file import");
+  choose("未分類");
+  input("#word [name=newGroup]", "使わない辞書");
+  choose("図鑑<虫>");
   await click("#word [name=source][value=clipboard]");
   equal($("#word input[type=file]").disabled, true, "Only accept pasted words in paste mode");
   input("#word textarea", "かえる,蛙");

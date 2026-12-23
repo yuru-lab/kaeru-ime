@@ -32,6 +32,9 @@ try {
   await click("nav [value=style]");
   const select = "[name=active_style_preset]";
   check(!$("#rules") && $(select).value === "none", "Off should hide the rules");
+  await click("#new-style");
+  await click('dialog [aria-label="閉じる"]');
+  check(!$("dialog[open]") && config.style_profiles.length === 1, "Closing the dialog discards the new style");
   $(select).value = "tech";
   $(select).dispatchEvent(new Event("change", { bubbles: true }));
   await tick();

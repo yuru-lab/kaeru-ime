@@ -45,7 +45,6 @@ interface LocalStats {
   commits: number;
   ai_reranks: number;
   response_samples: number;
-  last_updated_unix: number;
 }
 
 interface RewriterConfig {
@@ -63,7 +62,6 @@ interface UserConfig {
   prediction_ai_rerank: boolean;
   prediction_debounce_ms: number;
   private_enabled: boolean;
-  learning_limit: number;
   ai_rerank_enabled: boolean;
   active_model: string;
   live_conversion_enabled: boolean;
@@ -306,7 +304,7 @@ function dictionaryGroups() {
     if (group) groups.set(group, (groups.get(group) ?? 0) + 1);
     else other++;
   }
-  for (const name of state!.config.dictionary_groups ?? []) {
+  for (const name of state!.config.dictionary_groups) {
     if (!groups.has(name)) groups.set(name, 0);
   }
   return groups.set("", other);
@@ -320,10 +318,6 @@ function transferMode(name: string, label: string, file: string, clipboard: stri
 }
 
 function editWord(button: HTMLButtonElement) {
-  const { edit, delete: remove } = button.dataset;
-  const index = edit ?? remove;
-  const item = index === undefined ? undefined : state!.config.user_dictionary[Number(index)];
-  const groups = dictionaryGroups();
   const selected = selectedGroup ?? "";
   if (button.id === "new-group") {
     return editDialog(button, "word", "辞書を追加", `
@@ -335,7 +329,7 @@ function editWord(button: HTMLButtonElement) {
       `<p>「${esc(selected)}」を削除しますか？</p>`, "削除");
   }
   if (button.id === "export") {
-    const count = groups.get(selected);
+    const count = dictionaryGroups().get(selected);
     return editDialog(button, "word", "単語をエクスポート", `
       <label>対象<select name="scope" required>
         <option value="${count ? "current" : ""}" ${count ? "" : "disabled selected"}>${esc(selected || unclassified)}（${count}件）</option>
@@ -346,24 +340,29 @@ function editWord(button: HTMLButtonElement) {
   }
   if (button.id === "import") {
     return editDialog(button, "word", "単語をインポート", `
-      ${destination(groups)}
+      ${destination(dictionaryGroups())}
       ${transferMode("source", "入力方法", "ファイル", "貼り付け")}
       <label>ファイルを選択（TSV・CSV）<input type="file" accept=".txt,.tsv,.csv"></label>
       <label hidden>よみと単語をタブかカンマで区切って貼り付け
         <textarea rows="3" name="tsv" placeholder="かいぎ,定例会議" disabled></textarea></label>
       <small>よみと単語が同じ行はスキップします。</small>`, "インポート");
   }
+  const { edit, delete: remove } = button.dataset;
+  const index = edit ?? remove;
+  const item = index === undefined ? undefined : state!.config.user_dictionary[Number(index)];
   const title = remove ? "単語の削除" : edit ? "単語の編集" : "単語の登録";
   const fields = remove ? `<p>「${esc(item!.surface)}」を「${esc(item!.group || unclassified)}」から削除しますか？</p>`
     : `<label>単語<input name="surface" placeholder="例　締切日" value="${esc(item?.surface ?? "")}" required></label>
       <label>よみ<input name="reading" placeholder="例　しめきり" value="${esc(item?.reading ?? "")}" required></label>
-      ${destination(groups)}`;
+      ${destination(dictionaryGroups())}`;
   editDialog(button, "word", title, fields, remove ? "削除" : edit ? "保存" : "登録");
 }
 
 function editDialog(button: HTMLButtonElement, id: string, title: string, body: string, action: string) {
   const menu = button.closest("details");
   if (menu) menu.open = false;
+  // The previous dialog's close event can arrive after the next editor opens.
+  main.querySelector("dialog:not([open])")?.remove();
   const dialog = document.createElement("dialog");
   dialog.id = id + "-dialog";
   dialog.className = "editor";
@@ -384,10 +383,8 @@ function editDialog(button: HTMLButtonElement, id: string, title: string, body: 
     choosingFile = true;
     file.oncancel = file.onchange = () => { choosingFile = false };
   };
-  for (const close of form.querySelectorAll<HTMLButtonElement>("button[type=button]")) {
-    close.onclick = () => dialog.close();
-  }
   dialog.onclose = () => {
+    if (!dialog.isConnected) return;
     dialog.remove();
     (menu?.querySelector("summary") ?? button).focus({ preventScroll: true });
   };
@@ -617,7 +614,7 @@ function stylePage(c: UserConfig) {
       </div>
     </div>
     ${c.private_enabled ? "<p>Private がオンのため、表記統一は一時停止中です。</p>" : ""}
-    ${c.style_rules?.length ? "<p>スタイルに関係なく、個別の表記ルールが優先されます。</p>" : ""}
+    ${c.style_rules.length ? "<p>スタイルに関係なく、個別の表記ルールが優先されます。</p>" : ""}
     ${active ? `<section id="rules">
       <div class="tools"><h2>表記ルール（${active.rules.length}件）</h2>
         <button id="new-rule" class="primary">＋ ルールを追加</button></div>
@@ -906,8 +903,8 @@ async function submitWord(form: HTMLFormElement, data: FormData, reading: string
     notify(copy ? "単語をコピーしました" : "TSVファイルを保存しました");
     return;
   }
-  let group = action === "new-group" ? unclassified : String(data.get("group") ?? "");
-  if (group === unclassified) {
+  let group = String(data.get("group") ?? "");
+  if (data.has("newGroup")) {
     group = String(data.get("newGroup") ?? "").trim();
     if (!group || [...group].length > 24 || /\p{Cc}/u.test(group)) {
       return notify("辞書名は制御文字を除き、1〜24文字で入力してください。", true);
@@ -921,13 +918,12 @@ async function submitWord(form: HTMLFormElement, data: FormData, reading: string
   try {
     if (action === "new-group" || action === "remove-group") {
       const config = structuredClone(previous);
-      const names = config.dictionary_groups ?? [];
       if (action === "new-group") {
-        config.dictionary_groups = [...names, group];
+        config.dictionary_groups.push(group);
         message = "辞書を追加しました";
       } else {
         if (!selectedGroup || dictionaryGroups().get(selectedGroup) !== 0) return;
-        config.dictionary_groups = names.filter(name => name !== selectedGroup);
+        config.dictionary_groups = config.dictionary_groups.filter(name => name !== selectedGroup);
         message = "空の辞書を削除しました";
       }
       result = await invoke<AppState>("save_config", { config, previous });
@@ -1060,9 +1056,9 @@ async function click(button: HTMLButtonElement) {
     }
   }
   if (page === "style") return editStyle(button);
-  const c = structuredClone(state.config);
   if (d.remove !== undefined) {
     if (!confirm("このオンライン辞書を削除しますか？")) return;
+    const c = structuredClone(state.config);
     c.dict_packs.splice(Number(d.remove), 1);
     return save(c);
   }
@@ -1118,6 +1114,8 @@ document.addEventListener("keydown", ({ key }) => {
 app.addEventListener("click", event => {
   const button = (event.target as Element).closest("button");
   if (!state || !button?.isConnected || (button.form && button.type === "submit")) return;
+  const dialog = button.closest("dialog");
+  if (dialog) return dialog.close();
   if (button.id === "releases") return void openReleasePage();
   if (frozen) return;
   if (button.closest("nav")) return showPage(button.value as Page);
