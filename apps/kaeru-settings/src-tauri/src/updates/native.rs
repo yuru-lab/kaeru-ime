@@ -329,6 +329,20 @@ pub(super) fn invalidate() {
     }
 }
 
+fn reset_offer(state: &mut Session) {
+    if matches!(state, Session::Offered(..))
+        || matches!(state, Session::Finished(result) if result["phase"] == "done")
+    {
+        *state = Session::Idle;
+    }
+}
+
+pub(super) fn clear_offer() {
+    if let Ok(mut state) = SESSION.lock() {
+        reset_offer(&mut state);
+    }
+}
+
 pub(super) fn offer(version: &str, assets: &[Asset]) {
     if key().is_err() {
         return;
