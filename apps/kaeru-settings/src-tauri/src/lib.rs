@@ -286,6 +286,10 @@ fn save_config(mut config: UserConfig, previous: UserConfig) -> Result<AppState,
     }
     sync_existing_packs(path, current.get(), &mut config);
     update_config(path, current.get(), &config)?;
+    #[cfg(target_os = "linux")]
+    if !config.check_for_updates {
+        updates::linux::invalidate();
+    }
     get_state()
 }
 
@@ -651,15 +655,35 @@ fn live_conversion_exit(args: &[std::ffi::OsString]) -> Option<i32> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    if let Err(error) = updates::linux::startup() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     #[cfg(any(windows, target_os = "macos"))]
     if let Some(code) = live_conversion_exit(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
         std::process::exit(code);
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "linux")]
+    let builder = builder.on_page_load(|_, payload| {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static LOADED: AtomicBool = AtomicBool::new(false);
+        if payload.event() == tauri::webview::PageLoadEvent::Started
+            && LOADED.swap(true, Ordering::SeqCst)
+        {
+            updates::linux::invalidate();
+        }
+    });
+    builder
         .invoke_handler(tauri::generate_handler![
             get_state,
             updates::check_for_updates,
             updates::open_releases,
+            updates::update_status,
+            updates::start_update,
+            updates::update_ready,
+            updates::discard_update_offer,
             save_config,
             get_suggestions,
             approve_suggestion,

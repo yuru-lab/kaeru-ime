@@ -213,18 +213,19 @@ impl StatsTracker {
         self.dirty = true;
     }
 
-    pub fn flush_if_dirty(&mut self) {
+    pub fn flush_if_dirty(&mut self) -> bool {
         if !self.dirty {
-            return;
+            return true;
         }
         let Some(path) = &self.path else {
             self.dirty = false;
-            return;
+            return true;
         };
         if save_stats(path, &self.stats).is_ok() {
             self.last_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
             self.dirty = false;
         }
+        !self.dirty
     }
 }
 
