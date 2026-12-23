@@ -207,8 +207,19 @@ pub(crate) fn invalidate() {
         *slot = None;
     }
 }
+static DEB_NOTICE: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+
 pub(super) fn offer(version: &str, assets: &[Asset]) {
     let Some(root) = admission::root() else {
+        if env::current_exe().is_ok_and(|exe| admission::deb::is_settings(&exe)) {
+            DEB_NOTICE.get_or_init(|| {
+                if admission::deb::installed() {
+                    "deb 版はパッケージ管理から更新してください。"
+                } else {
+                    "deb 版の導入状態を確認できません。管理者にご確認ください。"
+                }
+            });
+        }
         return;
     };
     UNAVAILABLE.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -299,7 +310,7 @@ fn phase(dir: &Path) -> Result<Value, String> {
 
 pub(super) fn status() -> Result<Option<Value>, String> {
     let Some(root) = admission::root() else {
-        return Ok(None);
+        return Ok(DEB_NOTICE.get().map(|message| json!({"phase":"unavailable","message":message})));
     };
     let dir = root.join(".update");
     if let Some(done) = FINISHED.lock().map_err(|_| BUSY)?.take() {
