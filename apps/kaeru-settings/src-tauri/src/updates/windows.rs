@@ -1,3 +1,9 @@
+// Machine activation remains isolated until a protected all-session worker exists.
+#[cfg(test)]
+mod installer;
+#[cfg(test)]
+mod machine;
+
 use crate::update_index::Channel::{self, WindowsSetup, WindowsZip};
 use ring::digest::{Context, SHA256};
 use std::{fs, io, path::Path};
@@ -39,14 +45,15 @@ fn fingerprint(path: &Path) -> io::Result<String> {
     }
 }
 
-fn identify(
+fn match_record(
+    version: &str,
     record: &str,
     root: &Path,
     tsf: &str,
     setup: Option<(String, String)>,
 ) -> Option<Channel> {
     let r: Record = serde_json::from_str(record).ok()?;
-    if r.version != kaeru_ime::VERSION
+    if r.version != version
         || root.to_str()? != r.root
         || root.join("kaeru_tsf.dll").to_str()? != tsf
     {
@@ -92,17 +99,25 @@ pub(super) fn status() -> Option<serde_json::Value> {
 }
 
 #[cfg(windows)]
+const ROOT: &str = r"C:\ProgramData\KaeruIME";
+
+#[cfg(windows)]
 fn installed() -> Option<Channel> {
+    if std::env::current_exe().ok()? != Path::new(ROOT).join("kaeru-settings.exe") {
+        return None;
+    }
+    registered(kaeru_ime::VERSION)
+}
+
+#[cfg(windows)]
+fn registered(version: &str) -> Option<Channel> {
     use winreg::{enums::*, RegKey};
-    let exe = std::env::current_exe().ok()?;
-    let root = exe.parent()?;
+    let root = Path::new(ROOT);
     use std::os::windows::fs::MetadataExt;
     if root.symlink_metadata().ok()?.file_attributes() & 0x400 != 0 {
         return None;
     }
-    if exe != Path::new(r"C:\ProgramData\KaeruIME\kaeru-settings.exe")
-        || !cfg!(target_arch = "x86_64")
-    {
+    if !cfg!(target_arch = "x86_64") {
         return None;
     }
     let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
@@ -134,7 +149,7 @@ fn installed() -> Option<Channel> {
         .ok()?
         .get_value("Installation")
         .ok()?;
-    identify(&record, root, &tsf, setup)
+    match_record(version, &record, root, &tsf, setup)
 }
 
 #[cfg(test)]
@@ -179,7 +194,8 @@ mod tests {
             });
             let setup = Some((root.display().to_string(), kaeru_ime::VERSION.to_string()));
             let run = |registration| {
-                identify(
+                match_record(
+                    kaeru_ime::VERSION,
                     &record.to_string(),
                     root,
                     tsf.to_str().unwrap(),
@@ -199,14 +215,21 @@ mod tests {
                 None
             );
             assert_eq!(
-                identify(&record.to_string(), root, "wrong.dll", expected.clone()),
+                match_record(
+                    kaeru_ime::VERSION,
+                    &record.to_string(),
+                    root,
+                    "wrong.dll",
+                    expected.clone()
+                ),
                 None
             );
             for field in ["channel", "version", "root", "hashes"] {
                 let mut broken = record.clone();
                 broken[field] = "other".into();
                 assert_eq!(
-                    identify(
+                    match_record(
+                        kaeru_ime::VERSION,
                         &broken.to_string(),
                         root,
                         tsf.to_str().unwrap(),

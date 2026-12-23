@@ -2,7 +2,8 @@
 param(
     [ValidateSet("WindowsSetup","WindowsZip","Source")][string]$Channel,
     [string]$Root,
-    [string]$Version
+    [string]$Version,
+    [switch]$RequireRecord
 )
 $ErrorActionPreference = "Stop"
 if (-not [Environment]::Is64BitProcess -or $Root -ne "C:\ProgramData\KaeruIME") {
@@ -22,6 +23,9 @@ $Active = [Microsoft.Win32.Registry]::GetValue("HKEY_CLASSES_ROOT\$TsKey", "", $
 if (($Setup -and ($Channel -ne "WindowsSetup" -or $Location -ne $Root)) -or
     ($Registered -and $Registered -ne $Dll) -or ($Active -and $Active -ne $Dll)) {
     throw "Conflicting Inno Setup or TSF registration. Repair the original installation first."
+}
+if ($RequireRecord -and (-not $Record -or $Registered -ne $Dll -or $Active -ne $Dll)) {
+    throw "Missing installation identity or TSF registration. Repair with the original installer."
 }
 if ($null -ne $Record) {
     $Previous = $Record | ConvertFrom-Json
@@ -59,5 +63,5 @@ $Hashes = foreach ($File in $Files) {
 if ($Hashes.Count -ne $Files.Count -or ($Hashes -notmatch '^[0-9A-F]{64}$')) {
     throw "Missing installation hashes. Check all three Kaeru binaries and retry."
 }
-$Json = @{ channel=$Channel; version=$Version; root=$Root; hashes=$Hashes } | ConvertTo-Json -Compress
+$Json = [ordered]@{ channel=$Channel; version=$Version; root=$Root; hashes=$Hashes } | ConvertTo-Json -Compress
 [Microsoft.Win32.Registry]::SetValue($Key, "Installation", $Json)

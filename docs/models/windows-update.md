@@ -46,6 +46,38 @@ machines install each distribution and check the notice, then exercise a
 locked DLL, denied elevation, conflicting registration and registration
 failure. Compare the prior machine record and running clients on rejection.
 
+## Replacement under a machine lease
+
+The isolated test coordinator requires a protected, transaction-specific directory,
+exclusive admission across sessions, authorization, and independent health
+and restart operations in the original user's session. No installer currently
+provisions this boundary. The coordinator is compiled only for tests. Settings
+retains manual guidance. Installer launch, health and verification capabilities
+are injected by the harness. These tests exercise the following transitions.
+
+| State | Event | Effect |
+|---|---|---|
+| Preparing | No lease, UAC refusal, mismatched ownership, invalid pair, corrupt archive or failed preflight | Stop before starting any installer. |
+| Preparing | Both packages copied and independently verified in private storage, matching installation | Record the plan and exact package fingerprints before Applying. |
+| Applying | Successful installer exit | Check registration and isolated startup and conversion. |
+| Applying or checking | Definite failure | Restore only the exact prior package under the same lease and verify it. |
+| Applying or restoring | Unknown child state or interruption | Repair. Keep the journal, refuse concurrent installation and reconcile the child first. |
+| Restoring | Changed recovery evidence, failed registration or failed health check | Repair. Keep admission closed. |
+| Checking or restoring | Healthy | Durably record the terminal version before requesting a single restart. Restart failure cannot repeat an install. |
+| Any existing transaction | Repeated request | Reject without launching a second process. |
+
+Setup uses a silent update mode. ZIP validates archive members before using a
+dedicated script mode. Both skip normal launches, model operations, language
+preferences and per-user setup. A busy DLL blocks the update. Never assume an
+installer has stopped after a communication failure. The journal is retained
+for repair, with no automatic recovery from an unknown process state.
+
+Run `cargo test -p kaeru-settings --lib updates::windows` and
+`python3 -m unittest discover -s tests -p test_windows_installers.py`.
+On Linux and Windows the late failure test starts disposable executables, checks the restored
+machine record and verifies a single restart. Actual UAC, cross-session
+admission, native TSF conversion and recovery after reboot remain unverified.
+
 ## Why this shape
 
 | Ground | Kind | Ref | Reconsider when |

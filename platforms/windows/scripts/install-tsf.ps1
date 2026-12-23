@@ -2,7 +2,8 @@
 # Run directly (Administrator PowerShell) or double-click Install-KaeruIME.bat.
 param(
     [string]$LexiconZip = "",
-    [switch]$SkipModelDownload
+    [switch]$SkipModelDownload,
+    [switch]$UpdateOnly
 )
 $ErrorActionPreference = "Stop"
 
@@ -15,6 +16,9 @@ $ModelDst = Join-Path $ModelDir "kaeru-large-Q5_K_M.gguf"
 
 # Detect packaged Release ZIP layout vs source repository layout
 $IsReleasePack = Test-Path (Join-Path $Here "kaeru_tsf.dll")
+if ($UpdateOnly -and -not $IsReleasePack) {
+    throw "Missing ZIP payload. Repair with the original Windows package."
+}
 if ($IsReleasePack) {
     $BinDir = $Here
     $DllSrc = Join-Path $Here "kaeru_tsf.dll"
@@ -51,7 +55,7 @@ if ($IsReleasePack) {
     $Version = (Get-Content -LiteralPath (Join-Path $Here "version.txt") -Raw).Trim()
     if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid ZIP version. Extract the complete official package." }
 }
-& $Identity -Channel $Channel -Root $InstallDir
+& $Identity -Channel $Channel -Root $InstallDir -RequireRecord:$UpdateOnly
 
 Write-Host "[2/6] Installing binaries & runtime libraries to $InstallDir..."
 New-Item -ItemType Directory -Force -Path $InstallDir, (Join-Path $InstallDir "data"), (Join-Path $InstallDir "licenses") | Out-Null
@@ -94,6 +98,19 @@ if (Test-Path $DownloadScript) {
 
 # Grant Read+Execute to ALL APPLICATION PACKAGES (S-1-15-2-1) & ALL RESTRICTED APPLICATION PACKAGES (S-1-15-2-2, LPAC: SearchHost/StartMenu)
 icacls $InstallDir /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)" "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
+
+function Register-KaeruTsf {
+    $Registration = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -ArgumentList '/s', "`"$DllDst`"" -Wait -PassThru
+    if ($Registration.ExitCode -ne 0) {
+        throw "TSF registration exited with $($Registration.ExitCode), expected 0. Check administrator access and retry the original installer."
+    }
+}
+
+if ($UpdateOnly) {
+    Register-KaeruTsf
+    & $Identity -Channel $Channel -Root $InstallDir -Version $Version
+    return
+}
 
 Write-Host "[3/6] Setting up lexicon & Micro-GraphRAG assets in $LexDst..."
 New-Item -ItemType Directory -Force -Path $LexDst, $ModelDir | Out-Null
@@ -141,10 +158,7 @@ if (-not (Test-Path $ModelDst)) {
 }
 
 Write-Host "[5/6] Registering Windows 11 TSF IME & Start Menu / Startup shortcuts..."
-$Registration = Start-Process -FilePath "$env:SystemRoot\System32\regsvr32.exe" -ArgumentList '/s', "`"$DllDst`"" -Wait -PassThru
-if ($Registration.ExitCode -ne 0) {
-    throw "TSF registration exited with $($Registration.ExitCode), expected 0. Check administrator access and retry the original installer."
-}
+Register-KaeruTsf
 
 $TipId = "0411:{7E4A1B82-9D3C-4F61-B2A5-3C8E7F1029A1}{8F5B2C93-AE4D-4072-C3B6-4D9F80213AB2}"
 $langs = Get-WinUserLanguageList

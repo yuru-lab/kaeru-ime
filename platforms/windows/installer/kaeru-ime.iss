@@ -92,8 +92,8 @@ Name: "{group}\{cm:UninstallShortcut}"; Filename: "{uninstallexe}"
 Name: "{commonstartup}\Kaeru IME Server"; Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\start-kaeru-server.ps1"""; WorkingDir: "{app}"; Comment: "Kaeru IME Resident Engine"
 
 [Run]
-Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\start-kaeru-server.ps1"""; Flags: runhidden nowait runasoriginaluser; BeforeInstall: RegisterKaeru; StatusMsg: "{cm:PostInstallStatus}"
-Filename: "{app}\kaeru-settings.exe"; Description: "{cm:LaunchSettings}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File ""{app}\start-kaeru-server.ps1"""; Flags: runhidden nowait runasoriginaluser; BeforeInstall: RegisterKaeru; Check: not Updating; StatusMsg: "{cm:PostInstallStatus}"
+Filename: "{app}\kaeru-settings.exe"; Description: "{cm:LaunchSettings}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not Updating
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\pre-uninstall.ps1"""; Flags: runhidden waituntilterminated; RunOnceId: "KaeruImePreUninstall"
@@ -104,14 +104,22 @@ Type: files; Name: "{app}\kaeru_tsf.dll.old*"
 Type: dirifempty; Name: "{app}"
 
 [Code]
+function Updating: Boolean;
+begin
+  Result := ExpandConstant('{param:KAERUUPDATE|0}') = '1';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
+  Extra: String;
 begin
   Result := '';
+  Extra := '';
+  if Updating then Extra := ' -RequireRecord';
   ExtractTemporaryFile('install-identity.ps1');
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{tmp}\install-identity.ps1" -Channel WindowsSetup -Root "{app}"'),
+      ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{tmp}\install-identity.ps1" -Channel WindowsSetup -Root "{app}"') + Extra,
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     Result := 'Installation check failed. Finish input, close Kaeru and affected clients, and check the original installation method.';
 end;
@@ -119,9 +127,17 @@ end;
 procedure RegisterKaeru;
 var
   ResultCode: Integer;
+  Extra: String;
 begin
+  Extra := '';
+  if Updating then Extra := ' -UpdateOnly';
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{app}\post-install.ps1" -Version "{#AppVersion}"'),
+      ExpandConstant('-NoProfile -ExecutionPolicy Bypass -File "{app}\post-install.ps1" -Version "{#AppVersion}"') + Extra,
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     RaiseException('Kaeru setup failed. Check TSF registration and the model download before retrying.');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and Updating then RegisterKaeru;
 end;

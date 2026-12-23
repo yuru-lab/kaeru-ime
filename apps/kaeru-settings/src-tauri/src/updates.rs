@@ -1,7 +1,7 @@
 use kaeru_ime::VERSION;
 use semver::Version;
 use serde::Deserialize;
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +27,7 @@ pub(crate) fn startup() -> Result<(), String> {
     Ok(())
 }
 const INVALID: &str = "更新の確認に失敗しました。設定を開き直してください。";
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {

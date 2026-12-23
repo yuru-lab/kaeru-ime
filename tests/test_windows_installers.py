@@ -26,3 +26,21 @@ class WindowsInstallers(unittest.TestCase):
         for name in ("package-windows", "build-windows-installer"):
             script = (ROOT / f"scripts/release/{name}.ps1").read_text()
             self.assertIn("install-identity.ps1", script, f"{name} must stage the machine record helper")
+
+    def test_update_modes_stop_before_user_setup_and_normal_launch(self):
+        setup = (WIN / "installer/kaeru-ime.iss").read_text()
+        self.assertIn("{param:KAERUUPDATE|0}') = '1'", setup, "Setup must default to normal installation")
+        self.assertIn("if Updating then Extra := ' -RequireRecord'", setup)
+        self.assertIn("if Updating then Extra := ' -UpdateOnly'", setup)
+        self.assertIn("(CurStep = ssPostInstall) and Updating then RegisterKaeru", setup)
+        self.assertIn("BeforeInstall: RegisterKaeru; Check: not Updating", setup)
+        for entry in setup.split("[Run]")[1].split("[UninstallRun]")[0].splitlines():
+            if entry.startswith("Filename:"):
+                self.assertIn("Check: not Updating", entry, "normal launches must wait for commit")
+        post = (WIN / "installer/post-install.ps1").read_text()
+        self.assertLess(post.index("if ($UpdateOnly)"), post.index("Get-WinUserLanguageList"))
+        archive = (WIN / "scripts/install-tsf.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("-RequireRecord:$UpdateOnly", archive)
+        self.assertIn("if ($UpdateOnly -and -not $IsReleasePack)", archive)
+        self.assertLess(archive.index("if ($UpdateOnly)"), archive.index('Write-Host "[3/6]'))
+        self.assertIn("return", archive.split("if ($UpdateOnly)")[-1].split('Write-Host "[3/6]')[0])
