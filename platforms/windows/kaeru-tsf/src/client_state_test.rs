@@ -568,7 +568,7 @@ fn commit_requires_existing_composition_prevents_async_server_duplicate_without_
          to prevent duplicate insertion at the selection if deferred asynchronously (invariant #5)"
     );
 
-    // 2. Rapid subsequent Idle literal commit (e.g. Shift+Space -> "　") queued behind an already
+    // 2. Rapid subsequent Idle literal commit (e.g. Space -> "　") queued behind an already
     //    queued async composition commit MUST still insert via insertion at the selection.
     assert!(
         !commit_requires_existing_composition(false, true, true, true),

@@ -91,7 +91,8 @@
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Space` | Convert / cycle candidates |
+| `Space` | In hiragana mode, insert a full-width space when idle, convert pending text, or cycle candidates during conversion |
+| `Shift + Space` | Insert a half-width space when idle in hiragana mode |
 | `Shift + Left / Right` | Resize bunsetsu segment |
 | `Tab` | Accept inline prediction *(auto-suppressed in terminals & IDEs)* |
 | `F6`–`F10` / `Ctrl + U/I/O/P/T` | Hiragana / Katakana / width transforms |

@@ -665,7 +665,7 @@ pub enum InputCommand {
     SetDirectMode(bool),
     /// Trigger one-key post-commit retroactive context fix (`Alt+Z` or `Ctrl+Shift+R`) if pending.
     ApplyRetroFix,
-    /// `Idle`: commit a literal string directly (e.g. `Shift+Space` -> `"　"`).
+    /// `Idle` / `ZeroQuery`: commit the requested space and dismiss predictions.
     CommitLiteral(&'static str),
     /// `Idle`: reconvert currently selected text in host application (`Henkan` / `Convert`).
     IdleReconvert,
@@ -849,10 +849,12 @@ impl InputKeyFsm {
             key
         };
 
-        // 5. State-specific transition table (`Idle` / `Composing` / `Converting`)
+        // 5. State-specific transitions
         match mode {
+            InputModeKind::Idle | InputModeKind::ZeroQuery { .. } if effective_key == ImeKey::Space => {
+                InputCommand::CommitLiteral(if mods.shift { " " } else { "　" })
+            }
             InputModeKind::Idle => match effective_key {
-                ImeKey::Space if mods.shift => InputCommand::CommitLiteral("　"),
                 ImeKey::Convert => InputCommand::IdleReconvert,
                 ImeKey::Char(ch) | ImeKey::DigitSelect(_, ch) if ch.is_ascii_graphic() => {
                     InputCommand::StartComposing(ch)
@@ -882,7 +884,6 @@ impl InputKeyFsm {
                     pass_through: false,
                     clear_idle_context: false,
                 },
-                ImeKey::Space if mods.shift => InputCommand::CommitLiteral("　"),
                 ImeKey::Convert => InputCommand::IdleReconvert,
                 ImeKey::Char(ch) | ImeKey::DigitSelect(_, ch) if ch.is_ascii_graphic() => {
                     InputCommand::StartComposing(ch)
@@ -890,7 +891,6 @@ impl InputKeyFsm {
                 ImeKey::Enter
                 | ImeKey::Backspace
                 | ImeKey::Delete
-                | ImeKey::Space
                 | ImeKey::Left
                 | ImeKey::Right
                 | ImeKey::Up
@@ -1092,11 +1092,25 @@ mod tests {
             ),
             InputCommand::ConvertingTransform(KanaTransform::Katakana)
         );
-        // Shift+Space commits fullwidth space in Idle; Henkan reconverts in Idle; Ctrl+Delete deletes history
-        assert_eq!(
-            InputKeyFsm::decide(InputModeKind::Idle, ImeKey::Space, shift, false, false, true),
-            InputCommand::CommitLiteral("　")
-        );
+        for mode in [
+            InputModeKind::Idle,
+            InputModeKind::ZeroQuery { expanded: false },
+            InputModeKind::ZeroQuery { expanded: true },
+        ] {
+            for (mods, expected) in [(none, "　"), (shift, " ")] {
+                assert_eq!(
+                    InputKeyFsm::decide(mode, ImeKey::Space, mods, false, false, true),
+                    InputCommand::CommitLiteral(expected),
+                    "Japanese space width must depend only on Shift: {mode:?}, {mods:?}"
+                );
+                assert_eq!(
+                    InputKeyFsm::decide(mode, ImeKey::Space, mods, true, false, true),
+                    InputCommand::PassThrough { clear_idle_context: false },
+                    "Direct input must leave Space to the host: {mode:?}, {mods:?}"
+                );
+            }
+        }
+        // Henkan reconverts in Idle; Ctrl+Delete deletes history
         assert_eq!(
             InputKeyFsm::decide(InputModeKind::Idle, ImeKey::Convert, none, false, false, true),
             InputCommand::IdleReconvert
@@ -1242,20 +1256,6 @@ mod tests {
             InputKeyFsm::decide(
                 InputModeKind::ZeroQuery { expanded: false },
                 ImeKey::Backspace,
-                none,
-                false,
-                false,
-                true
-            ),
-            InputCommand::ZeroQueryDismiss {
-                pass_through: true,
-                clear_idle_context: true
-            }
-        );
-        assert_eq!(
-            InputKeyFsm::decide(
-                InputModeKind::ZeroQuery { expanded: false },
-                ImeKey::Space,
                 none,
                 false,
                 false,
