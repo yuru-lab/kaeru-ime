@@ -70,14 +70,18 @@ exec "$HOME/kaeru-ime/bin/kaeru-ime" ibus --demo-rules
 
     commits = []
 
-    def compose():
+    def compose(*, initial):
         ctx = bus.create_input_context("kaeru-admission-test")
         caps = IBus.Capabilite
         ctx.set_capabilities(caps.PREEDIT_TEXT | caps.LOOKUP_TABLE | caps.FOCUS | caps.SURROUNDING_TEXT)
         ctx.connect("commit-text", lambda _, text: commits.append(text.get_text()))
         ctx.focus_in()
         pump(50)
-        assert bus.set_global_engine("kaeru-ime"), "Kaeru registration failed. Check the launcher."
+        if initial:
+            assert bus.set_global_engine("kaeru-ime"), "Kaeru registration failed. Check the launcher."
+        else:
+            wait(lambda: (engine := bus.get_global_engine()) and engine.get_name() == "kaeru-ime",
+                 "Kaeru was relaunched but not selected. Check the IBus update handoff.")
         pump(300)
         ctx.set_content_type(0, 2)
         pump(40)
@@ -93,7 +97,7 @@ exec "$HOME/kaeru-ime/bin/kaeru-ime" ibus --demo-rules
         wait((home / "ibus.sock").exists, "No private IBus socket. Check ibus-daemon permissions.")
         IBus.init()
         bus = IBus.Bus.new()
-        ctx = compose()
+        ctx = compose(initial=True)
         assert ready.read_text() == "N", "Expected N to report ready before the update."
         pending.touch()
         pump(400)
@@ -114,7 +118,7 @@ exec "$HOME/kaeru-ime/bin/kaeru-ime" ibus --demo-rules
         fcntl.flock(lease, fcntl.LOCK_UN)
         wait(ready.exists, "IME did not relaunch. Check the stable launcher.")
         assert ready.read_text() == "M", "Expected M to register after the switch."
-        ctx = compose()
+        ctx = compose(initial=False)
         assert ctx.process_key_event(0x20, 0, 0), "Space failed to convert on the fresh client."
         assert ctx.process_key_event(0xff0d, 0, 0), "Enter failed to commit the fresh conversion."
         wait(lambda: len(commits) >= 2, "No commit from the fresh client. Check delivery.")

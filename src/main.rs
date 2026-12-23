@@ -496,7 +496,7 @@ fn bench() -> Result<(), String> {
     Ok(())
 }
 
-fn run_ime(args: &[String], mode: Option<Mode>) -> Result<Option<std::path::PathBuf>, LaunchError> {
+fn run_ime(args: &[String], mode: Option<Mode>) -> Result<Option<(std::path::PathBuf, bool)>, LaunchError> {
     let config = mode.map(UserConfigHandle::for_resident);
     validate_engine_options(args, 1, &[], &["--user-config"])?;
     let mut session = kaeru_ime::interaction::Session::new(make_engine(args, mode.is_some())?);
@@ -553,10 +553,11 @@ fn run() -> Result<(), String> {
                 code: i32::from(result.is_err()),
             });
             #[cfg(target_os = "linux")]
-            if let Ok(Some(root)) = &result {
+            if let Ok(Some((root, selected))) = &result {
                 use std::os::unix::process::CommandExt;
                 drop(lease);
                 let error = std::process::Command::new(root.join("kaeru-ibus.sh"))
+                    .env("KAERU_RESTORE_IBUS", if *selected { "1" } else { "0" })
                     .arg("--ibus")
                     .exec();
                 return Err(format!("Kaeru の再起動に失敗しました（{error}）。入力メソッドで Kaeru を選択し直してください。"));
