@@ -40,6 +40,36 @@ fn assert_symbol(reading: &str, expected: &str) {
 }
 
 #[test]
+fn emoji_match_names_and_phrases_as_whole_candidates() {
+    for (reading, expected) in [
+        ("えもじ", "😀"),
+        ("エモジ", "👍"),
+        ("わらい", "😂"),
+        ("ありがとう", "🙏"),
+        ("おめでとう", "🎉"),
+        ("おじぎ", "🙇"),
+        ("おじぎ", "m(__)m"),
+        ("ぴーす", "✌️"),
+        ("はーと", "♡"),
+        ("ハート", "❤️"),
+        ("ためいき", "😮‍💨"),
+        ("かぞく", "👨‍👩‍👧‍👦"),
+        ("にほん", "🇯🇵"),
+        ("ねこ", "🐱"),
+        ("ひまわり", "🌻"),
+        ("あめ", "🌧️"),
+        ("おにぎり", "🍙"),
+        ("さっかー", "⚽"),
+        ("ろけっと", "🚀"),
+        ("かめら", "📷"),
+        ("ぷれぜんと", "🎁"),
+    ] {
+        assert_symbol(reading, expected);
+    }
+    assert!(lookup_symbols("ねこをかう").is_empty());
+}
+
+#[test]
 fn circled_numbers_match_digits_and_spoken_readings() {
     let kana = [
         "ぜろ",
@@ -351,6 +381,8 @@ fn rewriter_plugins_respect_individual_on_off_toggles() {
     };
     assert!(run_rewriters("やじるし", &no_sym).is_empty());
     assert!(run_rewriters("まるいち", &no_sym).is_empty());
+    assert!(run_rewriters("えもじ", &no_sym).is_empty());
+    assert!(run_rewriters("ありがとう", &no_sym).is_empty());
     let digits = run_rewriters("１", &no_sym);
     assert!(digits.iter().any(|c| c.text == "1"));
     assert!(digits.iter().all(|c| c.text != "①"));

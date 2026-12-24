@@ -540,6 +540,23 @@ def run_ibus_e2e(installed=False, unclassified=False):
             clear_esc()
             passed.append("5ji offers 5時 first in the IBus lookup table")
 
+            type_str("tameiki")
+            ctx.process_key_event(IBus.KEY_space, 0, 0)
+            pump(100)
+            candidates = state["candidates"]
+            assert state["lookup_vis"] and "😮‍💨" in candidates and "ため息" in candidates, (
+                f"Expected 😮‍💨 and ため息 for tameiki, got {candidates!r}. Check emoji and word candidates."
+            )
+            before = len(state["commits"])
+            for _ in range(candidates.index("😮‍💨")):
+                ctx.process_key_event(IBus.KEY_space, 0, 0)
+            ctx.process_key_event(IBus.KEY_Return, 0, 0)
+            pump(50)
+            assert state["commits"][before:] == ["😮‍💨"], (
+                f"Expected one intact 😮‍💨, got {state['commits'][before:]!r}. Check joined emoji delivery."
+            )
+            passed.append("A joined emoji can be selected alongside a word and committed intact")
+
             # 15. Process RSS verification (Mozc-free Kaeru IME)
             rss_mib = read_rss_mib(kpids[0])
             assert 50.0 < rss_mib < 500.0, f"unexpected Kaeru IME RSS: {rss_mib:.1f} MiB"
