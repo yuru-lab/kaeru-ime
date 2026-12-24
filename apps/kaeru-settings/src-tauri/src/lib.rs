@@ -570,7 +570,6 @@ struct Learning {
     // JSON numbers lose precision above 2^53 in the WebView.
     version: String,
     words: Vec<WordView>,
-    legacy: bool,
     can_import: bool,
 }
 
@@ -578,12 +577,11 @@ struct Learning {
 fn load_learning() -> Result<Learning, String> {
     let (path, handle) = learning_profile()?;
     let view = handle.with_learning(learning::load_learning)?;
-    let legacy = path.with_file_name("history.json").is_file();
     Ok(Learning {
         version: view.version.to_string(),
         words: view.words,
-        legacy,
-        can_import: legacy && !learning::learning_path_for(&path).exists(),
+        can_import: path.with_file_name("history.json").is_file()
+            && !learning::learning_path_for(&path).exists(),
     })
 }
 

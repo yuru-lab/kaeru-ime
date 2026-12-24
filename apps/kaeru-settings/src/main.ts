@@ -36,7 +36,6 @@ interface Word extends UserDictEntry {
 interface Learning {
   version: string;
   words: Word[];
-  legacy: boolean;
   can_import: boolean;
 }
 
@@ -325,8 +324,10 @@ function editWord(button: HTMLButtonElement) {
       <small>24文字以内。単語はあとから登録できます。</small>`, "追加");
   }
   if (button.id === "remove-group") {
-    return editDialog(button, "word", "空の辞書を削除",
-      `<p>「${esc(selected)}」を削除しますか？</p>`, "削除");
+    const count = dictionaryGroups().get(selected);
+    if (!selected || count === undefined) return;
+    return editDialog(button, "word", "辞書の削除",
+      `<p>「${esc(selected)}」を削除しますか？<br>${count ? `登録されている${count}件の単語もすべて削除されます。` : "登録単語は0件です。"}<br>この操作は取り消せません。</p>`, "削除");
   }
   if (button.id === "export") {
     const count = dictionaryGroups().get(selected);
@@ -413,8 +414,8 @@ function dictionaryPage(s: AppState) {
         </div>
         <div class="book-actions">
           <button id="new-group" title="辞書を追加" aria-label="辞書を追加">＋</button>
-          <button id="remove-group" title="空の辞書を削除" aria-label="空の辞書を削除"
-            ${selectedGroup && groups.get(selectedGroup) === 0 ? "" : "disabled"}>−</button>
+          <button id="remove-group" title="辞書を削除" aria-label="辞書を削除"
+            ${selectedGroup ? "" : "disabled"}>−</button>
         </div>
       </div>
       <div id="entries">${dictionaryEntries()}</div>
@@ -492,8 +493,7 @@ function learningPage(c: UserConfig) {
   if (!learning) return loadError || "<p>読み込み中…</p>";
   return `
     <p>よく使う単語とそのつながりを、この端末での変換や予測に使います。</p>
-    ${learning.legacy ? `<div class="group"><div class="setting">旧版の履歴が平文で残っています。
-      ${learning.can_import ? '<button id="preview">移行内容を確認</button>' : ""}</div></div>` : ""}
+    ${learning.can_import ? '<div class="tools"><button id="preview">旧版からの移行内容を確認</button></div>' : ""}
     ${learningList()}
     <section><div class="group"><div class="setting"><span>学習のリセット</span>
       <button id="reset-learning" class="danger" ${learning.words.length ? "" : "disabled"}>すべてリセット</button>
@@ -609,8 +609,8 @@ function stylePage(c: UserConfig) {
       <div class="tools">
         ${select("文章スタイル", "active_style_preset", c.active_style_preset,
           { none: "オフ", ...Object.fromEntries(c.style_profiles.map(p => [p.id, p.name])) })}
-        ${active ? `<button id="rename-style">名前を変更</button>
-          <button id="removeStyle" class="danger">削除</button>` : ""}
+        <button id="rename-style" ${active ? "" : "disabled"}>名前を変更</button>
+        <button id="removeStyle" class="danger" ${active ? "" : "disabled"}>削除</button>
       </div>
     </div>
     ${c.private_enabled ? "<p>Private がオンのため、表記統一は一時停止中です。</p>" : ""}
@@ -618,13 +618,12 @@ function stylePage(c: UserConfig) {
     ${active ? `<section id="rules">
       <div class="tools"><h2>表記ルール（${active.rules.length}件）</h2>
         <button id="new-rule" class="primary">＋ ルールを追加</button></div>
-      <p>変換・予測候補を置き換えます。ユーザー辞書の登録語は除きます。</p>
       ${active.rules.length ? `<div class="word-table"><table aria-label="表記ルール">
         <thead><tr><th>変換前</th><th>変換後</th><th>メモ</th><th>操作</th></tr></thead>
         <tbody>${active.rules.map((r, i) => `<tr><td>${esc(r.from)}</td><td>${esc(r.to)}</td>
           <td>${esc(r.note ?? "")}</td><td>${entryActions(i, r.from)}</td></tr>`).join("")}</tbody></table></div>`
         : '<p class="empty">「ルールを追加」から変換前と変換後の表記を登録してください。</p>'}
-    </section>` : "<p>文章スタイルを選ぶと、変換・予測候補の表記を統一できます。<br>例　「サーバ」を「サーバー」に統一</p>"}`;
+    </section>` : "<p>文章スタイルを選ぶと、表記ルールが表示されます。</p>"}`;
 }
 
 function editStyle(button: HTMLButtonElement) {
@@ -790,9 +789,9 @@ async function refresh() {
     if (busy || state.config.private_enabled || document.hidden) return;
     if (page === "learning") {
       const result = await invoke<Learning>("load_learning");
-      if (request !== generation || (learning?.version === result.version && learning.legacy === result.legacy)) return;
+      if (request !== generation || (learning?.version === result.version && learning.can_import === result.can_import)) return;
       document.querySelector("dialog")?.remove();
-      if (learning && document.activeElement?.matches("input[type=search]")) {
+      if (learning?.can_import === result.can_import && document.activeElement?.matches("input[type=search]")) {
         learning = result;
         document.getElementById("entries")!.innerHTML = entries();
         main.querySelector<HTMLButtonElement>("#reset-learning")!.disabled = !result.words.length;
@@ -922,9 +921,10 @@ async function submitWord(form: HTMLFormElement, data: FormData, reading: string
         config.dictionary_groups.push(group);
         message = "辞書を追加しました";
       } else {
-        if (!selectedGroup || dictionaryGroups().get(selectedGroup) !== 0) return;
+        if (!selectedGroup) return;
         config.dictionary_groups = config.dictionary_groups.filter(name => name !== selectedGroup);
-        message = "空の辞書を削除しました";
+        config.user_dictionary = config.user_dictionary.filter(word => word.group !== selectedGroup);
+        message = "辞書を削除しました";
       }
       result = await invoke<AppState>("save_config", { config, previous });
     } else if (action === "import") {

@@ -23,7 +23,7 @@ let words = Array.from({ length: 11 }, (_, i) => ({
   reading: "もじ" + i, surface: "文字" + i, count: 3, last_used_unix: 1700000000,
   next: [{ surface: "<合成>", count: 2 }]
 }));
-let loads = 0, late, reset = 0, deletion, legacy = false, imported, locked = false;
+let loads = 0, late, reset = 0, deletion, canImport = false, imported, locked = false;
 let pauseSave, pausePreview, failSave = false;
 let broken, damage = null, recreated = [];
 const preview = [7, 3, 5, "opaque"];
@@ -46,11 +46,11 @@ mockIPC((cmd, args) => {
   }
   if (cmd === "preview_import") return pausePreview
     ? new Promise(resolve => { pausePreview = () => resolve(preview) }) : preview;
-  if (cmd === "import_legacy") { imported = args; legacy = false; return }
+  if (cmd === "import_legacy") { imported = args; canImport = false; return }
   if (cmd === "get_state" || cmd === "save_config") return { config, installed_assets: [] };
   if (cmd === "load_learning") {
     if (++loads === 1) return new Promise(resolve => { late = resolve });
-    return { version, words, legacy, can_import: legacy };
+    return { version, words, can_import: canImport };
   }
   if (cmd === "delete_word") { deletion = args; throw Error("更新競合") }
   if (cmd === "reset_learning") { reset++; words = []; return }
@@ -142,8 +142,12 @@ try {
   await tick();
   check(!$("dialog") && !$("input") && !document.body.textContent.includes("仮名"), "Revocation must clear even an open confirmation");
   config = { ...config, private_enabled: false };
-  legacy = true;
   await visit("learning");
+  $('input[type=search]').focus();
+  canImport = true;
+  window.dispatchEvent(new Event("focus"));
+  await tick();
+  check($("#preview") && !$("main").textContent.includes("平文"), "Keep the migration action without the plaintext notice");
   $("#preview").click();
   await tick();
   check(!imported && ["7 語", "3 件", "5 件"].every(t => $("#impact").textContent.includes(t)),
@@ -179,7 +183,7 @@ try {
   check(recreated[1] === "learning:lost" && $("#reset-learning") && !$("dialog") && $("#toast").textContent.includes("作り直しました"),
     "A key lost for good must be replaced without a question and reported");
   damage = null;
-  legacy = true;
+  canImport = true;
   await visit("learning");
   for (const reason of ["private", "lock"]) {
     pausePreview = true;
