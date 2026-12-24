@@ -1,9 +1,9 @@
-//! Modular, feature-flagged Pure-Rust deterministic Rewriter Plugins (`<0.1 ms`, zero hallucination).
+//! Configurable conversion rewriters.
 //!
 //! Each capability is an independent `RewriterPlugin` controlled by its own toggle in `RewriterConfig`:
 //!   - `date_weekday`  (default ON) : relative dates, explicit dates (`12/25`, `12がつ25にち` -> `12月25日(金)`), era
 //!   - `calc`          (default ON) : tax, discount (`20%びき3980`), split-bill (`わりかん12500/4`), arithmetic
-//!   - `number_format` (default ON) : comma grouping (`1,250,000`), `万` notation, fullwidth & kanji numerals
+//!   - `number_format` (default ON) : comma grouping, `万` notation, numeral variants, counters
 //!   - `symbols`       (default ON) : data-driven `data/symbols.tsv` lookup
 //!   - `unix_epoch`    (default OFF): Unix Epoch ↔ ISO8601 / JST bidirectional conversion (developer opt-in)
 //!   - `uuid`          (default OFF): RFC 9562 UUID v7 / v4 generation (developer opt-in)
@@ -30,7 +30,7 @@ pub struct RewriterConfig {
     /// Tax, discount, split-bill & safe arithmetic evaluation (`ぜいこみ1280`, `1280*1.1=`).
     #[serde(default = "default_true")]
     pub calc: bool,
-    /// Comma-grouped, `万`, fullwidth, kanji numerals, and era years (`1250000` -> `1,250,000`).
+    /// Comma grouping, `万` notation, numeral variants, era years and counters (`５じ` -> `5時`).
     #[serde(default = "default_true")]
     pub number_format: bool,
     /// Data-driven symbol catalog (`data/symbols.tsv`).
@@ -152,11 +152,19 @@ impl RewriterPlugin for NumberFormatPlugin {
                 }
                 return out;
             }
-            // Spoken Japanese numeral + counter readings (`にかい` -> `2回/２回/二回/2階/２階/二階`)
+            // Keep kana homophones such as ごじ (5時 / 誤字) open to context.
+            let explicit_digits = ascii_digits.starts_with(|c: char| c.is_ascii_digit());
             return japanese_counter_candidates(norm_reading)
                 .into_iter()
                 .enumerate()
-                .map(|(i, s)| make_cand(s, "rewriter", -4.0 - (i as f32) * 0.1))
+                .map(|(i, s)| {
+                    let source = if explicit_digits && i == 0 {
+                        "delegate_number"
+                    } else {
+                        "rewriter"
+                    };
+                    make_cand(s, source, -4.0 - (i as f32) * 0.1)
+                })
                 .collect();
         }
         let mut out = Vec::new();
@@ -349,7 +357,6 @@ impl RewriterPlugin for BaseConvertPlugin {
     }
 }
 
-/// Runs all enabled `RewriterPlugin`s in deterministic order and deduplicates by surface text.
 fn to_fullwidth_digits_str(n: u32) -> String {
     n.to_string()
         .chars()
@@ -383,6 +390,7 @@ pub(crate) fn number_to_kanji_counter(n: u32) -> Option<String> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NumForm {
+    Digits,
     /// Standard reading (`いち`, `に`, `さん`, `よん`, `ご`, `ろく`, `なな`, `はち`, `きゅう`, `じゅう`, ...)
     Normal,
     /// Geminated euphonic reading (`いっ`, `ろっ`, `はっ`, `じゅっ`, `じっ`, `ひゃっ`) — only valid before k/s/t/p counters
@@ -393,7 +401,24 @@ enum NumForm {
     AltTime,
 }
 
-fn parse_kana_number_prefix(s: &str) -> Option<(u32, NumForm)> {
+pub(crate) fn parse_counter_digits(s: &str) -> Option<(u32, String)> {
+    if !s.starts_with(|c| matches!(c, '0'..='9' | '０'..='９')) {
+        return None;
+    }
+    let digits: String = s
+        .chars()
+        .map(crate::reading_cursor::normalize_width)
+        .collect();
+    if digits.len() > 1 && digits.starts_with('0') {
+        return None;
+    }
+    Some((digits.parse().ok()?, digits))
+}
+
+fn parse_counter_number(s: &str) -> Option<(u32, NumForm)> {
+    if let Some((n, _)) = parse_counter_digits(s) {
+        return Some((n, NumForm::Digits));
+    }
     // Simple 1-digit & round numbers
     let simple = match s {
         "ぜろ" | "れい" => Some((0, NumForm::Normal)),
@@ -500,12 +525,7 @@ fn parse_kana_number_prefix(s: &str) -> Option<(u32, NumForm)> {
     Some((tens + ones, form))
 }
 
-/// Deterministic Japanese numeral + counter rewriter (`<0.01ms`, zero hallucination).
-///
-/// SudachiDict splits numeral+counter expressions (`2`+`回`, `二`+`階`) into 2 morphemes, so
-/// single-word lexicon lookup returns 0 common Kanji for `にかい`, `よんかい`, `にまい`, etc.
-/// Providing exact halfwidth/fullwidth/kanji counter candidates guarantees `2回 / ２回 / 二回 / 2階`
-/// are ALWAYS available even when `left_context` biases neural Top-1 elsewhere!
+/// Generate counter forms for kana and digits even when the dictionary splits the expression.
 pub fn japanese_counter_candidates(norm_reading: &str) -> Vec<String> {
     if norm_reading.is_empty() || norm_reading.chars().count() > 14 {
         return Vec::new();
@@ -527,7 +547,7 @@ pub fn japanese_counter_candidates(norm_reading: &str) -> Vec<String> {
         }
     };
 
-    // 1. Native Japanese (wago) & irregular numeral+counter readings
+    // Native Japanese (wago) and irregular readings
     match norm_reading {
         "ひとり" => {
             push_forms(1, &["人"], &mut out);
@@ -632,8 +652,7 @@ pub fn japanese_counter_candidates(norm_reading: &str) -> Vec<String> {
         _ => {}
     }
 
-    // 2. Sino-Japanese (kango) numeral + counter suffix table (longest suffix first)
-    //    (reading_suffix, display_counters, allows_sokuon, allows_yo, allows_alt_time, min_n, max_n)
+    // (reading_suffix, display_counters, allows_sokuon, allows_yo, allows_alt_time, min_n, max_n)
     type CounterSpec = (&'static str, &'static [&'static str], bool, bool, bool, u32, u32);
     const COUNTERS: &[CounterSpec] = &[
         ("ぱーせんと", &["%"], true, false, false, 0, 1000),
@@ -645,7 +664,7 @@ pub fn japanese_counter_candidates(norm_reading: &str) -> Vec<String> {
         ("ぺーじ", &["ページ"], true, false, false, 1, 1000),
         ("かいめ", &["回目", "階目"], true, false, false, 1, 1000),
         ("がいめ", &["階目"], false, false, false, 3, 93),
-        ("にんめ", &["人目"], false, true, false, 3, 1000),
+        ("にんめ", &["人目"], false, true, false, 1, 1000),
         ("ばんめ", &["番目"], false, false, false, 1, 1000),
         ("まいめ", &["枚目"], false, false, false, 1, 1000),
         ("ねんめ", &["年目"], false, true, false, 1, 1000),
@@ -668,7 +687,7 @@ pub fn japanese_counter_candidates(norm_reading: &str) -> Vec<String> {
         ("だい", &["台"], false, false, false, 0, 1000),
         ("さつ", &["冊"], true, false, false, 1, 1000),
         ("はい", &["杯"], false, false, false, 1, 1000),
-        ("ばい", &["杯"], false, false, false, 3, 93),
+        ("ばい", &["倍", "杯"], false, false, false, 0, 1000),
         ("ぱい", &["杯"], true, false, false, 1, 1000),
         ("ひき", &["匹"], false, false, false, 1, 1000),
         ("びき", &["匹"], false, false, false, 3, 93),
@@ -699,52 +718,48 @@ pub fn japanese_counter_candidates(norm_reading: &str) -> Vec<String> {
         if prefix.is_empty() {
             continue;
         }
-        let Some((n, form)) = parse_kana_number_prefix(prefix) else {
+        let Some((n, form)) = parse_counter_number(prefix) else {
             continue;
         };
         if n < min_n || n > max_n {
             continue;
         }
-        // Validate euphonic / phonological constraints so non-counter homophones never misfire
         match form {
-            NumForm::Normal => {}
+            NumForm::Digits | NumForm::Normal => {}
             NumForm::Sokuon if allow_sokuon => {}
             NumForm::Yo if allow_yo => {}
             NumForm::AltTime if allow_alt_time => {}
             _ => continue,
         }
-        // Rendaku-voiced counters (`がい`, `ぼん`, `ばい`, `びき`) require 3 (mod 10 == 3)
-        if matches!(suf_r, "がい" | "がいめ" | "ぼん" | "ばい" | "びき") && n % 10 != 3 {
+        if matches!(suf_r, "がい" | "がいめ" | "ぼん" | "びき") && n % 10 != 3 {
             continue;
         }
-        // `ぱ/ぴ/ぷ/ぽ` counters require 1, 3(for ぷん? no), 6, 8, 10 (sokuon) or 4(よんぷん)
-        if matches!(suf_r, "ぽん" | "ぱい" | "ぴき") && form != NumForm::Sokuon {
+        let sokuon =
+            form == NumForm::Sokuon || (form == NumForm::Digits && matches!(n % 10, 0 | 1 | 6 | 8));
+        if matches!(suf_r, "ぽん" | "ぱい" | "ぴき") && !sokuon {
             continue;
         }
-        if suf_r == "ぷん"
-            && form != NumForm::Sokuon
-            && !matches!(n % 10, 3 | 4)
+        if suf_r == "ぷん" && !sokuon && !matches!(n % 10, 3 | 4) {
+            continue;
+        }
+        // Kana uses ひとり and ふたり, while digit input can use 1にん and 2にん.
+        if form != NumForm::Digits && matches!(suf_r, "にん" | "にんめ") && matches!(n, 1 | 2)
         {
             continue;
         }
-        // `にん` for 1 & 2 is `ひとり`/`ふたり`, not `いちにん`/`ににん` (except `0人` or >= 3)
-        if matches!(suf_r, "にん" | "にんめ") && matches!(n, 1 | 2) {
-            continue;
-        }
-        // Avoid `0階` / `0階目` when `0回` is expected
-        if n == 0 && matches!(suf_r, "かい" | "かいめ") {
-            let only_kai = if suf_r == "かい" { &["回"][..] } else { &["回目"][..] };
-            push_forms(n, only_kai, &mut out);
-        } else {
-            push_forms(n, displays, &mut out);
-        }
+        let displays = match suf_r {
+            "かい" if n == 0 => &displays[..1],      // 0回 only
+            "ばい" if n % 10 != 3 => &displays[..1], // 杯 is read ばい after 3
+            _ => displays,
+        };
+        push_forms(n, displays, &mut out);
         break;
     }
 
-    out.retain(|s| !s.is_empty());
     out
 }
 
+/// Runs enabled plugins in deterministic order and deduplicates by surface text.
 pub fn run_rewriters(reading: &str, cfg: &RewriterConfig) -> Vec<CandidateItem> {
     let norm = normalize_hiragana(reading);
     if norm.is_empty() {

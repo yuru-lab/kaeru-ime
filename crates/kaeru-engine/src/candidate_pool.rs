@@ -15,7 +15,7 @@ pub const NUM_CANDIDATE_LAYERS: usize = 9;
 pub enum CandidateLayer {
     /// User-registered dictionary & high-priority personal exact matches (empty when `private`).
     PersonalExact = 0,
-    /// Explicit calculator delegates (`1280*1.1=`, `ぜいこみ1280`).
+    /// Explicit calculations and numeric forms (`1280*1.1=`, `１０：３０`, `５じ`).
     ExplicitDelegate = 1,
     /// Rank #1 exact surface (neural best, GraphRAG/Rescore winner, or unrecognized-kana acronym).
     PrimaryExact = 2,

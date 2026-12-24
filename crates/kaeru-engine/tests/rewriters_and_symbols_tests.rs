@@ -432,3 +432,77 @@ fn japanese_counter_rewriter_covers_common_counters_without_false_positives() {
     assert!(run_rewriters("くかい", &def).is_empty());
     assert!(run_rewriters("きかい", &def).is_empty());
 }
+
+#[test]
+fn only_explicit_digits_prioritize_the_primary_counter_form() {
+    let cfg = RewriterConfig::default();
+    let check = |reading: &str, expected: &str| {
+        let candidates = run_rewriters(reading, &cfg);
+        let preferred: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.source == "delegate_number")
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(
+            preferred,
+            [expected],
+            "check priority for {reading}: {candidates:?}"
+        );
+    };
+    for hour in 0..=24 {
+        check(&format!("{hour}じ"), &format!("{hour}時"));
+    }
+    for (reading, expected) in [
+        ("５じ", "5時"),
+        ("１2じかん", "12時間"),
+        ("5かい", "5回"),
+        ("5まい", "5枚"),
+        ("５びょう", "5秒"),
+        ("1にん", "1人"),
+        ("２にんめ", "2人目"),
+        ("６ぽん", "6本"),
+        ("10ぷん", "10分"),
+        ("3ばい", "3倍"),
+    ] {
+        check(reading, expected);
+    }
+    let forms = |reading: &str| {
+        run_rewriters(reading, &cfg)
+            .into_iter()
+            .map(|c| c.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(forms("５じ"), ["5時", "５時", "五時"]);
+    assert_eq!(
+        forms("3ばい"),
+        ["3倍", "３倍", "三倍", "3杯", "３杯", "三杯"]
+    );
+    assert_eq!(forms("2ばい"), ["2倍", "２倍", "二倍"]);
+    let kana = run_rewriters("ごじ", &cfg);
+    assert!(kana.iter().any(|c| c.text == "5時"));
+    assert!(
+        kana.iter().all(|c| c.source == "rewriter"),
+        "check kana priority: {kana:?}"
+    );
+    for reading in [
+        "5ごじ",
+        "05じ",
+        "＋5じ",
+        "25じ",
+        "13がつ",
+        "5ぽん",
+        "4294967296じ",
+        "ににんめ",
+    ] {
+        let candidates = run_rewriters(reading, &cfg);
+        assert!(
+            candidates.is_empty(),
+            "unexpected rewrites for {reading}, check prefix and range: {candidates:?}"
+        );
+    }
+    let disabled = RewriterConfig {
+        number_format: false,
+        ..cfg
+    };
+    assert!(run_rewriters("５じ", &disabled).is_empty());
+}

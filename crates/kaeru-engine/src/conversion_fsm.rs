@@ -686,8 +686,7 @@ impl ConversionPipelineFsm {
     ) -> PipelineStage {
         let norm = ctx.norm.clone();
 
-        // 1. Deterministic Rewriters (`delegate_calc` -> ExplicitDelegate [Layer 1];
-        //    `delegate_date` / symbols -> ContextualAltsAndRewrites [Layer 4])
+        // Explicit calculations and numeric forms take priority over model guesses.
         let rewrites = crate::rewriters::run_rewriters(&norm, &engine.config.rewriters);
         let top_score = ctx.pool.primary_exact().map(|c| c.score).unwrap_or(0.0);
         for (idx, mut rw) in rewrites.into_iter().enumerate() {
@@ -1096,14 +1095,7 @@ impl ConversionPipelineFsm {
         if (before.is_empty() && after.is_empty()) || after.contains(is_digit) {
             return None;
         }
-        let digits: String = reading[start..end]
-            .chars()
-            .map(crate::reading_cursor::normalize_width)
-            .collect();
-        let n: u32 = digits.parse().ok()?;
-        if digits.len() > 1 && digits.starts_with('0') {
-            return None;
-        }
+        let (n, digits) = crate::rewriters::parse_counter_digits(&reading[start..end])?;
         let numeral = crate::rewriters::number_to_kanji_counter(n)?;
         let spoken = crate::reading_cursor::japanese_number_reading(n.into());
         let key = format!("{before}{spoken}{after}");
