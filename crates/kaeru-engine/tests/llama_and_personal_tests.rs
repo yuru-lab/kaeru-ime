@@ -265,6 +265,9 @@ fn kaeru_v2_neural_japanese_english_and_zero_query_predictions_probe() {
     let en_pred = eng_builder.predict_english_neural("I am not ", "huma", &[], 120);
     assert_eq!(en_pred.as_deref(), Some("human"));
 
+    let spelling = eng_builder.assist_english("We use ", "Kubernetes", 24, 1000).unwrap();
+    assert_eq!(spelling, "Kubernetes", "ASCII spelling changed a technical name");
+
     let req = kaeru_engine::ConvertRequest {
         left_context: "明日の".into(),
         reading: "よてい".into(),

@@ -294,6 +294,28 @@ The weighted score rose from 80.2 to 83.0. All 90 Space winners and all accepted
 
 Early Tab stayed at 12/14/16 on 24 development inputs and 175/220/241 on 361 regression inputs (Top-1/3/10). A separate paced replay reused 197 of 223 prompt tokens across twelve immediate conversions. Space reused a single search per input in both modes. The Rust settings and protocol tests passed locally with the workspace, as did Clippy and the macOS ARM64 Rust cross-check. Native macOS and Windows behavior and energy use remain unverified.
 
+### Dictionary-driven conversion and prediction
+
+Compared Linux debug builds against `b67bab0` on CPU with Kaeru Large Q5_K_M, four threads, beam width 1, the pinned llama.cpp library and the v0.3.2 lexicon. The [conversion design](architecture/overview.md#where-vocabulary-belongs) separates vocabulary, grammatical constraints and ranking. These fixed development checks informed the changes. They do not estimate accuracy on unseen text.
+
+| Check | Before | After |
+|---|---:|---:|
+| [Repair](../scripts/repair_bench.py), clean top 1 / 3 / 10 of 140 | 133 / 136 / 138 | 133 / 136 / 138 |
+| Repair, typo top 1 / 3 / 10 of 60 | 25 / 39 / 39 | 25 / 40 / 40 |
+| Space median / p95 over those 200 inputs | 62.2 / 145.0 ms | 62.5 / 146.4 ms |
+| Total decode calls for those 200 inputs | 2,453 | 2,461 |
+| [Completion ranking](../scripts/ranking_bench.py), top 1 / 3 / 10 of 90 | 2 / 35 / 43 | 2 / 36 / 43 |
+| Completion mean reciprocal rank | 0.2175 | 0.2247 |
+| Complete control inputs, popup / Space top 1 of 90 | 84 / 84 | 84 / 84 |
+| Completions displacing correct controls | 0 | 0 |
+| [Release score](../scripts/release_quality.py), 100 inputs | 89.7 | 90.0 |
+
+- For the [candidate pool](../crates/kaeru-engine/src/candidate_pool.rs) extraction alone, both paired runs of `repair_controls.tsv` and `repair_blind.tsv` kept every first choice and expected rank. The initial difference in decode calls (2,459 vs 2,454) did not recur. The repeat matched on every input at 2,453 total calls each, with median / p95 of 62.8 / 140.0 ms before and 61.4 / 142.4 ms after. This provides no evidence of a speedup.
+- With all Japanese changes, the only repair rank change was あしたはやすみでし. The dictionary now supports a final auxiliary correction to 明日は休みです at rank 2, previously outside the top ten. The eight extra decode calls were on this input. The ordinary first choice stayed first in all 200 cases.
+- On `ranking_blind.tsv`, ごちそう with empty context moved from rank 7 to 2 for completion. For かた two complete-input ranks fell by one and one improved by one. Both runs recorded 240 prepared and 90 full searches, 1,373 decode calls. The [feedback checks](../scripts/check-input-feedback.py) passed 26 readings each on Large and Medium Q5_K_M and Small Q4_K_M, including 資料かな and 先生方.
+- The release prediction category stayed at 82. Mixed input rose from 64 to 67. The expected conversion for `yamurukaratomurunikaeru` entered the top ten at rank 8. A second run on a rebuilt lexicon (`small_core_lex.csv`, `notcore_lex.csv` and the supplemental dictionary) scored 90.0 too. The separate Tab exercise registers both boundaries of a phrase. Scored inputs and thresholds are unchanged.
+- A temporary dictionary-only addition, すいせいらぼ → SuiseiLab, passed [bidirectional lookup](../crates/kaeru-engine/src/lexicon.rs) with empty binary tables. A separate ten-input English spelling probe recorded ten tagged prompts in each build. Nine outputs matched. The [technical name check](../crates/kaeru-engine/tests/llama_and_personal_tests.rs) preserved Kubernetes where the original produced K◎W.
+
 ### Short expressions and particles
 
 On Linux, [check-input-feedback.py](../scripts/check-input-feedback.py) passed 17 readings per model with the standard lexicon, llama.cpp 1.2.0, Large and Medium Q5_K_M, and Small Q4_K_M. The checks cover immediate and settled live conversion, Space, appending の or ？ after a preview, and explicit user registrations. For example, ゆめの yields 夢の, while a user registration for ゆめの → 夢 takes priority. The probe uses `ibus-stdio` with isolated settings and history.

@@ -109,37 +109,19 @@ impl Reranker for DemoReranker {
     fn rank(&mut self, r: &Request, c: &[Candidate], _: Duration) -> Result<Vec<usize>, String> {
         validate_model_scope(r)?;
         std::thread::sleep(self.delay);
-        let rules = [
-            ("食", "箸"),
-            ("ご飯", "箸"),
-            ("川", "橋"),
-            ("甘", "飴"),
-            ("天気", "雨"),
-            ("会社", "貴社"),
-            ("鉄道", "汽車"),
-            ("取材", "記者"),
-            ("当てる", "焦点"),
-            ("あてる", "焦点"),
-            ("原因", "究明"),
-            ("真相", "究明"),
-            ("注意", "喚起"),
-            ("責任", "追及"),
-            ("故障", "機械"),
-            ("申し立てる", "異議"),
-        ];
-        let effective_reading = crate::dictionary::primary_typo_corrected_reading(&r.reading)
-            .unwrap_or_else(|| r.reading.clone());
-        let combined_ctx = format!("{} {} {}", r.context, r.reading, effective_reading);
-        let target = rules.iter().find_map(|(context, word)| {
-            if combined_ctx.contains(context) {
-                Some(*word)
-            } else {
-                None
-            }
-        });
+        // The demo uses co-occurrence in sample sentences and keeps dictionary order on ties.
         let mut order: Vec<usize> = (0..c.len()).collect();
-        if let Some(t) = target {
-            order.sort_by_key(|i| !c[*i].text.contains(t));
+        let context: Vec<_> = r.context.chars().filter(|&ch| kaeru_engine::reading_cursor::is_kanji(ch)).collect();
+        if !context.is_empty() {
+            order.sort_by_cached_key(|&i| {
+                let overlap = include_str!("../data/demo_sentences.txt")
+                    .lines()
+                    .filter(|line| line.contains(&c[i].text))
+                    .map(|line| context.iter().filter(|&&ch| line.contains(ch)).count())
+                    .max()
+                    .unwrap_or(0);
+                std::cmp::Reverse(overlap)
+            });
         }
         Ok(order)
     }

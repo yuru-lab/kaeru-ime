@@ -1,5 +1,5 @@
 //! Controlled Japanese typo, QWERTY key-coordinates soft-typing, & kana normalization utilities.
-use crate::lexicon::LexiconProvider;
+use crate::lexicon::{LexiconProvider, EXPRESSION};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
@@ -121,18 +121,23 @@ pub fn is_small_kana_pair(a: char, b: char) -> bool {
 }
 
 pub(crate) fn is_particle(c: char) -> bool {
-    matches!(
-        c,
-        'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'へ' | 'も' | 'か' | 'て' | 'た' | 'だ' | 'な' | 'よ' | 'ね'
-    )
+    crate::segmenter::is_noun_particle(c) || matches!(c, 'か' | 'て' | 'た' | 'だ' | 'な' | 'よ' | 'ね')
 }
 
 /// Returns true if `a` -> `b` is a known Japanese particle or polite ending slip.
 pub fn is_particle_or_slip_pair(typed: char, intended: char) -> bool {
-    matches!(
-        (typed, intended),
-        ('わ', 'は') | ('お', 'を') | ('え', 'へ') | ('し', 'す') | ('ぷ', 'う')
-    )
+    slip_target(typed) == Some(intended)
+}
+
+fn slip_target(typed: char) -> Option<char> {
+    Some(match typed {
+        'わ' => 'は',
+        'お' => 'を',
+        'え' => 'へ',
+        'し' => 'す',
+        'ぷ' => 'う',
+        _ => return None,
+    })
 }
 
 /// Returns the rendaku (voiced) variant(s) of a leading hiragana character.
@@ -537,7 +542,7 @@ fn viterbi_segmentation_cost(
     let n = reading.chars().count();
     let mut edges_by_end: Vec<Vec<(usize, i64, i64)>> = vec![Vec::new(); n + 1];
     for e in lexicon.lattice_edges(reading) {
-        if e.start_char < e.end_char && e.end_char <= n && e.pos_cat != 2 {
+        if e.start_char < e.end_char && e.end_char <= n && !matches!(e.pos_cat, 2 | EXPRESSION) {
             let span = (e.end_char - e.start_char) as i64;
             // Reward real common multi-char dictionary words so valid words dominate fragmented spans.
             // Floor 1-char edges (especially utterance-initial particles like `も` in `もだい`) so
@@ -729,10 +734,7 @@ pub fn expand_typo_variants(
                 && s < piv_start
                 && s < span_at.len()
                 && span_at[s - 1] >= 2
-                && matches!(
-                    chars[s],
-                    'が' | 'を' | 'に' | 'は' | 'で' | 'へ' | 'の' | 'な' | 'と' | 'も'
-                )
+                && (crate::segmenter::is_noun_particle(chars[s]) || chars[s] == 'な')
             {
                 continue;
             }
@@ -756,7 +758,7 @@ pub fn expand_typo_variants(
                     } else {
                         8500
                     };
-                    if entry.pos_cat != 2 && entry.cost < max_cost {
+                    if !matches!(entry.pos_cat, 2 | EXPRESSION) && entry.cost < max_cost {
                         let has_k = hits.iter().any(|h| {
                             h.cost < max_cost.max(8500)
                                 && h.surface
@@ -968,18 +970,20 @@ pub fn expand_typo_variants(
         }
     }
 
-    // 7. Universal Japanese polite-ending morphology slip (`〜まし` at end of utterance -> `〜ます`)
-    if n >= 5 && chars[n - 2] == 'ま' && chars[n - 1] == 'し' {
-        let mut mutated = chars.clone();
-        mutated[n - 1] = 'す';
-        let full_mut: String = mutated.into_iter().collect();
-        if seen_muts.insert(full_mut.clone()) {
-            scored.push((
-                3000.0,
-                full_mut,
-                EditKind::TrailingSlip,
-                EditKind::TrailingSlip.penalty(),
-            ));
+    // A final kana slip must produce a dictionary auxiliary, not just a similar noun.
+    if let Some(last) = slip_target(chars[n - 1]).filter(|_| {
+        n >= 5 && !crate::segmenter::is_noun_particle(chars[n - 3])
+    }) {
+        let ending = format!("{}{last}", chars[n - 2]);
+        if lexicon.exact_lookup(&ending, 16).iter()
+            .any(|e| e.pos_cat == 7 && e.surface == ending)
+        {
+            let mut corrected = norm.clone();
+            corrected.pop();
+            corrected.push(last);
+            if seen_muts.insert(corrected.clone()) {
+                scored.push((3000.0, corrected, EditKind::TrailingSlip, EditKind::TrailingSlip.penalty()));
+            }
         }
     }
 
@@ -988,11 +992,8 @@ pub fn expand_typo_variants(
     //    swallowed into a bogus compound like `きょうわ`=`共和` or `えい`=`英`).
     if scored.is_empty() {
         for pos in 2..(n.saturating_sub(1)) {
-            let rep = match chars[pos] {
-                'え' => 'へ',
-                'お' => 'を',
-                'わ' => 'は',
-                _ => continue,
+            let Some(rep) = slip_target(chars[pos]).filter(|&c| crate::segmenter::is_noun_particle(c)) else {
+                continue;
             };
             // Find strongest >=2-char left noun ending at `pos`
             let mut left_ok = false;

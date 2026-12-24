@@ -174,7 +174,7 @@ mod tests {
         let first = |a, b| {
             let item = |text: &str, score| CandidateItem {
                 text: text.into(),
-                source: "phrase_prefix".into(),
+                source: "lexicon_prefix".into(),
                 score,
                 edit_kind: kaeru_engine::EditKind::Exact,
                 reading_verified: true,

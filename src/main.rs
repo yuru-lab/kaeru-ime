@@ -61,7 +61,7 @@ const ENGINE_VALUES: &[&str] = &[
     "--v2-gpu-layers",
 ];
 
-const ENGINE_FLAGS: &[&str] = &["--demo-rules", "--no-legacy-rules"];
+const ENGINE_FLAGS: &[&str] = &["--demo-rules"];
 
 fn validate_options(
     args: &[String],
@@ -503,7 +503,6 @@ fn run_ime(args: &[String], mode: Option<Mode>) -> Result<Option<(std::path::Pat
     if let Some(engine) = make_neural_engine(args)? {
         session = session.with_v2_engine(engine);
     }
-    session.set_legacy_rules(!args.iter().any(|a| a == "--no-legacy-rules"));
     let bridge = match config {
         Some(config) => IbusBridge::new_with_user_config(session, config),
         None => IbusBridge::new(session),
@@ -632,7 +631,6 @@ fn run() -> Result<(), String> {
             if let Some(engine) = make_neural_engine(&args).map_err(|e| e.1)? {
                 session = session.with_v2_engine(engine);
             }
-            session.set_legacy_rules(!args.iter().any(|a| a == "--no-legacy-rules"));
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
             loop {
