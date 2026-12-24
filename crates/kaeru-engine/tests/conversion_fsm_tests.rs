@@ -378,6 +378,13 @@ fn ordinary_clause_endings_keep_the_kanji_alternative_without_typo_repair() {
             "lost {alternate} for {keys}"
         );
     }
+
+    // 県下 ranks below the first eight homophones for けんか in the v0.3.2 lexicon.
+    req.left_context = "市内も".into();
+    req.raw_ascii = "kennkamo".into();
+    req.reading = roman_to_kana(&req.raw_ascii, true);
+    let result = engine.convert(&req).unwrap();
+    assert_eq!(result.candidates[0].text, "県下も", "preserve the compound");
 }
 
 #[test]

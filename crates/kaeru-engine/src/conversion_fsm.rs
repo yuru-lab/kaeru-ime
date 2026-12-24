@@ -654,18 +654,20 @@ impl ConversionPipelineFsm {
             );
 
             let best_score = ctx.exact_beams[0].score;
-            let lookup = |key: &str| engine.lexical.lexicon.exact_lookup(key, 8);
             if let Some(index) = preferred_short_beam(
                 &ctx.norm,
                 &ctx.effective_req.left_context,
                 &ctx.exact_beams,
-                lookup,
+                |key| engine.lexical.lexicon.exact_lookup(key, 8),
             ) {
                 ctx.exact_beams[..=index].rotate_right(1);
             }
 
             let top = &ctx.exact_beams[0];
-            if let Some(text) = noun_with_particles(&ctx.norm, top, lookup) {
+            // A compound can rank below the shortlist of homophones.
+            if let Some(text) = noun_with_particles(&ctx.norm, top, |key| {
+                engine.lexical.lexicon.exact_lookup(key, usize::MAX)
+            }) {
                 // Compare complete clauses without changing the user's punctuation.
                 let stop = if ctx.norm.ends_with(CLAUSE_PUNCTUATION) {
                     ""
