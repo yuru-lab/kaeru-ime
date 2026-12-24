@@ -1289,7 +1289,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     s.chars().any(crate::reading_cursor::is_kanji)
                         && !s.chars().any(|c| c.is_ascii_alphanumeric())
                 };
-                let evidence = if unchanged
+                let evidence = if !unchanged
+                    && pool.primary_exact().is_some_and(|c| c.reading_verified)
+                    && aligner.splits_particle_ending(norm, text)
+                {
+                    RepairEvidence::Manual
+                } else if unchanged
                     && japanese(exact)
                     && japanese(text)
                     && aligner.verify_surface(norm, exact, 0).penalty == 0.
@@ -3022,7 +3027,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
     /// Compares pure Japanese naturalness `score(b) - score(a)` conditioned ONLY on `left_context`
     /// (without conditioning on a potentially misspelled reading).
-    fn compare_naturalness_delta(&mut self, left_context: &str, a: &str, b: &str) -> Option<f32> {
+    pub(crate) fn compare_naturalness_delta(
+        &mut self,
+        left_context: &str,
+        a: &str,
+        b: &str,
+    ) -> Option<f32> {
         if self.llama.is_aborted() {
             return None;
         }

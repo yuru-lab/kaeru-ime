@@ -9,6 +9,10 @@ use std::path::Path;
 const ZENZ: &str = ".experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf";
 
 fn try_load_real_engine(model: &str) -> Option<ConversionEngine<VocabTrie>> {
+    try_load_with_sequences(model, 6)
+}
+
+fn try_load_with_sequences(model: &str, n_seq_max: u32) -> Option<ConversionEngine<VocabTrie>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let dylib_candidates: &[&str] = if cfg!(windows) {
         &[
@@ -40,7 +44,7 @@ fn try_load_real_engine(model: &str) -> Option<ConversionEngine<VocabTrie>> {
         LlamaConfig {
             n_ctx: 512,
             n_batch: 192,
-            n_seq_max: 6,
+            n_seq_max,
             n_threads: 4,
             n_gpu_layers: 0,
             gpt2_pretokenizer_compat: true,
@@ -341,6 +345,42 @@ fn full_prediction_rescores_the_same_contextual_pool() {
 }
 
 #[test]
+fn ordinary_clause_endings_keep_the_kanji_alternative_without_typo_repair() {
+    // Match the resident decoder's KV capacity and self-rescoring for short inputs.
+    let Some(mut engine) = try_load_with_sequences("models/kaeru-large-Q5_K_M.gguf", 10) else {
+        eprintln!("skipping clause test: install Kaeru Large, lexicon and libllama");
+        return;
+    };
+    engine.config.self_rescore_alpha = 0.35;
+    let mut req = ConvertRequest {
+        allow_typos: false,
+        max_candidates: 48,
+        budget_ms: 5000,
+        ..Default::default()
+    };
+    for (keys, expected, alternate) in [
+        ("shiryoukamo", "資料かも", "資料化も"),
+        ("kaigidane", "会議だね", "会議種"),
+    ] {
+        req.raw_ascii = keys.into();
+        req.reading = roman_to_kana(keys, true);
+        let result = engine.convert(&req).unwrap();
+        assert_eq!(
+            result.candidates[0].text, expected,
+            "{keys} with repairs off"
+        );
+        assert_eq!(
+            result.candidates[0].edit_kind,
+            kaeru_engine::EditKind::Exact
+        );
+        assert!(
+            result.candidates.iter().any(|c| c.text == alternate),
+            "lost {alternate} for {keys}"
+        );
+    }
+}
+
+#[test]
 fn typed_correction_uses_the_same_fsm_before_and_after_space() {
     let Some(mut engine) = try_load_real_engine("models/kaeru-large-Q5_K_M.gguf") else {
         eprintln!("skipping typed correction test: install Kaeru Large, lexicon and libllama");
@@ -392,6 +432,10 @@ fn typed_correction_uses_the_same_fsm_before_and_after_space() {
         ("yoyakuwotorikekesu", "予約を取り消す"),
         ("kennsakukekawohixyouzisuru", "検索結果を表示する"),
         ("osakinisitureisiasu", "お先に失礼します"),
+        ("shiryoukana", "資料かな"),
+        ("toshokayo", "図書かよ"),
+        ("shiryoukan", "資料館"),
+        ("shiryoukannna", "資料館な"),
     ] {
         req.raw_ascii = keys.into();
         req.reading = roman_to_kana(keys, true);
@@ -429,6 +473,9 @@ fn typed_correction_uses_the_same_fsm_before_and_after_space() {
         ("osewaninateorimasu", "お世話になっております"),
         ("gakouniiku", "学校に行く"),
         ("gakouniokureru", "学校に遅れる"),
+        ("siryoukana", "資料館な"),
+        ("toshokayo", "図書館よ"),
+        ("toshokamo", "図書館も"),
     ] {
         req.raw_ascii = keys.into();
         req.reading = roman_to_kana(keys, true);

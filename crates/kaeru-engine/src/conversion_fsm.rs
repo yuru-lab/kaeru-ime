@@ -643,7 +643,7 @@ impl ConversionPipelineFsm {
         engine: &mut ConversionEngine<L>,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
-        if ctx.exact_beams.len() >= 2 {
+        if !ctx.exact_beams.is_empty() {
             let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
             engine.llama.set_deadline(budget);
             engine.rescore_and_disambiguate_exact(
@@ -652,20 +652,53 @@ impl ConversionPipelineFsm {
                 &mut ctx.exact_beams,
                 &mut ctx.pool,
             );
-            engine.llama.clear_deadline();
-        }
 
-        // Populate PrimaryExact + clean runner-up beams into CandidatePool
-        if !ctx.exact_beams.is_empty() {
             let best_score = ctx.exact_beams[0].score;
+            let lookup = |key: &str| engine.lexical.lexicon.exact_lookup(key, 8);
             if let Some(index) = preferred_short_beam(
                 &ctx.norm,
                 &ctx.effective_req.left_context,
                 &ctx.exact_beams,
-                |reading| engine.lexical.lexicon.exact_lookup(reading, 8),
+                lookup,
             ) {
                 ctx.exact_beams[..=index].rotate_right(1);
             }
+
+            let top = &ctx.exact_beams[0];
+            if let Some(text) = noun_with_particles(&ctx.norm, top, lookup) {
+                // Compare complete clauses without changing the user's punctuation.
+                let stop = if ctx.norm.ends_with(CLAUSE_PUNCTUATION) {
+                    ""
+                } else {
+                    "。"
+                };
+                let delta = engine.compare_naturalness_delta(
+                    &ctx.effective_req.left_context,
+                    &format!("{}{stop}", top.text),
+                    &format!("{text}{stop}"),
+                );
+                if delta.is_some_and(|d| d > 0.) && !engine.llama.is_aborted() {
+                    let i = ctx
+                        .exact_beams
+                        .iter()
+                        .position(|c| c.text == text && exact_beam(c));
+                    if let Some(i) = i {
+                        ctx.exact_beams[..=i].rotate_right(1);
+                    } else {
+                        ctx.exact_beams.insert(
+                            0,
+                            CandidateItem {
+                                text,
+                                source: "lexicon_lattice".into(),
+                                score: best_score,
+                                edit_kind: EditKind::Exact,
+                                reading_verified: true,
+                            },
+                        );
+                    }
+                }
+            }
+            engine.llama.clear_deadline();
             for (idx, item) in ctx.exact_beams.drain(..).enumerate() {
                 if idx == 0 {
                     ctx.pool.push(CandidateLayer::PrimaryExact, item);
@@ -1576,20 +1609,81 @@ impl ConversionPipelineFsm {
     }
 }
 
+const CLAUSE_PUNCTUATION: [char; 4] = ['、', '。', '？', '！'];
+
+fn exact_beam(item: &CandidateItem) -> bool {
+    item.source == "cursor_beam" && item.reading_verified && item.edit_kind == EditKind::Exact
+}
+
+fn noun_with_particles(
+    reading: &str,
+    top: &CandidateItem,
+    lookup: impl Fn(&str) -> Vec<crate::lexicon::LexiconEntry>,
+) -> Option<String> {
+    if !exact_beam(top) {
+        return None;
+    }
+    let word = reading.trim_end_matches(CLAUSE_PUNCTUATION);
+    let surface = top.text.strip_suffix(&reading[word.len()..])?;
+    let (stem, kanji, suffix) = crate::reading_cursor::split_final_kanji(surface)?;
+    let typed = word.strip_suffix(suffix)?;
+    let head = word.trim_end_matches(crate::typo::is_particle);
+    if word[head.len()..].chars().count() < 2 {
+        return None;
+    }
+
+    // Preserve the longest lexical prefix, including compounds followed by particles.
+    let (end, entry) = word
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([word.len()])
+        .rev()
+        .take_while(|&i| i >= head.len() && i > 0)
+        .find_map(|i| {
+            lookup(&word[..i])
+                .into_iter()
+                .find(|e| surface.starts_with(&e.surface))
+                .map(|e| (i, e))
+        })?;
+    if entry.pos_cat != 1
+        || entry.surface != stem
+        || end >= typed.len()
+        || word[end..].chars().count() < 2
+    {
+        return None;
+    }
+
+    // Keep a productive suffix if its cost beats the mean cost of the grammatical kana.
+    let part = &typed[end..];
+    let mut cost = 0;
+    for c in part.chars() {
+        let kana = c.to_string();
+        let e = lookup(&kana)
+            .into_iter()
+            .find(|e| e.surface == kana && matches!(e.pos_cat, 6 | 7))?;
+        cost += i32::from(e.cost);
+    }
+    let count = part.chars().count() as i32;
+    if lookup(part)
+        .iter()
+        .any(|e| e.surface == kanji && i32::from(e.cost) * count <= cost)
+    {
+        return None;
+    }
+    Some(entry.surface + &reading[end..])
+}
+
 fn preferred_short_beam(
     reading: &str,
     left: &str,
     beams: &[CandidateItem],
     lookup: impl Fn(&str) -> Vec<crate::lexicon::LexiconEntry>,
 ) -> Option<usize> {
-    let exact = |item: &CandidateItem| {
-        item.source == "cursor_beam" && item.reading_verified && item.edit_kind == EditKind::Exact
-    };
     let top = beams.first()?;
-    if beams.len() < 2 || !exact(top) {
+    if beams.len() < 2 || !exact_beam(top) {
         return None;
     }
-    let word = reading.trim_end_matches(['、', '。', '？', '！']);
+    let word = reading.trim_end_matches(CLAUSE_PUNCTUATION);
     let kanji = top.text.strip_suffix(&reading[word.len()..])?;
     if kanji.chars().count() != 1 || !crate::reading_cursor::is_kanji(kanji.chars().next()?) {
         return None;
@@ -1597,7 +1691,7 @@ fn preferred_short_beam(
     // A rare longer reading of a noun can consume a separately typed particle.
     if let Some(stem) = reading.strip_suffix('の') {
         let index = beams.iter().position(|b| {
-            exact(b) && b.text.strip_suffix('の') == Some(kanji) && top.score - b.score <= 4.
+            exact_beam(b) && b.text.strip_suffix('の') == Some(kanji) && top.score - b.score <= 4.
         })?;
         let noun_cost = |key: &str| {
             lookup(key)
@@ -1613,7 +1707,7 @@ fn preferred_short_beam(
     }
     let index = beams
         .iter()
-        .position(|b| exact(b) && b.text == reading && top.score - b.score <= 2.5)?;
+        .position(|b| exact_beam(b) && b.text == reading && top.score - b.score <= 2.5)?;
     let words = lookup(word);
     let noun = words
         .iter()
@@ -1622,6 +1716,57 @@ fn preferred_short_beam(
         .iter()
         .find(|e| e.surface == word && matches!(e.pos_cat, 1 | 5))?;
     (kana.cost <= 5500 && kana.cost <= noun.cost.saturating_add(500)).then_some(index)
+}
+
+#[test]
+fn particle_readings_preserve_compounds_and_dictionary_suffixes() {
+    let lookup = |key: &str| {
+        let (surface, pos_cat, cost) = match key {
+            "しりょう" => ("資料", 1, 6480),
+            "えいが" => ("映画", 1, 6190),
+            "えいがか" => ("映画化", 1, 10090),
+            "せんせい" => ("先生", 1, 2568),
+            "がた" => ("方", 1, 5936),
+            "が" => ("が", 6, 4785),
+            "た" => ("た", 7, 7738),
+            "か" => ("か", 6, 5253),
+            "ね" => ("ね", 6, 5763),
+            _ => return vec![],
+        };
+        vec![crate::lexicon::LexiconEntry {
+            surface: surface.into(),
+            pos_cat,
+            cost,
+            flags: 0,
+        }]
+    };
+    for (reading, top, expected) in [
+        ("しりょうかも", "資料化も", Some("資料かも")),
+        ("しりょうかね？", "資料金？", Some("資料かね？")),
+        ("しりょうか", "資料化", None),
+        ("しりょうかも", "資料かも", None),
+        ("えいがかも", "映画化も", None),
+        ("せんせいがたも", "先生方も", None),
+    ] {
+        let mut beam = CandidateItem {
+            text: top.into(),
+            source: "cursor_beam".into(),
+            score: 0.,
+            edit_kind: EditKind::Exact,
+            reading_verified: true,
+        };
+        assert_eq!(
+            noun_with_particles(reading, &beam, lookup).as_deref(),
+            expected,
+            "{reading}"
+        );
+        beam.reading_verified = false;
+        assert_eq!(
+            noun_with_particles(reading, &beam, lookup),
+            None,
+            "{reading}"
+        );
+    }
 }
 
 #[test]

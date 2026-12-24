@@ -120,6 +120,13 @@ pub fn is_small_kana_pair(a: char, b: char) -> bool {
     )
 }
 
+pub(crate) fn is_particle(c: char) -> bool {
+    matches!(
+        c,
+        'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'へ' | 'も' | 'か' | 'て' | 'た' | 'だ' | 'な' | 'よ' | 'ね'
+    )
+}
+
 /// Returns true if `a` -> `b` is a known Japanese particle or polite ending slip.
 pub fn is_particle_or_slip_pair(typed: char, intended: char) -> bool {
     matches!(
@@ -670,12 +677,6 @@ pub fn expand_typo_variants(
     let (base_cost, span_at, raw_at, base_morphs) = viterbi_segmentation_cost(&norm, lexicon);
 
     let is_hira = |c: char| ('\u{3041}'..='\u{3096}').contains(&c);
-    let is_particle = |c: char| {
-        matches!(
-            c,
-            'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'へ' | 'も' | 'か' | 'て' | 'た' | 'だ' | 'な' | 'よ' | 'ね'
-        )
-    };
     let mut candidate_positions: Vec<usize> = (0..n)
         .filter(|&i| {
             is_hira(chars[i])

@@ -499,6 +499,34 @@ python3 scripts/repair_bench.py --fixture scripts/promotion_holdout.tsv "$OLD" "
 python3 scripts/ranking_bench.py --fixture scripts/ranking_blind.tsv -- "$NEW" "${args[@]}" > target/ranking.json
 ```
 
+### Inferred ん at a particle boundary
+
+Compared local Linux debug builds of `ba36803` and the [particle boundary check](models/japanese-preedit.md) via isolated `ibus-stdio` Space and Enter, CPU only, four threads, beam width 1, v0.3.2 lexicon. On Large Q5_K_M, [repair_bench.py](../scripts/repair_bench.py) reported identical first choices and accepted ranks on both 100-case fixtures. Correct first choices stayed at 133/140 for clean inputs and 25/60 for typos.
+
+A separate diagnostic paired 資料・図書・美術・映画・歴史・科学・ホテル・会議・予約・仕事・明日・電車 with かな・かも・かね・かよ・だよ・だね・よね. Six controls covered `siryoukana` and explicit ん in 資料館・資料館な・映画館にも・美術館で・資料館も. The 90 intended spellings include ambiguous phrases and two ways of typing 資料かな. This is a regression probe, not an estimate of general accuracy.
+
+| Model | Repair in first place | Intended spelling first |
+|---|---:|---:|
+| Large Q5_K_M | 4 → 0 | 52 → 55 |
+| Medium Q5_K_M | 2 → 0 | 54 → 54 |
+| Small Q4_K_M | 0 → 0 | 54 → 54 |
+
+Large retained 資料館な as a manual alternative to 資料かな. Suppressing a repair does not resolve ordinary homophones. Large still chose 図書化も for 図書かも, Medium chose 美術家な for 美術かな and Small chose 資料金 for 資料かな.
+
+### Ordinary conversion at the same boundary
+
+The next comparison keeps the inferred-ん check in both builds. For a verified noun followed by a possible sequence of particles or auxiliaries, the engine checks the longest dictionary match, compares suffix costs and scores both spellings as complete clauses in the left context. Only the comparison supplies a final stop when punctuation is absent.
+
+| Model | Intended first on the same 90 inputs | First choices changed on 49 separate controls |
+|---|---:|---:|
+| Large Q5_K_M | 55 → 77 | 0 |
+| Medium Q5_K_M | 54 → 71 | 0 |
+| Small Q4_K_M | 54 → 72 | 0 |
+
+These are development cases. The initial split alone displaced 先生方, 先生方も, 教え方 and 仕事の中. The controls informed the final checks. The [input feedback probe](../scripts/check-input-feedback.py) now exercises these boundaries, punctuation and user registrations. All three models passed its 26 inputs. Ambiguous compounds still compete, for example 映画化も remains first for えいがかも even when the intended phrase is 映画かも.
+
+On Large, first choices and accepted ranks matched on all 200 repair controls. The 90 Space inputs from the release suite also had identical first choices. A single alternating run on Linux CPU with debug builds measured median Space time of 75.5 → 77.3 ms on those release inputs and 49.8 → 56.1 ms on the 90 ending probes. The 24 probes that changed first choice took 58.6 → 75.5 ms at the median. This measures JSONL conversion on this host only.
+
 ## Candidate generation
 
 We traced the [52 missing answers](generation-audit.tsv) from [repair promotion](#repair-promotion) in a separately instrumented copy of `38c6e01`. Its 390 requests reproduced the original 309 / 326 / 329 hits and 5,928 decode calls. For all 52, EE09 ran and its greedy output missed the accepted answer. It repeated the ordinary surface 26 times. The ordinary reading-constrained beam also missed all 52. Two alternative-reading searches produced the answer, but neither answer entered the pool. No loss among these 52 occurred during final ranking or display.

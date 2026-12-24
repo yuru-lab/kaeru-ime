@@ -9,6 +9,9 @@ CASES = {
     "yume": "夢", "yumenonaka": "夢の中", "ato": "あと", "ato,": "あと、",
     "dou": "どう", "dou?": "どう？", "doudesuka": "どうですか", "inu": "犬",
     "sonoato": "その後", "doui": "同意", "kono": "この", "demo": "でも", "mou": "もう",
+    "shiryoukana": "資料かな", "shiryoukamo": "資料かも", "shiryoukamo?": "資料かも？",
+    "kaigidane": "会議だね", "kaigiyone": "会議よね", "senseigata": "先生方",
+    "oshiekata": "教え方", "shigotononaka": "仕事の中", "eigakamo": "映画化も",
 }
 
 
@@ -52,7 +55,8 @@ def check(command):
                 reset(client, "")
                 client.type_text("yumeno")
                 expect("yumeno", "normal Enter", client.key("enter")["commit_text"], "ゆめの")
-    words = [("yumeno", "ゆめの", "夢"), ("ato", "あと", "後"), ("dou", "どう", "同")]
+    words = [("yumeno", "ゆめの", "夢"), ("ato", "あと", "後"), ("dou", "どう", "同"),
+             ("shiryoukamo", "しりょうかも", "資料化も")]
     entries = [dict(reading=r, surface=s, group="テスト") for _, r, s in words]
     with engine(command, config={"live_conversion_enabled": True, "user_dictionary": entries}) as client:
         for keys, _, expected in words:

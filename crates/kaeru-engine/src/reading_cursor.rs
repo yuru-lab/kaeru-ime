@@ -9,7 +9,7 @@
 use crate::lexicon::KanjiReadingsTable;
 use crate::personal::PersonalIndex;
 use crate::typo::{
-    hiragana_to_cv, is_dakuten_pair, is_particle_or_slip_pair, is_small_kana_pair,
+    hiragana_to_cv, is_dakuten_pair, is_particle, is_particle_or_slip_pair, is_small_kana_pair,
     normalize_hiragana, qwerty_kana_distance, rendaku_variants, EditKind,
 };
 use std::collections::HashMap;
@@ -36,6 +36,14 @@ fn dropped_consonant(typed: char, intended: char) -> bool {
 fn is_katakana(c: char) -> bool {
     let o = c as u32;
     (0x30A1..=0x30F6).contains(&o)
+}
+
+/// Split a possible noun extension from the following grammatical kana.
+pub(crate) fn split_final_kanji(surface: &str) -> Option<(&str, &str, &str)> {
+    let word = surface.trim_end_matches(is_particle);
+    let stem = word.strip_suffix(is_kanji)?;
+    stem.ends_with(|c| is_kanji(c) || is_katakana(c))
+        .then_some((stem, &word[stem.len()..], &surface[word.len()..]))
 }
 
 #[inline]
@@ -481,6 +489,25 @@ impl<'a> ReadingAligner<'a> {
         }
         self.verifies_repair(reading, &candidate)
             .then_some(candidate)
+    }
+
+    /// An inferred ん can absorb the first particle into the preceding noun.
+    pub(crate) fn splits_particle_ending(&self, reading: &str, repair: &str) -> bool {
+        let Some((stem, kanji, suffix)) = split_final_kanji(repair) else {
+            return false;
+        };
+        if suffix.is_empty() {
+            return false;
+        }
+        let Some(typed) = reading.strip_suffix(suffix) else {
+            return false;
+        };
+        let Some(prefix) = typed.strip_suffix(is_particle) else {
+            return false;
+        };
+        let extended = format!("{}ん", &typed[prefix.len()..]);
+        self.verify_surface(&extended, kanji, 0).penalty == 0.
+            && self.verify_surface(prefix, stem, 0).penalty == 0.
     }
 
     /// Require an exact alignment after one local edit. An unconstrained
@@ -1374,6 +1401,28 @@ fn prune_breaks_ties_before_the_24_state_cutoff() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inferred_n_preserves_particle_boundaries() {
+        let mut bytes = b"KRUKLX01".to_vec();
+        // One entry, 館 → かん, with no compound words.
+        for field in [1, 0, 6, 0, '館' as u32, 0, 6] {
+            bytes.extend(field.to_le_bytes());
+        }
+        bytes.extend("かん".as_bytes());
+        let table = KanjiReadingsTable::from_bytes(bytes).unwrap();
+        let a = ReadingAligner::new(&table, None);
+        assert!(a.verifies_repair("しりょうかな", "しりょう館な"));
+        assert!(a.splits_particle_ending("ぱんだかな", "パンダ館な"));
+        assert!(a.splits_particle_ending("ぱんだかよ", "パンダ館よ"));
+        assert!(a.splits_particle_ending("ぱんだかもね", "パンダ館もね"));
+        assert!(!a.splits_particle_ending("ぱんだか", "パンダ館"));
+        assert!(!a.splits_particle_ending("ぱんだだね", "パンダ館ね"));
+        assert!(!a.splits_particle_ending("ぱんだかも", "パンダ館よ"));
+        assert!(!a.splits_particle_ending("ぱんだかな", "パンダ化な"));
+        assert!(!a.splits_particle_ending("ぱんだかな", "ビル館な"));
+        assert!(!a.splits_particle_ending("ぱんだかんな", "パンダ館な"));
+    }
 
     #[test]
     fn repair_requires_a_single_kana_edit_and_no_approximate_word_match() {
