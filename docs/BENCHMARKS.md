@@ -525,7 +525,9 @@ The next comparison keeps the inferred-ん check in both builds. For a verified 
 
 These are development cases. The initial split alone displaced 先生方, 先生方も, 教え方 and 仕事の中. The controls informed the final checks. The [input feedback probe](../scripts/check-input-feedback.py) now exercises these boundaries, punctuation and user registrations. All three models passed its 26 inputs. Ambiguous compounds still compete, for example 映画化も remains first for えいがかも even when the intended phrase is 映画かも.
 
-On Large, first choices and accepted ranks matched on all 200 repair controls. The 90 Space inputs from the release suite also had identical first choices. A single alternating run on Linux CPU with debug builds measured median Space time of 75.5 → 77.3 ms on those release inputs and 49.8 → 56.1 ms on the 90 ending probes. The 24 probes that changed first choice took 58.6 → 75.5 ms at the median. This measures JSONL conversion on this host only.
+The compound check considers all exact homophones. With 市内も as left context, limiting it to the first eight entries for けんか changed 県下も to 県かも on Large. The regression test covers 県下, ranked thirteenth in the v0.3.2 lexicon.
+
+On Large, first choices and accepted ranks matched on all 200 repair controls. The 90 Space inputs from the release suite also had identical first choices. A single alternating run on Linux CPU with debug builds measured median Space time of 75.7 → 76.4 ms on those release inputs and 49.9 → 55.4 ms on the 90 ending probes. The 24 probes that changed first choice took 59.0 → 73.7 ms at the median. This measures JSONL conversion on this host only.
 
 ## Candidate generation
 
