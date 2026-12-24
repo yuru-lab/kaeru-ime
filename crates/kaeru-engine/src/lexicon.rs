@@ -6,18 +6,52 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::OnceLock;
 
+/// A multi-word expression is a completion, not a single morpheme for typo scoring.
+pub(crate) const EXPRESSION: u8 = 10;
+
 const EMBEDDED_EXTRA_DICT_TSV: &str = include_str!("../../../data/extra_dict.tsv");
 
+#[derive(Default)]
+pub(crate) struct LatinEntry {
+    pub readings: Vec<&'static str>,
+    acronym: bool,
+    pub has_longer: bool,
+}
+
+pub(crate) fn is_latin_acronym(surface: &str) -> bool {
+    latin_entry(surface).is_some_and(|entry| entry.acronym)
+}
+
+pub(crate) fn latin_entry(surface: &str) -> Option<&'static LatinEntry> {
+    if !surface.starts_with(|c| crate::reading_cursor::normalize_width(c).is_ascii_alphabetic()) {
+        return None;
+    }
+    let key: String = surface
+        .chars()
+        .map(|c| crate::reading_cursor::normalize_width(c).to_ascii_lowercase())
+        .collect();
+    extra_dict_overlay().latin.get(&key)
+}
+
+#[derive(Clone, Copy)]
+struct ExtraWord {
+    surface: &'static str,
+    cost: i16,
+    pos_cat: u8,
+}
+
 struct ExtraDictOverlay {
-    exact: HashMap<&'static str, Vec<(&'static str, i16)>>,
-    sorted: Vec<(&'static str, &'static str, i16)>,
+    latin: HashMap<String, LatinEntry>,
+    exact: HashMap<&'static str, Vec<ExtraWord>>,
+    sorted: Vec<(&'static str, ExtraWord)>,
 }
 
 fn extra_dict_overlay() -> &'static ExtraDictOverlay {
     static OVERLAY: OnceLock<ExtraDictOverlay> = OnceLock::new();
     OVERLAY.get_or_init(|| {
-        let mut exact: HashMap<&'static str, Vec<(&'static str, i16)>> = HashMap::new();
-        let mut sorted: Vec<(&'static str, &'static str, i16)> = Vec::new();
+        let mut latin: HashMap<String, LatinEntry> = HashMap::new();
+        let mut exact: HashMap<&'static str, Vec<ExtraWord>> = HashMap::new();
+        let mut sorted: Vec<(&'static str, ExtraWord)> = Vec::new();
         for line in EMBEDDED_EXTRA_DICT_TSV.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -34,14 +68,58 @@ fn extra_dict_overlay() -> &'static ExtraDictOverlay {
             // while giving Japanese compounds (e.g. `たんかんじ` -> `単漢字`) a clean common-word cost.
             let cost: i16 = if surface.is_ascii() { 6800 } else { 5200 };
             let list = exact.entry(reading).or_default();
-            if !list.iter().any(|(s, _)| *s == surface) {
-                list.push((surface, cost));
-                sorted.push((reading, surface, cost));
+            if !list.iter().any(|w| w.surface == surface) {
+                let pos_cat = match cols.next() {
+                    Some("verb") => 3,
+                    Some("expression") => EXPRESSION,
+                    _ => 0,
+                };
+                let word = ExtraWord { surface, cost, pos_cat };
+                list.push(word);
+                sorted.push((reading, word));
+                if surface.is_ascii() && surface.as_bytes()[0].is_ascii_alphabetic() {
+                    let key = surface.to_ascii_lowercase();
+                    for end in 1..key.len() {
+                        latin.entry(key[..end].to_owned()).or_default().has_longer = true;
+                    }
+                    let entry = latin.entry(key).or_default();
+                    entry.acronym |= surface.bytes().all(|b| b.is_ascii_uppercase());
+                    if !entry.readings.contains(&reading) {
+                        entry.readings.push(reading);
+                    }
+                }
             }
         }
-        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.2.cmp(&b.2)));
-        ExtraDictOverlay { exact, sorted }
+        sorted.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cost.cmp(&b.1.cost)));
+        ExtraDictOverlay {
+            exact,
+            sorted,
+            latin,
+        }
     })
+}
+
+#[test]
+fn latin_dictionary_entries_work_in_both_directions_without_external_assets() {
+    let mut kanji = b"KRUKLX01".to_vec();
+    kanji.resize(24, 0);
+    let table = KanjiReadingsTable::from_bytes(kanji).unwrap();
+    let aligner = crate::reading_cursor::ReadingAligner::new(&table, None);
+    let mut vocab = b"KRUVOC01".to_vec();
+    vocab.resize(24, 0);
+    let trie = VocabTrie::from_bytes(vocab).unwrap();
+
+    for &(reading, ExtraWord { surface, .. }) in &extra_dict_overlay().sorted {
+        if surface.is_ascii() {
+            let entries = trie.exact_lookup(reading, usize::MAX);
+            assert!(
+                entries.iter().any(|entry| entry.surface == surface),
+                "missing {reading} → {surface} in {entries:?}"
+            );
+            let report = aligner.verify_surface(reading, &surface.to_ascii_lowercase(), 0);
+            assert_eq!(report.penalty, 0.04, "{surface} → {reading}: {report:?}");
+        }
+    }
 }
 
 /// Read-only memory-mapped file (falls back to heap buffer on non-Unix).
@@ -541,12 +619,12 @@ impl LexiconProvider for VocabTrie {
             Vec::new()
         };
         if let Some(extras) = extra_dict_overlay().exact.get(reading) {
-            for &(surf, cost) in extras {
+            for &ExtraWord { surface: surf, cost, pos_cat } in extras {
                 if !out.iter().any(|e| e.surface == surf) {
                     out.push(LexiconEntry {
                         surface: surf.to_string(),
                         cost,
-                        pos_cat: 0,
+                        pos_cat,
                         flags: 0,
                     });
                 }
@@ -575,9 +653,12 @@ impl LexiconProvider for VocabTrie {
                 expanded += 1;
                 let (edge_start, edge_count, entry_count, entry_start, _) = self.node_fields(node);
                 if entry_count > 0 {
-                    // Take top-2 surfaces at each reading node for diversity
-                    for i in 0..entry_count.min(2) {
+                    // Retain an attested kana spelling even when two variants cost less.
+                    for i in 0..entry_count {
                         let e = self.read_entry(entry_start + i);
+                        if i >= 2 && !(e.pos_cat == 5 && e.surface == path) {
+                            continue;
+                        }
                         if !e.surface.is_empty() && !results.iter().any(|r| r.surface == e.surface) {
                             results.push(PrefixEntry {
                                 reading: path.clone(),
@@ -605,8 +686,8 @@ impl LexiconProvider for VocabTrie {
             }
         }
         let overlay = extra_dict_overlay();
-        let idx = overlay.sorted.partition_point(|(r, _, _)| *r < reading_prefix);
-        for &(r, surf, cost) in &overlay.sorted[idx..] {
+        let idx = overlay.sorted.partition_point(|(r, _)| *r < reading_prefix);
+        for &(r, ExtraWord { surface: surf, cost, pos_cat }) in &overlay.sorted[idx..] {
             if !r.starts_with(reading_prefix) {
                 break;
             }
@@ -615,7 +696,7 @@ impl LexiconProvider for VocabTrie {
                     reading: r.to_string(),
                     surface: surf.to_string(),
                     cost,
-                    pos_cat: 0,
+                    pos_cat,
                 });
             }
         }
@@ -670,7 +751,7 @@ impl LexiconProvider for VocabTrie {
             for end in (start + 1)..=n.min(start + 16) {
                 let span = &reading[char_bytes[start]..char_bytes[end]];
                 if let Some(extras) = overlay.exact.get(span) {
-                    for &(surf, cost) in extras {
+                    for &ExtraWord { surface: surf, cost, pos_cat } in extras {
                         if !edges.iter().any(|e| {
                             e.start_char == start && e.end_char == end && e.surface == surf
                         }) {
@@ -679,7 +760,7 @@ impl LexiconProvider for VocabTrie {
                                 end_char: end,
                                 surface: surf.to_string(),
                                 cost,
-                                pos_cat: 0,
+                                pos_cat,
                                 flags: 0,
                             });
                         }

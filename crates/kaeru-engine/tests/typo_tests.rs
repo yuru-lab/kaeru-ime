@@ -53,6 +53,18 @@ impl LexiconProvider for MockLexicon {
 }
 
 #[test]
+fn lowercase_lattice_edges_require_a_matching_reading() {
+    let lex = MockLexicon {
+        words: vec![("びーぴーえす", "bps", 2000), ("びー", "bps", 2000)],
+    };
+    let lattice = kaeru_engine::lattice::LatticeBuilder::new(&lex, None);
+    for (reading, expected) in [("びーぴーえす", true), ("びー", false)] {
+        let paths = lattice.generate_nbest(reading, 8, false);
+        assert_eq!(paths.iter().any(|p| p.surface == "bps"), expected, "{reading}: {paths:?}");
+    }
+}
+
+#[test]
 fn algorithmic_typo_recovery_fixes_unseen_typos_without_word_lists() {
     let lex = MockLexicon {
         words: vec![
@@ -191,6 +203,15 @@ fn real_sudachi_general_typo_recovery_probe() {
         return;
     }
     let vocab = VocabTrie::open(&path).unwrap();
+    let endings = expand_typo_variants("きょうはさむいでし", &vocab);
+    assert!(endings.iter().any(|(r, _, _)| r == "きょうはさむいです"), "{endings:?}");
+    for (input, unwanted) in [
+        ("わたしのでし", "わたしのです"),
+        ("もうしわけありませせん", "もうしわけありませんせん"),
+    ] {
+        let variants = expand_typo_variants(input, &vocab);
+        assert!(!variants.iter().any(|(r, _, _)| r == unwanted), "{input}: {variants:?}");
+    }
     let positives = [
         ("こんにちわ", "こんにちは"),
         ("こんばんわ", "こんばんは"),

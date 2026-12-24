@@ -61,7 +61,7 @@ def is_valid_reading(r: str) -> bool:
 
 def pos_category(pos1: str, pos2: str) -> int:
     # Compact POS buckets for lattice transitions & ranking priors:
-    # 0=other, 1=noun, 2=proper_noun, 3=verb, 4=adj, 5=adv/conj, 6=particle, 7=aux_verb, 8=prefix/suffix, 9=symbol
+    # 0=other, 1=noun, 2=proper_noun, 3=verb, 4=adj, 5=adv/conj, 6=particle, 7=aux_verb, 8=prefix/suffix, 9=symbol, 10=expression
     if pos1 == "名詞":
         if pos2 == "固有名詞":
             return 2
@@ -244,7 +244,7 @@ def extract_kanji_and_vocab(
             category = parts[2].strip().lower() if len(parts) >= 3 else ""
             if not reading or not surface:
                 continue
-            pcat = 2 if category in proper_categories else 1
+            pcat = {"verb": 3, "expression": 10}.get(category, 2 if category in proper_categories else 1)
             # Conflict-safe cost: avoid hijacking everyday common words on short ambiguous readings
             # (e.g. かのう->可能 vs 叶, かえる->帰る vs Kaeru, ほたる->蛍 vs ホタル), while still keeping
             # the entry comfortably inside VocabTrie (<9000) so Micro-GraphRAG can promote it in context!
@@ -265,91 +265,6 @@ def extract_kanji_and_vocab(
             else:
                 multi_readings[surface][reading] = min(cost, 4500)
             extra_count += 1
-
-    # Built-in essential high-frequency colloquial/tech/jukujikun readings guaranteed present
-    essential_multi = [
-        ("焼き牡蠣", "やきかき", 2500),
-        ("牡蠣", "かき", 2500),
-        ("蜘蛛", "くも", 3000),
-        ("今日", "きょう", 1500),
-        ("明日", "あした", 1500),
-        ("明日", "あす", 2000),
-        ("昨日", "きのう", 1500),
-        ("大人", "おとな", 2000),
-        ("今年", "ことし", 1500),
-        ("去年", "きょねん", 1500),
-        ("来年", "らいねん", 1500),
-        ("友達", "ともだち", 2000),
-        ("雰囲気", "ふんいき", 2500),
-        ("上手", "じょうず", 2000),
-        ("下手", "へた", 2000),
-        ("素敵", "すてき", 2500),
-        ("お土産", "おみやげ", 2500),
-        ("土産", "みやげ", 2500),
-        ("一日", "ついたち", 2500),
-        ("一日", "いちにち", 2000),
-        ("1日", "ついたち", 2500),
-        ("１日", "ついたち", 2500),
-        ("2日", "ふつか", 2500),
-        ("２日", "ふつか", 2500),
-        ("3日", "みっか", 2500),
-        ("３日", "みっか", 2500),
-        ("4日", "よっか", 2500),
-        ("４日", "よっか", 2500),
-        ("5日", "いつか", 2500),
-        ("５日", "いつか", 2500),
-        ("6日", "むいか", 2500),
-        ("６日", "むいか", 2500),
-        ("7日", "なのか", 2500),
-        ("７日", "なのか", 2500),
-        ("8日", "ようか", 2500),
-        ("８日", "ようか", 2500),
-        ("9日", "ここのか", 2500),
-        ("９日", "ここのか", 2500),
-        ("10日", "とおか", 2500),
-        ("１０日", "とおか", 2500),
-        ("20日", "はつか", 2500),
-        ("２０日", "はつか", 2500),
-        ("二十歳", "はたち", 2500),
-        ("二人", "ふたり", 2000),
-        ("一人", "ひとり", 2000),
-        ("紅葉", "もみじ", 2500),
-        ("梅雨", "つゆ", 2500),
-        ("田舎", "いなか", 2500),
-        ("真面目", "まじめ", 2500),
-        ("大丈夫", "だいじょうぶ", 2000),
-        ("眼鏡", "めがね", 2500),
-        ("時計", "とけい", 2000),
-        ("為替", "かわせ", 2500),
-        ("相撲", "すもう", 2500),
-        ("海老", "えび", 2500),
-        ("七夕", "たなばた", 2500),
-        ("浴衣", "ゆかた", 2500),
-        ("部屋", "へや", 2000),
-        ("景色", "けしき", 2000),
-        ("欠伸", "あくび", 3000),
-        ("AI", "えーあい", 2000),
-        ("GPU", "じーぴーゆー", 2000),
-        ("CPU", "しーぴーゆー", 2000),
-        ("API", "えーぴーあい", 2000),
-        ("LLM", "えるえるえむ", 2000),
-        ("OS", "おーえす", 2500),
-        ("URL", "ゆーあーるえる", 2500),
-        ("UI", "ゆーあい", 2500),
-        ("UX", "ゆーえっくす", 2500),
-        ("GitHub", "ぎっとはぶ", 2000),
-        ("Rust", "らすと", 2000),
-        ("Linux", "りなっくす", 2000),
-        ("Python", "ぱいそん", 2000),
-        ("TypeScript", "たいぷすくりぷと", 2000),
-        ("オンデバイス", "おんでばいす", 2500),
-        ("推し活", "おしかつ", 2500),
-    ]
-    for surf, read, cost in essential_multi:
-        multi_readings[surf][read] = min(cost, multi_readings[surf].get(read, 99999))
-        prev = vocab[read].get(surf)
-        if prev is None or cost < prev[0]:
-            vocab[read][surf] = (cost, 1, 1)
 
     # Second pass: decompose 2-kanji compounds where 1 kanji already has known readings to enrich single_kanji!
     known_single = {k: set(v.keys()) for k, v in single_kanji.items()}

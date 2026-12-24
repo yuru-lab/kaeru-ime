@@ -5,7 +5,7 @@
 //!    (including controlled typo variants) in <0.5ms for batched Causal LM scoring.
 //! 2. **Strategy B / H Complement**: Supplies clean, diverse 2nd..10th candidates and a
 //!    100%-reliable zero-hallucination safety fallback.
-use crate::lexicon::LexiconProvider;
+use crate::lexicon::{latin_entry, LexiconProvider};
 use crate::personal::PersonalIndex;
 use crate::typo::{expand_typo_variants, normalize_hiragana, to_katakana, EditKind};
 use std::cmp::Ordering;
@@ -143,10 +143,11 @@ impl<'a> LatticeBuilder<'a> {
             if !first_r.is_ascii()
                 && !edge.surface.is_empty()
                 && ((edge.surface.bytes().all(|b| b.is_ascii_lowercase())
-                    && !matches!(
-                        edge.surface.as_str(),
-                        "km" | "cm" | "mm" | "kg" | "mg" | "ml" | "cc" | "ms" | "kb" | "mb" | "gb" | "tb"
-                    ))
+                    && !latin_entry(&edge.surface).is_some_and(|entry| {
+                        entry.readings.iter().any(|r| {
+                            r.chars().eq(chars[edge.start_char..edge.end_char].iter().copied())
+                        })
+                    }))
                     || edge.surface.chars().any(|c| (c as u32) >= 0x20000))
             {
                 continue;

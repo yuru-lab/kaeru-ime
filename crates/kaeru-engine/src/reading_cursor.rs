@@ -6,10 +6,10 @@
 //!    on the exact token where misalignment occurs.
 //! 2. **Strategy H (Post-Hoc Alignment & Verification)**: Scores/verifies complete surfaces
 //!    with bounded controlled typo tolerance (`EditKind` penalties).
-use crate::lexicon::KanjiReadingsTable;
+use crate::lexicon::{latin_entry, KanjiReadingsTable};
 use crate::personal::PersonalIndex;
 use crate::typo::{
-    hiragana_to_cv, is_dakuten_pair, is_particle_or_slip_pair, is_small_kana_pair,
+    hiragana_to_cv, is_dakuten_pair, is_particle, is_particle_or_slip_pair, is_small_kana_pair,
     normalize_hiragana, qwerty_kana_distance, rendaku_variants, EditKind,
 };
 use std::collections::HashMap;
@@ -27,7 +27,7 @@ fn is_hiragana(c: char) -> bool {
 }
 
 #[inline]
-fn dropped_consonant(typed: char, intended: char) -> bool {
+pub fn dropped_consonant(typed: char, intended: char) -> bool {
     matches!((hiragana_to_cv(typed), hiragana_to_cv(intended)),
         (Some((None, a)), Some((Some(_), b))) if a == b)
 }
@@ -36,6 +36,14 @@ fn dropped_consonant(typed: char, intended: char) -> bool {
 fn is_katakana(c: char) -> bool {
     let o = c as u32;
     (0x30A1..=0x30F6).contains(&o)
+}
+
+/// Split a possible noun extension from the following grammatical kana.
+pub(crate) fn split_final_kanji(surface: &str) -> Option<(&str, &str, &str)> {
+    let word = surface.trim_end_matches(is_particle);
+    let stem = word.strip_suffix(is_kanji)?;
+    stem.ends_with(|c| is_kanji(c) || is_katakana(c))
+        .then_some((stem, &word[stem.len()..], &surface[word.len()..]))
 }
 
 #[inline]
@@ -59,38 +67,6 @@ pub(crate) fn normalize_width(c: char) -> char {
     } else {
         c
     }
-}
-
-/// Allowed all-lowercase ASCII tokens when aligning against non-ASCII hiragana readings
-/// (SI units & common lowercase-prefixed brands like `km`, `cm`, `kg`, `ms`, `gb`, `iOS` -> `i` start).
-/// Prevents bilingual English subwords like `men` (`めん`) or `le` (`れ`) from hijacking Japanese beams!
-#[inline]
-fn is_allowed_lowercase_ascii_for_kana(s: &str) -> bool {
-    matches!(
-        s,
-        "km" | "cm"
-            | "mm"
-            | "kg"
-            | "mg"
-            | "ml"
-            | "cc"
-            | "ms"
-            | "kb"
-            | "mb"
-            | "gb"
-            | "tb"
-            | "hz"
-            | "khz"
-            | "mhz"
-            | "ghz"
-            | "km/h"
-            | "m/s"
-            | "dpi"
-            | "fps"
-            | "bps"
-            | "wifi"
-            | "wi-fi"
-    )
 }
 
 /// Standard Japanese kana pronunciations for uppercase Latin letters (`A..Z` / `Ａ..Ｚ`)
@@ -144,114 +120,6 @@ fn uppercase_ascii_or_digit_readings(ch: char) -> &'static [&'static str] {
     }
 }
 
-/// Built-in Japanese kana readings for high-frequency alphanumeric units, acronyms,
-/// developer terms, and modern tech/proper nouns (case-insensitive via lowercase key).
-fn builtin_latin_readings(word: &str) -> &'static [&'static str] {
-    match word.to_ascii_lowercase().as_str() {
-        "mbps" => &["めがびーぴーえす", "えむびーぴーえす"],
-        "gbps" => &["ぎがびーぴーえす", "じーびーぴーえす"],
-        "kbps" => &["きろびーぴーえす", "けーびーぴーえす"],
-        "bps" => &["びーぴーえす"],
-        "kb" => &["きろばいと", "けーびー"],
-        "mb" => &["めがばいと", "えむびー"],
-        "gb" => &["ぎがばいと", "じーびー"],
-        "tb" => &["てらばいと", "てぃーびー"],
-        "wi-fi" | "wifi" => &["わいふぁい"],
-        "usb" => &["ゆーえすびー"],
-        "utf" => &["ゆーてぃーえふ"],
-        "macos" => &["まっくおーえす"],
-        "ios" => &["あいおーえす"],
-        "iphone" => &["あいふぉん", "あいふぉーん"],
-        "btob" | "b2b" => &["びーとぅーびー", "びーつーびー"],
-        "btoc" | "b2c" => &["びーとぅーしー", "びーつーしー"],
-        "vllm" => &["ぶいえるえるえむ"],
-        "lora" => &["ろーら"],
-        "qlora" => &["きゅーろーら"],
-        "gguf" => &["じーじーゆーえふ"],
-        "onnx" => &["おにっくす", "おんにっくす"],
-        "cuda" => &["くーだ"],
-        "vram" => &["ぶいらむ", "ぶいあーるえーえむ"],
-        "rag" => &["らぐ"],
-        "cors" => &["こーず", "しーおーあーるえす"],
-        "jwt" => &["じょっと", "じぇーだぶりゅーてぃー", "じぇいだぶりゅーてぃー"],
-        "simd" => &["しむど", "えすあいえむでぃー"],
-        "ibus" => &["あいばす"],
-        "llama" => &["らま"],
-        "cpp" => &["しーぴーぴー", "しーぷらぷら"],
-        "async" => &["えいしんく", "あしんく"],
-        "await" => &["あうぇいと", "あうえいと"],
-        "pytest" => &["ぱいてすと"],
-        "git" => &["ぎっと"],
-        "rebase" => &["りべーす"],
-        "stash" => &["すたっしゅ"],
-        "cherry-pick" | "cherry" => &["ちぇりーぴっく", "ちぇりー"],
-        "pick" => &["ぴっく"],
-        "try" => &["とらい"],
-        "catch" => &["きゃっち"],
-        "systemd" => &["しすてむでぃー"],
-        "trait" => &["とれいと"],
-        "map" => &["まっぷ"],
-        "ver" | "ver." => &["ばーじょん", "ぶい"],
-        "off" => &["おふ"],
-        "on" => &["おん"],
-        "full" => &["ふる"],
-        "mod" => &["もっど"],
-        "tier" => &["てぃあ"],
-        "readme" => &["りーどみ", "りーどみー"],
-        "qwen" => &["くうぇん", "きゅーうぇん"],
-        "jaxa" => &["じゃくさ"],
-        "tauri" => &["たうり"],
-        "nvidia" => &["えぬびでぃあ", "えぬぶいでぃあ"],
-        "youtube" => &["ゆーちゅーぶ"],
-        "bluetooth" => &["ぶるーとぅーす"],
-        "ubuntu" => &["うぶんつ", "うぶんとぅ"],
-        "spotify" => &["すぽてぃふぁい"],
-        "netflix" => &["ねっとふりっくす"],
-        "discord" => &["でぃすこーど"],
-        "slack" => &["すらっく"],
-        "notion" => &["のーしょん"],
-        "figma" => &["ふぃぐま"],
-        "bluesky" => &["ぶるーすかい"],
-        "chatgpt" => &["ちゃっとじーぴーてぃー"],
-        "gemini" => &["じぇみに"],
-        "claude" => &["くろーど"],
-        "pytorch" => &["ぱいとーち"],
-        "python" => &["ぱいそん"],
-        "rust" => &["らすと"],
-        "docker" => &["どっかー"],
-        "kubernetes" => &["くーばねてぃす"],
-        "typescript" => &["たいぷすくりぷと"],
-        "javascript" => &["じゃばすくりぷと"],
-        "react" => &["りあくと"],
-        "markdown" => &["まーくだうん"],
-        "webassembly" => &["うぇぶあっせんぶり", "うぇぶあせんぶり"],
-        "wayland" => &["うぇいらんど"],
-        "github" => &["ぎっとはぶ"],
-        "actions" => &["あくしょんず"],
-        "huggingface" => &["はぎんぐふぇいす"],
-        "hugging" => &["はぎんぐ"],
-        "face" => &["ふぇいす"],
-        "flashattention" => &["ふらっしゅあてんしょん"],
-        "flash" => &["ふらっしゅ"],
-        "attention" => &["あてんしょん"],
-        "apple" => &["あっぷる"],
-        "silicon" => &["しりこん"],
-        "macbook" => &["まっくぶっく"],
-        "nintendo" => &["にんてんどう"],
-        "switch" => &["すいっち"],
-        "steam" => &["すちーむ", "すてぃーむ"],
-        "deck" => &["でっく"],
-        "blender" => &["ぶれんだー"],
-        "unity" => &["ゆにてぃ"],
-        "modular" => &["もじゅらー"],
-        "avatar" => &["あばたー"],
-        "quest" => &["くえすと"],
-        "json" => &["じぇいそん"],
-        "html" => &["えいちてぃーえむえる"],
-        _ => &[],
-    }
-}
-
 /// Checks if the initial Latin letter `ch` is phonetically compatible with Japanese hiragana `r`.
 /// Used to gate open-vocabulary Capitalized/UPPERCASE Latin proper nouns cleanly without allowing
 /// arbitrary hallucinations.
@@ -288,26 +156,12 @@ fn latin_onset_matches_kana(ch: char, r: char) -> bool {
     }
 }
 
-/// Lowercase prefixes allowed to start a pending tech-word buffer (prevents random lowercase English
-/// subwords from hijacking Japanese beams while enabling `git`, `async`, `pytest`, `macOS`, `vLLM`, etc.).
-#[inline]
-fn is_known_lowercase_tech_prefix(s: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "async", "await", "bps", "btob", "b2b", "btoc", "b2c", "catch", "cherry-pick", "cpp",
-        "gbps", "git", "ios", "iphone", "kbps", "llama", "macos", "map", "mbps", "off", "on",
-        "pick", "pytest", "rebase", "stash", "systemd", "trait", "try", "ver", "ver.", "vllm",
-        "wi-fi", "wifi",
-    ];
-    WORDS.iter().any(|w| w.starts_with(s))
-}
-
 /// Returns true if `s` is an all-lowercase ASCII string that should NOT match non-ASCII kana readings.
 #[inline]
 fn blocked_lowercase_ascii_for_kana(s: &str, reading_ch: char) -> bool {
     !reading_ch.is_ascii()
         && !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_lowercase())
-        && !is_allowed_lowercase_ascii_for_kana(s)
+        && s.chars().all(|c| normalize_width(c).is_ascii_lowercase())
 }
 
 /// A single active frontier state inside the reading cursor automaton.
@@ -483,6 +337,25 @@ impl<'a> ReadingAligner<'a> {
             .then_some(candidate)
     }
 
+    /// An inferred ん can absorb the first particle into the preceding noun.
+    pub(crate) fn splits_particle_ending(&self, reading: &str, repair: &str) -> bool {
+        let Some((stem, kanji, suffix)) = split_final_kanji(repair) else {
+            return false;
+        };
+        if suffix.is_empty() {
+            return false;
+        }
+        let Some(typed) = reading.strip_suffix(suffix) else {
+            return false;
+        };
+        let Some(prefix) = typed.strip_suffix(is_particle) else {
+            return false;
+        };
+        let extended = format!("{}ん", &typed[prefix.len()..]);
+        self.verify_surface(&extended, kanji, 0).penalty == 0.
+            && self.verify_surface(prefix, stem, 0).penalty == 0.
+    }
+
     /// Require an exact alignment after one local edit. An unconstrained
     /// rewrite can otherwise delete a word or silently change a proper name.
     pub(crate) fn verifies_repair(&self, reading: &str, surface: &str) -> bool {
@@ -650,10 +523,11 @@ impl<'a> ReadingAligner<'a> {
             if pt.pending.chars().count() < 18 {
                 let mut combined = pt.pending.clone();
                 combined.push(ch);
-                // Check multi_readings exact match (blocking spurious lowercase English subwords like
-                // `men` / `le` from hijacking Japanese hiragana beams in bilingual 36k models!)
+                let latin = latin_entry(&combined);
+                // Keep lowercase subwords from the general lexicon out of kana beams.
                 let allow_multi = pt.pos >= n
-                    || !blocked_lowercase_ascii_for_kana(&combined, rchars[pt.pos]);
+                    || !blocked_lowercase_ascii_for_kana(&combined, rchars[pt.pos])
+                    || latin.is_some_and(|entry| !entry.readings.is_empty());
                 if allow_multi {
                     for mr in self.kanji.multi_readings(&combined) {
                         let mchars: Vec<char> = mr.chars().collect();
@@ -670,12 +544,8 @@ impl<'a> ReadingAligner<'a> {
                         }
                     }
                 }
-                // Check built-in tech/unit/brand Latin word readings (e.g. `Mbps`, `Wi-Fi`, `macOS`, `Spotify`, `JAXA`)
-                let is_ascii_run = combined
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+' | b'#'));
-                if is_ascii_run && pt.pos < n {
-                    for &br in builtin_latin_readings(&combined) {
+                if let Some(entry) = latin {
+                    for &br in &entry.readings {
                         let mchars: Vec<char> = br.chars().collect();
                         for (end_pos, extra_edits, extra_pen) in
                             match_reading_slice(rchars, pt.pos, &mchars, max_typos - pt.typo_edits)
@@ -689,6 +559,11 @@ impl<'a> ReadingAligner<'a> {
                             });
                         }
                     }
+                }
+                let is_ascii_run = combined
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+' | b'#'));
+                if is_ascii_run && pt.pos < n {
                     // Open-vocabulary Capitalized/UPPERCASE/camelCase/alphanumeric Latin IT/proper-noun bridge
                     // (len >= 2, e.g. `Terraform`, `PostgreSQL`, `Next.js`, `C++`, `gRPC`, `GPT-4`):
                     // gated by initial-letter kana onset compatibility + bounded kana length.
@@ -752,11 +627,11 @@ impl<'a> ReadingAligner<'a> {
                     }
                 }
                 // Keep pending alive if a longer multi-char entry exists in table or valid Latin run
-                let keep_latin = is_ascii_run
-                    && combined.len() < 18
-                    && pt.pos < n
-                    && (combined.as_bytes()[0].is_ascii_uppercase()
-                        || is_known_lowercase_tech_prefix(&combined.to_ascii_lowercase()));
+                let keep_latin = pt.pos < n
+                    && (latin.is_some_and(|entry| entry.has_longer)
+                        || (is_ascii_run
+                            && combined.len() < 18
+                            && combined.as_bytes()[0].is_ascii_uppercase()));
                 if self.kanji.has_longer_multi_prefix(&combined) || keep_latin {
                     out.push(CursorPoint {
                         pos: pt.pos,
@@ -775,12 +650,10 @@ impl<'a> ReadingAligner<'a> {
         }
 
         // Start a pending multi-char buffer if `ch` starts a known multi-char jukujikun/foreign word
-        // or a Capitalized/known-tech Latin word whose onset matches `rchars[pt.pos]`.
+        // or a Latin dictionary prefix. Unknown capitalized words must match the kana onset.
         let single_s = ch.to_string();
-        let start_latin = ch.is_ascii_alphabetic()
-            && latin_onset_matches_kana(ch, rchars[pt.pos])
-            && (ch.is_ascii_uppercase()
-                || is_known_lowercase_tech_prefix(&single_s.to_ascii_lowercase()));
+        let start_latin = latin_entry(&single_s).is_some_and(|entry| entry.has_longer)
+            || (ch.is_ascii_uppercase() && latin_onset_matches_kana(ch, rchars[pt.pos]));
         if self.kanji.has_longer_multi_prefix(&single_s) || start_latin {
             out.push(CursorPoint {
                 pos: pt.pos,
@@ -1225,7 +1098,6 @@ fn number_readings(num_str: &str) -> Vec<String> {
         9 => out.extend(["きゅう", "く", "ここの", "ないん"].into_iter().map(String::from)),
         10 => out.extend(["じゅう", "じゅっ", "とお", "てん"].into_iter().map(String::from)),
         20 => out.extend(["にじゅう", "にじゅっ", "はた"].into_iter().map(String::from)),
-        24 => out.extend(["にじゅうよん", "にじゅうよ"].into_iter().map(String::from)),
         100 => out.extend(["ひゃく", "ひゃっ"].into_iter().map(String::from)),
         1000 => out.extend(["せん", "いっせん"].into_iter().map(String::from)),
         _ => {}
@@ -1278,6 +1150,10 @@ fn number_readings(num_str: &str) -> Vec<String> {
     // Natural Japanese number reading for 0..=9999
     if val <= 9999 {
         let nat = japanese_number_reading(val);
+        // Before a counter, a final よん can contract to よ (14時, 24時間).
+        if val >= 10 && nat.ends_with("よん") {
+            out.push(nat.trim_end_matches('ん').to_owned());
+        }
         if !out.contains(&nat) {
             out.push(nat);
         }
@@ -1376,6 +1252,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn latin_dictionary_handles_width_case_aliases_and_partial_tokens() {
+        let mut bytes = b"KRUKLX01".to_vec();
+        bytes.resize(24, 0);
+        let table = KanjiReadingsTable::from_bytes(bytes).unwrap();
+        let aligner = ReadingAligner::new(&table, None);
+        for (reading, surface) in [
+            ("ジェイソン", "ｊＳＯｎ"),
+            ("えいちてぃーえむえる", "html"),
+            ("あいふぉん", "iPhone"),
+            ("あいふぉーん", "iphone"),
+            ("きろめーとるまいじ", "km/h"),
+        ] {
+            let report = aligner.verify_surface(reading, surface, 0);
+            assert_eq!(report.penalty, 0.04, "{reading} → {surface}: {report:?}");
+        }
+        let reading: Vec<_> = "えぬぴーえむで".chars().collect();
+        let prefix = aligner.advance(&reading, &CursorState::initial(), "np", 0);
+        assert!(prefix.is_alive(), "lost dictionary prefix: {prefix:?}");
+        assert_eq!(prefix.complete_penalty(reading.len()), None);
+        let word = aligner.advance(&reading, &prefix, "mで", 0);
+        assert_eq!(word.complete_penalty(reading.len()), Some((0, 0.04)));
+        for (reading, surface) in [("めん", "men"), ("れ", "le"), ("めん", "npm")] {
+            let report = aligner.verify_surface(reading, surface, 0);
+            assert!(!report.complete, "{reading} → {surface}: {report:?}");
+        }
+    }
+
+    #[test]
+    fn inferred_n_preserves_particle_boundaries() {
+        let mut bytes = b"KRUKLX01".to_vec();
+        // One entry, 館 → かん, with no compound words.
+        for field in [1, 0, 6, 0, '館' as u32, 0, 6] {
+            bytes.extend(field.to_le_bytes());
+        }
+        bytes.extend("かん".as_bytes());
+        let table = KanjiReadingsTable::from_bytes(bytes).unwrap();
+        let a = ReadingAligner::new(&table, None);
+        assert!(a.verifies_repair("しりょうかな", "しりょう館な"));
+        assert!(a.splits_particle_ending("ぱんだかな", "パンダ館な"));
+        assert!(a.splits_particle_ending("ぱんだかよ", "パンダ館よ"));
+        assert!(a.splits_particle_ending("ぱんだかもね", "パンダ館もね"));
+        assert!(!a.splits_particle_ending("ぱんだか", "パンダ館"));
+        assert!(!a.splits_particle_ending("ぱんだだね", "パンダ館ね"));
+        assert!(!a.splits_particle_ending("ぱんだかも", "パンダ館よ"));
+        assert!(!a.splits_particle_ending("ぱんだかな", "パンダ化な"));
+        assert!(!a.splits_particle_ending("ぱんだかな", "ビル館な"));
+        assert!(!a.splits_particle_ending("ぱんだかんな", "パンダ館な"));
+    }
+
+    #[test]
     fn repair_requires_a_single_kana_edit_and_no_approximate_word_match() {
         let mut bytes = b"KRUKLX01".to_vec();
         bytes.resize(24, 0);
@@ -1420,4 +1346,12 @@ mod tests {
         assert!(!a.verifies_repair("かえるですす", "KZです"));
         assert!(!a.verifies_repair("そのままです", "そのままです"));
     }
+}
+
+#[test]
+fn counter_reading_applies_to_any_final_four() {
+    for (number, reading) in [("14", "じゅうよ"), ("２４", "にじゅうよ"), ("104", "ひゃくよ")] {
+        assert!(number_readings(number).iter().any(|s| s == reading), "{number} → {reading}");
+    }
+    assert!(!number_readings("40").iter().any(|s| s == "よ"));
 }

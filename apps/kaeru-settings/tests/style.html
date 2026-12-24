@@ -35,10 +35,22 @@ try {
   await click("#new-style");
   await click('dialog [aria-label="閉じる"]');
   check(!$("dialog[open]") && config.style_profiles.length === 1, "Closing the dialog discards the new style");
-  $(select).value = "tech";
-  $(select).dispatchEvent(new Event("change", { bubbles: true }));
-  await tick();
+  async function chooseStyle(value) {
+    $(select).value = value;
+    $(select).dispatchEvent(new Event("change", { bubbles: true }));
+    await tick();
+  }
+  await chooseStyle("tech");
   check(config.active_style_preset === "tech" && $("td:nth-child(2)").textContent === "サーバー", "Show the saved preset");
+  check(!$("#rules > p"), "Show the populated rules table directly below its heading");
+  const bounds = () => JSON.stringify($(select).getBoundingClientRect());
+  const enabledBounds = bounds();
+  await chooseStyle("none");
+  check(!$("#rules") && $("#rename-style").disabled && $("#removeStyle").disabled, "Disable editing when off");
+  check(!$("main").textContent.includes("変換・予測候補"), "Omit the replacement notice when off");
+  check(bounds() === enabledBounds, "Keep the selector in place when switching off");
+  await chooseStyle("tech");
+  check(bounds() === enabledBounds, "Keep the selector in place when switching on");
   await click("#new-rule");
   $("[name=from]").value = "サーバ";
   $("[name=to]").value = "別表記";
