@@ -72,6 +72,10 @@ The session preserves non-exact edit metadata across projection, reranking and s
 
 When enabled, the [symbol rewriter](../../crates/kaeru-engine/src/symbols.rs) looks up the entire normalized reading in [data/symbols.tsv](../../data/symbols.tsv). In Japanese input, every ASCII punctuation key offers the original ASCII character alongside its composed form. The table also covers kana names, [romaji](../../crates/kaeru-engine/src/romaji.rs) `z` shortcuts and explicit sequences such as `・・・` for `...` or `…`, and `ー＞` for `→`. The rewriter leaves punctuation inside longer readings alone.
 
+The optional fourth TSV column lists alternative readings separated by spaces. Each reading receives the row's symbols in file order, dropping duplicates. For example, `こめじるし` offers `※`, and `1`, `１`, `いち`, `まる1`, `まる１` and `まるいち` all offer `①`. The table covers circled numbers from 0 through 50, black circled numbers from 0 through 20, parenthesized numbers from 1 through 20 and Roman numerals from 1 through 12. These alternatives follow the symbols setting. Ordinary number formatting remains independent.
+
+The [coverage test](../../crates/kaeru-engine/src/symbols.rs) requires at least one kana reading for each standalone character in a fixed inventory. It combines ASCII punctuation, JIS X 0208 rows 1, 2, 6 and 8, and CP932 rows 1, 2 and 13, excluding spaces and duplicates. [Conversion tests](../../crates/kaeru-engine/tests/rewriters_and_symbols_tests.rs) also check specific names such as `たす` for `＋` and `まるげつ` for `㊊`. The inventory measures character coverage. It cannot establish that every synonym works.
+
 ## Parts
 
 Each part owns one responsibility and avoids duplicating logic across operating systems:
@@ -164,6 +168,7 @@ must pass before the workflow can publish the tested revision.
 | G14 | A single kanji can match the entire reading of a noun followed by の. Comparing verified alternatives preserves the particle in 夢の and the kana spelling in どう？ when the dictionary and scores support them. | measurement | [Short-input checks](../BENCHMARKS.md#short-expressions-and-particles) | Dictionary costs or beam scoring change. |
 | G15 | Moving a word between dictionaries must preserve homophone priority. | rule | [Registration order](../../src/config.rs), [view state](../models/user-dictionary.md) | The IME gains a separate dictionary priority setting. |
 | G16 | Preference changes should save automatically without a confirmation message. | requirement | [issue #62](https://github.com/yuru-lab/kaeru-ime/issues/62) | Users need explicit confirmation of each save. |
+| G17 | People can type a number or name a symbol directly without knowing its category. Exact readings keep the alternatives out of longer numbers and counter expressions. | requirement | [Symbol conversion tests](../../crates/kaeru-engine/tests/rewriters_and_symbols_tests.rs) | The symbol rewriter gains partial matching. |
 
 **Ruled out**
 - Loading the neural model in-process inside `kaeru_tsf.dll`: G1, G2.

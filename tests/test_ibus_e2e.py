@@ -519,6 +519,17 @@ def run_ibus_e2e(installed=False, unclassified=False):
             clear_esc()
             passed.append("14. Extended romaji (zye->ジェラート), fullwidth digits (２０２６/だい３しゃ->第3者・第３者), mixed dates (8月1日)")
 
+            for keys, symbol in [("1", "①"), ("ichi", "①"), ("maruichi", "①"), ("komejirushi", "※")]:
+                type_str(keys)
+                ctx.process_key_event(IBus.KEY_space, 0, 0)
+                pump(100)
+                assert state["lookup_vis"] and symbol in state["candidates"], (
+                    f"{keys} + Space expected {symbol} in the lookup table, got {state['candidates']!r}. "
+                    "Check symbol readings and candidate ranking."
+                )
+                clear_esc()
+            passed.append("Circled numbers and named symbols appear in the IBus lookup table")
+
             # 15. Process RSS verification (Mozc-free Kaeru IME)
             rss_mib = read_rss_mib(kpids[0])
             assert 50.0 < rss_mib < 500.0, f"unexpected Kaeru IME RSS: {rss_mib:.1f} MiB"

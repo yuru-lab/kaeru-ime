@@ -21,6 +21,12 @@ fn default_symbols_tsv_loads_cleanly_and_supports_runtime_extension() {
     let mut custom = tbl.clone();
     custom.extend_from_tsv("かえる\t🐸\tcustom\n");
     assert!(custom.lookup("かえる").iter().any(|s| s == "🐸"));
+
+    let table =
+        kaeru_engine::SymbolTable::from_tsv("まる\t○ ●\tshape\tマル えん\nえん\t● ◎\tshape\n");
+    assert_eq!(table.lookup("えん"), ["○", "●", "◎"]);
+    assert_eq!(table.lookup("まる"), ["○", "●"]);
+    assert!(table.lookup("shape").is_empty());
 }
 
 fn assert_symbol(reading: &str, expected: &str) {
@@ -31,6 +37,119 @@ fn assert_symbol(reading: &str, expected: &str) {
             .any(|c| c.text == expected && c.source == "symbol"),
         "expected {expected:?} for {reading:?}, got {candidates:?}. Check data/symbols.tsv"
     );
+}
+
+#[test]
+fn circled_numbers_match_digits_and_spoken_readings() {
+    let kana = [
+        "ぜろ",
+        "いち",
+        "に",
+        "さん",
+        "よん",
+        "ご",
+        "ろく",
+        "なな",
+        "はち",
+        "きゅう",
+        "じゅう",
+        "じゅういち",
+        "じゅうに",
+        "じゅうさん",
+        "じゅうよん",
+        "じゅうご",
+        "じゅうろく",
+        "じゅうなな",
+        "じゅうはち",
+        "じゅうきゅう",
+        "にじゅう",
+    ];
+    let circles =
+        "⓪①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿";
+    for (n, circle) in circles.chars().enumerate() {
+        let digits = n.to_string();
+        let wide = roman_to_kana(&digits, true);
+        for reading in [Some(digits.as_str()), Some(&wide), kana.get(n).copied()]
+            .into_iter()
+            .flatten()
+        {
+            assert_symbol(reading, &circle.to_string());
+            assert_symbol(&format!("まる{reading}"), &circle.to_string());
+        }
+    }
+    for reading in ["01", "２０２６", "１かい", "まるいちご", "まる５１"] {
+        assert!(
+            lookup_symbols(reading).is_empty(),
+            "unexpected symbol for {reading:?}, check whole-reading matches in data/symbols.tsv"
+        );
+    }
+}
+
+#[test]
+fn common_names_offer_the_requested_symbol() {
+    for (reading, expected) in [
+        ("くろまるいち", "❶"),
+        ("かっこに", "⑵"),
+        ("（２０）", "⒇"),
+        ("ろーま４", "Ⅳ"),
+        ("マルイチ", "①"),
+        ("まるしち", "⑦"),
+        ("まるじゅうく", "⑲"),
+        ("まるにじゅういち", "㉑"),
+        ("ごじゅう", "㊿"),
+        ("ろーますうじ", "Ⅻ"),
+        ("かっこすうじ", "⑴"),
+        ("くろまる", "●"),
+        ("にじゅうまる", "◎"),
+        ("くろさんかく", "▲"),
+        ("しろしかく", "□"),
+        ("ほしじるし", "★"),
+        ("こめじるし", "※"),
+        ("ゆうびんまーく", "〒"),
+        ("みぎやじるし", "→"),
+        ("さんてんりーだー", "…"),
+        ("なかぐろ", "・"),
+        ("すみつきかっこ", "【】"),
+        ("あっとまーく", "@"),
+        ("ふとうごう", "≠"),
+        ("いじょう", "≧"),
+        ("へいほうめーとる", "㎡"),
+        ("きろぐらむ", "㎏"),
+        ("せっし", "℃"),
+        ("かぶしきがいしゃ", "㈱"),
+        ("こぴーらいと", "©"),
+        ("おす", "♂"),
+        ("たす", "＋"),
+        ("ひく", "−"),
+        ("まる", "。"),
+        ("さんかくけい", "△"),
+        ("しかくけい", "□"),
+        ("まるしー", "©"),
+        ("まるかぶ", "㊑"),
+        ("まるしゅく", "㊗"),
+        ("いわい", "㊗"),
+        ("まるうえ", "㊤"),
+        ("まるした", "㊦"),
+        ("まるげつ", "㊊"),
+        ("まるか", "㊋"),
+        ("まるすい", "㊌"),
+        ("まるもく", "㊍"),
+        ("まるきん", "㊎"),
+        ("まるど", "㊏"),
+        ("まるにち", "㊐"),
+        ("うえむきやじるし", "↑"),
+        ("ななめみぎした", "↘"),
+        ("なみかっこ", "｛"),
+        ("びっくりはてな", "⁉"),
+        ("みりぐらむ", "㎎"),
+        ("しーしー", "㏄"),
+        ("でんわ", "℡"),
+        ("げた", "〓"),
+        ("おんぐすとろーむ", "Å"),
+        ("へいせい", "㍻"),
+    ] {
+        assert_symbol(reading, expected);
+    }
 }
 
 #[test]
@@ -231,6 +350,10 @@ fn rewriter_plugins_respect_individual_on_off_toggles() {
         ..def.clone()
     };
     assert!(run_rewriters("やじるし", &no_sym).is_empty());
+    assert!(run_rewriters("まるいち", &no_sym).is_empty());
+    let digits = run_rewriters("１", &no_sym);
+    assert!(digits.iter().any(|c| c.text == "1"));
+    assert!(digits.iter().all(|c| c.text != "①"));
     let disabled = run_rewriters("・・・", &no_sym);
     assert!(
         disabled.is_empty(),

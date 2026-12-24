@@ -17,7 +17,8 @@ pub struct SymbolTable {
 }
 
 impl SymbolTable {
-    /// Parses a `reading<TAB>space-separated symbols[<TAB>category]` TSV string.
+    /// Parses a reading, space-separated symbols, optional category and optional
+    /// space-separated alternative readings, separated by tabs.
     pub fn from_tsv(raw: &str) -> Self {
         let mut table = Self::default();
         table.extend_from_tsv(raw);
@@ -34,14 +35,18 @@ impl SymbolTable {
             let mut cols = trimmed.split('\t');
             let Some(rd_raw) = cols.next() else { continue };
             let Some(syms_raw) = cols.next() else { continue };
-            let rd = normalize_hiragana(rd_raw);
-            if rd.is_empty() {
-                continue;
-            }
-            let entry = self.by_reading.entry(rd).or_default();
-            for sym in syms_raw.split_whitespace() {
-                if !sym.is_empty() && !entry.iter().any(|x| x == sym) {
-                    entry.push(sym.to_string());
+            let _category = cols.next();
+            let aliases = cols.next().unwrap_or_default().split_whitespace();
+            for reading in std::iter::once(rd_raw).chain(aliases) {
+                let rd = normalize_hiragana(reading);
+                if rd.is_empty() {
+                    continue;
+                }
+                let entry = self.by_reading.entry(rd).or_default();
+                for sym in syms_raw.split_whitespace() {
+                    if !entry.iter().any(|x| x == sym) {
+                        entry.push(sym.to_string());
+                    }
                 }
             }
         }
@@ -98,4 +103,34 @@ pub fn lookup_symbols(reading: &str) -> &'static [String] {
 /// Convenience `CandidateItem` builder against the default `data/symbols.tsv` table.
 pub fn symbol_candidates(reading: &str, base_score: f32) -> Vec<CandidateItem> {
     default_symbol_table().candidates(reading, base_score)
+}
+
+#[test]
+fn basic_symbols_have_standalone_candidates_under_kana_readings() {
+    // Independent inventory: JIS X 0208 rows 1–2 (except space), 6, 8 and CP932
+    // row 13 plus its differing mappings for rows 1–2.
+    let expected = concat!(
+        "、。，．・：；？！゛゜´｀¨＾￣＿ヽヾゝゞ〃仝々〆〇ー―‐／＼〜‖｜…‥‘’“”",
+        "（）〔〕［］｛｝〈〉《》「」『』【】＋−±×÷＝≠＜＞≦≧∞∴♂♀°′″℃￥＄¢£％＃＆＊＠§☆★○●◎◇",
+        "◆□■△▲▽▼※〒→←↑↓〓∈∋⊆⊇⊂⊃∪∩∧∨¬⇒⇔∀∃∠⊥⌒∂∇≡≒≪≫√∽∝∵∫∬Å‰♯♭♪†‡¶◯",
+        "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρστυφχψω",
+        "─│┌┐┘└├┬┤┴┼━┃┏┓┛┗┣┳┫┻╋┠┯┨┷┿┝┰┥┸╂",
+        "～∥－￠￡￢①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ",
+        "㍉㌔㌢㍍㌘㌧㌃㌶㍑㍗㌍㌦㌣㌫㍊㌻㎜㎝㎞㎎㎏㏄㎡㍻〝〟№㏍℡㊤㊥㊦㊧㊨㈱㈲㈹㍾㍽㍼∮∑∟⊿",
+    );
+    let named: std::collections::HashSet<_> = default_symbol_table()
+        .by_reading
+        .iter()
+        .filter(|(reading, _)| reading.chars().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー')))
+        .flat_map(|(_, symbols)| symbols.iter().filter_map(|s| s.parse::<char>().ok()))
+        .collect();
+    let missing: String = expected
+        .chars()
+        .chain(('!'..='~').filter(char::is_ascii_punctuation))
+        .filter(|c| !named.contains(c))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "expected kana readings for every basic symbol, missing {missing}. Add names in data/symbols.tsv"
+    );
 }
