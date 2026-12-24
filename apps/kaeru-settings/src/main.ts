@@ -924,6 +924,7 @@ async function submitWord(form: HTMLFormElement, data: FormData, reading: string
         if (!selectedGroup) return;
         config.dictionary_groups = config.dictionary_groups.filter(name => name !== selectedGroup);
         config.user_dictionary = config.user_dictionary.filter(word => word.group !== selectedGroup);
+        form.closest("dialog")!.close();
         message = "辞書を削除しました";
       }
       result = await invoke<AppState>("save_config", { config, previous });

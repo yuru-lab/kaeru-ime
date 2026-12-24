@@ -351,7 +351,12 @@ try {
   equal(config.user_dictionary.length, 121, "Reject removal if another window added a word");
   await click("#remove-group");
   equal($("#word p").textContent.includes("101件"), true, "Confirm again with the current count");
+  delayed = true;
   await submit();
+  equal($("#word-dialog[open]"), null, "Do not offer cancellation once dictionary removal has been confirmed");
+  delayed();
+  delayed = false;
+  await tick();
   equal(config.dictionary_groups.join(), "残す", "Remove only the selected dictionary");
   equal(JSON.stringify(config.user_dictionary), JSON.stringify(words.slice(0, 120).filter(w => w.group !== "仕事")), "Keep unclassified and other words in order");
   equal($('[data-group="仕事"]'), null, "Remove the dictionary from the list");
