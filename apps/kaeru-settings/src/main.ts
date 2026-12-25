@@ -658,7 +658,7 @@ function settingsPage(s: AppState) {
   const c = s.config;
   const plugins = {
     date_weekday: "日付・曜日", calc: "計算・税・割引", number_format: "数値・和暦",
-    symbols: "記号", unix_epoch: "UNIX時刻", uuid: "UUID生成", base_convert: "2進数・16進数",
+    symbols: "記号・絵文字", unix_epoch: "UNIX時刻", uuid: "UUID生成", base_convert: "2進数・16進数",
   };
   return `
     <div class="group">

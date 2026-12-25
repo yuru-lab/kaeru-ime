@@ -21,6 +21,12 @@ fn default_symbols_tsv_loads_cleanly_and_supports_runtime_extension() {
     let mut custom = tbl.clone();
     custom.extend_from_tsv("かえる\t🐸\tcustom\n");
     assert!(custom.lookup("かえる").iter().any(|s| s == "🐸"));
+
+    let table =
+        kaeru_engine::SymbolTable::from_tsv("まる\t○ ●\tshape\tマル えん\nえん\t● ◎\tshape\n");
+    assert_eq!(table.lookup("えん"), ["○", "●", "◎"]);
+    assert_eq!(table.lookup("まる"), ["○", "●"]);
+    assert!(table.lookup("shape").is_empty());
 }
 
 fn assert_symbol(reading: &str, expected: &str) {
@@ -31,6 +37,149 @@ fn assert_symbol(reading: &str, expected: &str) {
             .any(|c| c.text == expected && c.source == "symbol"),
         "expected {expected:?} for {reading:?}, got {candidates:?}. Check data/symbols.tsv"
     );
+}
+
+#[test]
+fn emoji_match_names_and_phrases_as_whole_candidates() {
+    for (reading, expected) in [
+        ("えもじ", "😀"),
+        ("エモジ", "👍"),
+        ("わらい", "😂"),
+        ("ありがとう", "🙏"),
+        ("おめでとう", "🎉"),
+        ("おじぎ", "🙇"),
+        ("おじぎ", "m(__)m"),
+        ("ぴーす", "✌️"),
+        ("はーと", "♡"),
+        ("ハート", "❤️"),
+        ("ためいき", "😮‍💨"),
+        ("かぞく", "👨‍👩‍👧‍👦"),
+        ("にほん", "🇯🇵"),
+        ("ねこ", "🐱"),
+        ("ひまわり", "🌻"),
+        ("あめ", "🌧️"),
+        ("おにぎり", "🍙"),
+        ("さっかー", "⚽"),
+        ("ろけっと", "🚀"),
+        ("かめら", "📷"),
+        ("ぷれぜんと", "🎁"),
+    ] {
+        assert_symbol(reading, expected);
+    }
+    assert!(lookup_symbols("ねこをかう").is_empty());
+}
+
+#[test]
+fn circled_numbers_match_digits_and_spoken_readings() {
+    let kana = [
+        "ぜろ",
+        "いち",
+        "に",
+        "さん",
+        "よん",
+        "ご",
+        "ろく",
+        "なな",
+        "はち",
+        "きゅう",
+        "じゅう",
+        "じゅういち",
+        "じゅうに",
+        "じゅうさん",
+        "じゅうよん",
+        "じゅうご",
+        "じゅうろく",
+        "じゅうなな",
+        "じゅうはち",
+        "じゅうきゅう",
+        "にじゅう",
+    ];
+    let circles =
+        "⓪①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿";
+    for (n, circle) in circles.chars().enumerate() {
+        let digits = n.to_string();
+        let wide = roman_to_kana(&digits, true);
+        for reading in [Some(digits.as_str()), Some(&wide), kana.get(n).copied()]
+            .into_iter()
+            .flatten()
+        {
+            assert_symbol(reading, &circle.to_string());
+            assert_symbol(&format!("まる{reading}"), &circle.to_string());
+        }
+    }
+    for reading in ["01", "２０２６", "１かい", "まるいちご", "まる５１"] {
+        assert!(
+            lookup_symbols(reading).is_empty(),
+            "unexpected symbol for {reading:?}, check whole-reading matches in data/symbols.tsv"
+        );
+    }
+}
+
+#[test]
+fn common_names_offer_the_requested_symbol() {
+    for (reading, expected) in [
+        ("くろまるいち", "❶"),
+        ("かっこに", "⑵"),
+        ("（２０）", "⒇"),
+        ("ろーま４", "Ⅳ"),
+        ("マルイチ", "①"),
+        ("まるしち", "⑦"),
+        ("まるじゅうく", "⑲"),
+        ("まるにじゅういち", "㉑"),
+        ("ごじゅう", "㊿"),
+        ("ろーますうじ", "Ⅻ"),
+        ("かっこすうじ", "⑴"),
+        ("くろまる", "●"),
+        ("にじゅうまる", "◎"),
+        ("くろさんかく", "▲"),
+        ("しろしかく", "□"),
+        ("ほしじるし", "★"),
+        ("こめじるし", "※"),
+        ("ゆうびんまーく", "〒"),
+        ("みぎやじるし", "→"),
+        ("さんてんりーだー", "…"),
+        ("なかぐろ", "・"),
+        ("すみつきかっこ", "【】"),
+        ("あっとまーく", "@"),
+        ("ふとうごう", "≠"),
+        ("いじょう", "≧"),
+        ("へいほうめーとる", "㎡"),
+        ("きろぐらむ", "㎏"),
+        ("せっし", "℃"),
+        ("かぶしきがいしゃ", "㈱"),
+        ("こぴーらいと", "©"),
+        ("おす", "♂"),
+        ("たす", "＋"),
+        ("ひく", "−"),
+        ("まる", "。"),
+        ("さんかくけい", "△"),
+        ("しかくけい", "□"),
+        ("まるしー", "©"),
+        ("まるかぶ", "㊑"),
+        ("まるしゅく", "㊗"),
+        ("いわい", "㊗"),
+        ("まるうえ", "㊤"),
+        ("まるした", "㊦"),
+        ("まるげつ", "㊊"),
+        ("まるか", "㊋"),
+        ("まるすい", "㊌"),
+        ("まるもく", "㊍"),
+        ("まるきん", "㊎"),
+        ("まるど", "㊏"),
+        ("まるにち", "㊐"),
+        ("うえむきやじるし", "↑"),
+        ("ななめみぎした", "↘"),
+        ("なみかっこ", "｛"),
+        ("びっくりはてな", "⁉"),
+        ("みりぐらむ", "㎎"),
+        ("しーしー", "㏄"),
+        ("でんわ", "℡"),
+        ("げた", "〓"),
+        ("おんぐすとろーむ", "Å"),
+        ("へいせい", "㍻"),
+    ] {
+        assert_symbol(reading, expected);
+    }
 }
 
 #[test]
@@ -231,6 +380,12 @@ fn rewriter_plugins_respect_individual_on_off_toggles() {
         ..def.clone()
     };
     assert!(run_rewriters("やじるし", &no_sym).is_empty());
+    assert!(run_rewriters("まるいち", &no_sym).is_empty());
+    assert!(run_rewriters("えもじ", &no_sym).is_empty());
+    assert!(run_rewriters("ありがとう", &no_sym).is_empty());
+    let digits = run_rewriters("１", &no_sym);
+    assert!(digits.iter().any(|c| c.text == "1"));
+    assert!(digits.iter().all(|c| c.text != "①"));
     let disabled = run_rewriters("・・・", &no_sym);
     assert!(
         disabled.is_empty(),
@@ -308,4 +463,78 @@ fn japanese_counter_rewriter_covers_common_counters_without_false_positives() {
     assert!(run_rewriters("しかい", &def).is_empty());
     assert!(run_rewriters("くかい", &def).is_empty());
     assert!(run_rewriters("きかい", &def).is_empty());
+}
+
+#[test]
+fn only_explicit_digits_prioritize_the_primary_counter_form() {
+    let cfg = RewriterConfig::default();
+    let check = |reading: &str, expected: &str| {
+        let candidates = run_rewriters(reading, &cfg);
+        let preferred: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.source == "delegate_number")
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(
+            preferred,
+            [expected],
+            "check priority for {reading}: {candidates:?}"
+        );
+    };
+    for hour in 0..=24 {
+        check(&format!("{hour}じ"), &format!("{hour}時"));
+    }
+    for (reading, expected) in [
+        ("５じ", "5時"),
+        ("１2じかん", "12時間"),
+        ("5かい", "5回"),
+        ("5まい", "5枚"),
+        ("５びょう", "5秒"),
+        ("1にん", "1人"),
+        ("２にんめ", "2人目"),
+        ("６ぽん", "6本"),
+        ("10ぷん", "10分"),
+        ("3ばい", "3倍"),
+    ] {
+        check(reading, expected);
+    }
+    let forms = |reading: &str| {
+        run_rewriters(reading, &cfg)
+            .into_iter()
+            .map(|c| c.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(forms("５じ"), ["5時", "５時", "五時"]);
+    assert_eq!(
+        forms("3ばい"),
+        ["3倍", "３倍", "三倍", "3杯", "３杯", "三杯"]
+    );
+    assert_eq!(forms("2ばい"), ["2倍", "２倍", "二倍"]);
+    let kana = run_rewriters("ごじ", &cfg);
+    assert!(kana.iter().any(|c| c.text == "5時"));
+    assert!(
+        kana.iter().all(|c| c.source == "rewriter"),
+        "check kana priority: {kana:?}"
+    );
+    for reading in [
+        "5ごじ",
+        "05じ",
+        "＋5じ",
+        "25じ",
+        "13がつ",
+        "5ぽん",
+        "4294967296じ",
+        "ににんめ",
+    ] {
+        let candidates = run_rewriters(reading, &cfg);
+        assert!(
+            candidates.is_empty(),
+            "unexpected rewrites for {reading}, check prefix and range: {candidates:?}"
+        );
+    }
+    let disabled = RewriterConfig {
+        number_format: false,
+        ..cfg
+    };
+    assert!(run_rewriters("５じ", &disabled).is_empty());
 }
