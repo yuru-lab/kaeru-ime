@@ -766,6 +766,18 @@ For a separate diagnostic, instrument the Linux test process only. Wrap `GOMP_ba
 
 Under competition both orders showed less aggregate barrier time. Without competition the direction varied. With three competitors the team spent most of its time at one worker, where ggml bypasses the barrier. This limits the impact of any synchronization improvement on overall conversion time. Native macOS and Windows timing, GPU paths and other inference engines remain unverified.
 
+## Short live readings
+
+Compared `951439f` with the [three-character minimum](models/japanese-preedit.md#ライブ変換の対象) on Linux with Kaeru Large Q5_K_M, the packaged lexicon, libllama 1.2.0, beam width 1 and four CPU threads pinned to 2/4/6/8. With live conversion enabled, reset the empty context before each input. For latency, run the builds in A/B/B/A order with one warm-up and eight measured pairs per run. Each median covers 16 samples per build through `ibus-stdio`.
+
+| Operation | Before | After |
+|---|---:|---:|
+| Automatic searches while typing and settling `nee`, `neek`, `neko`, `sou`, `ime` once each | 6 | 0 |
+| Space reply after typing はし and pausing 180 ms | 0.30 ms | 22.41 ms |
+| From the final key of あした to the settled 明日 preview | 18.53 ms | 15.49 ms |
+
+Both immediate Enter and settled Enter kept ねえ. Space now pays the search cost for short readings. The preview sample measures one reading on this machine and does not establish a general speedup.
+
 ## Commit and dictionary isolation
 
 Compared the shared commit path with `0092ad5` using Kaeru Large Q5_K_M, Linux CPU, four threads, beam setting 1 and the [paired Space procedure](#verified-kana-tails). Both processes used the same lexicon and libllama. Each case started in a new private context with learning off. This isolates candidate generation from personalization. Dictionary changes, learning and commit behavior require separate tests.

@@ -94,7 +94,7 @@ In hiragana mode, try converting “はしをわたる” to “橋を渡る” 
 | 2. Convert with `Space` | ![橋を渡る with 橋を selected](docs/images/ibus-conversion.png) |
 | 3. Confirm with `Enter` | ![Confirmed text 橋を渡る](docs/images/ibus-commit.png) |
 
-To convert as you type, open Kaeru Settings and select **ライブ変換** under **入力と変換**.
+To convert as you type, open Kaeru Settings and select **ライブ変換** under **入力と変換**. Automatic conversion starts at three characters in the Japanese reading. For shorter readings such as ねえ, press `Enter` to keep the reading or `Space` to convert it.
 
 ### Updates
 

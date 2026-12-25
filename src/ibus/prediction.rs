@@ -994,14 +994,69 @@ mod tests {
         }
     }
 
+    fn short_reading(reading: &str) -> Event {
+        Event::Edit {
+            reading: reading.into(),
+            words: vec![],
+            priors: vec![],
+            request: None,
+            delay_ms: 0,
+            append: false,
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn deleting_to_two_kana_invalidates_live_results_even_after_retyping() {
+        let t = Instant::now();
+        let poll = |id, text: &str| Event::Poll {
+            id,
+            result: Some(vec![text.to_owned()].into()),
+            complete: true,
+        };
+        for from in ['W', 'R', 'D'] {
+            let mut p = Prediction::default();
+            p.step(edit("にほん", Some(Request::Live), from != 'W'), t);
+            let old = p.poll_id().unwrap();
+            if from == 'D' {
+                p.step(poll(old, "日本"), t);
+                assert_eq!(p.full_live("にほん"), Some("日本"));
+            }
+            assert_eq!(state(&p), from);
+            let due = t + AMBIGUOUS_PAUSE;
+            let check_stale = |p: &mut Prediction, reading: &str| {
+                let current = (p.view_id(), p.job(), p.poll_id());
+                for stale in [poll(old, "旧結果"), Event::TimerFailed(old)] {
+                    p.step(stale, due);
+                    assert_eq!((p.view_id(), p.job(), p.poll_id()), current, "from {from}");
+                    assert_eq!(p.reading(), reading);
+                    assert!(p.prefix().is_none() && p.words().is_empty());
+                }
+            };
+            p.step(short_reading("にほ"), t);
+            assert_eq!((p.job(), p.poll_id(), p.delay(t)), (None, None, None));
+            check_stale(&mut p, "にほ");
+            p.step(edit("にほん", Some(Request::Live), true), due);
+            let current = p.poll_id().unwrap();
+            assert_ne!(current, old);
+            check_stale(&mut p, "にほん");
+            p.step(poll(current, "日本"), due);
+            assert_eq!(p.full_live("にほん"), Some("日本"));
+        }
+    }
+
     #[test]
     fn live_dispatches_immediately_and_only_delays_ambiguous_text() {
         let t = Instant::now();
         let mut p = Prediction::default();
         let live = |r: &str, complete| edit(r, Some(Request::Live), complete);
-        p.step(live("あし", true), t);
+        p.step(live("あしか", true), t);
+        assert_eq!(p.delay(t), Some(110));
         assert!(p.collectable_job(t).is_none());
-        assert!(p.job().is_some());
+        let job = p.conversion_job(t).unwrap();
+        assert_eq!(p.collectable_job(t + AMBIGUOUS_PAUSE), Some(job));
+        p.step(short_reading("あし"), t);
+        assert_eq!((p.job(), p.poll_id()), (None, None));
         p.step(live("あした", true), t);
         p.step(
             Event::Poll {
@@ -1016,7 +1071,12 @@ mod tests {
         assert_eq!(state(&p), 'W');
         assert_eq!(p.delay(t), Some(110));
         let stale = p.poll_id().unwrap();
-        for reading in ["あしたな", "あしたの", "あしたのか", "あしたのかい"] {
+        for (reading, hold) in [
+            ("あしたな", 85),
+            ("あしたの", 0),
+            ("あしたのか", 110),
+            ("あしたのかい", 0),
+        ] {
             p.step(live(reading, true), t);
             p.step(
                 Event::Poll {
@@ -1027,12 +1087,14 @@ mod tests {
                 t,
             );
             assert_eq!(state(&p), 'R');
-            assert!(p.conversion_job(t).is_some());
+            let job = p.conversion_job(t).unwrap();
             assert_eq!(
-                p.collectable_job(t).is_none(),
-                matches!(reading, "あしたな" | "あしたのか"),
+                job.show_at,
+                t + Duration::from_millis(hold),
                 "display hold for {reading} with accepted prefix あした"
             );
+            assert_eq!(p.collectable_job(t).is_none(), hold > 0);
+            assert_eq!(p.collectable_job(job.show_at), Some(job));
             assert_eq!(p.prefix().unwrap().text, "明日");
             assert!(p.words().is_empty());
         }

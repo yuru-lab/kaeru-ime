@@ -614,9 +614,6 @@ impl Session {
         context: &str,
         prepared: Option<Prepared>,
     ) -> Option<(String, bool)> {
-        if !(2..=256).contains(&reading.chars().count()) {
-            return None;
-        }
         #[cfg(test)]
         if let Some(f) = self.test_convert {
             return f(reading, raw_ascii, context)

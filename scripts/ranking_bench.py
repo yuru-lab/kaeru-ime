@@ -18,7 +18,7 @@ from time import sleep
 
 from engine_probe import engine, inference_errors, require
 from release_quality import grade
-from typing_bench import reset, settle
+from typing_bench import require_raw, reset, settle
 
 FIXTURE = Path(__file__).with_name("ranking_holdout.tsv")
 
@@ -40,8 +40,11 @@ def cases(data):
 def probe(client, case, stage):
     reset(client, case["left"])
     action = client.type_text(case["keys"])
-    require(action["preedit"]["text"] == case["kana"] and action.get("poll_id"),
-            f"{stage}: expected {case['kana']} with pending work, got {action}. Check keys and --user-config.")
+    if stage == "live" and len(case["kana"]) < 3:
+        require_raw(action, case["kana"])
+    else:
+        require(action["preedit"]["text"] == case["kana"] and action.get("poll_id"),
+                f"{stage}: expected {case['kana']} with pending work, got {action}. Check keys and --user-config.")
     if stage == "running":
         sleep(action["poll_after_ms"] / 1000)
         action = client.send("poll", poll_id=action["poll_id"])
@@ -89,6 +92,11 @@ def measure(command, inputs, normal_only, errors):
             for key, case in inputs.items():
                 if case["complete"]:
                     action, space = probe(client, case, "live")
+                    if len(case["kana"]) < 3:
+                        if space != rows[key]["candidates"]:
+                            errors.append(f"{key}: live Space {space} differs from normal {rows[key]['candidates']}. "
+                                          "Check explicit conversion of short readings.")
+                        continue
                     live = action["preedit"]["text"]
                     phase = action["lookup"]["phase"]
                     if phase != "live_conversion" or live != space[0] or live != rows[key]["candidates"][0]:

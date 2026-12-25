@@ -19,7 +19,18 @@ struct ComposingState {
     temp_ascii_mixed_mode: bool,
 }
 
+const LIVE_READING_LEN: std::ops::RangeInclusive<usize> = 3..=256;
+
 impl ComposingState {
+    fn lookup_reading(&self, v2: bool) -> String {
+        // Keep embedded English (tyぽ), but exclude unfinished trailing keys (ねえk).
+        if v2 && self.buf.has_interior_ascii() {
+            let display = self.buf.display_text();
+            return display.trim_end_matches(|c: char| c.is_ascii_alphabetic()).to_owned();
+        }
+        self.buf.kana_for_lookup(v2 && !self.buf.kana_prefix().is_empty())
+    }
+
     fn completing_ascii_word(&self) -> bool {
         self.temp_ascii && !self.temp_ascii_mixed_mode && !self.prediction.is_transform()
     }
@@ -993,19 +1004,7 @@ impl IbusBridge {
             );
             return;
         }
-        let finish_n = v2 && !comp.buf.kana_prefix().is_empty();
-        let mut kana = comp.buf.kana_for_lookup(finish_n);
-        if v2 && comp.buf.has_interior_ascii() {
-            // For English words inside Romaji mode (e.g. `typo` -> `tyぽ`, `typowotyekku` -> `tyぽをちぇっく`),
-            // pass the display text minus any trailing unfinished romaji letters so Live Conversion
-            // recovers `typo` / `typoをチェック` smoothly without swallowing unfinished trailing keys!
-            let disp = comp.buf.display_text();
-            let trimmed = disp.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-            if !trimmed.is_empty() {
-                kana = trimmed.to_string();
-            }
-        }
-
+        let kana = comp.lookup_reading(v2);
         let private = ctx.privacy == PrivacyMode::Private;
         let len = kana.chars().count();
         let ai = cfg.ai_rerank_enabled && !private;
@@ -1014,7 +1013,7 @@ impl IbusBridge {
         let request = if len == 0 {
             None
         } else if live {
-            (ai && (2..=256).contains(&len)).then_some(Kind::Live)
+            (ai && LIVE_READING_LEN.contains(&len)).then_some(Kind::Live)
         } else {
             if !v2 && cfg.prediction_enabled {
                 let req = Request {
@@ -1050,7 +1049,8 @@ impl IbusBridge {
             }
         };
         // Normal Space can consume a trailing ん while live display must keep the editable n.
-        let complete = comp.buf.pending_ascii_tail(finish_n && !live).is_empty();
+        let finish_n = v2 && !live && !comp.buf.kana_prefix().is_empty();
+        let complete = comp.buf.pending_ascii_tail(finish_n).is_empty();
         comp.prediction.step(
             Event::Edit {
                 reading: kana,
@@ -3105,31 +3105,25 @@ impl IbusBridge {
                 if let Some(idx) = comp.prediction.selected() {
                     return self.accept_prediction(context_id, comp, idx, AfterCommit::Idle);
                 }
-                let prepared = cfg
-                    .live_conversion_enabled
-                    .then(|| self.take_full(&comp))
-                    .flatten();
-                self.invalidate(context_id, Event::Commit);
-                let raw_ascii = comp.buf.raw_ascii().to_string();
-                let raw_reading = comp.buf.finish();
-                let (combined_context, private) = {
-                    let ctx = self.contexts.get(context_id).unwrap();
-                    (ctx.combined_context(), ctx.privacy == PrivacyMode::Private)
-                };
-                let live = if !comp.temp_ascii
+                // finish() promotes a pending consonant to a character. Check eligibility first.
+                let auto = !comp.temp_ascii
                     && cfg.live_conversion_enabled
                     && cfg.ai_rerank_enabled
                     && self.session.is_v2()
-                    && !private
-                {
+                    && self.contexts[context_id].privacy == PrivacyMode::Normal
+                    && LIVE_READING_LEN.contains(&comp.lookup_reading(true).chars().count());
+                let prepared = auto.then(|| self.take_full(&comp)).flatten();
+                self.invalidate(context_id, Event::Commit);
+                let raw_reading = comp.buf.finish();
+                let live = if auto && LIVE_READING_LEN.contains(&raw_reading.chars().count()) {
                     comp.prediction
                         .full_live(&raw_reading)
                         .map(|text| (text.to_owned(), !comp.prediction.can_learn(text)))
                         .or_else(|| {
                             self.session.live_commit(
                                 &raw_reading,
-                                &raw_ascii,
-                                &combined_context,
+                                comp.buf.raw_ascii(),
+                                &self.contexts[context_id].combined_context(),
                                 prepared,
                             )
                         })
@@ -3708,6 +3702,26 @@ impl IbusBridge {
         let action = Self::build_converting_action(context_id, comp_id, &conv, None);
         self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);
         Ok(action)
+    }
+}
+
+#[test]
+fn live_conversion_checks_the_full_reading_at_the_length_limit() {
+    // Typing stops at 256, but a restored reading can be longer.
+    for len in [256, 257] {
+        let mut b = super::tests::live_bridge(|_, _, _| vec!["変換済".into()]);
+        b.focus_in("a");
+        let reading = "あ".repeat(len);
+        let mut comp = ComposingState {
+            buf: PreeditBuffer::from_kana(reading.clone()),
+            ..Default::default()
+        };
+        b.edit("a", &mut comp, false);
+        assert_eq!(comp.prediction.job().is_some(), len == 256);
+        b.contexts.get_mut("a").unwrap().mode = ContextMode::Composing(comp);
+        let enter = b.process_key_event("a", IBUS_KEY_RETURN, 0, 0).unwrap();
+        let expected = if len == 256 { "変換済" } else { &reading };
+        assert_eq!(enter.commit_text.as_deref(), Some(expected));
     }
 }
 
