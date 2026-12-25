@@ -48,6 +48,14 @@ def settle(client, action):
     return action
 
 
+def require_raw(action, reading):
+    lookup = action["lookup"]
+    require(action["preedit"]["visible"] and action["preedit"]["text"] == reading
+            and action.get("poll_id") is None and action.get("poll_after_ms") is None
+            and not lookup["visible"] and not lookup["candidates"] and not lookup["phase"],
+            f"Expected {reading} without candidates or a timer, got {action}. Check the live length gate.")
+
+
 def latency(command):
     print("mode context operation count median_ms p95_ms max_ms over_16.67ms")
     for mode, cfg in [("normal", {}), ("live", {"live_conversion_enabled": True})]:
@@ -99,8 +107,9 @@ def latency(command):
 
 
 def paced_latency(command):
-    # Service the frontend timers between keys, then press Space with no final delay.
+    # Service timers between keys. Only wait for a final preview on eligible live inputs.
     words = WORDS + "hashi taishou koushou kanji kaeru shiyou".split()
+    normal_space = {}
     for live in (False, True):
         metrics, times, previews = [], [], []
         with engine(command, config=dict(live_conversion_enabled=live, private_enabled=False),
@@ -123,15 +132,24 @@ def paced_latency(command):
                         action = client.send("poll", poll_id=action["poll_id"])
                         require(not action["commit_text"], f"Automatic commit while typing {word}")
                     sleep(max(0, target - monotonic()))
-                if live:
+                if live and word == "hashi":
+                    require_raw(action, "はし")
+                elif live:
                     start = monotonic()
                     action = settle(client, action)
                     previews.append((monotonic() - start) * 1000)
                 start = monotonic()
                 candidates = client.key("space")["lookup"]["candidates"]
                 times.append((monotonic() - start) * 1000)
-                require(candidates and (not live or candidates[0] == action["preedit"]["text"]),
-                        f"Expected the first Space candidate to match live text for {word}, got {candidates}")
+                require(candidates, f"Empty Space list for {word}. Check explicit conversion.")
+                if not live:
+                    normal_space[word] = candidates
+                elif word == "hashi":
+                    require(candidates == normal_space[word],
+                            f"Expected Space for はし to match {normal_space[word]}, got {candidates}. Check conversion.")
+                else:
+                    require(candidates[0] == action["preedit"]["text"],
+                            f"Expected Space for {word} to match {action['preedit']['text']}, got {candidates}. Check reuse.")
         if live:
             report("live paced preview", previews)
         else:
@@ -162,14 +180,22 @@ def verify_trailing_n(command):
 
 
 def verify_reuse(command):
-    # Two kana avoid triggering speculative work on an earlier live boundary.
-    for live in (False, True):
+    # The last key reaches the first prediction boundary in each mode.
+    immediate = {}
+    for live, keys in [(False, "hashi"), (True, "kaigi")]:
         metrics = []
         cfg = dict(live_conversion_enabled=live, private_enabled=False)
         with engine(command, config=cfg, metrics=metrics) as client:
+            if live:
+                reset(client, LEFT)
+                require_raw(client.type_text("hashi"), "はし")
+                words = client.key("space")["lookup"]["candidates"]
+                require(words == immediate["hashi"],
+                        f"Expected normal Space order for はし {immediate['hashi']}, got {words}. Check conversion.")
             for stage in ("immediate", "running", "settled"):
                 reset(client, LEFT)
-                action = client.type_text("hashi")
+                action = client.type_text(keys)
+                require(action.get("poll_id"), f"Expected pending work at {stage}, got {action}. Check dispatch.")
                 if stage == "running" and not live:
                     sleep(action["poll_after_ms"] / 1000)
                     action = client.send("poll", poll_id=action["poll_id"])
@@ -178,16 +204,17 @@ def verify_reuse(command):
                     settle(client, action)
                 words = client.key("space")["lookup"]["candidates"]
                 if stage == "immediate":
-                    expected = words
-                require(words and words == expected,
-                        f"Space order changed at {stage} (live={live}): {words} vs {expected}")
+                    immediate[keys] = words
+                require(words and words == immediate[keys],
+                        f"Space for {keys} at {stage}: got {words}, expected {immediate[keys]}. Check reuse.")
                 if stage == "running":
                     stale = client.send("poll", poll_id=action["poll_id"])
                     require(not stale["handled"] and not stale["commit_text"],
                             f"Obsolete prediction affected Space: {stale}")
         intents = [m["intent"] for m in metrics if m["intent"] != "auxiliary"]
-        require(intents == (["prepared"] * 3 if live else ["full", "prepared", "prepared"]),
-                f"Expected one conversion per Space (live={live}), got {intents}. Check job reuse.")
+        expected_intents = ["full"] + ["prepared"] * (3 if live else 2)
+        require(intents == expected_intents,
+                f"Expected {expected_intents} (live={live}), got {intents}. Check job reuse.")
     print("Space matched immediate conversion in both modes with one search per input.")
 
 

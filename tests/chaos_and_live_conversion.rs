@@ -2,7 +2,7 @@
 //! for `kaeru-ime`'s IBus interaction layer.
 use kaeru_ime::dictionary::Dictionary;
 use kaeru_ime::engine::Engine;
-use kaeru_ime::ibus::{compose_sticky_live_preview, IbusAction, IbusBridge};
+use kaeru_ime::ibus::{compose_sticky_live_preview, IbusAction, IbusBridge, PreeditBuffer};
 use kaeru_ime::interaction::Session;
 use std::time::Duration;
 
@@ -58,6 +58,28 @@ fn assert_action_invariants(act: &IbusAction, step_label: &str) {
             act.lookup.candidates.len()
         );
     }
+}
+
+#[test]
+fn live_preview_keeps_only_a_matching_converted_prefix_across_three_kana() {
+    let mut buf = PreeditBuffer::default();
+    let preview = |buf: &PreeditBuffer, reading: &str, surface: &str| {
+        let raw = buf.display_text();
+        compose_sticky_live_preview(reading, surface, &raw, &buf.kana_for_lookup(true), "")
+            .unwrap_or(raw)
+    };
+    for ch in "kyou".chars() {
+        buf.push_char(ch);
+    }
+    assert_eq!(preview(&buf, "", ""), "きょう");
+    assert_eq!(preview(&buf, "きょう", "今日"), "今日");
+    buf.push_char('h');
+    assert_eq!(preview(&buf, "きょう", "今日"), "今日h");
+    buf.backspace();
+    buf.backspace();
+    assert_eq!(preview(&buf, "きょう", "今日"), "きょ");
+    buf.push_char('u');
+    assert_eq!(preview(&buf, "", ""), "きょう");
 }
 
 #[test]

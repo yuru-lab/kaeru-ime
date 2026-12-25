@@ -355,13 +355,28 @@ def run_ibus_e2e(installed=False, unclassified=False):
             clear_esc()
             passed.append(f"8. Multi-segment focus & Shift+Arrow boundary resize ({first_full})")
 
-            # 9. Live Conversion toggle + trailing `n`/`nn` & unfinished consonant regression tests!
+            # 9. Short readings stay raw on Enter, longer readings convert automatically.
             cfg["live_conversion_enabled"] = True
             cfg["prediction_ai_rerank"] = True
             cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
             ctx.focus_out()
             ctx.focus_in()
             pump(40)
+            for pause in (0, 550):
+                before = len(state["commits"])
+                type_str("nee")
+                if pause:
+                    pump(pause)
+                    assert state["preedit"] == "ねえ" and not state["lookup_vis"], (
+                        f"Expected ねえ without a popup after {pause} ms, got {state['preedit']!r}, "
+                        f"popup={state['lookup_vis']}. Check the live conversion minimum."
+                    )
+                ctx.process_key_event(IBus.KEY_Return, 0, 0)
+                pump(60)
+                assert state["commits"][before:] == ["ねえ"], (
+                    f"nee + Enter after {pause} ms expected one ねえ, got {state['commits'][before:]!r}. "
+                    "Check the live conversion length before committing."
+                )
             type_str("kyouhatennkigaii")
             pump(550)
             assert "天気" in state["preedit"] or "今日" in state["preedit"], (
@@ -375,7 +390,7 @@ def run_ibus_e2e(installed=False, unclassified=False):
             assert "天気" in live_committed or "今日" in live_committed, (
                 f"live conversion Enter commit unexpected: {live_committed!r}"
             )
-            passed.append(f"9. Live conversion auto-preedit & Enter commit ({live_committed})")
+            passed.append(f"9. Live Enter keeps ねえ with or without a pause and converts {live_committed}")
 
             # 10. Trailing `ん` (`nn` AND single `n`) regression: `がっこうがいちばん` MUST be `学校が一番`, NEVER `市場`!
             type_str("gakkougaichibann")
@@ -397,6 +412,12 @@ def run_ibus_e2e(installed=False, unclassified=False):
             pump(250)
             assert state["preedit"].endswith("k"), (
                 f"unfinished trailing consonant swallowed in live preedit: {state['preedit']!r}"
+            )
+            clear_esc()
+            type_str("neek")
+            pump(250)
+            assert state["preedit"] == "ねえk", (
+                f"neek expected ねえk, got {state['preedit']!r}. Exclude pending k from the live reading length."
             )
             clear_esc()
             passed.append("10. Trailing ん (nn & single n) + unfinished consonant regression (学校が一番)")
@@ -669,7 +690,7 @@ def run_ibus_e2e(installed=False, unclassified=False):
             modai_cands = list(state["candidates"])
             assert any("問題がある" == c for c in modai_cands[:2]), f"`もだいがある` missed 問題がある: {modai_cands}"
             clear_esc()
-            # Also verify hot-reload WITHOUT focus_out/focus_in (no IME re-select!) + Live Conversion for `typo`, `ime`, & mixed `typowotyekku`!
+            # Hot reload without refocus. Only the two-kana reading いめ needs Space.
             cfg["live_conversion_enabled"] = True
             cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
             # Intentionally DO NOT call focus_out/focus_in — next Idle keystroke must hot-reload config.json!
@@ -679,7 +700,16 @@ def run_ibus_e2e(installed=False, unclassified=False):
             clear_esc()
             type_str("ime")
             pump(550)
-            assert state["preedit"] == "IME", f"live conversion (hot-reloaded without focus_in) mangled `ime`: {state['preedit']!r}"
+            assert state["preedit"] == "いめ" and not state["lookup_vis"], (
+                f"ime expected いめ without a popup before Space, got {state['preedit']!r}, "
+                f"popup={state['lookup_vis']}. Count kana for live conversion."
+            )
+            ctx.process_key_event(IBus.KEY_space, 0, 0)
+            pump(250)
+            assert state["preedit"] == "IME" and state["candidates"][:1] == ["IME"], (
+                f"ime + Space expected IME first, got {state['preedit']!r}, {state['candidates'][:3]}. "
+                "Check explicit acronym conversion in live mode."
+            )
             clear_esc()
             type_str("typowotyekku")
             pump(500)
