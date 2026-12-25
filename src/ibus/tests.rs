@@ -2004,6 +2004,7 @@ fn short_live_readings_stay_raw_until_explicit_conversion() {
         ("a", "あ"),
         ("nee", "ねえ"),
         ("neek", "ねえk"),
+        ("tkak", "tかk"),
         ("sou", "そう"),
         ("neko", "ねこ"),
         ("ime", "いめ"),
@@ -2044,7 +2045,7 @@ fn short_live_readings_stay_raw_until_explicit_conversion() {
 
 #[test]
 fn live_enter_uses_the_editable_reading_before_finishing_romaji() {
-    for (keys, expected) in [("nee", "ねえ"), ("neek", "変換済")] {
+    for (keys, expected) in [("nee", "ねえ"), ("neek", "変換済"), ("tkak", "変換済")] {
         for path in [&[IBUS_KEY_LEFT][..], &[IBUS_KEY_SPACE, IBUS_KEY_ESCAPE]] {
             let mut b = live_bridge(|_, _, _| vec!["変換済".into()]);
             type_ascii(&mut b, "a", keys);

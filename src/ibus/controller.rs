@@ -23,12 +23,14 @@ const LIVE_READING_LEN: std::ops::RangeInclusive<usize> = 3..=256;
 
 impl ComposingState {
     fn lookup_reading(&self, v2: bool) -> String {
-        // Keep embedded English (tyぽ), but exclude unfinished trailing keys (ねえk).
         if v2 && self.buf.has_interior_ascii() {
-            let display = self.buf.display_text();
-            return display.trim_end_matches(|c: char| c.is_ascii_alphabetic()).to_owned();
+            // A letter after the cursor is part of the reading, even at the end of the text.
+            let mut reading = self.buf.display_text();
+            reading.truncate(reading.len() - self.buf.pending_ascii_tail(false).len());
+            return reading;
         }
-        self.buf.kana_for_lookup(v2 && !self.buf.kana_prefix().is_empty())
+        self.buf
+            .kana_for_lookup(v2 && !self.buf.kana_prefix().is_empty())
     }
 
     fn completing_ascii_word(&self) -> bool {
