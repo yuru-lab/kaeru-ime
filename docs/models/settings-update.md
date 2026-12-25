@@ -105,7 +105,7 @@ stateDiagram-v2
 | Opening | Automatic notice and save or refresh reads off | Quiet | Discard the notice and any late result. |
 | Notice | Automatic notice and save or refresh reads off | Quiet | Remove notice |
 | Checking, Notice, Opening, Quiet | Other save or refresh | Same | No new check |
-| Any live state | Lock or close | Closed | Discard view |
+| Any live state | Lock or close | Closed | Stop polling and discard the view. Notify the backend of [view disposal](ime-update.md#view-disposal). |
 | Closed | Late reply | Closed | No live view to update |
 
 Other pairs are impossible. Automatic discovery runs at most once per process.
@@ -129,9 +129,9 @@ refresh never start another transaction.
 The Rust blocking pool owns the request from each check until completion or the HTTP
 deadline. Saving off or disposing cannot recall a sent request. Discard late
 automatic replies after opt-out and all replies after closure.
-Opening the page hands browsing to the OS. The updater
-outlives a closed Settings view and owns the readiness deadline. Only an active
-view schedules local status reads. A new view reconnects without a click.
+Opening the page hands browsing to the OS. Only an active view schedules local
+status reads. A new view queries the backend before discovery and displays any
+surviving transaction or terminal result. Reopening never starts an installation.
 
 ## Guards
 

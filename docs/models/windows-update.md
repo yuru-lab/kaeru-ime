@@ -104,6 +104,15 @@ cannot authorize a commit. Unknown outcomes leave the gate closed.
 | Checking or restoring | Healthy | Durably record the terminal version before requesting a single restart. Restart failure cannot repeat an install. |
 | Any existing transaction | Repeated request | Reject without launching a second process. |
 
+While the gate is closed, the [pipe server](../../src/tsf_server.rs) refuses new
+connections and lets connected clients finish. A wake-up connection unblocks
+the accept loop after clients leave. The server can retire only after commits,
+learning and statistics have drained. The original desktop account probes the
+installed engine with its model and lexicon in a disposable profile. After a
+verified update or restoration, the [worker](../../apps/kaeru-settings/src-tauri/src/updates/windows/restart.rs)
+starts the registered server once, checks the new pipe against that process and
+reopens Settings. A failed restart requires repair.
+
 Only verified restoration can replace a missing core file. In-use binaries
 and reparse points block both modes. The installed launcher and server check
 the gate before loading preferences, including on watchdog restart. A read-only

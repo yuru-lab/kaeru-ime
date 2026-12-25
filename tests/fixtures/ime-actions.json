@@ -1,0 +1,55 @@
+{
+  "preedit": {
+    "context_id": "default", "composition_id": 4294967297, "handled": true,
+    "allow_host_text": true, "privacy_generation": 4294967298,
+    "dismiss_ui": false, "delete_surrounding_chars": 0, "commit_text": null,
+    "preedit": {
+      "visible": true, "text": "あめ", "cursor_chars": 2,
+      "spans": [{"text": "あめ", "focused": true, "ghost": false, "no_underline": false}]
+    },
+    "lookup": {
+      "visible": false, "page_size": 0, "cursor_pos": 0, "cursor_visible": false,
+      "compact_chip": false, "candidates": [], "annotations": [], "phase": "", "detail": ""
+    },
+    "poll_after_ms": 500, "poll_id": 18446744073709551615,
+    "state": {"mode": {"kind": "composing", "has_predictions": true, "temp_ascii": false}, "direct_mode": false}
+  },
+  "selected": {
+    "context_id": "default", "composition_id": 4294967297, "handled": true,
+    "privacy_generation": 4294967298,
+    "dismiss_ui": false, "delete_surrounding_chars": 0, "commit_text": null,
+    "preedit": {
+      "visible": true, "text": "飴", "cursor_chars": 1,
+      "spans": [{"text": "飴", "focused": true, "ghost": false, "no_underline": false}]
+    },
+    "lookup": {
+      "visible": true, "page_size": 8, "cursor_pos": 1, "cursor_visible": true,
+      "compact_chip": false, "candidate_id": 4294967299, "candidates": ["雨", "飴", "あめ", "アメ"],
+      "annotations": [], "phase": "prediction", "detail": "prediction"
+    },
+    "poll_after_ms": null,
+    "state": {"mode": {"kind": "composing", "has_predictions": true, "temp_ascii": false}, "direct_mode": false}
+  },
+  "commit": {
+    "context_id": "default", "composition_id": 4294967297, "handled": true,
+    "privacy_generation": 4294967298,
+    "dismiss_ui": false, "delete_surrounding_chars": 0, "commit_text": "飴", "commit_id": 4294967300,
+    "preedit": {"visible": false, "text": "", "cursor_chars": 0, "spans": []},
+    "lookup": {
+      "visible": false, "page_size": 0, "cursor_pos": 0, "cursor_visible": false,
+      "compact_chip": false, "candidates": [], "annotations": [], "phase": "", "detail": ""
+    },
+    "poll_after_ms": null, "state": {"mode": {"kind": "idle"}, "direct_mode": false}
+  },
+  "protected": {
+    "context_id": "default", "composition_id": 4294967301, "handled": true,
+    "allow_host_text": false, "privacy_generation": 4294967302,
+    "dismiss_ui": false, "delete_surrounding_chars": 0, "commit_text": null,
+    "preedit": {"visible": false, "text": "", "cursor_chars": 0, "spans": []},
+    "lookup": {
+      "visible": false, "page_size": 0, "cursor_pos": 0, "cursor_visible": false,
+      "compact_chip": false, "candidates": [], "annotations": [], "phase": "", "detail": ""
+    },
+    "poll_after_ms": null, "state": {"mode": {"kind": "idle"}, "direct_mode": false}
+  }
+}

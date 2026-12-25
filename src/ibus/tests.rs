@@ -2458,6 +2458,105 @@ fn candidate_clicks_must_match_the_displayed_view_after_learning_or_mode_change(
 }
 
 #[test]
+fn namespaced_actions_match_the_tsf_wire_fixtures() {
+    use kaeru_engine::ImeKey;
+    use serde_json::{json, Value};
+
+    fn positive(action: &Value, field: &str) -> u64 {
+        action[field]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected a positive {field}, got {}. Check dispatch serialization",
+                    action[field]
+                )
+            })
+    }
+
+    let expected: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/ime-actions.json"))
+            .expect("check the JSON syntax in ime-actions.json");
+    const DEBOUNCE_MS: u32 = 500;
+    let mut bridge = make_bridge(false);
+    bridge.config = crate::config::UserConfigHandle::in_memory(crate::config::UserConfig {
+        ai_rerank_enabled: false,
+        zero_query_prediction_enabled: false,
+        prediction_debounce_ms: DEBOUNCE_MS,
+        ..Default::default()
+    });
+    let pipe = PipeSession::new(11);
+    let mut send = |request: Value| {
+        pipe.dispatch(&mut bridge, &request.to_string())
+            .unwrap_or_else(|err| {
+                panic!("check TSF request {request}, dispatch failed with {err:?}")
+            })
+            .expect("expected an action, check for accidental shutdown")
+    };
+    for ch in "ame".chars() {
+        send(json!({"type":"ime_key_event", "key":ImeKey::Char(ch)}));
+    }
+    let mut preedit = send(json!({"type":"set_content_type", "purpose":0}));
+    let generation = positive(&preedit, "privacy_generation");
+    let composition = positive(&preedit, "composition_id");
+    // Consume the actual timer without sleeping for the debounce interval.
+    let timer = send(json!({"type":"timer_failed", "poll_id":positive(&preedit, "poll_id")}));
+    assert_eq!(
+        timer["lookup"]["visible"], true,
+        "check the poll ID returned for あめ"
+    );
+    send(json!({"type":"ime_key_event", "key":ImeKey::Down}));
+    let mut selected = send(json!({"type":"ime_key_event", "key":ImeKey::Down}));
+    let mut commit = send(json!({
+        "type":"candidate_clicked", "index":selected["lookup"]["cursor_pos"],
+        "candidate_id":positive(&selected["lookup"], "candidate_id")
+    }));
+    let valid = send(json!({
+        "type":"validate_edit", "privacy_generation":generation, "commit_id":positive(&commit, "commit_id")
+    }));
+    assert_eq!(
+        valid,
+        json!({"handled":true}),
+        "check the commit ID and generation for 飴"
+    );
+    let protected = send(json!({"type":"set_content_type", "purpose":IBUS_INPUT_PURPOSE_PASSWORD}));
+
+    // Check the remaining delay and ID relationships before substituting fixed wire values.
+    let delay = positive(&preedit, "poll_after_ms");
+    assert!(
+        delay <= u64::from(DEBOUNCE_MS),
+        "poll_after_ms={delay} exceeds {DEBOUNCE_MS} ms debounce"
+    );
+    preedit["poll_after_ms"] = json!(DEBOUNCE_MS);
+    preedit["poll_id"] = json!(u64::MAX);
+    selected["lookup"]["candidate_id"] = json!(4_294_967_299_u64);
+    commit["commit_id"] = json!(4_294_967_300_u64);
+    for (name, mut action) in [
+        ("preedit", preedit),
+        ("selected", selected),
+        ("commit", commit),
+        ("protected", protected),
+    ] {
+        for (field, original) in [
+            ("composition_id", composition),
+            ("privacy_generation", generation),
+        ] {
+            let current = positive(&action, field);
+            if name == "protected" {
+                assert_ne!(current, original, "password field must renew {field}");
+            } else {
+                assert_eq!(current, original, "check {field} continuity for {name}");
+            }
+            action[field] = expected[name][field].clone();
+        }
+        assert_eq!(
+            action, expected[name],
+            "compare {name} dispatch with ime-actions.json"
+        );
+    }
+}
+
+#[test]
 fn reconnecting_pipe_cannot_steal_or_cancel_a_composition_with_the_same_name() {
     let mut bridge = make_bridge(false);
     let a = PipeSession::new(1);

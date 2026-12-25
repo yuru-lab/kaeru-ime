@@ -493,6 +493,10 @@ fn parse_action_response_rejects_non_action_envelopes_and_accepts_valid_actions(
         (r#"{"type":"error","error":"invalid command"}"#, "error envelope"),
         (r#"{"type":"surrounding_ok"}"#, "surrounding_ok ack"),
         (r#"{"type":"shutdown"}"#, "shutdown envelope"),
+        (
+            r#"{"type":"status","handled":true}"#,
+            "management response with a boolean handled",
+        ),
         (r#"{}"#, "empty JSON object"),
         (r#"{"context_id":"win-1-2"}"#, "object missing handled bool"),
         (r#"{"handled":"yes"}"#, "object with non-boolean handled"),
@@ -509,17 +513,87 @@ fn parse_action_response_rejects_non_action_envelopes_and_accepts_valid_actions(
         );
     }
 
-    // Valid IbusAction JSON (exact shape emitted by handle_stdio_command_json) parses cleanly.
+    // Missing authorization fields must leave access disabled.
     let valid = r#"{"context_id":"win-1-2","composition_id":3,"handled":true,"dismiss_ui":false,"delete_surrounding_chars":0,"delete_expected_text":null,"commit_text":"今日は","preedit":{"visible":false,"text":"","cursor_chars":0,"spans":[],"ghost_display":null},"lookup":{"visible":false,"page_size":0,"cursor_pos":0,"cursor_visible":true,"compact_chip":false,"candidates":[],"annotations":[],"phase":"","detail":""},"poll_after_ms":null,"state":{"mode":{"kind":"idle"},"direct_mode":false}}"#;
     let act = parse_action_response(valid)
         .expect("parse_action_response must accept valid serialized IbusAction");
     assert!(act.handled);
     assert_eq!(act.commit_text.as_deref(), Some("今日は"));
     assert_eq!(act.state.mode, InputModeKind::Idle);
+    assert!(
+        !act.allow_host_text,
+        "missing permission must deny host text"
+    );
+    assert_eq!(
+        act.privacy_generation, 0,
+        "missing generation must not authorize edits"
+    );
 
     // Ack helper matches surrounding_ok and rejects errors.
     assert!(is_ack_response(r#"{"type":"surrounding_ok"}"#));
     assert!(!is_ack_response(r#"{"type":"error","error":"boom"}"#));
+}
+
+#[test]
+fn namespaced_actions_preserve_authorization_ids_and_candidate_display() {
+    let fixtures: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/ime-actions.json"))
+            .expect("check the JSON syntax in ime-actions.json");
+    let parse = |name: &str| {
+        let action = parse_action_response(&fixtures[name].to_string()).unwrap_or_else(|err| {
+            panic!("check {name} in ime-actions.json against IbusAction, got {err}")
+        });
+        assert!(action.handled, "check handled on the {name} action");
+        assert_eq!(
+            action.context_id, "default",
+            "check pipe namespace removal for {name}"
+        );
+        action
+    };
+    let composing = parse("preedit");
+    assert!(
+        composing.allow_host_text,
+        "check permission on the public field reply"
+    );
+    assert_eq!(composing.privacy_generation, 4_294_967_298);
+    assert_eq!(composing.composition_id, 4_294_967_297);
+    assert_eq!(composing.poll_id, Some(u64::MAX));
+    assert_eq!(composing.poll_after_ms, Some(500));
+    assert!(composing.preedit.visible);
+    assert_eq!(composing.preedit.text, "あめ");
+    assert_eq!(composing.preedit.cursor_chars, 2);
+
+    let selected = parse("selected");
+    assert!(
+        !selected.allow_host_text,
+        "only content type replies may grant host text"
+    );
+    assert_eq!(selected.composition_id, composing.composition_id);
+    assert_eq!(selected.privacy_generation, composing.privacy_generation);
+    assert_eq!(selected.lookup.candidate_id, Some(4_294_967_299));
+    assert!(selected.lookup.visible && selected.lookup.cursor_visible);
+    assert_eq!(selected.lookup.cursor_pos, 1);
+    assert_eq!(selected.lookup.candidates, ["雨", "飴", "あめ", "アメ"]);
+    assert_eq!(selected.preedit.text, "飴");
+
+    let commit = parse("commit");
+    assert_eq!(commit.composition_id, composing.composition_id);
+    assert_eq!(
+        commit.commit_id,
+        Some(4_294_967_300),
+        "check commit_id decoding preserves all 64 bits"
+    );
+    assert_eq!(commit.commit_text.as_deref(), Some("飴"));
+    assert_eq!(commit.privacy_generation, composing.privacy_generation);
+    assert!(!commit.lookup.visible && !commit.preedit.visible);
+
+    let protected = parse("protected");
+    assert!(
+        !protected.allow_host_text,
+        "password fields must deny host text"
+    );
+    assert_eq!(protected.privacy_generation, 4_294_967_302);
+    assert_eq!(protected.composition_id, 4_294_967_301);
 }
 
 #[test]

@@ -22,6 +22,17 @@ pub struct SegmentState {
     pub candidates: Vec<SegmentCandidate>,
 }
 
+impl SegmentState {
+    pub(super) fn select(&mut self, index: usize) -> bool {
+        let Some(candidate) = self.candidates.get(index) else {
+            return false;
+        };
+        self.selected_index = index;
+        self.selected_text.clone_from(&candidate.text);
+        true
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct SpanOverride {
     pub start_segment: u32,
@@ -189,11 +200,7 @@ pub(crate) fn choice_segment_states(segments: &[SegmentState], choice: &Combined
     let mut i = 0;
     while i < segments.len() {
         let mut seg = segments[i].clone();
-        let text = choice
-            .segment_texts
-            .get(i)
-            .cloned()
-            .unwrap_or_else(|| seg.selected_text.clone());
+        let text = choice.segment_texts.get(i).unwrap_or(&seg.selected_text);
         if let Some(span) = choice
             .span_overrides
             .iter()
@@ -214,8 +221,8 @@ pub(crate) fn choice_segment_states(segments: &[SegmentState], choice: &Combined
             i += 1;
         }
         seg.index = result.len();
-        if let Some(pos) = seg.candidates.iter().position(|c| c.text == text) {
-            seg.selected_index = pos;
+        let index = if let Some(pos) = seg.candidates.iter().position(|c| &c.text == text) {
+            pos
         } else {
             seg.candidates.insert(
                 0,
@@ -225,9 +232,9 @@ pub(crate) fn choice_segment_states(segments: &[SegmentState], choice: &Combined
                     cost: None,
                 },
             );
-            seg.selected_index = 0;
-        }
-        seg.selected_text = text;
+            0
+        };
+        seg.select(index);
         seg.total_candidates = seg.total_candidates.max(seg.candidates.len());
         result.push(seg);
     }
