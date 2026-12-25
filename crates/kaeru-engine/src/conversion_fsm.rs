@@ -24,8 +24,9 @@ use crate::candidate_pool::{CandidateLayer, CandidatePool, NUM_CANDIDATE_LAYERS}
 use crate::decoder::{
     CandidateItem, ConversionEngine, ConvertRequest, ConvertResult, DecoderMode, PromptFormat,
 };
-use crate::lexicon::LexiconProvider;
+use crate::lexicon::{is_latin_acronym, LexiconProvider};
 use crate::romaji::tokenize_romaji;
+use crate::segmenter::is_noun_particle;
 use crate::route_fsm::{ConversionRoute, ConversionRouteFsm, MixedSegment};
 use crate::typo::{normalize_hiragana, to_katakana, EditKind};
 use serde::{Deserialize, Serialize};
@@ -586,12 +587,10 @@ impl ConversionPipelineFsm {
         // Helper: check if `norm` is a counter (`にかい`) or counter + trailing particle (`にかいは`)
         let is_counter_expr = engine.config.rewriters.number_format
             && (!crate::rewriters::japanese_counter_candidates(norm).is_empty()
-                || ["は", "が", "を", "に", "で", "と", "の", "へ", "も", "から", "まで"]
-                    .iter()
-                    .any(|&p| {
-                        norm.strip_suffix(p)
-                            .is_some_and(|st| !crate::rewriters::japanese_counter_candidates(st).is_empty())
-                    }));
+                || [norm.strip_suffix(is_noun_particle), norm.strip_suffix("から"), norm.strip_suffix("まで")]
+                    .into_iter()
+                    .flatten()
+                    .any(|stem| !crate::rewriters::japanese_counter_candidates(stem).is_empty()));
 
         // Case 2: Pure hiragana fallback on a counter expression (`ctx="あ"` + `にかい` -> `にかい`)
         if top_text == norm && is_counter_expr {
@@ -602,7 +601,7 @@ impl ConversionPipelineFsm {
         //         mis-parse of a counter+particle phrase (`にかいは` -> `に下位は`)
         let chars: Vec<char> = top_text.chars().collect();
         if chars.len() >= 2
-            && matches!(chars[0], 'に' | 'を' | 'が' | 'は' | 'で' | 'と' | 'の' | 'へ' | 'も')
+            && is_noun_particle(chars[0])
             && is_kanji(chars[1])
         {
             // Incomplete verb stem ending in `Kanji + い` (e.g. `に書い`, `に描い`) or bare `particle + 1 Kanji` (`に買`)
@@ -643,7 +642,7 @@ impl ConversionPipelineFsm {
         engine: &mut ConversionEngine<L>,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
-        if ctx.exact_beams.len() >= 2 {
+        if !ctx.exact_beams.is_empty() {
             let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
             engine.llama.set_deadline(budget);
             engine.rescore_and_disambiguate_exact(
@@ -652,20 +651,55 @@ impl ConversionPipelineFsm {
                 &mut ctx.exact_beams,
                 &mut ctx.pool,
             );
-            engine.llama.clear_deadline();
-        }
 
-        // Populate PrimaryExact + clean runner-up beams into CandidatePool
-        if !ctx.exact_beams.is_empty() {
             let best_score = ctx.exact_beams[0].score;
             if let Some(index) = preferred_short_beam(
                 &ctx.norm,
                 &ctx.effective_req.left_context,
                 &ctx.exact_beams,
-                |reading| engine.lexical.lexicon.exact_lookup(reading, 8),
+                |key| engine.lexical.lexicon.exact_lookup(key, 8),
             ) {
                 ctx.exact_beams[..=index].rotate_right(1);
             }
+
+            let top = &ctx.exact_beams[0];
+            // A compound can rank below the shortlist of homophones.
+            if let Some(text) = noun_with_particles(&ctx.norm, top, |key| {
+                engine.lexical.lexicon.exact_lookup(key, usize::MAX)
+            }) {
+                // Compare complete clauses without changing the user's punctuation.
+                let stop = if ctx.norm.ends_with(CLAUSE_PUNCTUATION) {
+                    ""
+                } else {
+                    "。"
+                };
+                let delta = engine.compare_naturalness_delta(
+                    &ctx.effective_req.left_context,
+                    &format!("{}{stop}", top.text),
+                    &format!("{text}{stop}"),
+                );
+                if delta.is_some_and(|d| d > 0.) && !engine.llama.is_aborted() {
+                    let i = ctx
+                        .exact_beams
+                        .iter()
+                        .position(|c| c.text == text && exact_beam(c));
+                    if let Some(i) = i {
+                        ctx.exact_beams[..=i].rotate_right(1);
+                    } else {
+                        ctx.exact_beams.insert(
+                            0,
+                            CandidateItem {
+                                text,
+                                source: "lexicon_lattice".into(),
+                                score: best_score,
+                                edit_kind: EditKind::Exact,
+                                reading_verified: true,
+                            },
+                        );
+                    }
+                }
+            }
+            engine.llama.clear_deadline();
             for (idx, item) in ctx.exact_beams.drain(..).enumerate() {
                 if idx == 0 {
                     ctx.pool.push(CandidateLayer::PrimaryExact, item);
@@ -1041,19 +1075,6 @@ impl ConversionPipelineFsm {
         PipelineStage::FinalizePool
     }
 
-    fn is_common_upper_acronym(s: &str) -> bool {
-        const ACRONYMS: &[&str] = &[
-            "cpu", "gpu", "npu", "tpu", "ram", "rom", "ssd", "hdd", "usb", "url", "uri", "sql",
-            "ssh", "ssl", "tls", "tcp", "udp", "dns", "cdn", "vpn", "lan", "wan", "cli", "gui",
-            "tui", "ide", "sdk", "ndk", "abi", "ffi", "ime", "api", "llm", "rag", "ocr", "asr",
-            "tts", "pdf", "png", "jpg", "gif", "svg", "csv", "tsv", "xml", "jwt", "rgb", "fps",
-            "dpi", "pc", "os", "ui", "ux", "pr", "ci", "cd", "qa", "ai", "ml", "dl", "vr", "ar",
-            "xr", "vram", "gguf", "simd", "avx", "cuda", "http", "html", "json", "yaml", "toml",
-            "wasm", "uuid", "tsf", "ibus", "dll",
-        ];
-        ACRONYMS.iter().any(|&a| s.eq_ignore_ascii_case(a))
-    }
-
     fn ascii_display_forms(
         raw_span: &str,
         resolved_word: &str,
@@ -1062,7 +1083,7 @@ impl ConversionPipelineFsm {
         let is_pure_alpha = raw_span.bytes().all(|b| b.is_ascii_alphabetic());
         let prefer_upper = is_pure_alpha
             && raw_span.len() <= 4
-            && (!is_english_dict || Self::is_common_upper_acronym(raw_span));
+            && (!is_english_dict || is_latin_acronym(raw_span));
         let mut forms: Vec<String> = Vec::with_capacity(4);
         let mut push_uniq = |s: String| {
             if !s.is_empty() && !forms.contains(&s) {
@@ -1226,7 +1247,7 @@ impl ConversionPipelineFsm {
         }
 
         if jp_unrecognized_kana && raw_trimmed.len() >= 3 {
-            let forms = if Self::is_common_upper_acronym(raw_trimmed) {
+            let forms = if is_latin_acronym(raw_trimmed) {
                 Some(ConversionEngine::<L>::build_ascii_case_candidates(
                     raw_trimmed,
                     true,
@@ -1334,11 +1355,8 @@ impl ConversionPipelineFsm {
                     let span_chars = hira_span.chars().count();
                     let followed_by_boundary = rest.is_empty()
                         || rest.chars().next().is_some_and(|c| {
-                            matches!(
-                                c,
-                                'は' | 'が' | 'を' | 'に' | 'で' | 'の' | 'と' | 'も' | 'へ' | 'っ'
-                                    | '、' | '。' | '？' | '！' | '：' | '（' | '）'
-                            )
+                            is_noun_particle(c)
+                                || matches!(c, 'っ' | '、' | '。' | '？' | '！' | '：' | '（' | '）')
                         });
                     if !(2..=4).contains(&span_chars)
                         || !followed_by_boundary
@@ -1381,7 +1399,7 @@ impl ConversionPipelineFsm {
                             .english
                             .as_ref()
                             .and_then(|e| e.word_log_freq(&acc_raw));
-                        let forms = if Self::is_common_upper_acronym(&acc_raw) {
+                        let forms = if is_latin_acronym(&acc_raw) {
                             Some(ConversionEngine::<L>::build_ascii_case_candidates(
                                 &acc_raw,
                                 true,
@@ -1568,36 +1586,100 @@ impl ConversionPipelineFsm {
     }
 }
 
+const CLAUSE_PUNCTUATION: [char; 4] = ['、', '。', '？', '！'];
+
+fn exact_beam(item: &CandidateItem) -> bool {
+    item.source == "cursor_beam" && item.reading_verified && item.edit_kind == EditKind::Exact
+}
+
+fn noun_with_particles(
+    reading: &str,
+    top: &CandidateItem,
+    lookup: impl Fn(&str) -> Vec<crate::lexicon::LexiconEntry>,
+) -> Option<String> {
+    if !exact_beam(top) {
+        return None;
+    }
+    let word = reading.trim_end_matches(CLAUSE_PUNCTUATION);
+    let surface = top.text.strip_suffix(&reading[word.len()..])?;
+    let (stem, kanji, suffix) = crate::reading_cursor::split_final_kanji(surface)?;
+    let typed = word.strip_suffix(suffix)?;
+    let head = word.trim_end_matches(crate::typo::is_particle);
+    if word[head.len()..].chars().count() < 2 {
+        return None;
+    }
+
+    // Preserve the longest lexical prefix, including compounds followed by particles.
+    let (end, entry) = word
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([word.len()])
+        .rev()
+        .take_while(|&i| i >= head.len() && i > 0)
+        .find_map(|i| {
+            lookup(&word[..i])
+                .into_iter()
+                .find(|e| surface.starts_with(&e.surface))
+                .map(|e| (i, e))
+        })?;
+    if entry.pos_cat != 1
+        || entry.surface != stem
+        || end >= typed.len()
+        || word[end..].chars().count() < 2
+    {
+        return None;
+    }
+
+    // Keep a productive suffix if its cost beats the mean cost of the grammatical kana.
+    let part = &typed[end..];
+    let mut cost = 0;
+    for c in part.chars() {
+        let kana = c.to_string();
+        let e = lookup(&kana)
+            .into_iter()
+            .find(|e| e.surface == kana && matches!(e.pos_cat, 6 | 7))?;
+        cost += i32::from(e.cost);
+    }
+    let count = part.chars().count() as i32;
+    if lookup(part)
+        .iter()
+        .any(|e| e.surface == kanji && i32::from(e.cost) * count <= cost)
+    {
+        return None;
+    }
+    Some(entry.surface + &reading[end..])
+}
+
 fn preferred_short_beam(
     reading: &str,
     left: &str,
     beams: &[CandidateItem],
     lookup: impl Fn(&str) -> Vec<crate::lexicon::LexiconEntry>,
 ) -> Option<usize> {
-    let exact = |item: &CandidateItem| {
-        item.source == "cursor_beam" && item.reading_verified && item.edit_kind == EditKind::Exact
-    };
     let top = beams.first()?;
-    if beams.len() < 2 || !exact(top) {
+    if beams.len() < 2 || !exact_beam(top) {
         return None;
     }
-    let word = reading.trim_end_matches(['、', '。', '？', '！']);
+    let word = reading.trim_end_matches(CLAUSE_PUNCTUATION);
     let kanji = top.text.strip_suffix(&reading[word.len()..])?;
     if kanji.chars().count() != 1 || !crate::reading_cursor::is_kanji(kanji.chars().next()?) {
         return None;
     }
     // A rare longer reading of a noun can consume a separately typed particle.
-    if let Some(stem) = reading.strip_suffix('の') {
-        let index = beams.iter().position(|b| {
-            exact(b) && b.text.strip_suffix('の') == Some(kanji) && top.score - b.score <= 4.
-        })?;
+    if let Some(stem) = word.strip_suffix(is_noun_particle) {
+        let ending = &reading[stem.len()..];
+        let alternative = beams.iter().position(|b| {
+            exact_beam(b) && b.text.strip_suffix(ending) == Some(kanji) && top.score - b.score <= 4.
+        });
         let noun_cost = |key: &str| {
             lookup(key)
                 .into_iter()
                 .find(|e| e.surface == kanji && e.pos_cat == 1)
                 .map(|e| e.cost)
         };
-        return (noun_cost(stem)? < noun_cost(reading)?).then_some(index);
+        if let Some(index) = alternative {
+            return (noun_cost(stem)? < noun_cost(word)?).then_some(index);
+        }
     }
     // At sentence start only, a common kana spelling can compete with a noun.
     if !left.is_empty() || word.chars().count() != 2 {
@@ -1605,7 +1687,7 @@ fn preferred_short_beam(
     }
     let index = beams
         .iter()
-        .position(|b| exact(b) && b.text == reading && top.score - b.score <= 2.5)?;
+        .position(|b| exact_beam(b) && b.text == reading && top.score - b.score <= 2.5)?;
     let words = lookup(word);
     let noun = words
         .iter()
@@ -1617,10 +1699,61 @@ fn preferred_short_beam(
 }
 
 #[test]
+fn particle_readings_preserve_compounds_and_dictionary_suffixes() {
+    let lookup = |key: &str| {
+        let (surface, pos_cat, cost) = match key {
+            "しりょう" => ("資料", 1, 6480),
+            "えいが" => ("映画", 1, 6190),
+            "えいがか" => ("映画化", 1, 10090),
+            "せんせい" => ("先生", 1, 2568),
+            "がた" => ("方", 1, 5936),
+            "が" => ("が", 6, 4785),
+            "た" => ("た", 7, 7738),
+            "か" => ("か", 6, 5253),
+            "ね" => ("ね", 6, 5763),
+            _ => return vec![],
+        };
+        vec![crate::lexicon::LexiconEntry {
+            surface: surface.into(),
+            pos_cat,
+            cost,
+            flags: 0,
+        }]
+    };
+    for (reading, top, expected) in [
+        ("しりょうかも", "資料化も", Some("資料かも")),
+        ("しりょうかね？", "資料金？", Some("資料かね？")),
+        ("しりょうか", "資料化", None),
+        ("しりょうかも", "資料かも", None),
+        ("えいがかも", "映画化も", None),
+        ("せんせいがたも", "先生方も", None),
+    ] {
+        let mut beam = CandidateItem {
+            text: top.into(),
+            source: "cursor_beam".into(),
+            score: 0.,
+            edit_kind: EditKind::Exact,
+            reading_verified: true,
+        };
+        assert_eq!(
+            noun_with_particles(reading, &beam, lookup).as_deref(),
+            expected,
+            "{reading}"
+        );
+        beam.reading_verified = false;
+        assert_eq!(
+            noun_with_particles(reading, &beam, lookup),
+            None,
+            "{reading}"
+        );
+    }
+}
+
+#[test]
 fn short_beams_need_both_a_verified_alternative_and_dictionary_support() {
     let lookup = |reading: &str| {
         let words = match reading {
-            "ゆめの" => vec![("夢", 8789)],
+            "ゆめの" | "ゆめが" => vec![("夢", 8789)],
             "ゆめ" => vec![("夢", 4589), ("ゆめ", 7629)],
             "にえ" | "にえの" => vec![("贄", 7865)],
             "あと" => vec![("跡", 2851), ("後", 4900), ("あと", 5195)],
@@ -1645,6 +1778,9 @@ fn short_beams_need_both_a_verified_alternative_and_dictionary_support() {
     };
     for (reading, left, top, alt, gap, expected) in [
         ("ゆめの", "夢", "夢", "夢の", 0.6, Some(1)),
+        ("ゆめが", "", "夢", "夢が", 0.6, Some(1)),
+        ("ゆめが。", "", "夢。", "夢が。", 0.6, Some(1)),
+        ("ゆめが", "", "夢", "夢の", 0.6, None),
         ("ゆめの", "", "夢", "夢野", 0.6, None),
         ("ゆめの", "", "夢", "夢の", 5., None),
         ("にえの", "", "贄", "贄の", 0.2, None),
@@ -1664,5 +1800,19 @@ fn short_beams_need_both_a_verified_alternative_and_dictionary_support() {
         beams[1].reading_verified = true;
         beams[1].edit_kind = EditKind::CommonSlip;
         assert_eq!(select(&beams), None, "repair {alt} must not lead");
+    }
+}
+
+#[test]
+fn latin_dictionary_acronyms_prefer_uppercase_unless_the_user_supplies_casing() {
+    for (raw, expected) in [
+        ("json", "JSON"),
+        ("html", "HTML"),
+        ("mcp", "MCP"),
+        ("mCp", "mCp"),
+        ("git", "git"),
+    ] {
+        let forms = ConversionPipelineFsm::ascii_display_forms(raw, raw, true);
+        assert_eq!(forms[0], expected, "case order for {raw}: {forms:?}");
     }
 }

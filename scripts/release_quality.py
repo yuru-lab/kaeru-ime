@@ -80,8 +80,13 @@ def prediction(client, keys):
 def run_suite(command, cases, report):
     with engine(command, metrics=report["startup"]) as client:
         report["startup_ms"] = client.smoke()
+    # Exercise both registered boundaries without assuming a canned reply on a fresh profile.
+    phrases = [
+        {"reading": "おつかれさまです", "surface": "お疲れ様です"},
+        {"reading": "おつかれさまですよろしくおねがいいたします", "surface": "お疲れ様ですよろしくお願いいたします"},
+    ]
     with engine(command, config={"prediction_enabled": False, "inline_prediction_style": "chip",
-                                "user_dictionary": [{"reading": "おつかれさまです", "surface": "お疲れ様です"}]},
+                                "user_dictionary": phrases},
                 metrics=report["edits"]) as client:
         check_edits(client)
         report["edits_passed"] = True

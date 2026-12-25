@@ -1,4 +1,7 @@
 use crate::{Candidate, EditKind};
+use kaeru_engine::reading_cursor::{dropped_consonant, match_reading_slice};
+use kaeru_engine::segmenter::is_noun_particle;
+use kaeru_engine::typo::{is_dakuten_pair, is_particle_or_slip_pair, is_small_kana_pair};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -6,6 +9,7 @@ use std::path::Path;
 pub struct Dictionary {
     entries: BTreeMap<String, Vec<Candidate>>,
     registered: BTreeMap<String, Vec<Candidate>>,
+    readings_by_surface: HashMap<String, Vec<String>>,
 }
 
 impl Default for Dictionary {
@@ -18,6 +22,7 @@ impl Dictionary {
         let mut d = Self {
             entries: BTreeMap::new(),
             registered: BTreeMap::new(),
+            readings_by_surface: HashMap::new(),
         };
         for line in include_str!("../data/demo_dictionary.tsv").lines() {
             if let Some((reading, value)) = line.split_once('\t') {
@@ -34,8 +39,12 @@ impl Dictionary {
         } else {
             &mut self.entries
         };
-        let values = entries.entry(normalize(reading)).or_default();
+        let reading = normalize(reading);
+        let values = entries.entry(reading.clone()).or_default();
         if !values.iter().any(|x| x.text == text) {
+            if source == "user_dictionary" {
+                self.readings_by_surface.entry(text.to_owned()).or_default().push(reading);
+            }
             values.push(Candidate {
                 text: text.to_owned(),
                 source: source.to_owned(),
@@ -44,6 +53,7 @@ impl Dictionary {
     }
     pub fn replace_user_entries(&mut self, entries: &[crate::config::UserDictEntry]) {
         self.registered.clear();
+        self.readings_by_surface.clear();
         for e in entries {
             self.add(&e.reading, &e.surface, "user_dictionary");
         }
@@ -100,6 +110,27 @@ impl Dictionary {
             .range(prefix.clone()..)
             .take_while(move |(key, _)| key.starts_with(&prefix))
             .flat_map(|(key, items)| items.iter().map(move |c| (key.as_str(), c.text.as_str())))
+    }
+
+    /// Match the longest registered suffix and allow all its readings.
+    pub(crate) fn registered_continuations<'a>(
+        &'a self,
+        context: &'a str,
+    ) -> impl Iterator<Item = String> + 'a {
+        use kaeru_engine::personal::is_secret_like_string;
+        let boundary = context.char_indices().find_map(|(i, _)| {
+            let prefix = &context[i..];
+            self.readings_by_surface.get(prefix).map(|keys| (prefix, keys))
+        });
+        boundary.into_iter().flat_map(move |(prefix, keys)| {
+            keys.iter().flat_map(move |key| {
+                self.registered_prefix(key)
+                    .filter(move |(r, s)| *r != key && !is_secret_like_string(s))
+                    .filter_map(move |(_, s)| s.strip_prefix(prefix))
+                    .filter(|suffix| !is_secret_like_string(suffix))
+                    .map(str::to_owned)
+            })
+        })
     }
 
     /// Match the neural prefix prior: exact first, then the shortest untyped suffix.
@@ -219,16 +250,17 @@ impl Dictionary {
         let Some(parts) = self.segment_parts(&norm_chars, 0, private, &mut memo) else {
             return vec![trimmed.to_string()];
         };
-        const ATTACHED: &[&str] = &[
-            "は", "が", "を", "に", "へ", "で", "と", "の", "も", "です", "ます", "した", "する",
-            "。", "、",
-        ];
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut cursor = 0usize;
         for part in parts {
             let len = part.chars().count();
             let next = cursor + len;
-            if ATTACHED.contains(&part.as_str()) {
+            if (len == 1 && part.starts_with(is_noun_particle))
+                || matches!(
+                    part.as_str(),
+                    "です" | "ます" | "した" | "する" | "。" | "、"
+                )
+            {
                 if let Some(last) = ranges.last_mut() {
                     last.1 = next;
                 } else {
@@ -272,6 +304,127 @@ impl Dictionary {
         memo.insert(start, result.clone());
         result
     }
+
+    /// Only sample readings can supply a repair. Registrations are exact-only.
+    pub(crate) fn typo_correction(
+        &self,
+        reading: &str,
+        private: bool,
+    ) -> Option<(String, EditKind)> {
+        let norm = normalize(reading);
+        let input: Vec<_> = norm.chars().collect();
+        // Match the engine's short-reading search window.
+        if !(3..=24).contains(&input.len()) {
+            return None;
+        }
+        if self.entries.contains_key(&norm) {
+            // A voicing alternative can remain manually selectable below the exact hit.
+            return self.entries.keys().find_map(|word| {
+                let mut diff = norm.chars().zip(word.chars()).filter(|(a, b)| a != b);
+                let (a, b) = diff.next()?;
+                (is_dakuten_pair(a, b)
+                    && diff.next().is_none()
+                    && word.chars().count() == input.len())
+                .then(|| (word.clone(), EditKind::Dakuten))
+            });
+        }
+        if !private
+            && !self.registered.is_empty()
+            && self
+                .segment_parts(&input, 0, private, &mut HashMap::new())
+                .is_some()
+        {
+            return None;
+        }
+
+        // Two edits cover a misspelled word plus its particle, or two small kana.
+        // Keep the path with fewest edits, then fewest words, at each input boundary.
+        let words: Vec<_> = self
+            .entries
+            .keys()
+            .map(|word| (word, word.chars().collect::<Vec<_>>()))
+            .collect();
+        let mut best = vec![None; input.len() + 1];
+        best[0] = Some((0, 0, String::new(), EditKind::Exact));
+        for start in 0..input.len() {
+            let Some((edits, parts, prefix, first)) = best[start].take() else {
+                continue;
+            };
+            for (word, target) in &words {
+                let Some((end, changes, kind)) = match_word(&input, start, target, 2 - edits)
+                else {
+                    continue;
+                };
+                let cost = (edits + changes, parts + 1);
+                if best[end]
+                    .as_ref()
+                    .is_none_or(|(n, p, _, _)| cost < (*n, *p))
+                {
+                    let kind = if first == EditKind::Exact {
+                        kind
+                    } else {
+                        first
+                    };
+                    best[end] = Some((cost.0, cost.1, format!("{prefix}{word}"), kind));
+                }
+            }
+        }
+        let (edits, _, text, kind) = best.pop()??;
+        (edits != 0).then_some((text, kind))
+    }
+}
+
+fn match_word(
+    input: &[char],
+    start: usize,
+    word: &[char],
+    budget: u8,
+) -> Option<(usize, u8, EditKind)> {
+    let typed = &input[start..];
+    if word.is_empty() {
+        return None;
+    }
+    if typed.starts_with(word) {
+        return Some((start + word.len(), 0, EditKind::Exact));
+    }
+    if budget == 0 || word.len() > typed.len() + budget as usize {
+        return None;
+    }
+    if let [particle] = word {
+        return (start > 0
+            && is_noun_particle(*particle)
+            && is_particle_or_slip_pair(typed[0], *particle))
+        .then_some((start + 1, 1, EditKind::ParticleSlip));
+    }
+    if word.len() < 3 {
+        return None;
+    }
+    let at = typed.iter().zip(word).take_while(|(a, b)| a == b).count();
+    let intended = word[at];
+    let actual = typed.get(at).copied();
+    // A word boundary cannot supply the preceding ん of a cross-kanji match.
+    if at == 0 && !is_dakuten_pair(typed[0], intended) && typed.get(1) != Some(&intended) {
+        return None;
+    }
+    if at > 0
+        && actual.is_some_and(|c| {
+            is_particle_or_slip_pair(c, intended) || dropped_consonant(c, intended)
+        })
+        && typed[at + 1..].starts_with(&word[at + 1..])
+    {
+        return Some((start + word.len(), 1, EditKind::TrailingSlip));
+    }
+    let (end, edits, _) = match_reading_slice(input, start, word, budget)
+        .into_iter()
+        .min_by_key(|&(_, edits, _)| edits)?;
+    let kind = match actual {
+        Some(c) if is_dakuten_pair(c, intended) => EditKind::Dakuten,
+        Some(c) if is_small_kana_pair(c, intended) => EditKind::SmallKana,
+        _ if word.len() == end - start => EditKind::Transposition,
+        _ if intended == 'っ' => EditKind::SmallKana,
+        _ => EditKind::SingleNOmission,
+    };
+    Some((end, edits, kind))
 }
 
 pub fn normalize(value: &str) -> String {
@@ -288,417 +441,37 @@ pub fn normalize(value: &str) -> String {
         .collect()
 }
 
-pub fn generate_typo_correction_readings_with_kind(reading: &str) -> Vec<(String, EditKind)> {
-    expand_reading_variants(reading, true)
-}
-
-pub fn expand_reading_variants(
-    reading: &str,
-    include_legacy_word_rules: bool,
-) -> Vec<(String, EditKind)> {
-    let norm = normalize(reading);
-    if norm.is_empty() {
-        return Vec::new();
-    }
-    let mut variants: Vec<(String, EditKind)> = Vec::new();
-    let mut push_variant = |v: String, kind: EditKind| {
-        if !v.is_empty()
-            && v != norm
-            && v != reading
-            && !variants.iter().any(|(existing, _)| existing == &v)
-        {
-            variants.push((v, kind));
-        }
-    };
-
-    let mut cur = norm.clone();
-    let mut primary_kind = EditKind::Exact;
-    let mark_kind = |kind: EditKind, current: &mut EditKind| {
-        if *current == EditKind::Exact {
-            *current = kind;
-        }
-    };
-
-    // 1. Exact greeting & conversational typos
-    let before_greeting = cur.clone();
-    if cur == "こんにちわ" {
-        cur = "こんにちは".into();
-    } else if cur == "こんばんわ" {
-        cur = "こんばんは".into();
-    } else if cur.starts_with("こんにちわ") {
-        cur = cur.replacen("こんにちわ", "こんにちは", 1);
-    } else if cur.starts_with("こんばんわ") {
-        cur = cur.replacen("こんばんわ", "こんばんは", 1);
-    }
-    if cur.contains("すいません") {
-        cur = cur.replace("すいません", "すみません");
-    }
-    if cur.contains("おねがいしゃす") {
-        cur = cur.replace("おねがいしゃす", "おねがいします");
-    }
-    if cur.contains("おねがいしやす") {
-        cur = cur.replace("おねがいしやす", "おねがいします");
-    }
-    if cur != before_greeting {
-        mark_kind(EditKind::TrailingSlip, &mut primary_kind);
-    }
-
-    // 2A. Algorithmic small-kana (拗音・促音) normalization on palatalized syllables
-    const PALATAL_PAIRS: &[(&str, &str)] = &[
-        ("きよう", "きょう"),
-        ("しやかい", "しゃかい"),
-        ("かいしや", "かいしゃ"),
-        ("きしや", "きしゃ"),
-        ("でんしや", "でんしゃ"),
-        ("ちゆうい", "ちゅうい"),
-        ("しゆみ", "しゅみ"),
-        ("じゆうよう", "じゅうよう"),
-        ("しりよう", "しりょう"),
-        ("しようてん", "しょうてん"),
-        ("きゆうめい", "きゅうめい"),
-        ("ついきゆう", "ついきゅう"),
-        ("にゆうりよく", "にゅうりょく"),
-        ("にゅうりよく", "にゅうりょく"),
-        ("にゆうりょく", "にゅうりょく"),
-        ("しゆつぱつ", "しゅっぱつ"),
-        ("しゅつぱつ", "しゅっぱつ"),
-        ("はつぴよう", "はっぴょう"),
-        ("はっぴよう", "はっぴょう"),
-        ("はつぴょう", "はっぴょう"),
-        ("けかを", "けっかを"),
-        ("けかが", "けっかが"),
-        ("しぱい", "しっぱい"),
-    ];
-    for (bad, good) in PALATAL_PAIRS {
-        if cur.contains(bad) {
-            cur = cur.replace(bad, good);
-            mark_kind(EditKind::SmallKana, &mut primary_kind);
-        }
-    }
-
-    // 2B. Single-n ("ん"抜け) romaji typos
-    const SINGLE_N_PAIRS: &[(&str, &str)] = &[
-        ("げにん", "げんいん"),
-        ("てにん", "てんいん"),
-        ("ぜにん", "ぜんいん"),
-        ("ふにき", "ふんいき"),
-        ("あない", "あんない"),
-        ("はのう", "はんのう"),
-        ("せもん", "せんもん"),
-        ("かにん", "かんいん"),
-        ("れらく", "れんらく"),
-        ("かたん", "かんたん"),
-        ("もだい", "もんだい"),
-        ("じゅび", "じゅんび"),
-        ("へかん", "へんかん"),
-        ("かてんを", "かんてんを"),
-        ("かてんお", "かんてんお"),
-        ("かてんに", "かんてんに"),
-        ("かんてを", "かんてんを"),
-        ("かんてお", "かんてんお"),
-        ("かんてのあて", "かんてんをあて"),
-        ("しょうてのあて", "しょうてんをあて"),
-        ("してのあて", "してんをあて"),
-        ("げんいのきゅうめい", "げんいんをきゅうめい"),
-        ("げにのきゅうめい", "げんいんをきゅうめい"),
-        ("たにを", "たんいを"),
-    ];
-    for (bad, good) in SINGLE_N_PAIRS {
-        if cur.contains(bad) {
-            cur = cur.replace(bad, good);
-            mark_kind(EditKind::SingleNOmission, &mut primary_kind);
-        }
-    }
-
-    // 2C. Dakuten (濁点) typos
-    const DAKUTEN_PAIRS: &[(&str, &str)] = &[
-        ("ありかとう", "ありがとう"),
-        ("かいきに", "かいぎに"),
-        ("かいきを", "かいぎを"),
-        ("かいきで", "かいぎで"),
-        ("かいきは", "かいぎは"),
-        ("かいきの", "かいぎの"),
-        ("かんかえ", "かんがえ"),
-        ("もんたい", "もんだい"),
-    ];
-    for (bad, good) in DAKUTEN_PAIRS {
-        if cur.contains(bad) {
-            cur = cur.replace(bad, good);
-            mark_kind(EditKind::Dakuten, &mut primary_kind);
-        }
-    }
-    if include_legacy_word_rules && cur.contains("かっこう") && cur != "かっこう" {
-        cur = cur.replace("かっこう", "がっこう");
-        mark_kind(EditKind::Dakuten, &mut primary_kind);
-    }
-
-    // 3. Trailing conjugation / polite key-slip typos ("su" -> "shi", etc.)
-    if let Some(stem) = cur.strip_suffix("ございまし") {
-        cur = format!("{stem}ございます");
-        mark_kind(EditKind::TrailingSlip, &mut primary_kind);
-    } else if let Some(stem) = cur.strip_suffix("しまし") {
-        if !stem.is_empty() {
-            cur = format!("{stem}します");
-            mark_kind(EditKind::TrailingSlip, &mut primary_kind);
-        }
-    }
-
-    // 4. Topic particle "わ" -> "は" after topic nouns/pronouns
-    const TOPIC_PREFIXES: &[&str] = &[
-        "きょう",
-        "あした",
-        "きのう",
-        "わたし",
-        "わたくし",
-        "ぼく",
-        "おれ",
-        "これ",
-        "それ",
-        "あれ",
-        "ここ",
-        "そこ",
-        "あそこ",
-        "じぶん",
-        "みんな",
-        "かれ",
-        "かのじょ",
-        "こんかい",
-        "ぜんかい",
-        "じかい",
-        "さいきん",
-        "いま",
-        "ほんじつ",
-        "ことし",
-        "らいねん",
-        "きょねん",
-        "せんせい",
-        "かいしゃ",
-        "がっこう",
-        "かいぎ",
-        "もんだい",
-        "げんいん",
-        "けっか",
-    ];
-    for prefix in TOPIC_PREFIXES {
-        let pat = format!("{prefix}わ");
-        if let Some(rest) = cur.strip_prefix(&pat) {
-            if !rest.is_empty() || matches!(*prefix, "きょう" | "わたし" | "これ" | "それ" | "あれ")
-            {
-                cur = format!("{prefix}は{rest}");
-                mark_kind(EditKind::ParticleSlip, &mut primary_kind);
-                break;
-            }
-        }
-    }
-
-    // 5. Object particle "お" -> "を" before transitive verb / action stems
-    const OBJECT_VERB_STEMS: &[&str] = &[
-        "あてると",
-        "あてる",
-        "あてて",
-        "あてた",
-        "てんぷ",
-        "たべる",
-        "たべ",
-        "のむ",
-        "つかう",
-        "つかっ",
-        "みる",
-        "みて",
-        "みた",
-        "よむ",
-        "よんで",
-        "かく",
-        "かいて",
-        "おおくる",
-        "おおくっ",
-        "つくる",
-        "つくっ",
-        "おおこなう",
-        "おおこなっ",
-        "きゅうめい",
-        "かんき",
-        "ついきゅう",
-        "あげる",
-        "あげて",
-        "かんがえる",
-        "かんがえ",
-        "かくにん",
-        "かいけつ",
-        "せつめい",
-        "さくせい",
-        "へんこう",
-        "しゅうせい",
-        "ていしゅつ",
-        "ほうこく",
-        "れんらく",
-        "そうだん",
-        "さんか",
-        "かいし",
-        "しゅうりょう",
-        "じっこう",
-        "せんたく",
-        "にゅうりょく",
-        "へんかん",
-        "しんせい",
-        "とうろく",
-        "さくじょ",
-        "ほぞん",
-        "こうしん",
-        "しゅとく",
-        "めざす",
-        "ひらく",
-        "とじる",
-        "はじめる",
-        "やめる",
-        "きめる",
-        "えらぶ",
-        "さがす",
-        "まもる",
-        "ふせぐ",
-        "のぞく",
-        "ふくむ",
-        "おおくと",
-        "おおく",
-    ];
-    for verb in OBJECT_VERB_STEMS {
-        let pat = format!("お{verb}");
-        if let Some(pos) = cur.find(&pat) {
-            let before = &cur[..pos];
-            if before.chars().count() >= 2 && !before.ends_with('を') {
-                let after = &cur[pos + 'お'.len_utf8()..];
-                cur = format!("{before}を{after}");
-                mark_kind(EditKind::ParticleSlip, &mut primary_kind);
-                break;
-            }
-        }
-    }
-
-    // 6. Direction particle "え" -> "へ" after place/direction words before motion verbs
-    const PLACE_PREFIXES: &[&str] = &[
-        "どこ",
-        "ここ",
-        "そこ",
-        "あそこ",
-        "とうきょう",
-        "かいしゃ",
-        "がっこう",
-        "えき",
-        "いえ",
-        "うち",
-        "まえ",
-        "うしろ",
-        "みぎ",
-        "ひだり",
-        "うえ",
-        "した",
-        "つぎ",
-        "さき",
-        "むこう",
-        "そと",
-        "なか",
-        "かいがい",
-        "びょういん",
-        "くうこう",
-        "ほっかいどう",
-        "おおさか",
-        "きょうと",
-    ];
-    const MOTION_VERBS: &[&str] = &[
-        "いく",
-        "いき",
-        "いった",
-        "いって",
-        "むかう",
-        "むかい",
-        "むかっ",
-        "かえる",
-        "かえり",
-        "かえっ",
-        "すすむ",
-        "すすみ",
-        "もどる",
-        "もどり",
-        "いどう",
-        "はこぶ",
-        "おくる",
-        "くる",
-        "きま",
-        "きた",
-    ];
-    'dir: for place in PLACE_PREFIXES {
-        let pat = format!("{place}え");
-        if let Some(pos) = cur.find(&pat) {
-            let after_e = &cur[pos + pat.len()..];
-            if MOTION_VERBS.iter().any(|v| after_e.starts_with(v)) {
-                let before_e = &cur[..pos + place.len()];
-                cur = format!("{before_e}へ{after_e}");
-                mark_kind(EditKind::ParticleSlip, &mut primary_kind);
-                break 'dir;
-            }
-        }
-    }
-
-    if cur != norm {
-        let k = if primary_kind == EditKind::Exact {
-            EditKind::SmallKana
-        } else {
-            primary_kind
-        };
-        push_variant(cur, k);
-    }
-
-    // 7. Secondary dakuten hypotheses on ambiguous exact words (Tier 2 candidates:
-    // kept at #2 unless context strongly promotes them).
-    if norm == "かっこう" {
-        push_variant("がっこう".into(), EditKind::Dakuten);
-    } else if norm == "かいき" {
-        push_variant("かいぎ".into(), EditKind::Dakuten);
-    }
-
-    if !include_legacy_word_rules {
-        let chars: Vec<char> = norm.chars().collect();
-        for i in 0..chars.len() {
-            if i + 1 < chars.len()
-                && matches!(
-                    chars[i],
-                    'き' | 'し' | 'ち' | 'に' | 'ひ' | 'み' | 'り' | 'ぎ' | 'じ' | 'び' | 'ぴ'
-                )
-            {
-                let small = match chars[i + 1] {
-                    'や' => Some('ゃ'),
-                    'ゆ' => Some('ゅ'),
-                    'よ' => Some('ょ'),
-                    _ => None,
-                };
-                if let Some(sc) = small {
-                    let mut tmp = chars.clone();
-                    tmp[i + 1] = sc;
-                    push_variant(tmp.into_iter().collect(), EditKind::SmallKana);
-                }
-            }
-        }
-    }
-
-    variants
-}
-
-pub fn generate_typo_correction_readings(reading: &str) -> Vec<String> {
-    generate_typo_correction_readings_with_kind(reading)
-        .into_iter()
-        .map(|(r, _)| r)
-        .collect()
-}
-
-pub fn primary_typo_corrected_reading(reading: &str) -> Option<String> {
-    generate_typo_correction_readings(reading)
-        .into_iter()
-        .next()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typo_requires_complete_dictionary_coverage() {
+        let mut d = Dictionary::demo();
+        let input = "りようせんおみる";
+        assert_eq!(d.typo_correction(input, false), None);
+        d.add("りょうせん", "稜線", "user_dictionary");
+        assert_eq!(d.typo_correction(input, true), None);
+        d.add("りょうせん", "稜線", "sample_dictionary");
+        assert_eq!(
+            d.typo_correction(input, false),
+            Some(("りょうせんをみる".into(), EditKind::SmallKana))
+        );
+        assert_eq!(d.typo_correction("りようせんおみる未知", false), None);
+        assert_eq!(d.typo_correction("りょうせんをみる", false), None);
+        assert_eq!(d.typo_correction(&input.repeat(4), false), None);
+        assert_eq!(d.typo_correction("にゆうりよくおみる", false), None);
+        assert_eq!(
+            d.typo_correction("にゆうりよく", false),
+            Some(("にゅうりょく".into(), EditKind::SmallKana))
+        );
+        d.add("りようせん", "利用線", "user_dictionary");
+        assert_eq!(d.typo_correction("りようせんをみる", false), None);
+        assert_eq!(
+            d.typo_correction("りようせんをみる", true),
+            Some(("りょうせんをみる".into(), EditKind::SmallKana))
+        );
+    }
+
     #[test]
     fn homophones() {
         assert_eq!(Dictionary::demo().lookup("はし")[0].text, "橋");

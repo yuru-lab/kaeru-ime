@@ -6,12 +6,11 @@ mod tests;
 pub use segments::{to_katakana, CombinedChoice, SegmentCandidate, SegmentState, SpanOverride};
 
 use crate::diag_log::{log, Ai, Cause, LogEvent, Op, Route};
-use crate::dictionary::{expand_reading_variants, normalize};
+use crate::dictionary::normalize;
 use crate::engine::{is_repair_source, Engine, CORRECTION};
 use crate::{validate_request, CandidateMetadata, EditKind, InputKind, Request, Snapshot};
 use segments::{
-    apply_sentence_and_context_patterns, build_combined_choices, build_sample_segment_state,
-    choice_segment_states,
+    build_combined_choices, build_sample_segment_state, choice_segment_states,
 };
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -263,7 +262,6 @@ pub struct Session {
     pub engine: Engine,
     v2: Option<Neural>,
     active: Option<ActiveSession>,
-    pub enable_legacy_rules: bool,
     pub candidate_cost_cutoff: i32,
     pub max_candidates: usize,
     pub style_rules: Vec<crate::config::StyleRule>,
@@ -282,7 +280,6 @@ impl Session {
             engine,
             v2: None,
             active: None,
-            enable_legacy_rules: true,
             candidate_cost_cutoff: 0,
             max_candidates: 64,
             style_rules: Vec::new(),
@@ -916,43 +913,31 @@ impl Session {
         self.engine.learning.project(&mut v2.lexical.personal_mut());
     }
 
-    /// Zero-query next-phrase predictions immediately after committing a word/clause.
-    /// Ranks personal Frecency-weighted bigram chains first, falling back to lightweight
-    /// built-in Japanese follow-ups when slots remain.
+    /// Learned continuations first, then the uncommitted part of a registered phrase.
     pub fn zero_query_predictions(
         &self,
         left_context: &str,
         private: bool,
         limit: usize,
     ) -> Vec<String> {
-        if private || limit == 0 {
+        if private || limit == 0 || !kaeru_engine::can_trigger_zero_query(left_context) {
             return Vec::new();
         }
-        if let Some(v2) = self.v2.as_ref() {
-            let mut out = Vec::new();
-            for hit in v2
-                .lexical
+        let mut out = if let Some(v2) = self.v2.as_ref() {
+            v2.lexical
                 .personal()
                 .zero_query_predictions(left_context, limit)
-            {
-                if !out.contains(&hit.surface) {
-                    out.push(hit.surface);
-                }
-            }
+                .into_iter()
+                .map(|hit| hit.surface)
+                .collect()
+        } else {
+            self.engine.learning_zero_query_bigrams(left_context, limit)
+        };
+        if out.len() == limit {
             return out;
         }
-        let mut out = self.engine.learning_zero_query_bigrams(left_context, limit);
-        if out.len() < limit {
-            for surf in kaeru_engine::builtin_followup_predictions(left_context) {
-                if out.len() >= limit {
-                    break;
-                }
-                let word = style(surf, &self.style_rules);
-                if !out.contains(&word) {
-                    out.push(word);
-                }
-            }
-        }
+        let dict = self.engine.dictionary();
+        append_unique(&mut out, dict.registered_continuations(left_context), limit);
         out
     }
 
@@ -1223,9 +1208,6 @@ impl Session {
             .ok()?;
         (snap.detail == "reranking_pending").then_some(snap.revision)
     }
-    pub fn set_legacy_rules(&mut self, enabled: bool) {
-        self.enable_legacy_rules = enabled;
-    }
     pub fn status(&self) -> Value {
         json!({
             "engine": if self.v2.is_some() {
@@ -1436,34 +1418,26 @@ impl Session {
         let started = Instant::now();
         let exact_registration =
             !request.private && self.engine.dictionary().has_registration(&request.reading);
-        let typo_variants = if exact_registration {
-            Vec::new()
+        let correction = if exact_registration {
+            None
         } else {
-            expand_reading_variants(&request.reading, self.enable_legacy_rules)
+            self.engine
+                .dictionary()
+                .typo_correction(&request.reading, request.private)
         };
-        let enable_legacy_rules = self.enable_legacy_rules;
         {
-            let build_sample_for = |reading_str: &str| {
-                let req_for = Request {
-                    reading: reading_str.to_string(),
-                    context: request.context.clone(),
-                    kind: request.kind.clone(),
-                    private: request.private,
-                };
+            let build_sample_for = |reading_str: &str, sample_only: bool| {
                 let seg_readings = self
                     .engine
                     .dictionary()
-                    .segment_readings(reading_str, request.private);
-                let mut segs: Vec<SegmentState> = seg_readings
+                    .segment_readings(reading_str, sample_only);
+                let segs: Vec<SegmentState> = seg_readings
                     .iter()
                     .enumerate()
                     .map(|(i, r)| {
-                        build_sample_segment_state(i, r, &self.engine, request.private, rules)
+                        build_sample_segment_state(i, r, &self.engine, sample_only, rules)
                     })
                     .collect();
-                if enable_legacy_rules {
-                    apply_sentence_and_context_patterns(&req_for, &mut segs, &self.engine);
-                }
                 let mut ch = if segs.is_empty() {
                     Vec::new()
                 } else {
@@ -1490,21 +1464,20 @@ impl Session {
                 (segs, ch)
             };
 
-            let (mut segments, orig_choices) = build_sample_for(&request.reading);
+            let (mut segments, orig_choices) = build_sample_for(&request.reading, request.private);
             let orig_surface_set: HashSet<String> =
                 orig_choices.iter().map(|c| c.text.clone()).collect();
             let mut built_choices = orig_choices;
             let mut active_typo: Option<(String, EditKind)> = None;
 
-            if let Some((corr_reading, edit_kind)) = typo_variants.first().cloned() {
-                let (mut corr_segments, mut corr_choices) = build_sample_for(&corr_reading);
+            if let Some((corr_reading, edit_kind)) = correction {
+                // An inferred reading must never activate registrations or learned words.
+                let (mut corr_segments, mut corr_choices) = build_sample_for(&corr_reading, true);
                 corr_choices.retain(|c| !orig_surface_set.contains(&c.text));
                 let preserve_exact_top1 = edit_kind == EditKind::Dakuten
                     && segments.len() == 1
                     && segments[0].candidates.first().is_some_and(|c| {
-                        c.source != "literal"
-                            && c.source != "sample_segmentation"
-                            && normalize(&c.text) != normalize(&request.reading)
+                        c.source != "literal" && c.source != "sample_segmentation"
                     });
                 if !corr_choices.is_empty() {
                     active_typo = Some((corr_reading, edit_kind));
@@ -1621,7 +1594,7 @@ impl Session {
             };
 
             let texts: Vec<String> =
-                if segments.len() <= 1 && typo_variants.is_empty() && !include_prefix {
+                if segments.len() <= 1 && active_typo.is_none() && !include_prefix {
                     segments
                         .first()
                         .map(|s| s.candidates.iter().map(|c| c.text.clone()).collect())

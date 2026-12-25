@@ -10,6 +10,7 @@ use crate::lexicon::{is_noisy_lexicon_surface, KanjiReadingsTable, LexiconProvid
 use crate::llama_ffi::{greedy_token, top_k_log_probs, InferenceLimits, LlamaRuntime, ModelSource};
 use crate::personal::PersonalIndex;
 use crate::reading_cursor::{CursorState, ReadingAligner};
+use crate::segmenter::is_noun_particle;
 use crate::tankanji::TankanjiIndex;
 use crate::typo::{expand_typo_variants, normalize_hiragana, to_katakana, EditKind};
 use serde::{Deserialize, Serialize};
@@ -551,26 +552,6 @@ impl<L: LexiconProvider> ConversionEngine<L> {
         p
     }
 
-    fn is_en_confusable_input(text: &str) -> bool {
-        const CONFUSABLES: &[&str] = &[
-            "their", "there", "they're", "affect", "effect", "its", "it's", "your", "you're",
-            "then", "than", "lose", "loose", "principal", "principle", "complement", "compliment",
-            "accept", "except", "weather", "whether", "passed", "past", "peace", "piece",
-            "discrete", "discreet", "ensure", "insure", "cite", "site", "sight", "bare", "bear",
-            "break", "brake", "desert", "dessert", "stationary", "stationery", "role", "roll",
-            "waist", "waste", "council", "counsel", "led", "lead", "allowed", "aloud",
-            "capital", "capitol", "breath", "breathe", "advice", "advise", "device", "devise",
-            "farther", "further", "to", "too", "two", "here", "hear", "write", "right",
-            "know", "no", "knew", "new", "where", "wear", "were", "we're", "whose", "who's",
-        ];
-        text.split_whitespace().any(|w| {
-            let clean = w
-                .trim_matches(|c: char| !c.is_ascii_alphabetic() && c != '\'')
-                .to_ascii_lowercase();
-            CONFUSABLES.contains(&clean.as_str())
-        })
-    }
-
     fn format_zenz_v3_prompt(
         context: &str,
         reading_hira: &str,
@@ -828,8 +809,7 @@ impl<L: LexiconProvider> ConversionEngine<L> {
     /// Uses Hybrid Neural (`\u{ee0a}`/`\u{ee0b}` on Kaeru v2, `\u{ee03}en` on v1) × Pure-Rust `EnglishAssist`:
     /// - In `DecoderMode::RawGreedy`, bypasses `EnglishAssist` so benchmarks measure raw neural accuracy.
     /// - Prefix completion fuses full-sentence neural context with `EnglishAssist` collocation bigrams.
-    /// - Spell correction runs `<0.2ms` `EnglishAssist` first and invokes neural rescue for OOV typos
-    ///   and (on v2) contextual homophone/confusable disambiguation (`their/there/they're`, `affect/effect`, etc.).
+    /// - Tagged models run one spelling prompt. Other models try the dictionary first.
     pub fn assist_english(
         &mut self,
         left_context: &str,
@@ -941,17 +921,17 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 }
             }
 
-            // 2. Spell correction (`en_spell`):
-            //    For Kaeru v2 (`\u{ee0b}`), consult neural model FIRST so valid OOV technical/rare words
-            //    (`en_clean_guard`) are never corrupted by SymSpell and contextual homophones/typos use
-            //    full sentence context; fall back to `EnglishAssist` only on unambiguous human typos or OOV errors.
+            // Keep a spelling correction in the input alphabet and preserve word boundaries.
+            let valid_spelling = |text: &str| {
+                !text.is_empty()
+                    && (!trimmed.is_ascii() || text.is_ascii())
+                    && text.split_whitespace().count() == trimmed.split_whitespace().count()
+            };
+            let cap = max_tokens.max(trimmed.len() + 8).min(48);
             if self.llama.has_v2_pua_tags() {
-                let cap = max_tokens.max(trimmed.len() + 8).min(48);
                 if let Ok(nn_out) = self.run_kaeru_en_greedy(left_context, trimmed, false, cap, budget_ms) {
                     let eng = self.lexical.english.as_ref().unwrap();
-                    let same_words =
-                        nn_out.split_whitespace().count() == trimmed.split_whitespace().count();
-                    if !nn_out.is_empty() && same_words {
+                    if valid_spelling(&nn_out) {
                         if nn_out.eq_ignore_ascii_case(trimmed) {
                             let mut prev_w: Option<String> = left_context
                                 .split(|c: char| !c.is_ascii_alphabetic())
@@ -985,16 +965,11 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                 let oov = eng.has_unknown_alpha_word(&fixed);
                 (fixed, oov)
             };
-            let needs_ctx_homophone = self.llama.has_v2_pua_tags()
-                && !left_context.trim().is_empty()
-                && Self::is_en_confusable_input(trimmed);
-            if is_kaeru_v2 && (has_oov || needs_ctx_homophone) {
-                let cap = max_tokens.max(trimmed.len() + 8).min(48);
+            // Tagged models already scored this exact prompt above.
+            if is_kaeru_v2 && !self.llama.has_v2_pua_tags() && has_oov {
                 if let Ok(nn_out) = self.run_kaeru_en_greedy(left_context, trimmed, false, cap, budget_ms) {
                     let eng = self.lexical.english.as_ref().unwrap();
-                    let same_words =
-                        nn_out.split_whitespace().count() == trimmed.split_whitespace().count();
-                    if !nn_out.is_empty() && same_words && !eng.has_unknown_alpha_word(&nn_out) {
+                    if valid_spelling(&nn_out) && !eng.has_unknown_alpha_word(&nn_out) {
                         return Ok(nn_out);
                     }
                 }
@@ -1289,7 +1264,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
                     s.chars().any(crate::reading_cursor::is_kanji)
                         && !s.chars().any(|c| c.is_ascii_alphanumeric())
                 };
-                let evidence = if unchanged
+                let evidence = if !unchanged
+                    && pool.primary_exact().is_some_and(|c| c.reading_verified)
+                    && aligner.splits_particle_ending(norm, text)
+                {
+                    RepairEvidence::Manual
+                } else if unchanged
                     && japanese(exact)
                     && japanese(text)
                     && aligner.verify_surface(norm, exact, 0).penalty == 0.
@@ -3022,7 +3002,12 @@ impl<L: LexiconProvider> ConversionEngine<L> {
 
     /// Compares pure Japanese naturalness `score(b) - score(a)` conditioned ONLY on `left_context`
     /// (without conditioning on a potentially misspelled reading).
-    fn compare_naturalness_delta(&mut self, left_context: &str, a: &str, b: &str) -> Option<f32> {
+    pub(crate) fn compare_naturalness_delta(
+        &mut self,
+        left_context: &str,
+        a: &str,
+        b: &str,
+    ) -> Option<f32> {
         if self.llama.is_aborted() {
             return None;
         }
@@ -3368,11 +3353,47 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
         }
     }
 
+    fn completion_split<'a>(&self, reading: &'a str) -> Option<(String, &'a str)> {
+        // Preserve an attested noun before trying a shorter grammatical head.
+        if self.lexicon.exact_lookup(reading, 1).first().is_some_and(|entry| {
+            matches!(entry.pos_cat, 1 | 2) && entry.surface.chars().any(crate::reading_cursor::is_kanji)
+        }) {
+            return None;
+        }
+        let mut cuts = reading.char_indices();
+        cuts.nth(1)?;
+        // Prefer the longest kana adverb, conjunction or determiner verified by the dictionary.
+        for (i, _) in cuts.clone().rev() {
+            let head = &reading[..i];
+            if self.lexicon.exact_lookup(head, 8).iter().any(|entry| {
+                entry.pos_cat == 5 && entry.surface == head
+            }) {
+                return Some((head.to_owned(), &reading[i..]));
+            }
+        }
+        for (i, _) in cuts.rev() {
+            let head = &reading[..i];
+            if let Some(stem) = head.strip_suffix(is_noun_particle) {
+                if let Some(entry) = self.lexicon.exact_lookup(stem, 1).into_iter().find(|entry| {
+                    entry.cost <= 9000 && !is_noisy_lexicon_surface(&entry.surface, stem)
+                }) {
+                    return Some((entry.surface + &head[stem.len()..], &reading[i..]));
+                }
+            }
+        }
+        None
+    }
+
     /// Return the bounded pool and the length of its fixed exact-registration prefix.
     fn collect(&self, req: &PredictRequest) -> (Vec<CandidateItem>, usize) {
         fn add(pool: &mut Vec<CandidateItem>, text: String, source: &str, score: f32) {
             // Earlier sources own duplicates, in particular a context bigram before history.
-            if !pool.iter().any(|item| item.text == text) {
+            if let Some(hit) = pool.iter_mut().find(|item| item.text == text) {
+                // A whole dictionary hit can also be generated by splitting the prefix.
+                if hit.source == "lexicon_compound" && source == "lexicon_prefix" {
+                    hit.score = hit.score.max(score);
+                }
+            } else {
                 pool.push(CandidateItem {
                     text,
                     source: source.into(),
@@ -3403,7 +3424,17 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
                     add(&mut pool, hit.surface, hit.source, hit.boost);
                 }
             }
+            let continuing = crate::personal::can_trigger_zero_query(&req.left_context);
             for hit in hits {
+                // Only inflect a learned stem when the dictionary attests the verb.
+                if continuing && hit.source == "personal_history" && hit.reading != prefix_hira {
+                    let verb = format!("{}する", hit.reading);
+                    if self.lexicon.exact_lookup(&verb, 8).iter().any(|entry| {
+                        entry.surface.strip_suffix("する") == Some(hit.surface.as_str())
+                    }) {
+                        add(&mut pool, format!("{}します", hit.surface), "personal_compound", hit.boost);
+                    }
+                }
                 add(&mut pool, hit.surface, hit.source, hit.boost);
             }
         }
@@ -3449,47 +3480,11 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
         // 1c. Natural Head + Tail-Prefix Completion (e.g. `このへ` -> `この` + `へ` -> `この変換` / `この変換機能`,
         // `あしたのか` -> `明日の` + `か` -> `明日の会議`!) using left_context + PersonalIndex + VocabTrie!
         if prefix_hira.chars().count() >= 3 && prefix_hira.chars().count() <= 16 {
-            let mut splits: Vec<(String, String)> = Vec::new(); // (head_surface, tail_hira)
-            const DETERMINERS: &[&str] = &[
-                "こんな", "そんな", "あんな", "どんな", "この", "その", "あの", "どの", "また",
-                "もう", "まだ", "すぐ",
-            ];
-            for &det in DETERMINERS {
-                if let Some(tail) = prefix_hira.strip_prefix(det) {
-                    if !tail.is_empty() {
-                        splits.push((det.to_string(), tail.to_string()));
-                        break;
-                    }
-                }
-            }
-            if splits.is_empty() {
-                // Also try short `stem + particle` head (e.g. `あしたのか` -> `明日の` + `か`)
-                let pchars: Vec<char> = prefix_hira.chars().collect();
-                for cut in (2..pchars.len()).rev() {
-                    let prev = pchars[cut - 1];
-                    if matches!(prev, 'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'へ' | 'も')
-                    {
-                        let stem: String = pchars[..cut - 1].iter().collect();
-                        let tail: String = pchars[cut..].iter().collect();
-                        if !stem.is_empty() && !tail.is_empty() {
-                            if let Some(entry) =
-                                self.lexicon.exact_lookup(&stem, 1).into_iter().find(|e| {
-                                    e.cost <= 9000 && !is_noisy_lexicon_surface(&e.surface, &stem)
-                                })
-                            {
-                                splits.push((format!("{}{prev}", entry.surface), tail));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            for (head_surf, tail_hira) in splits {
+            if let Some((head_surf, tail_hira)) = self.completion_split(&prefix_hira) {
                 // (a) Context vocabulary matching tail (highest priority — e.g. `ライブ変換...` + `このへ` -> `この変換`!)
                 if !req.left_context.is_empty() {
                     for (i, w) in self
-                        .match_context_words_for_prefix(&req.left_context, &tail_hira)
+                        .match_context_words_for_prefix(&req.left_context, tail_hira)
                         .into_iter()
                         .take(3)
                         .enumerate()
@@ -3505,7 +3500,7 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
                 }
                 // (b) PersonalIndex (user_dictionary + learned words) matching tail (e.g. `この変換機能`)
                 if let Some(personal) = &personal {
-                    for hit in personal.prefix_predictions(&tail_hira, 4) {
+                    for hit in personal.prefix_predictions(tail_hira, 4) {
                         let combined = format!("{head_surf}{}", hit.surface);
                         add(
                             &mut pool,
@@ -3517,7 +3512,7 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
                 }
                 // (c) Clean top VocabTrie prefix completions for tail (when tail >= 2 chars or pool still small)
                 if tail_hira.chars().count() >= 2 || pool.len() < 3 {
-                    for entry in self.lexicon.prefix_lookup(&tail_hira, 4) {
+                    for entry in self.lexicon.prefix_lookup(tail_hira, 4) {
                         if entry.cost > 9000
                             || is_noisy_lexicon_surface(&entry.surface, &entry.reading)
                         {
@@ -3538,98 +3533,7 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
             }
         }
 
-        // 2. Contextual polite/phrase/compound forward completions for everyday Japanese
-        const COMMON_PHRASES: &[(&str, &str)] = &[
-            ("こんにちは", "こんにちは"),
-            ("こんばんは", "こんばんは"),
-            ("おはようございます", "おはようございます"),
-            ("おはよう", "おはよう"),
-            ("おやすみなさい", "おやすみなさい"),
-            ("よろしくおねがいします", "よろしくお願いします"),
-            ("よろしくおねがいいたします", "よろしくお願いいたします"),
-            ("よろしく", "よろしく"),
-            ("ありがとうございます", "ありがとうございます"),
-            ("ありがとうございました", "ありがとうございました"),
-            ("ありがとう", "ありがとう"),
-            ("すみません", "すみません"),
-            ("ごめんなさい", "ごめんなさい"),
-            ("おつかれさまです", "お疲れ様です"),
-            ("おつかれさまでした", "お疲れ様でした"),
-            ("おつかれさま", "お疲れ様"),
-            ("おせわになっております", "お世話になっております"),
-            ("おせわになります", "お世話になります"),
-            ("おまたせしました", "お待たせしました"),
-            ("ごかくにんください", "ご確認ください"),
-            ("ごかくにんのほど", "ご確認のほど"),
-            ("ごかくにんおねがいします", "ご確認お願いします"),
-            ("ごれんらくありがとうございます", "ご連絡ありがとうございます"),
-            ("ごれんらくください", "ご連絡ください"),
-            ("ごらんください", "ご覧ください"),
-            ("ごらんいただけますか", "ご覧いただけますか"),
-            ("ごきょうりょくありがとうございます", "ご協力ありがとうございます"),
-            ("もうしわけありません", "申し訳ありません"),
-            ("もうしわけございません", "申し訳ございません"),
-            ("きょうしゅくですが", "恐縮ですが"),
-            ("おねがいします", "お願いします"),
-            ("おねがいいたします", "お願いいたします"),
-            ("りょうかいです", "了解です"),
-            ("りょうかいしました", "了解しました"),
-            ("しょうちしました", "承知しました"),
-            ("かしこまりました", "かしこまりました"),
-            ("だいじょうぶです", "大丈夫です"),
-            ("だいじょうぶですか", "大丈夫ですか"),
-            ("もんだいないです", "問題ないです"),
-            ("もんだいありません", "問題ありません"),
-            ("かくにんします", "確認します"),
-            ("かくにんしました", "確認しました"),
-            ("かくにんちゅう", "確認中"),
-            ("かんりょうしました", "完了しました"),
-            ("かんりょうします", "完了します"),
-            ("ちょうさします", "調査します"),
-            ("ちょうさちゅう", "調査中"),
-            ("たいおうします", "対応します"),
-            ("たいおうちゅう", "対応中"),
-            ("しゅうせいしました", "修正しました"),
-            ("たすかります", "助かります"),
-            ("たすかっています", "助かっています"),
-            ("よていどおり", "予定通り"),
-            ("ひきつづきよろしくおねがいします", "引き続きよろしくお願いします"),
-            ("にほんご", "日本語"),
-            ("にほんじん", "日本人"),
-            ("にほんばし", "日本橋"),
-            ("がっこうせいかつ", "学校生活"),
-            ("がっこうきょういく", "学校教育"),
-            ("ぷろぐらみんぐ", "プログラミング"),
-            ("ぷろぐらむ", "プログラム"),
-            ("ぷろじぇくと", "プロジェクト"),
-            ("ぷるりくえすと", "プルリクエスト"),
-            ("えんじにあ", "エンジニア"),
-            ("ぱそこん", "パソコン"),
-            ("すまーとふぉん", "スマートフォン"),
-            ("みーてぃんぐ", "ミーティング"),
-            ("すけじゅーる", "スケジュール"),
-            ("どきゅめんと", "ドキュメント"),
-            ("あぷりけーしょん", "アプリケーション"),
-            ("いんたーねっと", "インターネット"),
-            ("でーたべーす", "データベース"),
-            ("せきゅりてぃ", "セキュリティ"),
-            ("ぱふぉーまんす", "パフォーマンス"),
-            ("きょうはありがとうございます", "今日はありがとうございます"),
-            ("きょうはいいてんき", "今日はいい天気"),
-            ("あしたもよろしくおねがいします", "明日もよろしくお願いします"),
-        ];
-        if !prefix_hira.is_empty() {
-            for &(r, s) in COMMON_PHRASES {
-                if r.starts_with(&prefix_hira) {
-                    // Slightly prioritize exact/near-length phrases while still keeping full greetings high
-                    let extra_chars = r.chars().count().saturating_sub(prefix_hira.chars().count());
-                    let boost = 1.15 - (extra_chars as f32) * 0.025;
-                    add(&mut pool, s.into(), "phrase_prefix", boost);
-                }
-            }
-        }
-
-        // 3. Instant <0.5ms VocabTrie prefix completions (Apache-2.0 SudachiDict)
+        // Prefix hits compete on the same lexical cost, including greetings.
         let is_pure_katakana = |s: &str| {
             !s.is_empty()
                 && s.chars()
@@ -3639,7 +3543,7 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
             && prefix_hira
                 .chars()
                 .last()
-                .is_some_and(|c| matches!(c, 'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'も' | 'へ'));
+                .is_some_and(|c| is_noun_particle(c) && c != 'の');
 
         // If typing a short clause ending with a particle (e.g. `きょうは`, `あしたは`), add clean
         // stem + particle conversion (`今日は`) via exact lookup (never multi-word unigram garbage!).
@@ -3663,38 +3567,27 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
 
         if !prefix_hira.is_empty() {
             let raw_entries = self.lexicon.prefix_lookup(&prefix_hira, limit * 4);
-            // Track readings that already have a non-katakana (Kanji/Hiragana) form
-            let mut readings_with_native: HashSet<String> = HashSet::new();
-            for e in &raw_entries {
-                if !is_pure_katakana(&e.surface) && !is_mixed_kata_hira_artifact(&e.surface) {
-                    readings_with_native.insert(e.reading.clone());
-                }
-            }
             for entry in raw_entries {
-                if is_mixed_kata_hira_artifact(&entry.surface)
-                    || is_noisy_lexicon_surface(&entry.surface, &entry.reading)
-                {
+                if is_noisy_lexicon_surface(&entry.surface, &entry.reading) {
                     continue;
                 }
-                let mut prior = -(entry.cost as f32) * 0.00025;
-                if is_pure_katakana(&entry.surface)
-                    && (readings_with_native.contains(&entry.reading)
-                        || entry.surface.chars().count() <= 4)
-                {
-                    // Demote katakana duplicates like `ニホン` / `ヨロシク` below Kanji/Hiragana (`日本` / `よろしく`)
-                    // while keeping genuine katakana loanwords (`プログラム`, `プログラミング`) high!
-                    if !entry.reading.contains('ー')
-                        && !entry
-                            .reading
-                            .chars()
-                            .any(|c| matches!(c, 'ぱ' | 'ぴ' | 'ぷ' | 'ぺ' | 'ぽ' | 'ゔ'))
-                    {
-                        prior -= 1.35;
-                    }
+                let katakana = is_pure_katakana(&entry.surface);
+                let extra = entry.reading.chars().count().saturating_sub(prefix_hira.chars().count());
+                let loanword = katakana && entry.pos_cat == 1 && entry.reading.contains(
+                    ['ー', 'ぱ', 'ぴ', 'ぷ', 'ぺ', 'ぽ', 'ゔ'],
+                );
+                // Prefer attested kana continuations, with cost breaking close length ties.
+                let continues = loanword || entry.surface.starts_with(&prefix_hira)
+                    || entry.pos_cat == crate::lexicon::EXPRESSION;
+                let mut prior = if continues && extra > 0 {
+                    1.15 / (1. + extra as f32 * 0.025 + entry.cost.max(0) as f32 * 0.0001)
+                } else {
+                    -(entry.cost as f32) * 0.00025
+                };
+                if katakana && !loanword && entry.surface.chars().count() <= 4 {
+                    prior -= 1.35;
                 }
-                if ends_with_clause_particle
-                    && entry.reading.chars().count() > prefix_hira.chars().count()
-                {
+                if ends_with_clause_particle && extra > 0 && !continues {
                     // Unrelated longer word crossing a particle boundary (e.g. `きょうは` -> `強迫`)
                     prior -= 0.9;
                 }
@@ -4475,11 +4368,17 @@ mod tests {
             limit: 8,
             budget_ms: 0,
         };
+        // No word in the current dictionary licenses this inflection.
+        lexical.personal_mut().apply_learned_word("きょうと", "京都", 1, 0);
         let mut polite = PredictRequest {
             prefix_reading: "きょ".into(), left_context: "念のため".into(),
             private: false, limit: 8, budget_ms: 0,
         };
+        assert!(!lexical.predict(&polite).candidates.iter().any(|c| c.text == "京都します"));
+        lexical.personal_mut().clear_history();
         lexical.personal_mut().apply_learned_word("きょうゆう", "共有", 1, 0);
+        lexical.personal_mut().add_user_entry("きょう", "京");
+        polite.limit = 1;
         assert_eq!(lexical.predict(&polite).candidates[0].text, "共有します");
         polite.private = true;
         assert!(!lexical.predict(&polite).candidates.iter().any(|c| c.source == "personal_compound"));
@@ -4505,10 +4404,10 @@ mod tests {
         req.left_context.clear();
         assert_eq!(top(&req), "personal_history");
         req.private = true;
-        assert_eq!(top(&req), "phrase_prefix");
+        assert_eq!(top(&req), "lexicon_prefix");
         req.private = false;
         lexical.personal_mut().clear_history();
-        assert_eq!(top(&req), "phrase_prefix");
+        assert_eq!(top(&req), "lexicon_prefix");
 
         req.left_context = "ご確認".into();
         req.prefix_reading = "ヨロシク".into();

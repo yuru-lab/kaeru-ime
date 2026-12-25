@@ -68,7 +68,9 @@ Pass on all three platforms → Verify release files → Sign and verify → Pub
 - [The test client](../../scripts/release_quality.py) starts a clean process for
   `kyouhaiitenki` → Space → Enter → `今日はいい天気`. A separate editing session tests
   Backspace, Escape, direct English passthrough, return to kana, and consecutive Tab
-  commits using a fixed user dictionary. Neither session contributes to the score.
+  commits using a registered phrase and a longer entry extending its reading and
+  spelling. The second Tab commits only the suffix. Neither session contributes
+  to the score.
 - A third process performs 100 consecutive Space/Enter conversions. The first 10
   must repeat the exact phrase with neural evidence. The other 90 contribute to
   the score. All use the IBus private hint to exclude in-memory session hints

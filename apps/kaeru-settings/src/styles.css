@@ -172,6 +172,7 @@ main:has(#reset-learning) > p { margin-block: 0 20px }
 main:has(#reset-learning) :is(th, td):nth-child(3) { text-align: right; white-space: nowrap }
 main:has(#reset-learning) :is(th, td):nth-child(4) { min-width: 7em }
 
+main:has(#styles) { scrollbar-gutter: stable }
 #styles label { flex: 1; min-height: 0; padding: 0 }
 #styles select { border: 1px solid var(--edge); background: var(--bg); text-align-last: left; width: 60% }
 #styles button { border-color: transparent }

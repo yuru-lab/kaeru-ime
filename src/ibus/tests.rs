@@ -674,24 +674,70 @@ fn live_prediction_tab_select_and_user_dictionary() {
     assert!(!tab_commit.preedit.visible);
 }
 
+fn tab_chain_entries() -> Vec<crate::config::UserDictEntry> {
+    [
+        ("おつかれさまです", "お疲れ様です"),
+        ("おつかれさまでした", "おつかれさまでした"),
+        ("おつかれさまですあしたも", "お疲れ様です明日も"),
+        (
+            "おつかれさまですかくにんしました",
+            "お疲れ様です確認しました",
+        ),
+    ]
+    .into_iter()
+    .map(|(reading, surface)| crate::config::UserDictEntry {
+        group: String::new(),
+        reading: reading.into(),
+        surface: surface.into(),
+    })
+    .collect()
+}
+
 fn tab_chain_bridge() -> IbusBridge {
     let mut bridge = make_bridge(false);
-    let cfg = crate::config::UserConfig {
-        prediction_enabled: false,
-        inline_prediction_enabled: true,
-        inline_prediction_style: "chip".into(),
-        zero_query_prediction_enabled: true,
-        private_enabled: false,
-        user_dictionary: vec![crate::config::UserDictEntry {
-            group: String::new(),
-            reading: "おつかれさまです".into(),
-            surface: "お疲れ様です".into(),
-        }],
-        ..crate::config::UserConfig::default()
-    };
-    bridge.session.apply_user_config(&cfg);
-    bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+    configure_auto_ascii_bridge(&mut bridge, "chip", tab_chain_entries());
     bridge
+}
+
+#[test]
+fn zero_query_completes_registered_phrases_after_learned_links_only_in_normal_input() {
+    let mut bridge = make_bridge(false);
+    let session = &mut bridge.session;
+    let ctx = "お疲れ様です";
+    assert_eq!(
+        session.zero_query_predictions(ctx, false, 3),
+        Vec::<String>::new()
+    );
+    for (reading, surface) in [
+        ("あおぞら", "青空"),
+        ("せいくう", "青空"),
+        ("あおぞらいちば", "青空市場"),
+        ("あおぞらいちばべつ", "青空市場"),
+        ("あおぞらばんごう", "青空123456"),
+        ("べつのよみ", "青空教室"),
+        ("あおぞらうみ", "青海"),
+        ("めーる", "例@"),
+        ("めーるさき", "例@連絡先"),
+    ] {
+        session
+            .engine
+            .dictionary_mut()
+            .add(reading, surface, "user_dictionary");
+    }
+    assert_eq!(
+        session.zero_query_predictions("先頭、青空", false, 3),
+        ["市場"]
+    );
+    assert_eq!(session.zero_query_predictions("例@", false, 3).len(), 0);
+    session.engine.set_learning(true);
+    session.record_word("あおぞら", "青空");
+    session.record_word("こうえん", "公園");
+    assert_eq!(
+        session.zero_query_predictions("青空", false, 3),
+        ["公園", "市場"]
+    );
+    assert_eq!(session.zero_query_predictions("青空", false, 1), ["公園"]);
+    assert_eq!(session.zero_query_predictions("青空", true, 3).len(), 0);
 }
 
 #[test]
@@ -726,7 +772,7 @@ fn failed_learning_write_preserves_only_independent_tab_completions() {
             assert!(tab(&mut b).commit_text.is_none());
         } else {
             let next = pending.unwrap_or_else(|| tab(&mut b));
-            assert_eq!(next.commit_text.as_deref(), Some("よろしくお願いいたします"));
+            assert_eq!(next.commit_text.as_deref(), Some("明日も"));
             let id = next.commit_id.unwrap();
             assert!(b.applied("a", id, true, false));
             assert!(!b.applied("a", id, true, false));
@@ -770,7 +816,7 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
         Some("Tab")
     );
 
-    // 2. Tab commits "お疲れ様です" and immediately surfaces built-in zero-query chip
+    // 2. Tab commits "お疲れ様です" and immediately surfaces registered phrase completion
     let tab1 = bridge
         .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
         .unwrap();
@@ -783,7 +829,7 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
     assert!(tab1.lookup.compact_chip);
     assert_eq!(
         tab1.lookup.candidates.first().map(String::as_str),
-        Some("よろしくお願いいたします")
+        Some("明日も")
     );
     assert!(
         matches!(tab1.poll_after_ms, Some(ms) if (5000..=ZERO_QUERY_TTL_MS).contains(&ms)),
@@ -795,7 +841,7 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
     let tab2 = bridge
         .process_key_event("win-zq", IBUS_KEY_TAB, 0, 0)
         .unwrap();
-    assert_eq!(tab2.commit_text.as_deref(), Some("よろしくお願いいたします"));
+    assert_eq!(tab2.commit_text.as_deref(), Some("明日も"));
 
     // 4. Down expands zero-query list, Enter commits selected candidate
     bridge.focus_out("win-zq");
@@ -866,18 +912,7 @@ fn zero_query_tab_chain_dismiss_ttl_and_ghost_mode() {
         inline_prediction_enabled: true,
         inline_prediction_style: "ghost".into(),
         zero_query_prediction_enabled: true,
-        user_dictionary: vec![
-            crate::config::UserDictEntry {
-                group: String::new(),
-                reading: "おつかれさまです".into(),
-                surface: "お疲れ様です".into(),
-            },
-            crate::config::UserDictEntry {
-                group: String::new(),
-                reading: "おつかれさまでした".into(),
-                surface: "おつかれさまでした".into(),
-            },
-        ],
+        user_dictionary: tab_chain_entries(),
         ..crate::config::UserConfig::default()
     };
     bridge.session.apply_user_config(&ghost_cfg);
@@ -1648,13 +1683,7 @@ fn auto_ascii_url_path_command_mention_triggers_and_guards() {
 
 #[test]
 fn zero_query_cursor_move_dismissal_via_surrounding_text() {
-    let mut bridge = make_bridge(false);
-    let dict = vec![crate::config::UserDictEntry {
-        group: String::new(),
-        reading: "おつかれさまです".into(),
-        surface: "お疲れ様です".into(),
-    }];
-    configure_auto_ascii_bridge(&mut bridge, "chip", dict);
+    let mut bridge = tab_chain_bridge();
 
     // Seed pre-commit surrounding context so pre-commit echo window can be tested too
     bridge.focus_in("win-zqc");
@@ -2657,22 +2686,7 @@ fn every_conversion_acceptance_learns_the_displayed_choice_at_most_once() {
 
 #[test]
 fn zero_query_click_requires_a_visible_unexpired_row_and_cannot_replay() {
-    let mut bridge = make_bridge(false);
-    let cfg = crate::config::UserConfig {
-        prediction_enabled: false,
-        inline_prediction_enabled: true,
-        inline_prediction_style: "chip".into(),
-        zero_query_prediction_enabled: true,
-        private_enabled: false,
-        user_dictionary: vec![crate::config::UserDictEntry {
-            group: String::new(),
-            reading: "おつかれさまです".into(),
-            surface: "お疲れ様です".into(),
-        }],
-        ..Default::default()
-    };
-    bridge.session.apply_user_config(&cfg);
-    bridge.config = crate::config::UserConfigHandle::in_memory(cfg);
+    let mut bridge = tab_chain_bridge();
     let id = "zq-click";
     for expired in [true, false] {
         let chip = type_ascii(&mut bridge, id, "otsu");

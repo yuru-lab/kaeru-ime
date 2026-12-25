@@ -45,7 +45,6 @@ use std::time::{Duration, Instant};
                 Duration::from_secs(2),
             )
         );
-        session.set_legacy_rules(false);
         let initial = session
             .submit(Request {
                 reading: "かいきにあ".into(),
@@ -704,5 +703,28 @@ fn non_exact_lattice_candidates_keep_repair_status_when_projected() {
             ..candidate
         };
         assert_eq!(project_neural_candidate(exact, &[]).source, source);
+    }
+}
+
+#[test]
+fn only_the_original_reading_can_select_a_registration() {
+    let mut dict = crate::dictionary::Dictionary::demo();
+    dict.import_text("こうえん\t登録例\t名詞\n").unwrap();
+    let mut session = Session::new(Engine::new(dict, None, Duration::from_millis(30)));
+    for (reading, private, expected) in [
+        ("こうえん", false, "登録例"),
+        ("こえうん", false, "公園"),
+        ("こうえん", true, "公園"),
+        ("こえうん", true, "公園"),
+    ] {
+        let result = session.submit(Request {
+            reading: reading.into(), context: String::new(), kind: InputKind::Normal, private,
+        }).unwrap();
+        let words = result["candidates"].as_array().unwrap();
+        assert_eq!(words[0]["text"], expected, "{reading}, private={private}: {words:?}");
+        if expected != "登録例" {
+            assert!(words.iter().all(|w| w["text"] != "登録例"), "{words:?}");
+        }
+        session.cancel();
     }
 }

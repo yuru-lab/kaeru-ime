@@ -11,6 +11,11 @@ use crate::personal::PersonalIndex;
 use crate::reading_cursor::is_kanji;
 use crate::typo::normalize_hiragana;
 
+/// Single particles that can follow a noun. Other endings depend on the operation.
+pub fn is_noun_particle(c: char) -> bool {
+    matches!(c, 'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'の' | 'へ' | 'も')
+}
+
 #[inline]
 fn is_hiragana(c: char) -> bool {
     let o = c as u32;
@@ -116,9 +121,7 @@ pub fn split_reading_chunks(reading: &str, max_chunk_chars: usize) -> Vec<String
                     next,
                     Some('ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'っ' | 'ー')
                 );
-                if !next_is_small
-                    && matches!(prev, 'は' | 'が' | 'を' | 'に' | 'で' | 'と' | 'も' | 'へ' | 'て' | 'の')
-                {
+                if !next_is_small && (is_noun_particle(prev) || prev == 'て') {
                     split_at = Some(i);
                     break;
                 }

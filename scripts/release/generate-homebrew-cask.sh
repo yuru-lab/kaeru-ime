@@ -4,7 +4,7 @@
 #   brew install --cask yuru-lab/tap/kaeru-ime
 set -euo pipefail
 
-VERSION="${1:-0.3.2}"
+VERSION="${1:-0.3.3}"
 REPO="${2:-yuru-lab/kaeru-ime}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_FILE="${3:-$ROOT/release/kaeru-ime.rb}"

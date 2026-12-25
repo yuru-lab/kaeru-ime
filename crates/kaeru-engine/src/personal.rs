@@ -65,139 +65,6 @@ pub fn can_trigger_zero_query(left_context: &str) -> bool {
     !should_break_chain(left_context)
 }
 
-const BUILTIN_FOLLOWUPS: &[(&str, &[&str])] = &[
-    (
-        "お世話になっております",
-        &[
-            "ご連絡ありがとうございます",
-            "確認いたしました",
-            "よろしくお願いいたします",
-        ],
-    ),
-    (
-        "お疲れ様です",
-        &[
-            "よろしくお願いいたします",
-            "確認しました",
-            "ありがとうございます",
-        ],
-    ),
-    (
-        "お疲れさまです",
-        &[
-            "よろしくお願いいたします",
-            "確認しました",
-            "ありがとうございます",
-        ],
-    ),
-    (
-        "おつかれさまです",
-        &[
-            "よろしくお願いいたします",
-            "確認しました",
-            "ありがとうございます",
-        ],
-    ),
-    (
-        "ありがとうございました",
-        &["引き続きよろしくお願いいたします", "またよろしくお願いいたします"],
-    ),
-    (
-        "ありがとうございます",
-        &["よろしくお願いいたします", "確認いたします", "助かります"],
-    ),
-    ("ありがとう", &["ございます", "ございました"]),
-    ("よろしく", &["お願いいたします", "お願いします"]),
-    ("承知", &["いたしました", "しました"]),
-    ("かしこまり", &["ました"]),
-    ("了解", &["しました", "いたしました", "です"]),
-    ("ご確認", &["ありがとうございます", "よろしくお願いいたします", "いたしました"]),
-    ("確認", &["しました", "いたしました", "お願いします"]),
-    (
-        "ご連絡",
-        &["ありがとうございます", "いたします", "お待ちしております"],
-    ),
-    (
-        "ご対応",
-        &[
-            "ありがとうございます",
-            "お願いいたします",
-            "いただきありがとうございました",
-        ],
-    ),
-    ("ご協力", &["ありがとうございます", "よろしくお願いいたします"]),
-    ("ご検討", &["よろしくお願いいたします", "いただけますと幸いです"]),
-    ("ご教示", &["いただけますと幸いです", "よろしくお願いいたします"]),
-    ("ご案内", &["ありがとうございます", "いたします"]),
-    ("ご了承", &["くださいませ", "ください", "のほどよろしくお願いいたします"]),
-    ("申し訳", &["ございません", "ありません"]),
-    ("すみませんが", &["よろしくお願いいたします", "ご確認いただけますか"]),
-    ("すみません", &["ありがとうございます", "よろしくお願いいたします", "確認します"]),
-    ("失礼", &["いたします", "しました"]),
-    ("恐れ入りますが", &["よろしくお願いいたします", "ご確認をお願いいたします"]),
-    ("恐れ入り", &["ますが", "ます"]),
-    (
-        "お忙しいところ",
-        &["恐れ入りますが", "ありがとうございます", "申し訳ございません"],
-    ),
-    ("お手数ですが", &["よろしくお願いいたします", "ご確認をお願いいたします"]),
-    ("お手数", &["をおかけしますが", "ですがよろしくお願いいたします"]),
-    ("お待たせ", &["しました", "いたしました"]),
-    (
-        "お時間",
-        &["いただきありがとうございました", "のあるときにご確認ください"],
-    ),
-    ("引き続き", &["よろしくお願いいたします", "よろしくお願いします"]),
-    ("以上", &["よろしくお願いいたします", "よろしくお願いします", "です"]),
-    ("お願い", &["いたします", "します"]),
-    ("問題", &["ありません", "ございません", "ないと思います"]),
-    ("大丈夫", &["です", "でしょうか", "だと思います"]),
-    ("念のため", &["確認します", "共有します", "確認いたしました"]),
-    ("取り急ぎ", &["ご連絡いたします", "共有します", "ご報告まで"]),
-    ("本日", &["もよろしくお願いいたします", "はありがとうございます", "中に確認します"]),
-    ("明日", &["よろしくお願いします", "もよろしくお願いします", "確認します"]),
-    ("今週", &["もよろしくお願いいたします", "中に確認します"]),
-    ("来週", &["よろしくお願いいたします", "予定を確認します"]),
-    ("また", &["よろしくお願いします", "ご連絡いたします"]),
-    ("それでは", &["よろしくお願いいたします", "失礼いたします"]),
-    ("では", &["よろしくお願いします", "また"]),
-    ("いつも", &["ありがとうございます", "お世話になっております"]),
-    ("こちら", &["こそよろしくお願いいたします", "で確認します", "で対応します"]),
-    ("そちら", &["で確認いただけますか", "でよろしくお願いいたします"]),
-    ("ちなみに", &["ですが", "その件ですが"]),
-    ("なお", &["今回の件ですが", "詳細は"]),
-    ("ただ", &["いま確認中です", "一点だけ"]),
-    ("現在", &["確認中です", "対応中です"]),
-    ("すでに", &["対応済みです", "確認済みです"]),
-    ("一旦", &["確認します", "共有します", "これで進めます"]),
-    ("まずは", &["確認します", "試してみます"]),
-    ("これから", &["確認します", "対応します"]),
-    ("そろそろ", &["始めましょうか", "失礼します"]),
-    ("なるほど", &["そういうことですね", "理解しました"]),
-    ("たしかに", &["そうですね", "その通りです"]),
-    ("もし", &["よろしければ", "可能でしたら", "問題なければ"]),
-    ("おそらく", &["大丈夫だと思います", "問題ないと思います"]),
-    ("おっしゃる", &["通りです"]),
-];
-
-/// Returns lightweight built-in Japanese follow-up suggestions matching the longest suffix of
-/// `left_context` (used as a Day-1 fallback below personal learned bigrams).
-pub fn builtin_followup_predictions(left_context: &str) -> Vec<&'static str> {
-    if !can_trigger_zero_query(left_context) {
-        return Vec::new();
-    }
-    let mut best: Option<(usize, &'static [&'static str])> = None;
-    for &(trigger, replies) in BUILTIN_FOLLOWUPS {
-        if left_context.ends_with(trigger) {
-            let len = trigger.chars().count();
-            if best.is_none_or(|(best_len, _)| len > best_len) {
-                best = Some((len, replies));
-            }
-        }
-    }
-    best.map(|(_, replies)| replies.to_vec()).unwrap_or_default()
-}
-
 /// Strict secret / password / PIN / API-key / email / URL filter (never learned).
 pub fn is_secret_like_string(s: &str) -> bool {
     let trimmed = s.trim();
@@ -624,34 +491,12 @@ impl PersonalIndex {
                 }
             }
         }
-        // Complete learned nouns only when a built-in reply licenses the polite form.
-        // Match before prefix truncation so unrelated dictionary prefixes cannot hide it.
-        for reply in builtin_followup_predictions(ctx) {
-            let Some(noun) = ["いたしました", "いたします", "しました", "します"]
-                .iter().find_map(|suffix| reply.strip_suffix(suffix)) else { continue };
-            for ((reading, word), &(count, last)) in &self.history {
-                if word == noun && reading.starts_with(&p) {
-                    let surface = format!("{noun}します");
-                    if !out.iter().any(|hit| hit.surface == surface) {
-                        out.push(PersonalHit {
-                            reading: format!("{reading}します"),
-                            surface,
-                            source: "personal_compound",
-                            boost: (4.2 + frecency_score(count, last, now) * 0.55).min(6.0),
-                        });
-                    }
-                    break;
-                }
-            }
-        }
         out.sort_by(|a, b| b.boost.total_cmp(&a.boost));
         out.truncate(limit);
         out
     }
 
     /// Zero-query next-phrase predictions immediately after committing a word/clause (`<0.1ms`).
-    /// Ranks personal Frecency-weighted bigram chains first, then falls back to lightweight
-    /// built-in Japanese follow-ups when slots remain.
     pub fn zero_query_predictions(&self, left_context: &str, limit: usize) -> Vec<PersonalHit> {
         if limit == 0 || !can_trigger_zero_query(left_context) {
             return Vec::new();
@@ -682,25 +527,6 @@ impl PersonalIndex {
         }
         candidates.sort_by(|a, b| b.boost.total_cmp(&a.boost));
         candidates.truncate(limit);
-
-        if candidates.len() < limit {
-            for (idx, surf) in builtin_followup_predictions(left_context)
-                .into_iter()
-                .enumerate()
-            {
-                if candidates.len() >= limit {
-                    break;
-                }
-                if !candidates.iter().any(|h| h.surface == surf) {
-                    candidates.push(PersonalHit {
-                        reading: String::new(),
-                        surface: surf.to_string(),
-                        source: "builtin_followup",
-                        boost: (3.0 - (idx as f32) * 0.1).max(1.0),
-                    });
-                }
-            }
-        }
         candidates
     }
 
@@ -757,6 +583,7 @@ impl PersonalIndex {
 
     /// Fast prefix predictions from user dictionary + learned commits (instant <0.5ms response).
     pub fn prefix_predictions(&self, prefix_reading: &str, limit: usize) -> Vec<PersonalHit> {
+        const HISTORY_BASE: f32 = 1.8;
         let p = normalize_hiragana(prefix_reading);
         if p.is_empty() || limit == 0 {
             return Vec::new();
@@ -770,7 +597,12 @@ impl PersonalIndex {
                         reading: r.clone(),
                         surface: s.clone(),
                         source: "user_dictionary",
-                        boost: 4.5 - (r.len().saturating_sub(p.len()) as f32) * 0.05,
+                        // A partial registration must leave room for learned words.
+                        boost: if r == &p {
+                            4.5
+                        } else {
+                            HISTORY_BASE / (1.0 + (r.len() - p.len()) as f32 * 0.05)
+                        },
                     });
                 }
             }
@@ -793,7 +625,7 @@ impl PersonalIndex {
                     reading: r.clone(),
                     surface: s.clone(),
                     source: "personal_history",
-                    boost: (1.8 + f * 0.85).min(4.2),
+                    boost: (HISTORY_BASE + f * 0.85).min(4.2),
                 });
             }
         }
@@ -927,29 +759,34 @@ mod tests {
     }
 
     #[test]
-    fn zero_query_ranks_personal_ahead_of_builtin_and_guards_boundaries() {
+    fn zero_query_ranks_only_learned_links_and_guards_boundaries() {
         let mut idx = PersonalIndex::new(200);
-        // Day-1 cold start: built-in follow-up works immediately
-        let day1 = idx.zero_query_predictions("お疲れ様です", 4);
-        assert_eq!(
-            day1.first().map(|h| h.surface.as_str()),
-            Some("よろしくお願いいたします")
-        );
-        assert_eq!(day1[0].source, "builtin_followup");
+        idx.apply_learned_word("かくにん", "確認", 1, 0);
+        let ctx = "お疲れ様です";
+        assert_eq!(idx.zero_query_predictions(ctx, 4).len(), 0);
+        assert_eq!(idx.context_predictions(ctx, "か", 4).len(), 0);
 
-        // Personal learned chain outranks built-in fallback
         idx.apply_learned_link(&link(
-            "お疲れ様です",
-            "おせわになります",
-            "お世話になります",
+            ctx,
+            "よろしくおねがいいたします",
+            "よろしくお願いいたします",
         ));
-        let personalized = idx.zero_query_predictions("お疲れ様です", 4);
+        let mut frequent = link(ctx, "おせわになります", "お世話になります");
+        frequent.count = 5;
+        idx.apply_learned_link(&frequent);
+        let personalized = idx.zero_query_predictions(ctx, 4);
         assert_eq!(
-            personalized.first().map(|h| h.surface.as_str()),
-            Some("お世話になります")
+            personalized
+                .iter()
+                .map(|h| h.surface.as_str())
+                .collect::<Vec<_>>(),
+            ["お世話になります", "よろしくお願いいたします"]
         );
         assert_eq!(personalized[0].source, "personal_zero_query");
-        assert!(personalized.iter().any(|h| h.surface == "よろしくお願いいたします"));
+        assert_eq!(
+            idx.zero_query_predictions(ctx, 1)[0].surface,
+            "お世話になります"
+        );
 
         // Boundary guards: empty, trailing space/newline, opening bracket, sentence-end punctuation
         for ctx in [
