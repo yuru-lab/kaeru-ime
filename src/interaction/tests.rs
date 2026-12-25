@@ -210,8 +210,8 @@ use std::time::{Duration, Instant};
         assert!(session.poll(revision).is_err());
         assert!(session.commit(revision, "橋").is_err());
     }
-    #[test]
-    fn multi_segment_free_combination_and_boundary_resize() {
+
+    fn two_segment_session() -> (Session, Value) {
         let engine = Engine::new(
             crate::dictionary::Dictionary::demo(),
             None,
@@ -227,6 +227,86 @@ use std::time::{Duration, Instant};
                 private: false,
             })
             .unwrap();
+        (session, initial)
+    }
+
+    #[test]
+    fn segment_selection_preserves_duplicate_positions_and_rejects_invalid_edits() {
+        let (mut session, initial) = two_segment_session();
+        let revision = initial["revision"].as_u64().unwrap();
+        let segment = &mut session.active.as_mut().unwrap().segments[1];
+        let index = segment.candidates.len();
+        segment.candidates.push(SegmentCandidate {
+            text: segment.candidates[1].text.clone(),
+            source: "external_ime".into(),
+            cost: None,
+        });
+        segment.total_candidates += 1;
+        let candidates = json!(segment.candidates);
+        let edit = session
+            .select_segment(revision, 1, Some(index), None)
+            .unwrap();
+        let current = edit["revision"].as_u64().unwrap();
+        assert_eq!(edit["selected_index"], index);
+        assert_eq!(edit["segments"][1]["selected_text"], "汽車");
+        assert_eq!(edit["segments"][1]["candidates"], candidates);
+        assert_eq!(edit["segments"][1]["total_candidates"], index + 1);
+        assert_eq!(
+            session.select_segment(current, 1, Some(index + 1), None),
+            Err("invalid candidate index".into())
+        );
+        assert_eq!(
+            session.select_segment(revision, 1, Some(0), None),
+            Err("stale revision".into())
+        );
+        let moved = session
+            .select_segment(current, 0, None, Some(index + 1))
+            .unwrap();
+        assert_eq!(moved["segments"][1], edit["segments"][1]);
+        assert_eq!(moved["candidates"][0]["text"], "記者の汽車");
+    }
+
+    #[test]
+    fn reranking_and_focus_keep_the_index_for_an_unlisted_sentence_spelling() {
+        let (mut session, initial) = two_segment_session();
+        let revision = initial["revision"].as_u64().unwrap();
+        let mut snapshot = session.engine.poll(revision).unwrap();
+        snapshot.phase = "reranked".into();
+        snapshot.candidates.swap(0, 3);
+        let ranked = session.project(snapshot.clone());
+        assert_eq!(ranked["segments"][0]["selected_index"], 2);
+        assert_eq!(ranked["segments"][0]["selected_text"], "貴社の");
+
+        let literal = snapshot
+            .candidates
+            .iter()
+            .position(|c| c.text == "キシャノキシャ")
+            .unwrap();
+        let active = session.active.as_ref().unwrap();
+        let expanded = choice_segment_states(&active.segments, &active.candidates[literal]);
+        assert_eq!(expanded[0].selected_index, 0);
+        assert_eq!(expanded[0].candidates[0].source, "external_ime");
+        assert_eq!(expanded[0].candidates[0].text, "キシャノキシャ");
+        assert_eq!(
+            expanded[0].total_candidates,
+            active.segments[0].total_candidates + 1
+        );
+
+        let mut expected = ranked["segments"][0].clone();
+        expected["selected_text"] = json!("キシャノキシャ");
+        snapshot.candidates.swap(0, literal);
+        assert_eq!(session.project(snapshot.clone())["segments"][0], expected);
+        snapshot.candidates.swap(0, literal);
+        session.project(snapshot);
+        let edited = session
+            .select_segment(revision, 1, None, Some(literal))
+            .unwrap();
+        assert_eq!(edited["segments"][0], expected);
+    }
+
+    #[test]
+    fn multi_segment_free_combination_and_boundary_resize() {
+        let (mut session, initial) = two_segment_session();
         let rev1 = initial["revision"].as_u64().unwrap();
         assert_eq!(initial["segments"].as_array().unwrap().len(), 2);
         assert_eq!(initial["segments"][0]["reading"], "きしゃの");
@@ -237,24 +317,15 @@ use std::time::{Duration, Instant};
         assert_eq!(initial["candidates"][3]["text"], "貴社の記者");
 
         // Verify selecting sentence index 2 ("記者の汽車") preserves both segments ("記者の" + "汽車")
-        let mut session_check = Session::new(Engine::new(
-            crate::dictionary::Dictionary::demo(),
-            None,
-            Duration::from_millis(30),
-        ));
-        let init_check = session_check
-            .submit(Request {
-                reading: "きしゃのきしゃ".into(),
-                context: String::new(),
-                kind: InputKind::Normal,
-                private: false,
-            })
-            .unwrap();
+        let (mut session_check, init_check) = two_segment_session();
         let step_check = session_check
             .select_segment(init_check["revision"].as_u64().unwrap(), 1, None, Some(2))
             .unwrap();
         assert_eq!(step_check["segments"][0]["selected_text"], "記者の");
+        assert_eq!(step_check["segments"][1]["selected_index"], 0);
         assert_eq!(step_check["segments"][1]["selected_text"], "汽車");
+        assert_eq!(step_check["segments"][1]["candidates"][0]["text"], "汽車");
+        assert_eq!(step_check["segments"][1]["candidates"][1]["text"], "記者");
         assert_eq!(step_check["candidates"][0]["text"], "記者の汽車");
 
         // Select sentence index 3 ("貴社の記者") and switch focus to segment 1
@@ -268,8 +339,15 @@ use std::time::{Duration, Instant};
         let rev3 = step3["revision"].as_u64().unwrap();
         assert_eq!(step3["segments"][1]["selected_text"], "帰社");
         assert_eq!(step3["candidates"][3]["text"], "貴社の帰社");
+        session.engine.set_learning(true);
         let committed = session.commit(rev3, "貴社の帰社").unwrap();
         assert_eq!(committed["text"], "貴社の帰社");
+        let learned = session.engine.learning_entries_snapshot();
+        assert_eq!(learned.len(), 1, "{learned:?}");
+        assert_eq!(
+            (learned[0].0.as_str(), learned[0].1.as_str()),
+            ("きしゃ", "帰社")
+        );
 
         // Now test segment boundary resizing on "きょうははれ" -> ["きょうは", "はれ"]
         let conv = session
@@ -643,6 +721,16 @@ fn whole_span_override_never_creates_a_sentence_or_a_link_even_on_replay() {
         reading: reading.into(),
         text: text.clone(),
     }];
+    let merged = choice_segment_states(&active.segments, choice);
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].reading, reading);
+    assert_eq!(merged[0].selected_index, 0);
+    assert_eq!(merged[0].selected_text, text);
+    assert_eq!(merged[0].candidates.len(), 1);
+    assert_eq!(
+        merged[0].total_candidates,
+        active.segments[0].total_candidates
+    );
     for _ in 0..2 {
         session.commit(revision, &text).unwrap();
     }

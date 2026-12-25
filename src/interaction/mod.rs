@@ -1620,9 +1620,7 @@ impl Session {
                     })
                     .collect();
                 seg.total_candidates = seg.candidates.len();
-                if let Some(first) = seg.candidates.first() {
-                    seg.selected_text = first.text.clone();
-                }
+                seg.select(0);
             }
             if start_ai && !request.private {
                 log(LogEvent::SlowConversion {
@@ -1685,15 +1683,7 @@ impl Session {
         }
         if let Some(current_choice) = select_current {
             if active.segment_editing {
-                let cur_seg = active.focused_segment;
-                if let Some(chosen_text) = segments[cur_seg]
-                    .candidates
-                    .get(current_choice)
-                    .map(|c| c.text.clone())
-                {
-                    segments[cur_seg].selected_index = current_choice;
-                    segments[cur_seg].selected_text = chosen_text;
-                }
+                segments[active.focused_segment].select(current_choice);
             } else if let Some(choice) = active.candidates.get(current_choice) {
                 if !choice.span_overrides.is_empty() {
                     segments = choice_segment_states(&segments, choice);
@@ -1708,29 +1698,26 @@ impl Session {
                 };
                 for (i, seg) in segments.iter_mut().enumerate() {
                     if let Some(seg_text) = seg_texts.get(i) {
-                        seg.selected_text = seg_text.clone();
-                        if let Some(pos) = seg.candidates.iter().position(|c| &c.text == seg_text) {
+                        if let Some(mut pos) =
+                            seg.candidates.iter().position(|c| &c.text == seg_text)
+                        {
                             if i == segment && candidate_index.is_none() && pos > 0 {
                                 let cand = seg.candidates.remove(pos);
                                 seg.candidates.insert(0, cand);
-                                seg.selected_index = 0;
-                            } else {
-                                seg.selected_index = pos;
+                                pos = 0;
                             }
+                            seg.select(pos);
+                        } else {
+                            seg.selected_text.clone_from(seg_text);
                         }
                     }
                 }
             }
         }
         if let Some(cand_idx) = candidate_index {
-            let chosen = segments[segment]
-                .candidates
-                .get(cand_idx)
-                .ok_or("invalid candidate index")?
-                .text
-                .clone();
-            segments[segment].selected_index = cand_idx;
-            segments[segment].selected_text = chosen;
+            if !segments[segment].select(cand_idx) {
+                return Err("invalid candidate index".into());
+            }
         }
         self.submit_edited_segments(segments, segment)
     }
@@ -1756,15 +1743,14 @@ impl Session {
         segment.candidates.insert(
             0,
             SegmentCandidate {
-                text: text.clone(),
+                text,
                 source: "manual_transform".into(),
                 cost: None,
             },
         );
         segment.candidates.truncate(64);
         segment.total_candidates = segment.candidates.len();
-        segment.selected_index = 0;
-        segment.selected_text = text;
+        segment.select(0);
         self.submit_edited_segments(segments, focused)
     }
 
@@ -2033,18 +2019,16 @@ impl Session {
                     }
                     reordered_seg.append(&mut seg.candidates);
                     seg.candidates = reordered_seg;
-                    seg.selected_index = 0;
-                    if let Some(first) = seg.candidates.first() {
-                        seg.selected_text = first.text.clone();
-                    }
+                    seg.select(0);
                 } else if let Some(top) = active.candidates.first() {
                     for (i, seg) in active.segments.iter_mut().enumerate() {
                         if let Some(seg_text) = top.segment_texts.get(i) {
-                            seg.selected_text = seg_text.clone();
                             if let Some(pos) =
                                 seg.candidates.iter().position(|c| &c.text == seg_text)
                             {
-                                seg.selected_index = pos;
+                                seg.select(pos);
+                            } else {
+                                seg.selected_text.clone_from(seg_text);
                             }
                         }
                     }

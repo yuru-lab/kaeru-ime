@@ -84,7 +84,7 @@ stateDiagram-v2
 
 | State | Event or guard | Next and effects |
 |---|---|---|
-| Offered | Valid click with exclusive lock | Preparing. Pin the offer, start one updater and record intent before downloading. A stale offer or failed lock starts nothing. |
+| Offered | Click with an unexpired token (900 seconds) and exclusive lock | Preparing. Pin the offer, start one updater and record intent before downloading. A stale offer or failed lock starts nothing. |
 | Preparing | Verified target, compatible previous package, free space and authorization when needed | Waiting. Keep both versions, close network handles, close admission and start a bounded readiness handshake. Permission alone never licenses unverified bytes. |
 | Waiting | Every affected session has flushed writes, has no preedit and holds a readiness lease | Applying. Prevent new composition on the retiring engine, recheck the installed version, durably record rollback intent before the first change. Release Settings for replacement. |
 | Preparing or Waiting | Failure, busy deadline or lost lease | Stopped. Abort preparation, release leases, report cause and retry action. The installed version remains untouched. |
@@ -94,7 +94,7 @@ stateDiagram-v2
 | Restoring | Old version verified | Stopped. Resume input and report the original failure and recovery. |
 | Restoring | Recovery fails or cannot determine package state | Repair. Preserve evidence and recovery inputs, block new updates and show a specific repair action. |
 | Repair | Explicit authorized recovery | Restoring. Resume the same transaction after rechecking recovery material. |
-| Any active phase | UI closes | Updater continues independently. A reopened view reads durable progress. |
+| Offered or active | Initiating view closes or reloads | Follow [view disposal](#view-disposal) for the current channel and handoff. |
 | Any active phase | Updater interrupted, then restarted | Reacquire the lock via a surviving recovery entry point. Before mutation stop safely. From Applying or Checking reconcile the installer and restore unless committed. From Restoring resume idempotently. Never run two installers. |
 | Any state | Duplicate click, stale reply or unexpected event | Ignore without side effects. A new check after a terminal result creates a distinct offer. |
 
@@ -116,6 +116,20 @@ outside the replaced paths before entering Applying. If a worker dies, release
 pre-mutation leases on disconnect. After mutation the launcher owns recovery.
 A deadline never implies that an installer has stopped. Wait for the OS transaction
 to finish or enter Repair. Retire only updater-owned temporary files.
+
+### View disposal
+
+| Owner and phase | Effect of losing the initiating view |
+|---|---|
+| Both channels, before start | [Discard the unused offer](../../apps/kaeru-settings/src-tauri/src/updates.rs). A stale click cannot start a worker. |
+| Native worker, readiness pipe still held by the view | [Close the pipe](../../apps/kaeru-settings/src-tauri/src/updates/native.rs). Preparation cannot advance to installation. A new view cannot acknowledge for its predecessor. |
+| Native worker, readiness received | The worker proceeds with installation checks. Closing the view alone cannot cancel the transaction. |
+| Linux archive, child started | The child runs independently. It can switch only after acquiring the exclusive lease before the deadline. A new view reads local status. |
+
+The native worker requires the complete transaction token. A failed write,
+disconnect before receipt or readiness timeout cannot grant permission to
+install. Disabling automatic checks only withdraws unused automatic offers.
+An interrupted worker follows the recovery rules above.
 
 ## Invariants and guards
 
@@ -150,8 +164,8 @@ eligibility before discovery, before download and again at the handoff.
 | Manual | Missing key, unsupported install, missing native prerequisite | Keep the official update link. Never invoke an installer. |
 | Offered | Discovery supplies the exact stable version and unique assets | Bind a short-lived token to this installation and sizes. Retire on recheck or view reload. Automatic opt-out discards automatic offers only. A stale click cannot consume a replacement offer. |
 | Preparing | Click with that token | Consume once. Pass the immutable plan over a private pipe. Fetch signed rollback material and the exact target into private staging. No URL, command or path comes from the UI. |
-| Waiting | Both versions verified | Keep edits available until clean. Freeze the initiating view and release its lease before acknowledging. Loss of the view or a timeout before acknowledgement cancels the handoff. |
-| Applying | Worker receives acknowledgement | Recheck both versions and the installation. The OS adapter independently authorizes the operation, drains other clients and owns persistent recovery. Disconnecting the UI cannot cancel a mutation. |
+| Waiting | Both versions verified | Keep edits available until clean. Freeze the initiating view and release its lease before acknowledging. Apply the [view disposal rules](#view-disposal). |
+| Applying | Worker receives acknowledgement | Recheck both versions and the installation. The OS adapter independently authorizes the operation, drains other clients and owns installation and recovery through the terminal decision. |
 | Restarting | The OS adapter verifies activation and restarts the IME | On Windows a separate versioned worker requests exit only after OS consent and takes responsibility for relaunch in the original session. Elsewhere relaunch an open Settings window once at its original path. Suppress another discovery on the first page. |
 | Error | Preparation stopped or the old installation is healthy | Restore admission before edits. A new offer requires a fresh launch. |
 | Repair | Uncertain outcome after handoff or failed admission | Keep edits blocked and the official recovery link available. |
@@ -169,19 +183,8 @@ and both signed indexes may recover when the offer has expired. Recovery
 can verify the installed target or restore the prior version. It cannot
 authorize a fresh installation of the target.
 
-## Windows retirement and restart
-
-The desktop worker waits outside the installation. An exclusive updater
-publishes a protected pending directory before admission closes. New pipe
-connections stop on the background thread. Connected clients finish normally.
-A wake-up connection lets the server leave its blocking accept only once
-all clients have gone, commits and learning have drained and statistics
-are flushed. Contention must stop the installer before replacement.
-During the transaction the original desktop account checks the engine
-in a disposable profile with the installed model and lexicon. On success
-or verified restoration, the worker starts the registered server once,
-checks its new pipe against the launched process, and reopens Settings.
-A startup failure needs repair and never schedules another installation.
+The [Windows worker](windows-update.md#replacement-under-a-machine-lease)
+owns server retirement and restart in the original desktop session.
 
 ## Linux archive implementation contract
 
@@ -189,7 +192,7 @@ A private per-user XDG installation keeps `.update/runner` for recovery,
 `.update/state` for committed identity and receipt, and `current` for the
 active release tree. A transaction inherits an exclusive lock on `.update/lock`.
 Only the initiating Settings view may accept its expiring, single-use offer.
-The child owns preparation even when the view closes. It publishes a small
+The child publishes a small
 status record keyed by the transaction token. No keyboard or configuration data
 goes into it. Direct IME and Settings starts hold shared leases. Before
 switching, persist `.update/pending` with the exact recovery generation and
@@ -269,3 +272,4 @@ must be avoided during repair.
 | The updating process must survive replacing Settings | Installer behavior | [Windows Setup](https://github.com/yuru-lab/kaeru-ime/blob/5c1ec2369105dd8ffbb2aaca97162266764c9bdc/platforms/windows/scripts/install-identity.ps1#L131-L145) | The OS provides an atomic whole-IME replacement |
 | Package verification precedes publication, local activation still needs evidence | Release policy | [Release verification](release-quality.md) | Distribution supplies equivalent installation and rollback guarantees |
 | Linux can acquire its original package only after an explicit click when it was not retained | Owner decision | [#41](https://github.com/yuru-lab/kaeru-ime/issues/41#issuecomment-7964829514) | Both installers provide verified recovery bytes |
+| View disposal before readiness must not authorize native replacement | Guard | [Pipe lifetime test](../../apps/kaeru-settings/src-tauri/src/updates/native/tests.rs), [archive lease tests](../../apps/kaeru-settings/src-tauri/src/updates/linux/tests.rs) | Handoff transport changes |

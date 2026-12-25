@@ -10,10 +10,7 @@ are the OS launcher with `--self-test` (`-SelfTest` on Windows), which ends in
 `kaeru-ime self-test`, and on macOS also `KaeruIME --self-test`
 ([requirements/diagnostics.md](../requirements/diagnostics.md)).
 
-The log writer in `src/diag_log.rs` needs no model: each event opens the day's file in
-append mode, writes one line and closes it, under a process-wide mutex. It holds no file
-handle, buffer or timer between events, so there is no lifecycle to get wrong. Old files
-are pruned when a write creates a new day's file, which needs no timer either.
+The [resident log](diagnostic-log.md) owns log initialization, retention and daily limits. The diagnostic report may include only the permitted log tail.
 
 ## Where the state lives
 
