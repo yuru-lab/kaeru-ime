@@ -3498,9 +3498,13 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
                         );
                     }
                 }
-                // (b) PersonalIndex (user_dictionary + learned words) matching tail (e.g. `この変換機能`)
+                // (b) A registration for the whole prefix takes precedence over a guessed split.
                 if let Some(personal) = &personal {
+                    let registered = pool.iter().any(|item| item.source == "user_dictionary");
                     for hit in personal.prefix_predictions(tail_hira, 4) {
+                        if registered && hit.source == "user_dictionary" {
+                            continue;
+                        }
                         let combined = format!("{head_surf}{}", hit.surface);
                         add(
                             &mut pool,
@@ -4347,20 +4351,47 @@ mod tests {
             ["構成", "構成案", "構成員"]);
     }
 
-    #[test]
-    fn lexical_prediction_keeps_context_and_observes_personal_updates_without_a_model() {
+    fn test_predictor() -> LexicalPredictor<VocabTrie> {
         let mut kanji = b"KRUKLX01".to_vec();
         kanji.resize(24, 0);
         let mut vocab = b"KRUVOC01".to_vec();
         vocab.extend(1u32.to_le_bytes()); // Empty root node.
         vocab.resize(40, 0);
-        let lexical = LexicalPredictor {
+        LexicalPredictor {
             kanji: KanjiReadingsTable::from_bytes(kanji).unwrap(),
             lexicon: VocabTrie::from_bytes(vocab).unwrap(),
             english: None,
             graph: None,
             personal: Mutex::new(Arc::new(PersonalIndex::new(100))),
+        }
+    }
+
+    #[test]
+    fn registered_completion_matches_the_whole_prefix_before_a_split_tail() {
+        let lexical = test_predictor();
+        let req = PredictRequest {
+            prefix_reading: "あいのし".into(),
+            left_context: String::new(),
+            private: false,
+            limit: 1,
+            budget_ms: 0,
         };
+        lexical.personal_mut().add_user_entry("し", "市");
+        let top = || lexical.predict(&req).candidates.remove(0).text;
+        assert_eq!(top(), "AIの市", "check completion from a registered suffix");
+        lexical
+            .personal_mut()
+            .add_user_entry("あいのしんかについて", "AIの進化について");
+        assert_eq!(
+            top(),
+            "AIの進化について",
+            "check whole-prefix registration priority"
+        );
+    }
+
+    #[test]
+    fn lexical_prediction_keeps_context_and_observes_personal_updates_without_a_model() {
+        let lexical = test_predictor();
         let mut req = PredictRequest {
             prefix_reading: "よろ".into(),
             left_context: "ご確認".into(),
