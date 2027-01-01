@@ -22,18 +22,18 @@ pub struct LatticePath {
 }
 
 #[derive(Clone)]
-struct Node {
-    start: usize,
-    end: usize,
-    surface: String,
-    wcost: i64,
-    pos_cat: u8,
+pub(crate) struct Node {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) surface: String,
+    pub(crate) wcost: i64,
+    pub(crate) pos_cat: u8,
 }
 
 /// Lightweight POS-category transition cost matrix (0=other, 1=noun, 2=proper, 3=verb,
 /// 4=adj, 5=adv, 6=particle, 7=aux, 8=affix, 9=symbol).
 #[inline]
-fn transition_cost(prev_pos: u8, next_pos: u8) -> i64 {
+pub(crate) fn transition_cost(prev_pos: u8, next_pos: u8) -> i64 {
     match (prev_pos, next_pos) {
         // BOS (255) -> content word good, particle/aux penalized
         (255, 6 | 7) => 2200,
@@ -112,13 +112,16 @@ impl<'a> LatticeBuilder<'a> {
         results
     }
 
-    fn nbest_for_single_reading(
+    /// The same dictionary filters and fallback edges feed both decoders.
+    pub(crate) fn nodes_with_bos(&self, reading: &str) -> Vec<Node> {
+        self.nodes_from_edges(reading, self.lexicon.lattice_edges(reading))
+    }
+
+    pub(crate) fn nodes_from_edges(
         &self,
         reading: &str,
-        edit_kind: EditKind,
-        typo_penalty: f32,
-        limit: usize,
-    ) -> Vec<LatticePath> {
+        edges: Vec<crate::lexicon::LatticeEdge>,
+    ) -> Vec<Node> {
         let chars: Vec<char> = reading.chars().collect();
         let n = chars.len();
         if n == 0 {
@@ -136,7 +139,7 @@ impl<'a> LatticeBuilder<'a> {
         });
 
         // 1. Dictionary edges from VocabTrie (Apache-2.0 SudachiDict + curated modern TSV)
-        for edge in self.lexicon.lattice_edges(reading) {
+        for edge in edges {
             // Filter stray lowercase ASCII words (`men`, `le`) and CJK Ext-B+ rare glyphs (`𥝱`)
             // when converting non-ASCII kana readings.
             let first_r = chars.get(edge.start_char).copied().unwrap_or(' ');
@@ -215,6 +218,22 @@ impl<'a> LatticeBuilder<'a> {
                 }
             }
         }
+
+        nodes
+    }
+
+    fn nbest_for_single_reading(
+        &self,
+        reading: &str,
+        edit_kind: EditKind,
+        typo_penalty: f32,
+        limit: usize,
+    ) -> Vec<LatticePath> {
+        let n = reading.chars().count();
+        if n == 0 {
+            return Vec::new();
+        }
+        let nodes = self.nodes_with_bos(reading);
 
         // Group nodes by end position and start position
         let mut nodes_by_start: Vec<Vec<usize>> = vec![Vec::new(); n + 1];

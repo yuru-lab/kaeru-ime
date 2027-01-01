@@ -122,13 +122,126 @@ fn latin_dictionary_entries_work_in_both_directions_without_external_assets() {
     }
 }
 
-/// Read-only memory-mapped file (falls back to heap buffer on non-Unix).
+#[cfg(windows)]
+mod win_mmap {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileMappingW(
+            hfile: *mut c_void,
+            lpattributes: *const c_void,
+            flprotect: u32,
+            dwmaximumsizehigh: u32,
+            dwmaximumsizelow: u32,
+            lpname: *const u16,
+        ) -> *mut c_void;
+        fn MapViewOfFile(
+            hfilemappingobject: *mut c_void,
+            dwdesiredaccess: u32,
+            dwfileoffsethigh: u32,
+            dwfileoffsetlow: u32,
+            dwnumberofbytestomap: usize,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(lpbaseaddress: *const c_void) -> i32;
+        fn CloseHandle(hobject: *mut c_void) -> i32;
+    }
+
+    pub(super) struct WinMapping {
+        mapping: *mut c_void,
+        ptr: *const u8,
+        len: usize,
+    }
+
+    impl WinMapping {
+        pub(super) fn open(path: &Path) -> Result<Self, String> {
+            let file =
+                File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+            let len_u64 = file
+                .metadata()
+                .map_err(|e| format!("metadata {}: {e}", path.display()))?
+                .len();
+            let len = usize::try_from(len_u64)
+                .ok()
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(|| format!("lexicon too large to map: {}", path.display()))?;
+            if len == 0 {
+                return Err(format!("empty lexicon file: {}", path.display()));
+            }
+            // SAFETY: `file` is a valid open read-only handle; passing 0, 0 maps the full file.
+            // The mapping object keeps the kernel section alive after `file` is closed.
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    file.as_raw_handle(),
+                    std::ptr::null(),
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if mapping.is_null() {
+                return Err(format!(
+                    "CreateFileMappingW failed for {}: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: `mapping` is a valid PAGE_READONLY mapping of at least `len` bytes.
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+            if view.is_null() {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: `mapping` is non-null and owned exclusively here.
+                unsafe {
+                    CloseHandle(mapping);
+                }
+                return Err(format!("MapViewOfFile failed for {}: {err}", path.display()));
+            }
+            Ok(Self {
+                mapping,
+                ptr: view as *const u8,
+                len,
+            })
+        }
+
+        #[inline]
+        pub(super) fn as_slice(&self) -> &[u8] {
+            // SAFETY: `ptr` points to a valid read-only mapped view of `len` bytes for `self`'s lifetime.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for WinMapping {
+        fn drop(&mut self) {
+            // SAFETY: `ptr` and `mapping` were returned by MapViewOfFile / CreateFileMappingW.
+            unsafe {
+                UnmapViewOfFile(self.ptr as *const c_void);
+                CloseHandle(self.mapping);
+            }
+        }
+    }
+
+    pub(super) enum WinBlob {
+        Mapped(WinMapping),
+        Owned(Vec<u8>),
+    }
+}
+
+/// Read-only memory-mapped file (Unix `mmap` + Windows `CreateFileMappingW`/`MapViewOfFile`).
 pub struct MmapBlob {
     #[cfg(unix)]
     ptr: *mut libc::c_void,
     #[cfg(unix)]
     len: usize,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    inner: win_mmap::WinBlob,
+    #[cfg(not(any(unix, windows)))]
     buf: Vec<u8>,
 }
 
@@ -143,10 +256,14 @@ impl MmapBlob {
             use std::os::unix::io::AsRawFd;
             let file =
                 File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-            let len = file
+            let len_u64 = file
                 .metadata()
                 .map_err(|e| format!("metadata {}: {e}", path.display()))?
-                .len() as usize;
+                .len();
+            let len = usize::try_from(len_u64)
+                .ok()
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(|| format!("lexicon too large to map: {}", path.display()))?;
             if len == 0 {
                 return Err(format!("empty lexicon file: {}", path.display()));
             }
@@ -165,7 +282,13 @@ impl MmapBlob {
             }
             Ok(Self { ptr, len })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: win_mmap::WinBlob::Mapped(win_mmap::WinMapping::open(path)?),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let buf =
                 std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -202,7 +325,16 @@ impl MmapBlob {
             }
             Ok(Self { ptr, len })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if data.is_empty() {
+                return Err("empty blob".into());
+            }
+            Ok(Self {
+                inner: win_mmap::WinBlob::Owned(data),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             if data.is_empty() {
                 return Err("empty blob".into());
@@ -217,7 +349,12 @@ impl MmapBlob {
         unsafe {
             std::slice::from_raw_parts(self.ptr as *const u8, self.len)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        match &self.inner {
+            win_mmap::WinBlob::Mapped(m) => m.as_slice(),
+            win_mmap::WinBlob::Owned(b) => b,
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             &self.buf
         }
@@ -471,6 +608,8 @@ pub trait LexiconProvider: Send + Sync {
 pub struct VocabTrie {
     blob: MmapBlob,
     num_nodes: usize,
+    num_edges: usize,
+    num_entries: usize,
     nodes_off: usize,
     edges_off: usize,
     entries_off: usize,
@@ -496,16 +635,30 @@ impl VocabTrie {
         let num_edges = read_u32(b, 12) as usize;
         let num_entries = read_u32(b, 16) as usize;
         let pool_len = read_u32(b, 20) as usize;
-        let nodes_off = 24;
-        let edges_off = nodes_off + num_nodes * 16;
-        let entries_off = edges_off + num_edges * 8;
-        let pool_off = entries_off + num_entries * 12;
-        if pool_off + pool_len > b.len() {
+        let nodes_off = 24usize;
+        let edges_off = num_nodes
+            .checked_mul(16)
+            .and_then(|n| nodes_off.checked_add(n))
+            .ok_or_else(|| "KRUVOC01 node table overflow".to_string())?;
+        let entries_off = num_edges
+            .checked_mul(8)
+            .and_then(|n| edges_off.checked_add(n))
+            .ok_or_else(|| "KRUVOC01 edge table overflow".to_string())?;
+        let pool_off = num_entries
+            .checked_mul(12)
+            .and_then(|n| entries_off.checked_add(n))
+            .ok_or_else(|| "KRUVOC01 entry table overflow".to_string())?;
+        let total = pool_off
+            .checked_add(pool_len)
+            .ok_or_else(|| "KRUVOC01 pool size overflow".to_string())?;
+        if total > b.len() {
             return Err("truncated KRUVOC01 file".into());
         }
         Ok(Self {
             blob,
             num_nodes,
+            num_edges,
+            num_entries,
             nodes_off,
             edges_off,
             entries_off,
@@ -516,13 +669,26 @@ impl VocabTrie {
 
     #[inline]
     fn node_fields(&self, node: usize) -> (usize, usize, usize, usize, i32) {
+        if node >= self.num_nodes {
+            return (0, 0, 0, 0, i32::MAX);
+        }
         let b = self.blob.as_slice();
         let o = self.nodes_off + node * 16;
         let edge_start = read_u32(b, o) as usize;
-        let edge_count = read_u16(b, o + 4) as usize;
-        let entry_count = read_u16(b, o + 6) as usize;
+        let raw_edge_count = read_u16(b, o + 4) as usize;
+        let raw_entry_count = read_u16(b, o + 6) as usize;
         let entry_start = read_u32(b, o + 8) as usize;
         let best_cost = read_i32(b, o + 12);
+        let edge_count = if edge_start <= self.num_edges {
+            raw_edge_count.min(self.num_edges - edge_start)
+        } else {
+            0
+        };
+        let entry_count = if entry_start <= self.num_entries {
+            raw_entry_count.min(self.num_entries - entry_start)
+        } else {
+            0
+        };
         (edge_start, edge_count, entry_count, entry_start, best_cost)
     }
 
@@ -539,7 +705,8 @@ impl VocabTrie {
                 let eo = self.edges_off + (edge_start + i) * 8;
                 let ec = read_u32(b, eo);
                 if ec == target {
-                    return Some(read_u32(b, eo + 4) as usize);
+                    let child = read_u32(b, eo + 4) as usize;
+                    return (child < self.num_nodes).then_some(child);
                 }
                 if ec > target {
                     return None;
@@ -562,7 +729,8 @@ impl VocabTrie {
             if lo < edge_count {
                 let eo = self.edges_off + (edge_start + lo) * 8;
                 if read_u32(b, eo) == target {
-                    return Some(read_u32(b, eo + 4) as usize);
+                    let child = read_u32(b, eo + 4) as usize;
+                    return (child < self.num_nodes).then_some(child);
                 }
             }
             None
@@ -570,7 +738,10 @@ impl VocabTrie {
     }
 
     #[inline]
-    fn read_entry(&self, idx: usize) -> LexiconEntry {
+    pub(crate) fn read_entry_ref(&self, idx: usize) -> (&str, i16, u8, u8) {
+        if idx >= self.num_entries {
+            return ("", i16::MAX, 0, 0);
+        }
         let b = self.blob.as_slice();
         let o = self.entries_off + idx * 12;
         let soff = read_u32(b, o) as usize;
@@ -578,15 +749,45 @@ impl VocabTrie {
         let cost = read_i16(b, o + 6);
         let pos_cat = b[o + 8];
         let flags = b[o + 9];
-        let surface = if soff + slen <= self.pool_len {
-            std::str::from_utf8(&b[self.pool_off + soff..self.pool_off + soff + slen])
-                .unwrap_or("")
-                .to_string()
-        } else {
-            String::new()
+        let surface = match soff.checked_add(slen) {
+            Some(end) if end <= self.pool_len => {
+                std::str::from_utf8(&b[self.pool_off + soff..self.pool_off + end]).unwrap_or("")
+            }
+            _ => "",
         };
+        (surface, cost, pos_cat, flags)
+    }
+
+    /// Visit all reading prefixes of `text` stored in this mmap trie without allocating.
+    /// Yields `(width_chars, entry_start, entry_count)`.
+    pub(crate) fn visit_prefixes_raw(
+        &self,
+        text: &str,
+        mut visit: impl FnMut(usize, usize, usize),
+    ) {
+        if self.num_nodes == 0 {
+            return;
+        }
+        let mut node = 0usize;
+        let mut width = 0usize;
+        for ch in text.chars() {
+            let Some(next) = self.step(node, ch) else {
+                break;
+            };
+            node = next;
+            width += 1;
+            let (_, _, entry_count, entry_start, _) = self.node_fields(node);
+            if entry_count > 0 {
+                visit(width, entry_start, entry_count);
+            }
+        }
+    }
+
+    #[inline]
+    fn read_entry(&self, idx: usize) -> LexiconEntry {
+        let (surface, cost, pos_cat, flags) = self.read_entry_ref(idx);
         LexiconEntry {
-            surface,
+            surface: surface.to_string(),
             cost,
             pos_cat,
             flags,
@@ -706,6 +907,12 @@ impl LexiconProvider for VocabTrie {
     }
 
     fn lattice_edges(&self, reading: &str) -> Vec<LatticeEdge> {
+        self.edges_with_limit(reading, 12)
+    }
+}
+
+impl VocabTrie {
+    pub(crate) fn edges_with_limit(&self, reading: &str, limit: usize) -> Vec<LatticeEdge> {
         let chars: Vec<char> = reading.chars().collect();
         let n = chars.len();
         let mut edges = Vec::new();
@@ -723,8 +930,7 @@ impl LexiconProvider for VocabTrie {
                     let (_, _, entry_count, entry_start, _) = self.node_fields(node);
                     if entry_count > 0 {
                         let end = start + offset + 1;
-                        // Keep top 12 entries per span for rich yet fast lattice search
-                        for i in 0..entry_count.min(12) {
+                        for i in 0..entry_count.min(limit) {
                             let e = self.read_entry(entry_start + i);
                             if !e.surface.is_empty() {
                                 edges.push(LatticeEdge {
@@ -817,4 +1023,88 @@ fn lexicon_filter_rejects_corrupted_kana_and_unrequested_digits() {
     {
         assert!(!is_noisy_lexicon_surface(surface, reading), "{surface:?}");
     }
+}
+
+#[test]
+fn mmap_blob_open_maps_file_and_rejects_empty() {
+    let dir = std::env::temp_dir().join(format!(
+        "kaeru-mmap-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let empty = dir.join("empty.klex");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(MmapBlob::open(&empty).is_err());
+
+    let payload = b"KRUVOC01_test_payload_for_read_only_mmap";
+    let valid = dir.join("valid.klex");
+    std::fs::write(&valid, payload).unwrap();
+    {
+        let blob = MmapBlob::open(&valid).unwrap();
+        assert_eq!(blob.as_slice(), payload);
+    }
+    // Dropping MmapBlob must release any OS file mapping handle so removal succeeds on Windows.
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn corrupt_vocab_trie_never_panics_on_bad_indices_or_offsets() {
+    // 2 nodes, 2 edges, 2 entries, 2-byte pool with invalid UTF-8 and out-of-range indices.
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"KRUVOC01");
+    buf.extend_from_slice(&2u32.to_le_bytes()); // num_nodes
+    buf.extend_from_slice(&2u32.to_le_bytes()); // num_edges
+    buf.extend_from_slice(&2u32.to_le_bytes()); // num_entries
+    buf.extend_from_slice(&2u32.to_le_bytes()); // pool_len
+
+    // Node 0: edge_start=0, edge_count=99 (clamped to 2), entry_count=0, entry_start=0
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&99u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+
+    // Node 1: edge_start=999 (OOB), edge_count=5, entry_count=99 (clamped), entry_start=0
+    buf.extend_from_slice(&999u32.to_le_bytes());
+    buf.extend_from_slice(&5u16.to_le_bytes());
+    buf.extend_from_slice(&99u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+
+    // Edge 0: 'あ' -> child 1 (valid)
+    buf.extend_from_slice(&('あ' as u32).to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    // Edge 1: 'い' -> child 999 (OOB child must return None)
+    buf.extend_from_slice(&('い' as u32).to_le_bytes());
+    buf.extend_from_slice(&999u32.to_le_bytes());
+
+    // Entry 0: invalid UTF-8 in pool [0..2]
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&100i16.to_le_bytes());
+    buf.extend_from_slice(&[1, 0, 0, 0]);
+    // Entry 1: OOB pool offset (u32::MAX)
+    buf.extend_from_slice(&u32::MAX.to_le_bytes());
+    buf.extend_from_slice(&10u16.to_le_bytes());
+    buf.extend_from_slice(&100i16.to_le_bytes());
+    buf.extend_from_slice(&[1, 0, 0, 0]);
+
+    // Pool: 2 invalid UTF-8 bytes
+    buf.extend_from_slice(&[0xFF, 0xFE]);
+
+    let trie = VocabTrie::from_bytes(buf).unwrap();
+    assert!(trie.step(0, 'い').is_none());
+    assert_eq!(trie.step(0, 'あ'), Some(1));
+    assert!(trie.step(1, 'あ').is_none());
+    assert_eq!(trie.read_entry_ref(0).0, "");
+    assert_eq!(trie.read_entry_ref(1).0, "");
+    assert_eq!(trie.read_entry_ref(99).0, "");
+    let mut visited = 0usize;
+    trie.visit_prefixes_raw("あい", |_, _, _| visited += 1);
+    assert_eq!(visited, 1);
+    assert!(trie.edges_with_limit("あい", usize::MAX).iter().all(|e| !e.surface.is_empty()));
 }
