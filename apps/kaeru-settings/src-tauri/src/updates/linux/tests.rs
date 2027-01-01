@@ -14,6 +14,63 @@ fn guards(dir: &Path) {
 }
 
 #[test]
+fn probe_args_selects_legacy_pure_rust_v2_or_lexical_bridge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let ime = root.join("kaeru-ime");
+    let lib = root.join("lib");
+    let lex = root.join("lexicon");
+    let models = root.join("models");
+    let gguf = models.join("kaeru-large-Q5_K_M.gguf");
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(&lex).unwrap();
+    fs::create_dir_all(&models).unwrap();
+
+    // Missing or corrupt vocab_trie.klex fails closed on v0.4.0.
+    assert!(probe_args(&ime, &lib, &lex, &gguf, "0.4.0").is_err());
+    fs::write(lex.join("vocab_trie.klex"), "BADMAGIC").unwrap();
+    assert!(probe_args(&ime, &lib, &lex, &gguf, "0.4.0").is_err());
+
+    // Valid KRUVOC01 lexicon: legacy < 0.4.0 without libllama.so still fails closed.
+    fs::write(lex.join("vocab_trie.klex"), b"KRUVOC01payload").unwrap();
+    assert!(probe_args(&ime, &lib, &lex, &gguf, "0.3.7").is_err());
+
+    // Orphan libggml without libllama.so fails closed even on 0.4.0.
+    fs::write(lib.join("libggml.so.0"), "ggml").unwrap();
+    assert!(probe_args(&ime, &lib, &lex, &gguf, "0.4.0").is_err());
+    fs::remove_file(lib.join("libggml.so.0")).unwrap();
+
+    // Pure Rust v0.4.0 before kaeru-v2-20m download (or with partial model) uses lexical bridge.
+    let v2 = models.join("kaeru-v2-20m");
+    fs::create_dir_all(&v2).unwrap();
+    fs::write(v2.join("explorer.k3"), "e").unwrap();
+    let lexical = probe_args(&ime, &lib, &lex, &gguf, "0.4.0").unwrap();
+    assert!(lexical.iter().any(|a| a == "--lexical-only"));
+    assert!(lexical.iter().any(|a| a == "--demo-rules"));
+    assert!(!lexical.iter().any(|a| a == "--llama-dylib"));
+
+    // Pure Rust v0.4.0 with both explorer.k3 + charlm.kclm runs --model-dir neural probe.
+    fs::write(v2.join("charlm.kclm"), "c").unwrap();
+    let neural = probe_args(&ime, &lib, &lex, &gguf, "0.4.0").unwrap();
+    assert!(neural.iter().any(|a| a == "--model-dir"));
+    assert!(neural.iter().any(|a| a == v2.as_os_str()));
+    assert!(!neural.iter().any(|a| a == "--lexical-only"));
+
+    // Dangling libllama.so symlink does not silently fall through to Pure Rust v2.
+    std::os::unix::fs::symlink("missing.so", lib.join("libllama.so")).unwrap();
+    let dangling = probe_args(&ime, &lib, &lex, &gguf, "0.4.0").unwrap();
+    assert!(dangling.iter().any(|a| a == "--llama-dylib"));
+    fs::remove_file(lib.join("libllama.so")).unwrap();
+
+    // Legacy target with lib/libllama.so keeps the exact legacy llama.cpp probe.
+    fs::write(lib.join("libllama.so"), "so").unwrap();
+    let legacy = probe_args(&ime, &lib, &lex, &gguf, "0.3.6").unwrap();
+    assert!(legacy.iter().any(|a| a == "--llama-dylib"));
+    assert!(legacy.iter().any(|a| a == gguf.as_os_str()));
+    assert!(!legacy.iter().any(|a| a == "--model-dir"));
+}
+
+#[test]
 fn stale_click_cannot_consume_a_replacement_offer() {
     let mut offer = Some(Offer {
         token: "replacement".into(),

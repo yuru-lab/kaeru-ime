@@ -1,12 +1,15 @@
 // All probes and launches run as the desktop user, outside the elevated installer.
-use super::{installer, worker::gate, ROOT};
+use super::{
+    converted, converted_lexical, installer, select_probe_mode, worker::gate, Assets, ProbeMode,
+    ROOT,
+};
 use crate::updates::native::settings_command;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     fs::{self, File},
     io::{self, Write},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -33,24 +36,6 @@ fn run(command: &mut Command, dir: &Path) -> io::Result<Vec<u8>> {
     fs::read(path)
 }
 
-fn converted(bytes: &[u8]) -> bool {
-    let Ok(rows) = serde_json::Deserializer::from_slice(bytes)
-        .into_iter::<Value>()
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        return false;
-    };
-    let count = "kyouhaiitenki".len();
-    rows.len() == count + 4
-        && rows[0]["protocol"] == "kaeru-ibus-stdio-v1"
-        && rows[0]["status"]["engine"] == "kaeru_v2"
-        && rows[2..]
-            .iter()
-            .all(|v| v["handled"] == true && v["context_id"] == "probe")
-        && rows[count + 2]["lookup"]["candidates"][0] == "今日はいい天気"
-        && rows[count + 3]["commit_text"] == "今日はいい天気"
-}
-
 fn launcher(root: &Path) -> Command {
     let mut cmd = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
     cmd.args([
@@ -62,12 +47,6 @@ fn launcher(root: &Path) -> Command {
     ])
     .arg(root.join("start-kaeru-server.ps1"));
     cmd
-}
-
-#[derive(serde::Deserialize)]
-struct Assets {
-    model: PathBuf,
-    lexicon: PathBuf,
 }
 
 fn assets(root: &Path, dir: &Path) -> io::Result<Assets> {
@@ -84,7 +63,14 @@ pub(super) fn probe(version: &str) -> Result<(), String> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         let selected = assets(root, dir)?;
+        let Some(mode) = select_probe_mode(root, &selected, version) else {
+            return Ok(false);
+        };
         fs::remove_file(dir.join("output"))?;
+        let romaji = match mode {
+            ProbeMode::LexicalBridge => "nihongo",
+            ProbeMode::Legacy { .. } | ProbeMode::PureRustV2 { .. } => "kyouhaiitenki",
+        };
         let input = dir.join("input");
         let mut file = File::create_new(&input)?;
         writeln!(
@@ -92,7 +78,7 @@ pub(super) fn probe(version: &str) -> Result<(), String> {
             "{}",
             json!({"type":"focus_in","context_id":"probe","app_id":"smoke-engine"})
         )?;
-        for key in "kyouhaiitenki"
+        for key in romaji
             .chars()
             .map(|c| json!({"kind":"char","value":c}))
             .chain([json!({"kind":"space"}), json!({"kind":"enter"})])
@@ -104,22 +90,36 @@ pub(super) fn probe(version: &str) -> Result<(), String> {
             )?;
         }
         drop(file);
-        let data = run(
-            Command::new(root.join("kaeru-ime.exe"))
-                .env_remove("KAERU_IME_CONFIG")
-                .env("APPDATA", dir)
-                .env("LOCALAPPDATA", dir)
-                .env("USERPROFILE", dir)
-                .args(["ibus-stdio", "--llama-dylib"])
-                .arg(root.join("llama.dll"))
-                .arg("--model")
-                .arg(selected.model)
-                .arg("--lexicon-dir")
-                .arg(selected.lexicon)
-                .stdin(File::open(input)?),
-            dir,
-        )?;
-        Ok(converted(&data))
+        let mut cmd = Command::new(root.join("kaeru-ime.exe"));
+        cmd.env_remove("KAERU_IME_CONFIG")
+            .env("APPDATA", dir)
+            .env("LOCALAPPDATA", dir)
+            .env("USERPROFILE", dir)
+            .arg("ibus-stdio");
+        match &mode {
+            ProbeMode::Legacy { model, lexicon } => {
+                cmd.arg("--llama-dylib")
+                    .arg(root.join("llama.dll"))
+                    .arg("--model")
+                    .arg(model)
+                    .arg("--lexicon-dir")
+                    .arg(lexicon);
+            }
+            ProbeMode::PureRustV2 { model_dir, lexicon } => {
+                cmd.arg("--model-dir")
+                    .arg(model_dir)
+                    .arg("--lexicon-dir")
+                    .arg(lexicon);
+            }
+            ProbeMode::LexicalBridge => {
+                cmd.arg("--demo-rules");
+            }
+        }
+        let data = run(cmd.stdin(File::open(input)?), dir)?;
+        Ok(match mode {
+            ProbeMode::LexicalBridge => converted_lexical(&data),
+            ProbeMode::Legacy { .. } | ProbeMode::PureRustV2 { .. } => converted(&data),
+        })
     };
     isolated()
         .is_ok_and(|ok| ok)
@@ -190,9 +190,9 @@ fn readiness_requires_the_committed_conversion() {
     rows.push(
         json!({"handled":true,"context_id":"probe","lookup":{"candidates":["今日はいい天気"]}}),
     );
-    let report = |rows: &[Value]| {
+    let report = |rows: &[serde_json::Value]| {
         rows.iter()
-            .map(Value::to_string)
+            .map(serde_json::Value::to_string)
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -234,7 +234,7 @@ fn launcher_finds_medium_without_large_in_an_isolated_profile() {
     let selected: Assets = serde_json::from_slice(&bytes).unwrap();
     // PowerShell expands the short Windows TEMP path when resolving the script directory.
     assert_eq!(
-        selected.model.canonicalize().unwrap(),
+        selected.model.as_ref().unwrap().canonicalize().unwrap(),
         root.join("models/kaeru-medium-Q5_K_M.gguf")
             .canonicalize()
             .unwrap()

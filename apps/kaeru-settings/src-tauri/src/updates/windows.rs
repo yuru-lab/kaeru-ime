@@ -9,7 +9,120 @@ pub(super) use worker::{apply, entry, identify, prior_receipt, retained, worker_
 
 use crate::update_index::Channel::{self, WindowsSetup, WindowsZip};
 use ring::digest::{Context, SHA256};
-use std::{fs, io, path::Path};
+use serde_json::Value;
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(serde::Deserialize)]
+struct Assets {
+    #[serde(default)]
+    model: Option<PathBuf>,
+    #[serde(default)]
+    model_dir: Option<PathBuf>,
+    lexicon: PathBuf,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeMode {
+    Legacy { model: PathBuf, lexicon: PathBuf },
+    PureRustV2 { model_dir: PathBuf, lexicon: PathBuf },
+    LexicalBridge,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn executable_names(version: &str) -> &'static [&'static str] {
+    if version == kaeru_ime::VERSION {
+        &["worker.exe"]
+    } else {
+        &["kaeru-updater.exe", "worker.exe"]
+    }
+}
+
+fn is_v2_target(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 4, 0))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn has_klex_magic(path: &Path) -> bool {
+    use io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == b"KRUVOC01"
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn has_orphan_ggml(root: &Path) -> bool {
+    fs::read_dir(root).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                lower.starts_with("ggml") && lower.ends_with(".dll")
+            })
+        })
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn select_probe_mode(root: &Path, selected: &Assets, version: &str) -> Option<ProbeMode> {
+    if root.join("llama.dll").symlink_metadata().is_ok() {
+        return Some(ProbeMode::Legacy {
+            model: selected.model.clone()?,
+            lexicon: selected.lexicon.clone(),
+        });
+    }
+    if !is_v2_target(version)
+        || has_orphan_ggml(root)
+        || !has_klex_magic(&selected.lexicon.join("vocab_trie.klex"))
+    {
+        return None;
+    }
+    if let Some(dir) = selected
+        .model_dir
+        .as_ref()
+        .filter(|d| d.join("explorer.k3").is_file() && d.join("charlm.kclm").is_file())
+    {
+        return Some(ProbeMode::PureRustV2 {
+            model_dir: dir.clone(),
+            lexicon: selected.lexicon.clone(),
+        });
+    }
+    Some(ProbeMode::LexicalBridge)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn converted_with(bytes: &[u8], expected_engine: &str, romaji: &str, expected: &str) -> bool {
+    let Ok(rows) = serde_json::Deserializer::from_slice(bytes)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    let count = romaji.len();
+    rows.len() == count + 4
+        && rows[0]["protocol"] == "kaeru-ibus-stdio-v1"
+        && rows[0]["status"]["engine"] == expected_engine
+        && rows[2..]
+            .iter()
+            .all(|v| v["handled"] == true && v["context_id"] == "probe")
+        && rows[count + 2]["lookup"]["candidates"][0] == expected
+        && rows[count + 3]["commit_text"] == expected
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn converted(bytes: &[u8]) -> bool {
+    converted_with(bytes, "kaeru_v2", "kyouhaiitenki", "今日はいい天気")
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn converted_lexical(bytes: &[u8]) -> bool {
+    converted_with(bytes, "sample_dictionary", "nihongo", "日本語")
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,5 +371,110 @@ mod tests {
                 fs::write(root.join(file), file).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn target_updater_accepts_kaeru_updater_exe_while_current_version_requires_worker_exe() {
+        assert_eq!(executable_names(kaeru_ime::VERSION), &["worker.exe"]);
+        assert_eq!(
+            executable_names("0.4.0"),
+            &["kaeru-updater.exe", "worker.exe"]
+        );
+    }
+
+    #[test]
+    fn probe_mode_bridges_legacy_pure_rust_v2_and_lexical_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lex = root.join("lexicon");
+        fs::create_dir(&lex).unwrap();
+        let mut assets = Assets {
+            model: None,
+            model_dir: None,
+            lexicon: lex.clone(),
+        };
+        // Missing or corrupt vocab_trie.klex fails closed on v0.4.0.
+        assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
+        fs::write(lex.join("vocab_trie.klex"), "BADMAGIC").unwrap();
+        assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
+
+        // Valid KRUVOC01 lexicon: legacy < 0.4.0 without llama.dll fails closed.
+        fs::write(lex.join("vocab_trie.klex"), b"KRUVOC01payload").unwrap();
+        assert_eq!(select_probe_mode(root, &assets, "0.3.7"), None);
+
+        // Orphan ggml*.dll without llama.dll fails closed even on 0.4.0 (Setup parity).
+        fs::write(root.join("ggml-cpu.dll"), "ggml").unwrap();
+        assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
+        fs::remove_file(root.join("ggml-cpu.dll")).unwrap();
+
+        // Partial kaeru-v2-20m (only explorer.k3) falls back to lexical bridge.
+        let v2 = root.join("models/kaeru-v2-20m");
+        fs::create_dir_all(&v2).unwrap();
+        fs::write(v2.join("explorer.k3"), "e").unwrap();
+        assets.model_dir = Some(v2.clone());
+        assert_eq!(
+            select_probe_mode(root, &assets, "0.4.0"),
+            Some(ProbeMode::LexicalBridge)
+        );
+
+        // Complete kaeru-v2-20m runs --model-dir neural probe.
+        fs::write(v2.join("charlm.kclm"), "c").unwrap();
+        assert_eq!(
+            select_probe_mode(root, &assets, "0.4.0"),
+            Some(ProbeMode::PureRustV2 {
+                model_dir: v2,
+                lexicon: lex.clone(),
+            })
+        );
+
+        // Dangling llama.dll symlink (unix test) does not fall through to Pure Rust v2.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing.dll", root.join("llama.dll")).unwrap();
+            assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
+            fs::remove_file(root.join("llama.dll")).unwrap();
+        }
+
+        // Legacy build with llama.dll requires model path.
+        fs::write(root.join("llama.dll"), "dll").unwrap();
+        assert_eq!(select_probe_mode(root, &assets, "0.3.6"), None);
+        let gguf = root.join("models/kaeru-large-Q5_K_M.gguf");
+        assets.model = Some(gguf.clone());
+        assert_eq!(
+            select_probe_mode(root, &assets, "0.3.6"),
+            Some(ProbeMode::Legacy {
+                model: gguf,
+                lexicon: lex,
+            })
+        );
+    }
+
+    #[test]
+    fn lexical_bridge_readiness_requires_committed_nihongo() {
+        use serde_json::json;
+        let mut rows = vec![
+            json!({"protocol":"kaeru-ibus-stdio-v1","status":{"engine":"sample_dictionary"}}),
+            json!({}),
+        ];
+        rows.extend(
+            "nihongo"
+                .chars()
+                .map(|_| json!({"handled":true,"context_id":"probe"})),
+        );
+        rows.push(
+            json!({"handled":true,"context_id":"probe","lookup":{"candidates":["日本語"]}}),
+        );
+        let encode = |rows: &[Value]| {
+            rows.iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!converted_lexical(encode(&rows).as_bytes()));
+        rows.push(json!({"handled":true,"context_id":"probe","commit_text":"日本語"}));
+        assert!(converted_lexical(encode(&rows).as_bytes()));
+        assert!(!converted(encode(&rows).as_bytes()));
+        rows.last_mut().unwrap()["commit_text"] = json!("wrong");
+        assert!(!converted_lexical(encode(&rows).as_bytes()));
     }
 }

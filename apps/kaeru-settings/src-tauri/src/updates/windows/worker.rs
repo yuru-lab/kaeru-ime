@@ -51,14 +51,16 @@ fn id() -> Option<String> {
 
 fn executable(version: &str) -> bool {
     let dir = base().join(version);
-    let worker = dir.join("worker.exe");
-    os::protected(base())
-        && os::protected(&dir)
-        && os::protected(&worker)
-        && fingerprint(&worker).is_ok_and(|hash| {
-            fingerprint(&Path::new(ROOT).join("kaeru-settings.exe"))
-                .is_ok_and(|installed| hash == installed)
-        })
+    if !os::protected(base()) || !os::protected(&dir) {
+        return false;
+    }
+    let Ok(installed) = fingerprint(&Path::new(ROOT).join("kaeru-settings.exe")) else {
+        return false;
+    };
+    super::executable_names(version).iter().any(|name| {
+        let worker = dir.join(name);
+        os::protected(&worker) && fingerprint(&worker).is_ok_and(|hash| hash == installed)
+    })
 }
 
 pub(in crate::updates) fn identify() -> Option<(Channel, String)> {

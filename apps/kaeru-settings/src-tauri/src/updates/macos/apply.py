@@ -137,6 +137,46 @@ def signature(ime, settings, version):
     return rules[0]
 
 
+def is_v2_version(version):
+    parts = version.split(".")
+    return len(parts) == 3 and all(p.isdigit() for p in parts) and tuple(int(p) for p in parts) >= (0, 4, 0)
+
+
+def has_klex_magic(path):
+    if not path.is_file():
+        return False
+    with path.open("rb") as f:
+        return f.read(8) == b"KRUVOC01"
+
+
+def probe_command(ime, home, version):
+    engine = ime / "Contents/MacOS/kaeru-ime"
+    lexicon = ime / "Contents/Resources/lexicon"
+    frameworks = ime / "Contents/Frameworks"
+    libllama = frameworks / "libllama.dylib"
+    models = home / "Library/Application Support/kaeru-ime/models"
+    if libllama.is_symlink() or libllama.exists():
+        return [
+            engine, "ibus-stdio", "--llama-dylib", libllama,
+            "--model", models / "kaeru-large-Q5_K_M.gguf",
+            "--lexicon-dir", lexicon,
+        ], False
+    require(is_v2_version(version),
+            "Missing libllama.dylib in legacy update bundle.")
+    require(not (frameworks.is_dir() and any(
+        p.name.startswith("libggml") and p.name.endswith(".dylib") for p in frameworks.iterdir()
+    )), "Found libggml without libllama.dylib in update bundle.")
+    require(has_klex_magic(lexicon / "vocab_trie.klex"),
+            "Missing or invalid packaged lexicon in Pure Rust update bundle.")
+    v2_dir = models / "kaeru-v2-20m"
+    if (v2_dir / "explorer.k3").is_file() and (v2_dir / "charlm.kclm").is_file():
+        return [
+            engine, "ibus-stdio", "--model-dir", v2_dir,
+            "--lexicon-dir", lexicon,
+        ], False
+    return [engine, "ibus-stdio", "--demo-rules"], True
+
+
 def probe(ime, settings, version, home, stage):
     with tempfile.TemporaryDirectory(dir=stage) as profile:
         env = dict(HOME=profile, CFFIXED_USER_HOME=profile, TMPDIR=profile,
@@ -145,10 +185,10 @@ def probe(ime, settings, version, home, stage):
         for binary, flag in [(engine, "--kaeru-version"), (settings / "Contents/MacOS/kaeru-settings", "--kaeru-probe")]:
             require(run(binary, flag, cwd=profile, env=env) == f"{version}\n".encode(),
                     "Startup probe returned the wrong version. Check the release binaries.")
-        run("/usr/bin/python3", "-E", "-s", stage / "smoke-engine.py", "--timeout", "30", "--",
-            engine, "ibus-stdio", "--llama-dylib", ime / "Contents/Frameworks/libllama.dylib",
-            "--model", home / "Library/Application Support/kaeru-ime/models/kaeru-large-Q5_K_M.gguf",
-            "--lexicon-dir", ime / "Contents/Resources/lexicon", cwd=profile, env=env)
+        command, lexical_only = probe_command(ime, home, version)
+        flags = ["--lexical-only"] if lexical_only else []
+        run("/usr/bin/python3", "-E", "-s", stage / "smoke-engine.py", "--timeout", "30",
+            *flags, "--", *command, cwd=profile, env=env)
 
 
 def restart(ime):

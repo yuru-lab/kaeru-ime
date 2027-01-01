@@ -22,7 +22,6 @@ pub(super) const REQUIRED: &[&str] = &[
     "kaeru-ime.exe",
     "kaeru-settings.exe",
     "kaeru_tsf.dll",
-    "llama.dll",
     "install-tsf.ps1",
     "install-identity.ps1",
     "start-kaeru-server.ps1",
@@ -84,10 +83,13 @@ pub(super) fn unpack(source: &Path, dest: &Path, version: &str) -> io::Result<()
         }
         out.sync_all()?;
     }
+    let has_llama = names.contains("llama.dll");
+    let has_ggml = names
+        .iter()
+        .any(|n| n.starts_with("ggml") && n.ends_with(".dll") && !n.contains('/'));
     if !REQUIRED.iter().all(|file| dest.join(file).is_file())
-        || !names
-            .iter()
-            .any(|n| n.starts_with("ggml") && n.ends_with(".dll") && !n.contains('/'))
+        || has_llama != has_ggml
+        || (!has_llama && !super::is_v2_target(version))
         || dest.join("version.txt").metadata()?.len() > 64
         || fs::read_to_string(dest.join("version.txt"))?.trim() != version
     {

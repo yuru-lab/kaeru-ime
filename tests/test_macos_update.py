@@ -460,3 +460,62 @@ class SwitchTests(unittest.TestCase):
                 brew.assert_not_called()
                 self.assertPair("0.3.0")
                 file.write_bytes(original)
+
+
+class ProbeCommandTests(unittest.TestCase):
+    def test_selects_legacy_pure_rust_v2_or_lexical_bridge(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            ime = home / "Library/Input Methods" / mac.IME
+            lex = ime / "Contents/Resources/lexicon"
+            lex.mkdir(parents=True)
+
+            # Missing or corrupt vocab_trie.klex fails closed on 0.4.0.
+            with self.assertRaisesRegex(RuntimeError, "lexicon"):
+                mac.probe_command(ime, home, "0.4.0")
+            (lex / "vocab_trie.klex").write_bytes(b"BADMAGIC")
+            with self.assertRaisesRegex(RuntimeError, "lexicon"):
+                mac.probe_command(ime, home, "0.4.0")
+
+            # Valid KRUVOC01 lexicon: legacy < 0.4.0 without libllama.dylib fails closed.
+            (lex / "vocab_trie.klex").write_bytes(b"KRUVOC01payload")
+            with self.assertRaisesRegex(RuntimeError, "libllama"):
+                mac.probe_command(ime, home, "0.3.7")
+
+            # Orphan libggml without libllama.dylib fails closed even on 0.4.0.
+            fw = ime / "Contents/Frameworks"
+            fw.mkdir(parents=True)
+            (fw / "libggml.0.dylib").write_bytes(b"ggml")
+            with self.assertRaisesRegex(RuntimeError, "libggml"):
+                mac.probe_command(ime, home, "0.4.0")
+            (fw / "libggml.0.dylib").unlink()
+
+            # Partial kaeru-v2-20m (only explorer.k3) falls back to lexical-only probe.
+            v2_dir = home / "Library/Application Support/kaeru-ime/models/kaeru-v2-20m"
+            v2_dir.mkdir(parents=True)
+            (v2_dir / "explorer.k3").write_bytes(b"e")
+            cmd, lexical_only = mac.probe_command(ime, home, "0.4.0")
+            self.assertTrue(lexical_only)
+            self.assertIn("--demo-rules", cmd)
+            self.assertNotIn("--llama-dylib", cmd)
+
+            # Complete kaeru-v2-20m runs --model-dir neural probe.
+            (v2_dir / "charlm.kclm").write_bytes(b"c")
+            cmd, lexical_only = mac.probe_command(ime, home, "0.4.0")
+            self.assertFalse(lexical_only)
+            self.assertIn("--model-dir", cmd)
+            self.assertIn(v2_dir, cmd)
+
+            # Dangling libllama.dylib symlink does not fall through to Pure Rust v2.
+            (fw / "libllama.dylib").symlink_to("missing.dylib")
+            cmd, lexical_only = mac.probe_command(ime, home, "0.4.0")
+            self.assertFalse(lexical_only)
+            self.assertIn("--llama-dylib", cmd)
+            (fw / "libllama.dylib").unlink()
+
+            # Legacy bundle with libllama.dylib keeps the exact legacy llama.cpp probe.
+            (fw / "libllama.dylib").write_bytes(b"dylib")
+            cmd, lexical_only = mac.probe_command(ime, home, "0.3.6")
+            self.assertFalse(lexical_only)
+            self.assertIn("--llama-dylib", cmd)
+            self.assertNotIn("--model-dir", cmd)

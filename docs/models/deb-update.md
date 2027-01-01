@@ -75,7 +75,7 @@ probes. Only the helper can create the protected transaction directory.
 
 | State | Event | Work and result |
 |---|---|---|
-| Preparing | Authorized process with matching installation | Receive only the plan and the six expected files. Reverify both signatures, exact packages, space and package status before publishing the gate. |
+| Preparing | Authorized process with matching installation | Receive only the plan and the six expected files. Reverify both signatures, exact packages, space and package status before publishing the gate. For `0.4.0+` Pure Rust targets, allow removing only `/usr/lib/kaeru-ime/lib/lib{llama,ggml}*.so*`, `/usr/share/kaeru-ime/lexicon/knowledge.kgraph` and `/usr/share/doc/kaeru-ime/*`, and allow adding new files only under Kaeru's managed `/usr/{lib,share,share/doc}/kaeru-ime/` subtrees when absent on disk. |
 | Preparing | Rejected request or broken connection | Discard incomplete staging. No package operation. |
 | Waiting | Pending directory published | Refuse new clients. Each running daemon flushes its own input at idle and re-enters the launcher in its own session. A competing lease stops the switch on timeout. |
 | Waiting | Exclusive lease, successful preflight | Persist intent before calling dpkg for exactly the new deb. |
