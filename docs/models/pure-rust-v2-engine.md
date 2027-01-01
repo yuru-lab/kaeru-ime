@@ -8,7 +8,8 @@ Kaeru IME の常駐プロセス内で、2 段構成の Pure Rust 変換エンジ
 |---|---|---|---|---|
 | エンジン状態・読込済み重み・再読込パス・失敗原因 | `crates/kaeru-engine/src/decoder.rs` `ResidentEngine<L>`（`Loaded` / `Dormant` / `Failed` / `Disabled`） | `ResidentEngine::{get, unload, set_disabled, reload_assets}` | バックグラウンドワーカー・メイン入力スレッド（`Session`） | なし |
 | 共有 read-only mmap 辞書・単漢字・英語・個人履歴（常時保持） | `crates/kaeru-engine/src/decoder.rs` `Arc<LexicalPredictor<L>>` ＋ `crates/kaeru-engine/src/neural/mod.rs` `Arc<NeuralLexicons>`（`VocabTrie`, `words.klex`, `bilingual_spare.klex`, `reserve.klex`, `TankanjiIndex`, `EnglishAssist`, `PersonalIndex`） | 起動時 / 確定時 / 設定再読込時 | 入力スレッド・ワーカー・`Explorer`（`Arc` 借用） | なし |
-| 進行中リクエストのキャンセル・締切ゲート | `crates/kaeru-engine/src/neural/mod.rs` `InferenceGate { cancel: Arc<AtomicBool>, deadline: Option<Instant> }`（`src/ibus/prediction.rs` がワーカージョブ単位で保持） | メイン入力スレッド（新規打鍵・明示 Space・取消・フォーカス喪失・設定変更・終了時） | `Explorer` ラティス評価ループ・`CharLm` `decode_pinch_point` 各区間 | なし |
+| 進行中リクエストのキャンセル・締切ゲート | `crates/kaeru-engine/src/neural/mod.rs` `InferenceGate { cancel: Arc<AtomicBool>, deadline: Option<Instant> }`（`src/ibus/prediction.rs` がワーカージョブ単位で保持） | メイン入力スレッド（新規打鍵・明示 Space・取消・フォーカス喪失・設定変更・終了時） | `Explorer` ラティス評価ループ・`CharLm` `decode_pinch_point` 各区間・16 行 `lm_head` チャンク境界 | なし |
+| 大規模 Q8 行列積の内部ワーカープール | `crates/kaeru-engine/src/neural/pool.rs` `MatmulPool`（`CharLm` 所有、`cpu_threads`: `0`=自動 `(cores/2).clamp(1,4)` / `1` / `2` / `4`） | `CharLm::{open_with_threads, set_threads}`・`ResidentEngine::{set_cpu_threads, unload}` | `CharLm` の大規模 Q8/Q8_32 行列積（`rows >= 256` かつ `MACs >= 1M`） | なし |
 | 最新リクエスト世代（遅延結果破棄用） | `src/ibus/prediction.rs` ワーカーキュー世代 / `Session` リビジョン（`AtomicU64`） | メイン入力スレッド | ワーカー完了時の採用判定 | なし |
 | 60 秒アイドル検知タイマー | `src/ibus/prediction.rs` ワーカーの `rx.recv_timeout(Duration::from_secs(60))` → `Session::idle_task()` | ワーカー受信ループ | `Session::idle_task()` → `ResidentEngine::unload()` | なし |
 | 確定後文脈校正の保留対象 | `src/ibus/controller.rs` `pending_retro_fix` | 確定受理時 / 30 秒期限切れ / 次編集時 | `Alt+Z` / `Ctrl+Shift+R` 押下時 | なし |
@@ -103,7 +104,7 @@ stateDiagram-v2
 | `Running(r1)` | `Finished(r1, res)` (runner) | `r1 == current_rev` | `Ready` | 候補列を `CandidatePool` へ渡して返却 | リクエスト間で KV 状態を持たない |
 | `Running(r1)` | `Finished(r0, res)` (runner) | `r0 != current_rev` | `Running(r1)` | `r0` の結果を即破棄 | 遅延結果 |
 | `Running(r1)` | `Cancelled(r1)` / `DeadlineExceeded(r1)` | `r1 == current_rev` | `Ready` | 途中計算を破棄し、辞書フォールバック候補を返却 | コミットを絶対にブロックしない |
-| `Ready` | `IdleTimeout60s` (`prediction.rs` `recv_timeout(60s)`) | 進行中なし | `Unloading` → `Unloaded` | `ResidentEngine::unload()` で `Explorer`・`CharLm` 重みと KV バッファ解放（`~22 MiB` 回収） | `Arc<LexicalPredictor>`（mmap 辞書・個人履歴）は維持 |
+| `Ready` | `IdleTimeout60s` (`prediction.rs` `recv_timeout(60s)`) | 進行中なし | `Unloading` → `Unloaded` | `ResidentEngine::unload()` で `Explorer`・`CharLm` 重み・KV バッファ・`MatmulPool` ワーカースレッドを解放（`Drop::join` で残留スレッド 0、`~22 MiB` 回収） | `Arc<LexicalPredictor>`（mmap 辞書・個人履歴）は維持 |
 | `Ready` / `Running` | `ConfigReload(enabled, assetChanged)` | `enabled == false` または `assetChanged == true` | `Unloading` → `Disabled` / `Unloaded` | 進行中 `r1` を `cancel = true` で中断後、`Mutex` 下で重み解放 | `enabled == false` なら `Disabled`、それ以外は `Unloaded` |
 | `Failed(cause)` | `Request(r)` (`Session`) | 任意 | `Failed(cause)` | 毎打鍵リトライせず辞書フォールバックを即時返却 | 無限再読込ループ防止 |
 | `Failed(cause)` | `ConfigReload(true, _)` (`Session`) | モデル有効化／設定再読込 | `Unloaded` | 失敗状態を解除し次回リクエストで再試行可能に戻す | Mermaid と完全一致 |
@@ -112,10 +113,10 @@ stateDiagram-v2
 
 ## 不変条件
 
-1. **単一進行中ジョブ**: `Mutex<ResidentEngine>` により同時に実行されるニューラル推論は常に最大 1 件（完全 1 スレッド、内部スレッドプールなし）。
+1. **単一進行中ジョブと有界な行列積並列**: `Mutex<ResidentEngine>` により同時に実行されるニューラル変換リクエストは常に最大 1 件。大規模 Q8/Q8_32 行列積（`rows >= 256 && MACs >= 1M`）のみ `CharLm` 所有の有界 `MatmulPool`（呼出スレッド＋最大 3 ワーカー、出力行 16 要素境界分割による 1T ビット完全一致・短時間スピン後 Condvar 待機）で並列化でき、`cpu_threads = 1` ではスレッドを一切生成せず、`ResidentEngine::unload()` 時の `Drop` で全ワーカーを `join` して終了する。
 2. **ステートレス推論（ゼロ漏洩）**: `CharLm` はリクエストごとに新規の KV キャッシュ領域を使い、リクエスト間・入力コンテキスト（`context_id`）間で KV 状態を持ち越さない。
 3. **Private 入力の完全隔離**: `private == true` では (a) 自動変換・予測・ゼロクエリ・確定後校正でニューラル推論を実行しない、(b) 明示 `Space` 押下時のみ外部の左右文脈・訂正記憶・`PersonalIndex` を完全に空にしてローカル変換し（同一未確定入力内の先行セグメント／句のみ参照）`has_neural_candidate == true` を満たす（`docs/models/input-privacy.md` 準拠）、(c) 確定結果を一切学習・保存しない。
-4. **修復候補の学習除外**: `typo.rs` 由来の非完全一致修復候補は `is_repair` メタデータを保持し、確定しても `PersonalIndex`・明示訂正リング・`pending_retro_fix` に登録しない。
+4. **修復候補の学習除外と重複評価防止**: `typo.rs` 由来の非完全一致修復候補は `is_repair` メタデータを保持し、確定しても `PersonalIndex`・明示訂正リング・`pending_retro_fix` に登録しない。また `ConversionPipelineFsm` は `VerifyCorrection` 実行後に `ExpandReadings` でニューラル再評価を重複実行せず（辞書展開のみ）、未知カタカナを含まない自然な漢字一次変換では CharLM 単一評価で不要な複数タイポ推論をスキップする。
 5. **ハルシネーション 0%**: 本変換・タイポ修復・予測変換・ゼロクエリ予測のすべての候補は辞書ラティス／個人履歴／登録辞書／リライタ／記号／検証済み 1 編集修復の合法候補のみから構成され、自由生成を行わない。
 6. **コミット非ブロック**: メイン入力スレッドが同期要求を行う前にワーカーの `InferenceGate.cancel` を立て、`Explorer` / `CharLm` が各ステップ境界（`< 2 ms`）で協調離脱するため、`Enter` / `Space` / `FocusOut` が `Mutex` 待ちでハングしない。
 7. **3 OS 共通の mmap 辞書常駐**: Linux / macOS（`mmap`）および Windows（Win32 `CreateFileMappingW` + `MapViewOfFile`）の全 OS で `.klex` 辞書群を read-only マッピングし、モデル重み解放時にも辞書を再読込せず専用ヒープを増やさない。

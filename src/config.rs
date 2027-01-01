@@ -72,6 +72,9 @@ pub struct UserConfig {
     pub ai_rerank_enabled: bool,
     /// Active AI model ID: `"kaeru_v2_20m"` (Pure Rust v2 20 MiB standard) or `"none"` (dictionary-only).
     pub active_model: String,
+    /// Worker threads for large Q8 matmuls (`0` = auto, `1` = single-threaded, `2` / `4`).
+    #[serde(default)]
+    pub cpu_threads: usize,
     /// Live conversion ON/OFF (disabled by default for predictable manual Space conversion).
     pub live_conversion_enabled: bool,
     /// Enable Tab one-key inline prediction acceptance (while typing and post-commit zero-query).
@@ -143,6 +146,7 @@ impl Default for UserConfig {
             learning_limit: 1000,
             ai_rerank_enabled: true,
             active_model: "kaeru_v2_20m".to_string(),
+            cpu_threads: 0,
             live_conversion_enabled: false,
             inline_prediction_enabled: true,
             inline_prediction_style: "ghost".to_string(),
@@ -200,6 +204,11 @@ impl UserConfig {
         self.active_model = match self.active_model.as_str() {
             "none" => "none".to_string(),
             _ => "kaeru_v2_20m".to_string(),
+        };
+        self.cpu_threads = match self.cpu_threads {
+            0 | 1 | 2 | 4 => self.cpu_threads,
+            3 => 2,
+            _ => 4,
         };
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".to_string();
@@ -1048,6 +1057,19 @@ mod tests {
         let restored = UserConfigHandle::load(Some(path), None);
         assert_eq!(restored.get().active_model, "kaeru_v2_20m");
         assert_eq!(restored.get().theme, "light");
+        assert_eq!(restored.get().cpu_threads, 0);
+
+        for (raw, expected) in [(0, 0), (1, 1), (2, 2), (3, 2), (4, 4), (16, 4)] {
+            assert_eq!(
+                UserConfig {
+                    cpu_threads: raw,
+                    ..UserConfig::default()
+                }
+                .sanitized()
+                .cpu_threads,
+                expected
+            );
+        }
     }
 
     #[test]

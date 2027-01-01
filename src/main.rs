@@ -242,6 +242,7 @@ fn load_asset<T>(
 fn make_neural_engine(
     args: &[String],
     initial_disabled: bool,
+    initial_cpu_threads: usize,
 ) -> Result<Option<kaeru_engine::decoder::ResidentEngine>, LaunchError> {
     let model_dir_arg = val(args, "--model-dir").map(Path::new);
     let lex_dir_arg = val(args, "--lexicon-dir").map(Path::new);
@@ -283,6 +284,7 @@ fn make_neural_engine(
     .ok();
     let engine_cfg = kaeru_engine::EngineConfig {
         mode,
+        cpu_threads: initial_cpu_threads,
         ..kaeru_engine::EngineConfig::default()
     };
 
@@ -318,8 +320,9 @@ fn make_neural_engine(
             engine_cfg,
         )));
     }
+    let threads = kaeru_engine::resolve_cpu_threads(initial_cpu_threads);
     let neural = load_asset(Step::Model, model_dir, || {
-        kaeru_engine::NeuralEngine::open(&assets)
+        kaeru_engine::NeuralEngine::open_with_threads(&assets, threads)
     })?;
     let mut engine = kaeru_engine::ConversionEngine::new(
         neural,
@@ -424,13 +427,16 @@ fn bench() -> Result<(), String> {
 
 fn run_ime(args: &[String], mode: Option<Mode>) -> Result<Option<(std::path::PathBuf, bool)>, LaunchError> {
     let config = mode.map(UserConfigHandle::for_resident);
-    let initial_disabled = config.as_ref().is_some_and(|handle| {
+    let (initial_disabled, initial_cpu_threads) = config.as_ref().map_or((false, 0), |handle| {
         let cfg = handle.get();
-        cfg.active_model == "none" || !cfg.ai_rerank_enabled
+        (
+            cfg.active_model == "none" || !cfg.ai_rerank_enabled,
+            cfg.cpu_threads,
+        )
     });
     validate_engine_options(args, 1, &[], &["--user-config"])?;
     let mut session = kaeru_ime::interaction::Session::new(make_engine(args, mode.is_some())?);
-    if let Some(resident) = make_neural_engine(args, initial_disabled)? {
+    if let Some(resident) = make_neural_engine(args, initial_disabled, initial_cpu_threads)? {
         session = session.with_v2_resident(resident);
     }
     let bridge = match config {
@@ -558,7 +564,7 @@ fn run() -> Result<(), String> {
             validate_engine_options(&args, 1, &[], &["--user-config"])?;
             let mut session =
                 kaeru_ime::interaction::Session::new(make_engine(&args, false).map_err(|e| e.1)?);
-            if let Some(resident) = make_neural_engine(&args, false).map_err(|e| e.1)? {
+            if let Some(resident) = make_neural_engine(&args, false, 0).map_err(|e| e.1)? {
                 session = session.with_v2_resident(resident);
             }
             let stdin = std::io::stdin();

@@ -944,6 +944,7 @@ impl Session {
             let mut model = v2.lock();
             let neural_enabled = cfg.ai_rerank_enabled && cfg.active_model != "none";
             model.set_disabled(!neural_enabled);
+            model.set_cpu_threads(cfg.cpu_threads);
             let config = model.config_mut();
             config.conversion_profile = cfg.conversion_profile.clone();
             config.rewriters = cfg.rewriters.clone();

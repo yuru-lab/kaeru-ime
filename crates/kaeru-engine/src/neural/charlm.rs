@@ -1,5 +1,5 @@
 //! Standalone Pure Rust 1-character causal Transformer LM (KRCLM001, FP32 & Q8) with Prefix-Trie scoring.
-use super::{InferenceGate, NeuralCandidate, NeuralError};
+use super::{pool::MatmulPool, InferenceGate, NeuralCandidate, NeuralError};
 use crate::lattice::{transition_cost, Node};
 use ndarray::{s, Array2, ArrayView2};
 use serde::Deserialize;
@@ -9,6 +9,38 @@ use std::{
     io::{BufReader, Read},
     path::Path,
 };
+
+const PARALLEL_MIN_ROWS: usize = 256;
+const PARALLEL_MIN_MACS: usize = 1_000_000;
+
+#[derive(Clone, Copy)]
+struct SendMutPtr(*mut f32);
+impl SendMutPtr {
+    #[inline]
+    fn ptr(&self) -> *mut f32 {
+        self.0
+    }
+}
+// SAFETY: Used exclusively to write strictly disjoint `[r_start..r_end)` column slices per worker.
+unsafe impl Send for SendMutPtr {}
+unsafe impl Sync for SendMutPtr {}
+
+fn shard_row_ranges(rows: usize, max_chunks: usize) -> Vec<(usize, usize)> {
+    if rows == 0 || max_chunks <= 1 {
+        return vec![(0, rows)];
+    }
+    // Align chunk size to 16 floats (64-byte cache line) to eliminate false sharing.
+    let raw = rows.div_ceil(max_chunks);
+    let step = raw.div_ceil(16) * 16;
+    let mut ranges = Vec::with_capacity(max_chunks);
+    let mut start = 0usize;
+    while start < rows {
+        let end = (start + step).min(rows);
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
+}
 
 pub const UNK_ID: usize = 1;
 pub const SEP_R_ID: usize = 2;
@@ -182,7 +214,7 @@ impl LinearWeight {
         }
     }
 
-    fn apply(&self, x: ArrayView2<f32>) -> Array2<f32> {
+    fn apply(&self, x: ArrayView2<f32>, pool: Option<&MatmulPool>) -> Array2<f32> {
         match self {
             Self::F32(w_t) => x.dot(w_t),
             Self::Q8 {
@@ -190,14 +222,14 @@ impl LinearWeight {
                 cols,
                 scales,
                 data,
-            } => q8_matmul(x, *rows, *cols, scales, data),
+            } => q8_matmul(x, *rows, *cols, scales, data, pool),
             Self::Q8Group32 {
                 rows,
                 cols,
                 scales,
                 bias,
                 data,
-            } => q8_group32_matmul(x, *rows, *cols, scales, bias, data),
+            } => q8_group32_matmul(x, *rows, *cols, scales, bias, data, pool),
         }
     }
 }
@@ -336,15 +368,24 @@ pub struct CharLm {
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
     rope_max_pos: usize,
+    pool: Option<MatmulPool>,
 }
 
 impl CharLm {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-        Self::read(BufReader::new(file))
+        Self::open_with_threads(path, 1)
     }
 
-    pub fn read(mut r: impl Read) -> Result<Self, String> {
+    pub fn open_with_threads(path: &Path, threads: usize) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        Self::read_with_threads(BufReader::new(file), threads)
+    }
+
+    pub fn read(r: impl Read) -> Result<Self, String> {
+        Self::read_with_threads(r, 1)
+    }
+
+    pub fn read_with_threads(mut r: impl Read, threads: usize) -> Result<Self, String> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)
             .map_err(|e| format!("Missing CharLM magic: {e}"))?;
@@ -599,7 +640,20 @@ impl CharLm {
             rope_cos,
             rope_sin,
             rope_max_pos,
+            pool: MatmulPool::new(threads),
         })
+    }
+
+    pub fn threads(&self) -> usize {
+        self.pool.as_ref().map_or(1, MatmulPool::num_threads)
+    }
+
+    pub fn set_threads(&mut self, threads: usize) {
+        let target = threads.clamp(1, 8);
+        if self.threads() == target {
+            return;
+        }
+        self.pool = MatmulPool::new(target);
     }
 
     #[inline]
@@ -1167,14 +1221,17 @@ impl CharLm {
         let total = h_sel.nrows();
         if total <= LM_HEAD_CHUNK_ROWS {
             gate.check()?;
-            return Ok(self.emb.lm_head.apply(h_sel));
+            return Ok(self.emb.lm_head.apply(h_sel, self.pool.as_ref()));
         }
         let mut out = Array2::zeros((total, self.cfg.vocab_size));
         let mut start = 0usize;
         while start < total {
             gate.check()?;
             let end = (start + LM_HEAD_CHUNK_ROWS).min(total);
-            let chunk = self.emb.lm_head.apply(h_sel.slice(s![start..end, ..]));
+            let chunk = self
+                .emb
+                .lm_head
+                .apply(h_sel.slice(s![start..end, ..]), self.pool.as_ref());
             out.slice_mut(s![start..end, ..]).assign(&chunk);
             start = end;
         }
@@ -1278,7 +1335,7 @@ impl CharLm {
 
         let mut x = self.emb.gather(tokens);
         if let Some(proj) = &self.proj_in {
-            x = proj.apply(x.view());
+            x = proj.apply(x.view(), self.pool.as_ref());
         }
 
         let mut norm_buf = Array2::zeros((n_nodes, d_model));
@@ -1288,9 +1345,9 @@ impl CharLm {
         for block in &self.blocks {
             gate.check()?;
             rms_norm_into(x.view(), &block.attn_norm, &mut norm_buf);
-            let mut q = block.wq.apply(norm_buf.view());
-            let mut k = block.wk.apply(norm_buf.view());
-            let v = block.wv.apply(norm_buf.view());
+            let mut q = block.wq.apply(norm_buf.view(), self.pool.as_ref());
+            let mut k = block.wk.apply(norm_buf.view(), self.pool.as_ref());
+            let v = block.wv.apply(norm_buf.view(), self.pool.as_ref());
 
             self.apply_rope_inplace(&mut q, depths, n_q);
             self.apply_rope_inplace(&mut k, depths, n_kv);
@@ -1333,24 +1390,24 @@ impl CharLm {
                 }
             }
 
-            let proj_o = block.wo.apply(attn_out.view());
+            let proj_o = block.wo.apply(attn_out.view(), self.pool.as_ref());
             x += &proj_o;
             gate.check()?;
 
             rms_norm_into(x.view(), &block.ff_norm, &mut norm_buf);
-            let mut gate_buf = block.w_gate.apply(norm_buf.view());
-            let up = block.w_up.apply(norm_buf.view());
+            let mut gate_buf = block.w_gate.apply(norm_buf.view(), self.pool.as_ref());
+            let up = block.w_up.apply(norm_buf.view(), self.pool.as_ref());
             for (g, &u) in gate_buf.iter_mut().zip(up.iter()) {
                 let sig = 1.0 / (1.0 + (-*g).exp());
                 *g = (*g * sig) * u;
             }
-            let down = block.w_down.apply(gate_buf.view());
+            let down = block.w_down.apply(gate_buf.view(), self.pool.as_ref());
             x += &down;
         }
 
         rms_norm_into(x.view(), &self.final_norm, &mut norm_buf);
         let mut h = if let Some(proj) = &self.proj_out {
-            proj.apply(norm_buf.view())
+            proj.apply(norm_buf.view(), self.pool.as_ref())
         } else {
             norm_buf
         };
@@ -1450,6 +1507,7 @@ fn q8_matmul(
     cols: usize,
     w_scales: &[f32],
     w_data: &[i8],
+    pool: Option<&MatmulPool>,
 ) -> Array2<f32> {
     let n_tokens = x.nrows();
     let mut x_q = vec![0_i8; n_tokens * cols];
@@ -1474,42 +1532,64 @@ fn q8_matmul(
     }
 
     let mut out = Array2::zeros((n_tokens, rows));
-    let out_sl = out.as_slice_mut().unwrap();
+    let out_base = SendMutPtr(out.as_slice_mut().unwrap().as_mut_ptr());
+    let run_range = |r0: usize, r1: usize| {
+        let chunk_rows = r1 - r0;
+        let ws = &w_scales[r0..r1];
+        let wd = &w_data[r0 * cols..r1 * cols];
+        // SAFETY: `[r0..r1)` are strictly disjoint across chunks and within `0..rows`.
+        let out_ptr = unsafe { out_base.ptr().add(r0) };
 
-    #[cfg(target_arch = "x86_64")]
-    if cols.is_multiple_of(32) && std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is verified above; all inputs are strictly in [-127, 127] and cols % 32 == 0.
-        unsafe {
-            q8_matmul_avx2(n_tokens, rows, cols, &x_scales, &x_q, w_scales, w_data, out_sl);
-        }
-        return out;
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    if cols.is_multiple_of(32) {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            // SAFETY: NEON + dotprod verified above; cols % 32 == 0.
+        #[cfg(target_arch = "x86_64")]
+        if cols.is_multiple_of(32) && std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 verified; all inputs in [-127, 127], cols % 32 == 0, disjoint columns.
             unsafe {
-                q8_matmul_neon_dotprod(n_tokens, rows, cols, &x_scales, &x_q, w_scales, w_data, out_sl);
+                q8_matmul_avx2(n_tokens, chunk_rows, cols, &x_scales, &x_q, ws, wd, out_ptr, rows);
             }
-            return out;
+            return;
         }
-        // SAFETY: NEON is mandatory on aarch64; cols % 32 == 0.
-        unsafe {
-            q8_matmul_neon(n_tokens, rows, cols, &x_scales, &x_q, w_scales, w_data, out_sl);
-        }
-        return out;
-    }
 
-    for t in 0..n_tokens {
-        let xr = &x_q[t * cols..(t + 1) * cols];
-        let xs = x_scales[t];
-        let orow = &mut out_sl[t * rows..(t + 1) * rows];
-        for r in 0..rows {
-            let wr = &w_data[r * cols..(r + 1) * cols];
-            let acc = dot_i8_scalar(xr, wr);
-            orow[r] = (acc as f32) * (xs * w_scales[r]);
+        #[cfg(target_arch = "aarch64")]
+        if cols.is_multiple_of(32) {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                // SAFETY: NEON + dotprod verified; cols % 32 == 0, disjoint columns.
+                unsafe {
+                    q8_matmul_neon_dotprod(n_tokens, chunk_rows, cols, &x_scales, &x_q, ws, wd, out_ptr, rows);
+                }
+                return;
+            }
+            // SAFETY: NEON is mandatory on aarch64; cols % 32 == 0, disjoint columns.
+            unsafe {
+                q8_matmul_neon(n_tokens, chunk_rows, cols, &x_scales, &x_q, ws, wd, out_ptr, rows);
+            }
+            return;
         }
+
+        for t in 0..n_tokens {
+            let xr = &x_q[t * cols..(t + 1) * cols];
+            let xs = x_scales[t];
+            for r in 0..chunk_rows {
+                let wr = &wd[r * cols..(r + 1) * cols];
+                let acc = dot_i8_scalar(xr, wr);
+                // SAFETY: `t < n_tokens`, `r0 + r < rows`, disjoint across workers.
+                unsafe {
+                    *out_ptr.add(t * rows + r) = (acc as f32) * (xs * ws[r]);
+                }
+            }
+        }
+    };
+
+    if let Some(p) = pool.filter(|_| {
+        rows >= PARALLEL_MIN_ROWS
+            && n_tokens.saturating_mul(rows).saturating_mul(cols) >= PARALLEL_MIN_MACS
+    }) {
+        let ranges = shard_row_ranges(rows, p.num_threads());
+        p.parallel_for(ranges.len(), |ci| {
+            let (r0, r1) = ranges[ci];
+            run_range(r0, r1);
+        });
+    } else {
+        run_range(0, rows);
     }
     out
 }
@@ -1562,7 +1642,8 @@ unsafe fn q8_matmul_avx2(
     x_q: &[i8],
     w_scales: &[f32],
     w_data: &[i8],
-    out: &mut [f32],
+    out: *mut f32,
+    out_stride: usize,
 ) {
     use std::arch::x86_64::*;
     let ones = _mm256_set1_epi16(1);
@@ -1603,10 +1684,10 @@ unsafe fn q8_matmul_avx2(
                 k += 32;
             }
             let ws = w_scales[r];
-            out[t * rows + r] = (hsum_i32_avx2(a0) as f32) * (s0 * ws);
-            out[(t + 1) * rows + r] = (hsum_i32_avx2(a1) as f32) * (s1 * ws);
-            out[(t + 2) * rows + r] = (hsum_i32_avx2(a2) as f32) * (s2 * ws);
-            out[(t + 3) * rows + r] = (hsum_i32_avx2(a3) as f32) * (s3 * ws);
+            *out.add(t * out_stride + r) = (hsum_i32_avx2(a0) as f32) * (s0 * ws);
+            *out.add((t + 1) * out_stride + r) = (hsum_i32_avx2(a1) as f32) * (s1 * ws);
+            *out.add((t + 2) * out_stride + r) = (hsum_i32_avx2(a2) as f32) * (s2 * ws);
+            *out.add((t + 3) * out_stride + r) = (hsum_i32_avx2(a3) as f32) * (s3 * ws);
         }
         t += 4;
     }
@@ -1615,7 +1696,7 @@ unsafe fn q8_matmul_avx2(
         let xs = x_scales[t];
         for r in 0..rows {
             let wr = &w_data[r * cols..(r + 1) * cols];
-            out[t * rows + r] = (dot_i8_avx2(wr, xr) as f32) * (xs * w_scales[r]);
+            *out.add(t * out_stride + r) = (dot_i8_avx2(wr, xr) as f32) * (xs * w_scales[r]);
         }
         t += 1;
     }
@@ -1643,11 +1724,17 @@ fn q8_group32_matmul(
     w_scales: &[f32],
     w_bias: &[f32],
     w_data: &[i8],
+    pool: Option<&MatmulPool>,
 ) -> Array2<f32> {
     let n_tokens = x.nrows();
     let groups = cols / 32;
     #[cfg(not(target_arch = "x86_64"))]
     let _ = w_bias;
+
+    let use_pool = pool.filter(|_| {
+        rows >= PARALLEL_MIN_ROWS
+            && n_tokens.saturating_mul(rows).saturating_mul(cols) >= PARALLEL_MIN_MACS
+    });
 
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avxvnni")
@@ -1680,12 +1767,34 @@ fn q8_group32_matmul(
             }
         }
         let mut out = Array2::zeros((n_tokens, rows));
-        let out_sl = out.as_slice_mut().unwrap();
-        // SAFETY: AVX-VNNI + AVX2 + FMA verified; cols is a multiple of 32.
-        unsafe {
-            q8_group32_matmul_avxvnni(
-                n_tokens, rows, cols, groups, &x_scales, &x_u8, w_scales, w_bias, w_data, out_sl,
-            );
+        let out_base = SendMutPtr(out.as_slice_mut().unwrap().as_mut_ptr());
+        let run_vnni = |r0: usize, r1: usize| {
+            let chunk_rows = r1 - r0;
+            // SAFETY: AVX-VNNI + AVX2 + FMA verified; cols % 32 == 0; `[r0..r1)` disjoint.
+            unsafe {
+                q8_group32_matmul_avxvnni(
+                    n_tokens,
+                    chunk_rows,
+                    cols,
+                    groups,
+                    &x_scales,
+                    &x_u8,
+                    &w_scales[r0 * groups..r1 * groups],
+                    &w_bias[r0 * groups..r1 * groups],
+                    &w_data[r0 * cols..r1 * cols],
+                    out_base.ptr().add(r0),
+                    rows,
+                );
+            }
+        };
+        if let Some(p) = use_pool {
+            let ranges = shard_row_ranges(rows, p.num_threads());
+            p.parallel_for(ranges.len(), |ci| {
+                let (r0, r1) = ranges[ci];
+                run_vnni(r0, r1);
+            });
+        } else {
+            run_vnni(0, rows);
         }
         return out;
     }
@@ -1716,52 +1825,73 @@ fn q8_group32_matmul(
     }
 
     let mut out = Array2::zeros((n_tokens, rows));
-    let out_sl = out.as_slice_mut().unwrap();
+    let out_base = SendMutPtr(out.as_slice_mut().unwrap().as_mut_ptr());
+    let run_range = |r0: usize, r1: usize| {
+        let chunk_rows = r1 - r0;
+        let ws = &w_scales[r0 * groups..r1 * groups];
+        let wd = &w_data[r0 * cols..r1 * cols];
+        // SAFETY: `[r0..r1)` disjoint across chunks and within `0..rows`.
+        let out_ptr = unsafe { out_base.ptr().add(r0) };
 
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        // SAFETY: AVX2+FMA verified; cols is a multiple of 32 and all i8 values are in [-127, 127].
-        unsafe {
-            q8_group32_matmul_avx2(n_tokens, rows, cols, groups, &x_scales, &x_q, w_scales, w_data, out_sl);
-        }
-        return out;
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            // SAFETY: NEON + dotprod verified above; cols == groups * 32.
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified; cols % 32 == 0, all i8 in [-127, 127], disjoint columns.
             unsafe {
-                q8_group32_matmul_neon_dotprod(
-                    n_tokens, rows, cols, groups, &x_scales, &x_q, w_scales, w_data, out_sl,
+                q8_group32_matmul_avx2(
+                    n_tokens, chunk_rows, cols, groups, &x_scales, &x_q, ws, wd, out_ptr, rows,
                 );
             }
-            return out;
+            return;
         }
-        // SAFETY: NEON is mandatory on aarch64; cols == groups * 32.
-        unsafe {
-            q8_group32_matmul_neon(
-                n_tokens, rows, cols, groups, &x_scales, &x_q, w_scales, w_data, out_sl,
-            );
-        }
-        out
-    }
 
-    #[cfg(not(target_arch = "aarch64"))]
-    for t in 0..n_tokens {
-        for r in 0..rows {
-            let mut acc = 0.0_f32;
-            for g in 0..groups {
-                let off = g * 32;
-                let xr = &x_q[t * cols + off..t * cols + off + 32];
-                let wr = &w_data[r * cols + off..r * cols + off + 32];
-                let dot = dot_i8_scalar(xr, wr);
-                acc += (dot as f32) * (x_scales[t * groups + g] * w_scales[r * groups + g]);
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                // SAFETY: NEON + dotprod verified; cols == groups * 32, disjoint columns.
+                unsafe {
+                    q8_group32_matmul_neon_dotprod(
+                        n_tokens, chunk_rows, cols, groups, &x_scales, &x_q, ws, wd, out_ptr, rows,
+                    );
+                }
+                return;
             }
-            out_sl[t * rows + r] = acc;
+            // SAFETY: NEON is mandatory on aarch64; cols == groups * 32, disjoint columns.
+            unsafe {
+                q8_group32_matmul_neon(
+                    n_tokens, chunk_rows, cols, groups, &x_scales, &x_q, ws, wd, out_ptr, rows,
+                );
+            }
+            return;
         }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        for t in 0..n_tokens {
+            for r in 0..chunk_rows {
+                let mut acc = 0.0_f32;
+                for g in 0..groups {
+                    let off = g * 32;
+                    let xr = &x_q[t * cols + off..t * cols + off + 32];
+                    let wr = &wd[r * cols + off..r * cols + off + 32];
+                    let dot = dot_i8_scalar(xr, wr);
+                    acc += (dot as f32) * (x_scales[t * groups + g] * ws[r * groups + g]);
+                }
+                // SAFETY: `t < n_tokens`, `r0 + r < rows`, disjoint across workers.
+                unsafe {
+                    *out_ptr.add(t * rows + r) = acc;
+                }
+            }
+        }
+    };
+
+    if let Some(p) = use_pool {
+        let ranges = shard_row_ranges(rows, p.num_threads());
+        p.parallel_for(ranges.len(), |ci| {
+            let (r0, r1) = ranges[ci];
+            run_range(r0, r1);
+        });
+    } else {
+        run_range(0, rows);
     }
-    #[cfg(not(target_arch = "aarch64"))]
     out
 }
 
@@ -1778,7 +1908,8 @@ unsafe fn q8_group32_matmul_avxvnni(
     w_scales: &[f32],
     w_bias: &[f32],
     w_data: &[i8],
-    out: &mut [f32],
+    out: *mut f32,
+    out_stride: usize,
 ) {
     use std::arch::x86_64::*;
     let zero_i = _mm256_setzero_si256();
@@ -1865,18 +1996,18 @@ unsafe fn q8_group32_matmul_avxvnni(
                 b13 += x3s * c1g;
                 b23 += x3s * c2g;
             }
-            out[t * rows + r] = hsum_f32_avx2(a00) + b00;
-            out[(t + 1) * rows + r] = hsum_f32_avx2(a01) + b01;
-            out[(t + 2) * rows + r] = hsum_f32_avx2(a02) + b02;
-            out[(t + 3) * rows + r] = hsum_f32_avx2(a03) + b03;
-            out[t * rows + r + 1] = hsum_f32_avx2(a10) + b10;
-            out[(t + 1) * rows + r + 1] = hsum_f32_avx2(a11) + b11;
-            out[(t + 2) * rows + r + 1] = hsum_f32_avx2(a12) + b12;
-            out[(t + 3) * rows + r + 1] = hsum_f32_avx2(a13) + b13;
-            out[t * rows + r + 2] = hsum_f32_avx2(a20) + b20;
-            out[(t + 1) * rows + r + 2] = hsum_f32_avx2(a21) + b21;
-            out[(t + 2) * rows + r + 2] = hsum_f32_avx2(a22) + b22;
-            out[(t + 3) * rows + r + 2] = hsum_f32_avx2(a23) + b23;
+            *out.add(t * out_stride + r) = hsum_f32_avx2(a00) + b00;
+            *out.add((t + 1) * out_stride + r) = hsum_f32_avx2(a01) + b01;
+            *out.add((t + 2) * out_stride + r) = hsum_f32_avx2(a02) + b02;
+            *out.add((t + 3) * out_stride + r) = hsum_f32_avx2(a03) + b03;
+            *out.add(t * out_stride + r + 1) = hsum_f32_avx2(a10) + b10;
+            *out.add((t + 1) * out_stride + r + 1) = hsum_f32_avx2(a11) + b11;
+            *out.add((t + 2) * out_stride + r + 1) = hsum_f32_avx2(a12) + b12;
+            *out.add((t + 3) * out_stride + r + 1) = hsum_f32_avx2(a13) + b13;
+            *out.add(t * out_stride + r + 2) = hsum_f32_avx2(a20) + b20;
+            *out.add((t + 1) * out_stride + r + 2) = hsum_f32_avx2(a21) + b21;
+            *out.add((t + 2) * out_stride + r + 2) = hsum_f32_avx2(a22) + b22;
+            *out.add((t + 3) * out_stride + r + 2) = hsum_f32_avx2(a23) + b23;
             r += 3;
         }
         while r < rows {
@@ -1901,10 +2032,10 @@ unsafe fn q8_group32_matmul_avxvnni(
                 b2 += xs2[g] * cg;
                 b3 += xs3[g] * cg;
             }
-            out[t * rows + r] = hsum_f32_avx2(a0) + b0;
-            out[(t + 1) * rows + r] = hsum_f32_avx2(a1) + b1;
-            out[(t + 2) * rows + r] = hsum_f32_avx2(a2) + b2;
-            out[(t + 3) * rows + r] = hsum_f32_avx2(a3) + b3;
+            *out.add(t * out_stride + r) = hsum_f32_avx2(a0) + b0;
+            *out.add((t + 1) * out_stride + r) = hsum_f32_avx2(a1) + b1;
+            *out.add((t + 2) * out_stride + r) = hsum_f32_avx2(a2) + b2;
+            *out.add((t + 3) * out_stride + r) = hsum_f32_avx2(a3) + b3;
             r += 1;
         }
         t += 4;
@@ -1944,10 +2075,10 @@ unsafe fn q8_group32_matmul_avxvnni(
                 b2 += xsg * wb2[g];
                 b3 += xsg * wb3[g];
             }
-            out[t * rows + r] = hsum_f32_avx2(a0) + b0;
-            out[t * rows + r + 1] = hsum_f32_avx2(a1) + b1;
-            out[t * rows + r + 2] = hsum_f32_avx2(a2) + b2;
-            out[t * rows + r + 3] = hsum_f32_avx2(a3) + b3;
+            *out.add(t * out_stride + r) = hsum_f32_avx2(a0) + b0;
+            *out.add(t * out_stride + r + 1) = hsum_f32_avx2(a1) + b1;
+            *out.add(t * out_stride + r + 2) = hsum_f32_avx2(a2) + b2;
+            *out.add(t * out_stride + r + 3) = hsum_f32_avx2(a3) + b3;
             r += 4;
         }
         while r < rows {
@@ -1963,7 +2094,7 @@ unsafe fn q8_group32_matmul_avxvnni(
                 acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_dpbusd_avx_epi32(zero_i, vx, vw)), _mm256_set1_ps(xs[g] * ws[g]), acc);
                 b += xs[g] * wb[g];
             }
-            out[t * rows + r] = hsum_f32_avx2(acc) + b;
+            *out.add(t * out_stride + r) = hsum_f32_avx2(acc) + b;
             r += 1;
         }
         t += 1;
@@ -1996,7 +2127,8 @@ unsafe fn q8_group32_matmul_avx2(
     x_q: &[i8],
     w_scales: &[f32],
     w_data: &[i8],
-    out: &mut [f32],
+    out: *mut f32,
+    out_stride: usize,
 ) {
     use std::arch::x86_64::*;
     let ones = _mm256_set1_epi16(1);
@@ -2057,14 +2189,14 @@ unsafe fn q8_group32_matmul_avx2(
                 let p13 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw1, _mm256_sign_epi8(vx3, vw1)), ones);
                 a13 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p13), _mm256_set1_ps(xs3[g] * w1g), a13);
             }
-            out[t * rows + r] = hsum_f32_avx2(a00);
-            out[(t + 1) * rows + r] = hsum_f32_avx2(a01);
-            out[(t + 2) * rows + r] = hsum_f32_avx2(a02);
-            out[(t + 3) * rows + r] = hsum_f32_avx2(a03);
-            out[t * rows + r + 1] = hsum_f32_avx2(a10);
-            out[(t + 1) * rows + r + 1] = hsum_f32_avx2(a11);
-            out[(t + 2) * rows + r + 1] = hsum_f32_avx2(a12);
-            out[(t + 3) * rows + r + 1] = hsum_f32_avx2(a13);
+            *out.add(t * out_stride + r) = hsum_f32_avx2(a00);
+            *out.add((t + 1) * out_stride + r) = hsum_f32_avx2(a01);
+            *out.add((t + 2) * out_stride + r) = hsum_f32_avx2(a02);
+            *out.add((t + 3) * out_stride + r) = hsum_f32_avx2(a03);
+            *out.add(t * out_stride + r + 1) = hsum_f32_avx2(a10);
+            *out.add((t + 1) * out_stride + r + 1) = hsum_f32_avx2(a11);
+            *out.add((t + 2) * out_stride + r + 1) = hsum_f32_avx2(a12);
+            *out.add((t + 3) * out_stride + r + 1) = hsum_f32_avx2(a13);
             r += 2;
         }
         while r < rows {
@@ -2088,10 +2220,10 @@ unsafe fn q8_group32_matmul_avx2(
                 let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(_mm256_loadu_si256(x3.add(k) as *const __m256i), vw)), ones);
                 a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p3), _mm256_set1_ps(xs3[g] * wsg), a3);
             }
-            out[t * rows + r] = hsum_f32_avx2(a0);
-            out[(t + 1) * rows + r] = hsum_f32_avx2(a1);
-            out[(t + 2) * rows + r] = hsum_f32_avx2(a2);
-            out[(t + 3) * rows + r] = hsum_f32_avx2(a3);
+            *out.add(t * out_stride + r) = hsum_f32_avx2(a0);
+            *out.add((t + 1) * out_stride + r) = hsum_f32_avx2(a1);
+            *out.add((t + 2) * out_stride + r) = hsum_f32_avx2(a2);
+            *out.add((t + 3) * out_stride + r) = hsum_f32_avx2(a3);
             r += 1;
         }
         t += 4;
@@ -2130,10 +2262,10 @@ unsafe fn q8_group32_matmul_avx2(
                 let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(vw3, vw3), _mm256_sign_epi8(vx, vw3)), ones);
                 a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p3), _mm256_set1_ps(xsg * ws3[g]), a3);
             }
-            out[t * rows + r] = hsum_f32_avx2(a0);
-            out[t * rows + r + 1] = hsum_f32_avx2(a1);
-            out[t * rows + r + 2] = hsum_f32_avx2(a2);
-            out[t * rows + r + 3] = hsum_f32_avx2(a3);
+            *out.add(t * out_stride + r) = hsum_f32_avx2(a0);
+            *out.add(t * out_stride + r + 1) = hsum_f32_avx2(a1);
+            *out.add(t * out_stride + r + 2) = hsum_f32_avx2(a2);
+            *out.add(t * out_stride + r + 3) = hsum_f32_avx2(a3);
             r += 4;
         }
         while r < rows {
@@ -2148,7 +2280,7 @@ unsafe fn q8_group32_matmul_avx2(
                 let p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(vx, vw)), ones);
                 acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(xs[g] * ws[g]), acc);
             }
-            out[t * rows + r] = hsum_f32_avx2(acc);
+            *out.add(t * out_stride + r) = hsum_f32_avx2(acc);
             r += 1;
         }
         t += 1;
@@ -2184,7 +2316,8 @@ unsafe fn q8_matmul_neon(
     x_q: &[i8],
     w_scales: &[f32],
     w_data: &[i8],
-    out: &mut [f32],
+    out: *mut f32,
+    out_stride: usize,
 ) {
     use std::arch::aarch64::*;
     let mut t = 0usize;
@@ -2209,10 +2342,10 @@ unsafe fn q8_matmul_neon(
                 k += 32;
             }
             let ws = w_scales[r];
-            out[t * rows + r] = (vaddvq_s32(a0) as f32) * (s0 * ws);
-            out[(t + 1) * rows + r] = (vaddvq_s32(a1) as f32) * (s1 * ws);
-            out[(t + 2) * rows + r] = (vaddvq_s32(a2) as f32) * (s2 * ws);
-            out[(t + 3) * rows + r] = (vaddvq_s32(a3) as f32) * (s3 * ws);
+            *out.add(t * out_stride + r) = (vaddvq_s32(a0) as f32) * (s0 * ws);
+            *out.add((t + 1) * out_stride + r) = (vaddvq_s32(a1) as f32) * (s1 * ws);
+            *out.add((t + 2) * out_stride + r) = (vaddvq_s32(a2) as f32) * (s2 * ws);
+            *out.add((t + 3) * out_stride + r) = (vaddvq_s32(a3) as f32) * (s3 * ws);
         }
         t += 4;
     }
@@ -2227,7 +2360,7 @@ unsafe fn q8_matmul_neon(
                 acc = vaddq_s32(acc, dot32_i8_neon(xr.add(k), wr.add(k)));
                 k += 32;
             }
-            out[t * rows + r] = (vaddvq_s32(acc) as f32) * (xs * w_scales[r]);
+            *out.add(t * out_stride + r) = (vaddvq_s32(acc) as f32) * (xs * w_scales[r]);
         }
         t += 1;
     }
@@ -2244,7 +2377,8 @@ unsafe fn q8_matmul_neon_dotprod(
     x_q: &[i8],
     w_scales: &[f32],
     w_data: &[i8],
-    out: &mut [f32],
+    out: *mut f32,
+    out_stride: usize,
 ) {
     use std::arch::aarch64::*;
     let mut t = 0usize;
@@ -2271,10 +2405,10 @@ unsafe fn q8_matmul_neon_dotprod(
                 k += 32;
             }
             let ws = w_scales[r];
-            out[t * rows + r] = (vaddvq_s32(a0) as f32) * (s0 * ws);
-            out[(t + 1) * rows + r] = (vaddvq_s32(a1) as f32) * (s1 * ws);
-            out[(t + 2) * rows + r] = (vaddvq_s32(a2) as f32) * (s2 * ws);
-            out[(t + 3) * rows + r] = (vaddvq_s32(a3) as f32) * (s3 * ws);
+            *out.add(t * out_stride + r) = (vaddvq_s32(a0) as f32) * (s0 * ws);
+            *out.add((t + 1) * out_stride + r) = (vaddvq_s32(a1) as f32) * (s1 * ws);
+            *out.add((t + 2) * out_stride + r) = (vaddvq_s32(a2) as f32) * (s2 * ws);
+            *out.add((t + 3) * out_stride + r) = (vaddvq_s32(a3) as f32) * (s3 * ws);
         }
         t += 4;
     }
@@ -2290,7 +2424,7 @@ unsafe fn q8_matmul_neon_dotprod(
                 acc = vdotq_s32(acc, vld1q_s8(xr.add(k + 16)), vld1q_s8(wr.add(k + 16)));
                 k += 32;
             }
-            out[t * rows + r] = (vaddvq_s32(acc) as f32) * (xs * w_scales[r]);
+            *out.add(t * out_stride + r) = (vaddvq_s32(acc) as f32) * (xs * w_scales[r]);
         }
         t += 1;
     }
@@ -2308,7 +2442,8 @@ unsafe fn q8_group32_matmul_neon(
     x_q: &[i8],
     w_scales: &[f32],
     w_data: &[i8],
-    out: &mut [f32],
+    out: *mut f32,
+    out_stride: usize,
 ) {
     use std::arch::aarch64::*;
     let mut t = 0usize;
@@ -2336,10 +2471,10 @@ unsafe fn q8_group32_matmul_neon(
                 a2 = vfmaq_f32(a2, vcvtq_f32_s32(dot32_i8_neon(x2.add(k), wr.add(k))), vdupq_n_f32(xs2[g] * wsg));
                 a3 = vfmaq_f32(a3, vcvtq_f32_s32(dot32_i8_neon(x3.add(k), wr.add(k))), vdupq_n_f32(xs3[g] * wsg));
             }
-            out[t * rows + r] = vaddvq_f32(a0);
-            out[(t + 1) * rows + r] = vaddvq_f32(a1);
-            out[(t + 2) * rows + r] = vaddvq_f32(a2);
-            out[(t + 3) * rows + r] = vaddvq_f32(a3);
+            *out.add(t * out_stride + r) = vaddvq_f32(a0);
+            *out.add((t + 1) * out_stride + r) = vaddvq_f32(a1);
+            *out.add((t + 2) * out_stride + r) = vaddvq_f32(a2);
+            *out.add((t + 3) * out_stride + r) = vaddvq_f32(a3);
         }
         t += 4;
     }
@@ -2354,7 +2489,7 @@ unsafe fn q8_group32_matmul_neon(
                 let k = g * 32;
                 acc = vfmaq_f32(acc, vcvtq_f32_s32(dot32_i8_neon(xr.add(k), wr.add(k))), vdupq_n_f32(xs[g] * ws[g]));
             }
-            out[t * rows + r] = vaddvq_f32(acc);
+            *out.add(t * out_stride + r) = vaddvq_f32(acc);
         }
         t += 1;
     }
@@ -2372,7 +2507,8 @@ unsafe fn q8_group32_matmul_neon_dotprod(
     x_q: &[i8],
     w_scales: &[f32],
     w_data: &[i8],
-    out: &mut [f32],
+    out: *mut f32,
+    out_stride: usize,
 ) {
     use std::arch::aarch64::*;
     let zero_i = vdupq_n_s32(0);
@@ -2422,14 +2558,14 @@ unsafe fn q8_group32_matmul_neon_dotprod(
                 a12 = vfmaq_f32(a12, vcvtq_f32_s32(vdotq_s32(vdotq_s32(zero_i, vx2l, vw1l), vx2h, vw1h)), vdupq_n_f32(xs2[g] * w1g));
                 a13 = vfmaq_f32(a13, vcvtq_f32_s32(vdotq_s32(vdotq_s32(zero_i, vx3l, vw1l), vx3h, vw1h)), vdupq_n_f32(xs3[g] * w1g));
             }
-            out[t * rows + r] = vaddvq_f32(a00);
-            out[(t + 1) * rows + r] = vaddvq_f32(a01);
-            out[(t + 2) * rows + r] = vaddvq_f32(a02);
-            out[(t + 3) * rows + r] = vaddvq_f32(a03);
-            out[t * rows + r + 1] = vaddvq_f32(a10);
-            out[(t + 1) * rows + r + 1] = vaddvq_f32(a11);
-            out[(t + 2) * rows + r + 1] = vaddvq_f32(a12);
-            out[(t + 3) * rows + r + 1] = vaddvq_f32(a13);
+            *out.add(t * out_stride + r) = vaddvq_f32(a00);
+            *out.add((t + 1) * out_stride + r) = vaddvq_f32(a01);
+            *out.add((t + 2) * out_stride + r) = vaddvq_f32(a02);
+            *out.add((t + 3) * out_stride + r) = vaddvq_f32(a03);
+            *out.add(t * out_stride + r + 1) = vaddvq_f32(a10);
+            *out.add((t + 1) * out_stride + r + 1) = vaddvq_f32(a11);
+            *out.add((t + 2) * out_stride + r + 1) = vaddvq_f32(a12);
+            *out.add((t + 3) * out_stride + r + 1) = vaddvq_f32(a13);
             r += 2;
         }
         while r < rows {
@@ -2448,10 +2584,10 @@ unsafe fn q8_group32_matmul_neon_dotprod(
                 a2 = vfmaq_f32(a2, vcvtq_f32_s32(vdotq_s32(vdotq_s32(zero_i, vld1q_s8(x2.add(k)), vwl), vld1q_s8(x2.add(k + 16)), vwh)), vdupq_n_f32(xs2[g] * wsg));
                 a3 = vfmaq_f32(a3, vcvtq_f32_s32(vdotq_s32(vdotq_s32(zero_i, vld1q_s8(x3.add(k)), vwl), vld1q_s8(x3.add(k + 16)), vwh)), vdupq_n_f32(xs3[g] * wsg));
             }
-            out[t * rows + r] = vaddvq_f32(a0);
-            out[(t + 1) * rows + r] = vaddvq_f32(a1);
-            out[(t + 2) * rows + r] = vaddvq_f32(a2);
-            out[(t + 3) * rows + r] = vaddvq_f32(a3);
+            *out.add(t * out_stride + r) = vaddvq_f32(a0);
+            *out.add((t + 1) * out_stride + r) = vaddvq_f32(a1);
+            *out.add((t + 2) * out_stride + r) = vaddvq_f32(a2);
+            *out.add((t + 3) * out_stride + r) = vaddvq_f32(a3);
             r += 1;
         }
         t += 4;
@@ -2482,10 +2618,10 @@ unsafe fn q8_group32_matmul_neon_dotprod(
                 a2 = vfmaq_f32(a2, vcvtq_f32_s32(vdotq_s32(vdotq_s32(zero_i, vxl, vld1q_s8(wr2.add(k))), vxh, vld1q_s8(wr2.add(k + 16)))), vdupq_n_f32(xsg * ws2[g]));
                 a3 = vfmaq_f32(a3, vcvtq_f32_s32(vdotq_s32(vdotq_s32(zero_i, vxl, vld1q_s8(wr3.add(k))), vxh, vld1q_s8(wr3.add(k + 16)))), vdupq_n_f32(xsg * ws3[g]));
             }
-            out[t * rows + r] = vaddvq_f32(a0);
-            out[t * rows + r + 1] = vaddvq_f32(a1);
-            out[t * rows + r + 2] = vaddvq_f32(a2);
-            out[t * rows + r + 3] = vaddvq_f32(a3);
+            *out.add(t * out_stride + r) = vaddvq_f32(a0);
+            *out.add(t * out_stride + r + 1) = vaddvq_f32(a1);
+            *out.add(t * out_stride + r + 2) = vaddvq_f32(a2);
+            *out.add(t * out_stride + r + 3) = vaddvq_f32(a3);
             r += 4;
         }
         while r < rows {
@@ -2497,7 +2633,7 @@ unsafe fn q8_group32_matmul_neon_dotprod(
                 let (vxl, vxh) = (vld1q_s8(xr.add(k)), vld1q_s8(xr.add(k + 16)));
                 acc = vfmaq_f32(acc, vcvtq_f32_s32(vdotq_s32(vdotq_s32(zero_i, vxl, vld1q_s8(wr.add(k))), vxh, vld1q_s8(wr.add(k + 16)))), vdupq_n_f32(xs[g] * ws[g]));
             }
-            out[t * rows + r] = vaddvq_f32(acc);
+            *out.add(t * out_stride + r) = vaddvq_f32(acc);
             r += 1;
         }
         t += 1;
@@ -2589,7 +2725,7 @@ impl<'a> CharLmSession<'a> {
         let new_depths = &self.depths[start..end];
         let mut x = self.lm.emb.gather(new_tokens);
         if let Some(proj) = &self.lm.proj_in {
-            x = proj.apply(x.view());
+            x = proj.apply(x.view(), self.lm.pool.as_ref());
         }
 
         let mut norm_buf = Array2::zeros((m, d_model));
@@ -2605,9 +2741,9 @@ impl<'a> CharLmSession<'a> {
                 return Err(err);
             }
             rms_norm_into(x.view(), &block.attn_norm, &mut norm_buf);
-            let mut q = block.wq.apply(norm_buf.view());
-            let mut k = block.wk.apply(norm_buf.view());
-            let v = block.wv.apply(norm_buf.view());
+            let mut q = block.wq.apply(norm_buf.view(), self.lm.pool.as_ref());
+            let mut k = block.wk.apply(norm_buf.view(), self.lm.pool.as_ref());
+            let v = block.wv.apply(norm_buf.view(), self.lm.pool.as_ref());
 
             self.lm.apply_rope_inplace(&mut q, new_depths, n_q);
             self.lm.apply_rope_inplace(&mut k, new_depths, n_kv);
@@ -2655,7 +2791,7 @@ impl<'a> CharLmSession<'a> {
                 }
             }
 
-            let proj_o = block.wo.apply(attn_out.view());
+            let proj_o = block.wo.apply(attn_out.view(), self.lm.pool.as_ref());
             x += &proj_o;
             if let Err(err) = gate.check() {
                 for prev in 0..=layer_idx {
@@ -2666,19 +2802,19 @@ impl<'a> CharLmSession<'a> {
             }
 
             rms_norm_into(x.view(), &block.ff_norm, &mut norm_buf);
-            let mut gate_buf = block.w_gate.apply(norm_buf.view());
-            let up = block.w_up.apply(norm_buf.view());
+            let mut gate_buf = block.w_gate.apply(norm_buf.view(), self.lm.pool.as_ref());
+            let up = block.w_up.apply(norm_buf.view(), self.lm.pool.as_ref());
             for (g, &u) in gate_buf.iter_mut().zip(up.iter()) {
                 let sig = 1.0 / (1.0 + (-*g).exp());
                 *g = (*g * sig) * u;
             }
-            let down = block.w_down.apply(gate_buf.view());
+            let down = block.w_down.apply(gate_buf.view(), self.lm.pool.as_ref());
             x += &down;
         }
 
         rms_norm_into(x.view(), &self.lm.final_norm, &mut norm_buf);
         let mut h = if let Some(proj) = &self.lm.proj_out {
-            proj.apply(norm_buf.view())
+            proj.apply(norm_buf.view(), self.lm.pool.as_ref())
         } else {
             norm_buf
         };
@@ -3736,7 +3872,7 @@ mod tests {
                 w_data[r * cols + k] = (((r * 53 + k * 29) % 255) as i32 - 127) as i8;
             }
         }
-        let fast = q8_matmul(x.view(), rows, cols, &w_scales, &w_data);
+        let fast = q8_matmul(x.view(), rows, cols, &w_scales, &w_data, None);
 
         // Reference scalar
         let mut x_q = vec![0_i8; n_tokens * cols];
@@ -3830,6 +3966,7 @@ mod tests {
             rope_cos,
             rope_sin,
             rope_max_pos,
+            pool: None,
         }
     }
 
@@ -3847,7 +3984,7 @@ mod tests {
                 .map(|i| 0.005 + ((i * 13) % 19) as f32 * 0.001)
                 .collect();
             let w_bias = compute_q8_group32_bias(rows, cols, &w_scales, &w_data).unwrap();
-            let fast = q8_group32_matmul(x.view(), rows, cols, &w_scales, &w_bias, &w_data);
+            let fast = q8_group32_matmul(x.view(), rows, cols, &w_scales, &w_bias, &w_data, None);
             // Reference scalar calculation using identical x quantization.
             let mut x_q = vec![0_i8; n_tokens * cols];
             let mut x_scales = vec![0.0_f32; n_tokens * groups];
@@ -3885,6 +4022,54 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn q8_parallel_matches_single_thread_bit_exact() {
+        let pool = MatmulPool::new(4).expect("4T pool created");
+        for &(n_tokens, rows, cols) in &[(8, 512, 256), (5, 277, 128)] {
+            let groups = cols / 32;
+            let x = Array2::from_shape_fn((n_tokens, cols), |(t, c)| {
+                (((t * 41 + c * 19) % 113) as f32 - 56.0) * 0.03
+            });
+            let w_data: Vec<i8> = (0..rows * cols)
+                .map(|i| (((i * 31 + 7) % 255) as i32 - 127) as i8)
+                .collect();
+            let w_scales_row: Vec<f32> = (0..rows)
+                .map(|i| 0.004 + ((i * 11) % 23) as f32 * 0.001)
+                .collect();
+            let w_scales_g32: Vec<f32> = (0..rows * groups)
+                .map(|i| 0.005 + ((i * 13) % 19) as f32 * 0.001)
+                .collect();
+            let w_bias = compute_q8_group32_bias(rows, cols, &w_scales_g32, &w_data).unwrap();
+
+            let q8_1t = q8_matmul(x.view(), rows, cols, &w_scales_row, &w_data, None);
+            let q8_4t = q8_matmul(x.view(), rows, cols, &w_scales_row, &w_data, Some(&pool));
+            assert_eq!(q8_1t, q8_4t, "q8_matmul 4T must be bit-exact with 1T");
+
+            let g32_1t = q8_group32_matmul(
+                x.view(),
+                rows,
+                cols,
+                &w_scales_g32,
+                &w_bias,
+                &w_data,
+                None,
+            );
+            let g32_4t = q8_group32_matmul(
+                x.view(),
+                rows,
+                cols,
+                &w_scales_g32,
+                &w_bias,
+                &w_data,
+                Some(&pool),
+            );
+            assert_eq!(
+                g32_1t, g32_4t,
+                "q8_group32_matmul 4T must be bit-exact with 1T"
+            );
         }
     }
 
