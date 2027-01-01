@@ -14,11 +14,14 @@ or a launcher that execs it (platforms/macos/kaeru-macos-engine.sh).
 
 Passes when, in order:
   1. the engine prints its `ready` line with `status.engine == "kaeru_v2"`
-     (libllama loaded with every required symbol, model and lexicon opened);
+     (libllama or Pure Rust v2 model and lexicon opened);
   2. typing `kyouhaiitenki`, Space (convert) and Enter commits exactly `今日はいい天気`.
      Exact text, not just "some kanji": the lexicon lattice alone also yields kanji
      (e.g. `今日配意天気` when libllama returns meaningless logits).
   3. the conversion reports successful neural decoding within the deadline.
+With `--lexical-only` (used only by the v0.3.6 updater bridge before a v0.4.0 model is downloaded):
+  1. the engine prints `ready` with `status.engine == "sample_dictionary"`;
+  2. typing `nihongo`, Space and Enter commits exactly `日本語` and exits 0 on `shutdown`.
 Exit 0 on pass, 1 on any failure, with a message saying what failed and what to do.
 """
 import io

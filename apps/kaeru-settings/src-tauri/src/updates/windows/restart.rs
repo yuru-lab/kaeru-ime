@@ -63,7 +63,7 @@ pub(super) fn probe(version: &str) -> Result<(), String> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         let selected = assets(root, dir)?;
-        let Some(mode) = select_probe_mode(root, &selected) else {
+        let Some(mode) = select_probe_mode(root, &selected, version) else {
             return Ok(false);
         };
         fs::remove_file(dir.join("output"))?;
@@ -192,7 +192,7 @@ fn readiness_requires_the_committed_conversion() {
     );
     let report = |rows: &[serde_json::Value]| {
         rows.iter()
-            .map(Value::to_string)
+            .map(serde_json::Value::to_string)
             .collect::<Vec<_>>()
             .join("\n")
     };

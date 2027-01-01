@@ -165,3 +165,47 @@ class PublicationTests(unittest.TestCase):
             file.unlink()
             with self.assertRaises(FileNotFoundError):
                 verify_reports(path, "test", BASELINE)
+
+
+class SmokeLexicalTests(unittest.TestCase):
+    def test_lexical_only_mode_verifies_engine_name_and_committed_nihongo(self):
+        import subprocess
+        smoke = Path(__file__).resolve().parents[1] / "scripts/smoke-engine.py"
+        stub = """
+import json, sys
+engine_name, candidate = sys.argv[1], sys.argv[2]
+print(json.dumps({"type": "ready", "protocol": "kaeru-ibus-stdio-v1", "status": {"engine": engine_name}}), flush=True)
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    t = msg["type"]
+    ctx = msg.get("context_id", "smoke")
+    if t == "shutdown":
+        print(json.dumps({"type": "shutdown"}), flush=True)
+        break
+    if t in ("focus_in", "focus_out"):
+        print(json.dumps({"context_id": ctx, "handled": True}), flush=True)
+    elif t == "applied":
+        print(json.dumps({"accepted": True}), flush=True)
+    elif t == "ime_key_event":
+        k = msg["key"]
+        if k["kind"] == "char":
+            print(json.dumps({"context_id": ctx, "handled": True}), flush=True)
+        elif k["kind"] == "space":
+            print(json.dumps({"context_id": ctx, "handled": True, "lookup": {"candidates": [candidate]}}), flush=True)
+        elif k["kind"] == "enter":
+            print(json.dumps({"context_id": ctx, "handled": True, "commit_text": candidate, "commit_id": 1}), flush=True)
+"""
+        run_probe = lambda eng, cand: subprocess.run(
+            [sys.executable, str(smoke), "--timeout", "10", "--lexical-only", "--",
+             sys.executable, "-c", stub, eng, cand],
+            capture_output=True, text=True, check=False,
+        )
+        ok = run_probe("sample_dictionary", "日本語")
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("PASS: engine=sample_dictionary", ok.stdout)
+
+        wrong_engine = run_probe("kaeru_v2", "日本語")
+        self.assertNotEqual(wrong_engine.returncode, 0)
+
+        wrong_text = run_probe("sample_dictionary", "日本誤")
+        self.assertNotEqual(wrong_text.returncode, 0)

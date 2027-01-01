@@ -709,11 +709,35 @@ fn probe(root: &Path, state: &Installed) -> Result<(), String> {
         &state.version,
     )
 }
+pub(super) fn is_v2_target(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 4, 0))
+}
+
+fn has_klex_magic(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    use std::io::Read;
+    f.read_exact(&mut magic).is_ok() && &magic == b"KRUVOC01"
+}
+
+fn has_orphan_ggml(lib: &Path) -> bool {
+    fs::read_dir(lib).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                n.starts_with("libggml") && (n.ends_with(".so") || n.contains(".so."))
+            })
+        })
+    })
+}
+
 pub(super) fn probe_args(
     ime: &Path,
     lib: &Path,
     lexicon: &Path,
     model: &Path,
+    version: &str,
 ) -> Result<Vec<std::ffi::OsString>, String> {
     const FAILED: &str = "新しい版の起動と変換を確認できませんでした。";
     let mut args: Vec<std::ffi::OsString> = vec!["-E".into(), "-s".into(), "smoke.py".into()];
@@ -732,7 +756,10 @@ pub(super) fn probe_args(
         ]);
         return Ok(args);
     }
-    if !lexicon.join("vocab_trie.klex").is_file() {
+    if !is_v2_target(version)
+        || has_orphan_ggml(lib)
+        || !has_klex_magic(&lexicon.join("vocab_trie.klex"))
+    {
         return Err(FAILED.into());
     }
     let v2_dir = model.parent().map(|d| d.join("kaeru-v2-20m"));
@@ -776,6 +803,7 @@ pub(super) fn probe_tree(
         cmd.current_dir(profile)
             .env_remove("KAERU_IME_CONFIG")
             .env_remove("PYTHONPATH")
+            .env_remove("LD_LIBRARY_PATH")
             .env("HOME", profile)
             .env("XDG_DATA_HOME", profile)
             .env("XDG_CONFIG_HOME", profile)
@@ -812,7 +840,7 @@ pub(super) fn probe_tree(
         include_str!("../../../../../scripts/smoke-engine.py"),
     )
     .map_err(disk)?;
-    let args = probe_args(&ime, lib, lexicon, model)?;
+    let args = probe_args(&ime, lib, lexicon, model, version)?;
     let result = isolated(Path::new("/usr/bin/python3"))
         .args(args)
         .stdout(Stdio::null())

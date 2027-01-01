@@ -309,6 +309,37 @@ fn accepts_pure_rust_archive_without_libllama_while_requiring_core_executables()
             "archive missing {missing} must be rejected"
         );
     }
+
+    // Shipping libggml without libllama.so must still be rejected.
+    let mut tar = Builder::new(GzEncoder::new(
+        tempfile::tempfile().unwrap(),
+        Compression::fast(),
+    ));
+    for (name, kind) in [
+        ("", EntryType::Directory),
+        ("bin", EntryType::Directory),
+        ("lib", EntryType::Directory),
+        ("bin/kaeru-ime", EntryType::Regular),
+        ("bin/kaeru-settings", EntryType::Regular),
+        ("kaeru-ibus.sh", EntryType::Regular),
+        ("install.sh", EntryType::Regular),
+        ("lib/libggml.so.0", EntryType::Regular),
+    ] {
+        let mut header = Header::new_gnu();
+        let full = format!("kaeru-ime-linux-x64/{name}");
+        header.as_mut_bytes()[..full.len()].copy_from_slice(full.as_bytes());
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_entry_type(kind);
+        header.set_cksum();
+        tar.append(&header, io::empty()).unwrap();
+    }
+    let mut orphan_ggml = tar.into_inner().unwrap().finish().unwrap();
+    orphan_ggml.rewind().unwrap();
+    assert!(
+        extract(&mut orphan_ggml, &dir.path().join("orphan-ggml")).is_err(),
+        "archive with libggml but no libllama.so must be rejected"
+    );
 }
 
 #[test]

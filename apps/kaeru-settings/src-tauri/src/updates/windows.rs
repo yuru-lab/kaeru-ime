@@ -42,15 +42,29 @@ fn executable_names(version: &str) -> &'static [&'static str] {
     }
 }
 
+fn is_v2_target(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 4, 0))
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
-fn select_probe_mode(root: &Path, selected: &Assets) -> Option<ProbeMode> {
+fn has_klex_magic(path: &Path) -> bool {
+    use io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && &magic == b"KRUVOC01"
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn select_probe_mode(root: &Path, selected: &Assets, version: &str) -> Option<ProbeMode> {
     if root.join("llama.dll").symlink_metadata().is_ok() {
         return Some(ProbeMode::Legacy {
             model: selected.model.clone()?,
             lexicon: selected.lexicon.clone(),
         });
     }
-    if !selected.lexicon.join("vocab_trie.klex").is_file() {
+    if !is_v2_target(version) || !has_klex_magic(&selected.lexicon.join("vocab_trie.klex")) {
         return None;
     }
     if let Some(dir) = selected
@@ -364,33 +378,50 @@ mod tests {
             model_dir: None,
             lexicon: lex.clone(),
         };
-        assert!(select_probe_mode(root, &assets).is_none());
+        // Missing or corrupt vocab_trie.klex fails closed on v0.4.0.
+        assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
+        fs::write(lex.join("vocab_trie.klex"), "BADMAGIC").unwrap();
+        assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
 
-        fs::write(lex.join("vocab_trie.klex"), "lex").unwrap();
-        assert!(matches!(
-            select_probe_mode(root, &assets),
-            Some(ProbeMode::LexicalBridge)
-        ));
+        // Valid KRUVOC01 lexicon: legacy < 0.4.0 without llama.dll fails closed.
+        fs::write(lex.join("vocab_trie.klex"), b"KRUVOC01payload").unwrap();
+        assert_eq!(select_probe_mode(root, &assets, "0.3.7"), None);
 
+        // Partial kaeru-v2-20m (only explorer.k3) falls back to lexical bridge.
         let v2 = root.join("models/kaeru-v2-20m");
         fs::create_dir_all(&v2).unwrap();
         fs::write(v2.join("explorer.k3"), "e").unwrap();
-        fs::write(v2.join("charlm.kclm"), "c").unwrap();
         assets.model_dir = Some(v2.clone());
         assert_eq!(
-            select_probe_mode(root, &assets),
+            select_probe_mode(root, &assets, "0.4.0"),
+            Some(ProbeMode::LexicalBridge)
+        );
+
+        // Complete kaeru-v2-20m runs --model-dir neural probe.
+        fs::write(v2.join("charlm.kclm"), "c").unwrap();
+        assert_eq!(
+            select_probe_mode(root, &assets, "0.4.0"),
             Some(ProbeMode::PureRustV2 {
                 model_dir: v2,
                 lexicon: lex.clone(),
             })
         );
 
+        // Dangling llama.dll symlink (unix test) does not fall through to Pure Rust v2.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing.dll", root.join("llama.dll")).unwrap();
+            assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
+            fs::remove_file(root.join("llama.dll")).unwrap();
+        }
+
+        // Legacy build with llama.dll requires model path.
         fs::write(root.join("llama.dll"), "dll").unwrap();
-        assert_eq!(select_probe_mode(root, &assets), None);
+        assert_eq!(select_probe_mode(root, &assets, "0.3.6"), None);
         let gguf = root.join("models/kaeru-large-Q5_K_M.gguf");
         assets.model = Some(gguf.clone());
         assert_eq!(
-            select_probe_mode(root, &assets),
+            select_probe_mode(root, &assets, "0.3.6"),
             Some(ProbeMode::Legacy {
                 model: gguf,
                 lexicon: lex,

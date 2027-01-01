@@ -236,11 +236,13 @@ view. During Applying, reserve room for both probes, release the target share
 before switching, and keep rollback workspace until the decision. The isolated
 Settings probe uses a synthetic profile and signals readiness only after
 rendering. A separate engine probe loads the packaged library, lexicon and
-local model and verifies a known conversion. For a Pure Rust v2 target archive
-without `lib/libllama.so`, the probe requires the packaged `vocab_trie.klex`
-and runs neural verification when `models/kaeru-v2-20m/{explorer.k3,charlm.kclm}`
-is already present, or an isolated `--lexical-only` conversion probe
-(`--demo-rules`) before the new model is downloaded. A running IBus daemon re-enters
+local model and verifies a known conversion. For a `0.4.0+` Pure Rust v2 target
+archive without `lib/libllama.so` (and with no orphan `lib/libggml*.so*`), the
+probe verifies the `KRUVOC01` header on `vocab_trie.klex` (without validating
+full lexicon contents) and runs neural verification when
+`models/kaeru-v2-20m/{explorer.k3,charlm.kclm}` is already present, or an
+isolated `--lexical-only` conversion probe (`--demo-rules`, `nihongo` → `日本語`)
+before the new model is downloaded. A running IBus daemon re-enters
 the launcher on retirement. Settings checks its generation marker on relaunch.
 Idle installations stay idle until the next IBus launch.
 

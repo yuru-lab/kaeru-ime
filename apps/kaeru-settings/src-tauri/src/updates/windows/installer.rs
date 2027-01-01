@@ -89,6 +89,7 @@ pub(super) fn unpack(source: &Path, dest: &Path, version: &str) -> io::Result<()
         .any(|n| n.starts_with("ggml") && n.ends_with(".dll") && !n.contains('/'));
     if !REQUIRED.iter().all(|file| dest.join(file).is_file())
         || has_llama != has_ggml
+        || (!has_llama && !super::is_v2_target(version))
         || dest.join("version.txt").metadata()?.len() > 64
         || fs::read_to_string(dest.join("version.txt"))?.trim() != version
     {

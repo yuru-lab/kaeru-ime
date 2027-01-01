@@ -121,13 +121,20 @@ Publish a protected receipt alongside the retained directory before opening
 the gate. Resume incomplete publication from the terminal journal. A missing
 directory with a surviving receipt cannot authorize bootstrap.
 
-Setup uses a silent update mode. ZIP validates archive members (requiring `llama.dll` and `ggml*.dll` as a matched pair: both present for legacy builds, both absent for Pure Rust v2 builds) before using a
+Setup uses a silent update mode. ZIP validates archive members (requiring `llama.dll` and `ggml*.dll` as a matched pair: both present for `< 0.4.0` legacy builds, and both absent allowed only for `0.4.0+` Pure Rust v2 builds) before using a
 dedicated script mode. Both skip normal launches, model operations, language
 preferences and per-user setup. Target health checks accept a protected
-`kaeru-updater.exe` or `worker.exe` matching installed `kaeru-settings.exe`,
-and Pure Rust v2 targets without `llama.dll` verify `vocab_trie.klex` plus
-`--model-dir` when `kaeru-v2-20m` is present or an isolated lexical conversion
-probe before the new model is downloaded. A busy DLL blocks the update. Never assume an
+`kaeru-updater.exe` or `worker.exe` matching installed `kaeru-settings.exe`.
+For `0.4.0+` in-place upgrades, both Setup (`[InstallDelete]`) and ZIP
+(`install-tsf.ps1 -UpdateOnly`) installers must remove stale root-level
+`llama.dll` and `ggml*.dll` from `C:\ProgramData\KaeruIME`, and
+`start-kaeru-server.ps1` must emit `lexicon` (plus optional `model_dir`) for
+`-ProbeAssets` and start serving `\\.\pipe\kaeru-ime-v2` within 45 seconds even
+before `kaeru-v2-20m` is downloaded. Pure Rust v2 targets without `llama.dll`
+verify the `KRUVOC01` header on `vocab_trie.klex` (without validating full
+lexicon contents) plus `--model-dir` when `kaeru-v2-20m` is present, or an
+isolated lexical conversion probe (`--demo-rules`, `nihongo` → `日本語`) before
+the new model is downloaded. A busy DLL blocks the update. Never assume an
 installer has stopped after a communication failure. If a crash leaves the gate closed, run the original version's
 `C:\Program Files\KaeruIME Updater\<version>\worker.exe --kaeru-windows-recover`
 as the desktop user. Authorization is required. Recovery derives its plan
