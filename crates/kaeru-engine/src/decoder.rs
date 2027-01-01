@@ -1851,7 +1851,10 @@ impl ConversionEngine {
         let is_kanji_ideograph = |c: char| {
             matches!(
                 c,
-                '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}' | '\u{F900}'..='\u{FAFF}'
+                '\u{4E00}'..='\u{9FFF}'
+                    | '\u{3400}'..='\u{4DBF}'
+                    | '\u{F900}'..='\u{FAFF}'
+                    | '\u{20000}'..='\u{2FA1F}'
             )
         };
         // Vocab-normalized reading-priority step (`n_vocab / 24 = 8192 / 24 ≈ 341`),
