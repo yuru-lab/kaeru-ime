@@ -1,9 +1,9 @@
 //! BiGRU reading encoder and attention refinement block for the Pure Rust v2 Explorer.
 use super::{
-    weights::{Linear, Matrix, Norm, Weights},
+    weights::{ExplorerEmbedding, Linear, Matrix, Norm, Weights},
     InferenceGate, NeuralError,
 };
-use ndarray::{s, Array1, ArrayView2, Axis};
+use ndarray::{s, Array1, ArrayView2};
 
 struct Gru {
     input: Linear,
@@ -110,14 +110,14 @@ impl Encoder {
 
     pub fn encode(
         &self,
-        embedding: &Matrix,
+        embedding: &ExplorerEmbedding,
         ids: &[usize],
         gate: &InferenceGate,
     ) -> Result<Matrix, NeuralError> {
         gate.check()?;
         let width = self.gru_width;
         let len = ids.len();
-        let x = embedding.select(Axis(0), ids);
+        let x = embedding.gather(ids);
         let mut lower = Matrix::zeros((len, 2 * width));
         self.layers[0][0].run(x.view(), false, &mut lower);
         gate.check()?;

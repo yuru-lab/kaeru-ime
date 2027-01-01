@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/kaeru-engine", "apps/kaeru-settings/src-tauri"]
+members = [".", "crates/kaeru-engine", "crates/kaeru-engine-ffi", "apps/kaeru-settings/src-tauri"]
 resolver = "2"
 
 [package]

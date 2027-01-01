@@ -20,7 +20,6 @@ const DEFAULT_JOYO_TSV: &str = include_str!("../../../data/joyo_kanji.tsv");
 #[derive(Clone, Debug, Default)]
 pub struct TankanjiIndex {
     by_reading_ranked: HashMap<String, Vec<(u8, char)>>,
-    readings_by_kanji: HashMap<char, Vec<String>>,
     joyo_by_reading: HashMap<String, Vec<char>>,
 }
 
@@ -30,18 +29,13 @@ impl TankanjiIndex {
     /// Shinjitai↔Kyujitai/Itaiji propagation from `data/itaiji_variants.tsv`.
     pub fn from_kanji_table(table: &KanjiReadingsTable) -> Self {
         let mut buckets: HashMap<String, Vec<(usize, char)>> = HashMap::new();
-        let mut readings_by_kanji: HashMap<char, Vec<String>> = HashMap::new();
 
         table.for_each_single(|ch, rank, rd| {
             let norm = normalize_hiragana(rd);
             if norm.is_empty() || norm.chars().count() > 8 {
                 return;
             }
-            buckets.entry(norm.clone()).or_default().push((rank, ch));
-            let rlist = readings_by_kanji.entry(ch).or_default();
-            if !rlist.contains(&norm) {
-                rlist.push(norm);
-            }
+            buckets.entry(norm).or_default().push((rank, ch));
         });
 
         let mut by_reading_ranked: HashMap<String, Vec<(u8, char)>> =
@@ -54,6 +48,7 @@ impl TankanjiIndex {
                     ranked.push((rank.min(255) as u8, ch));
                 }
             }
+            ranked.shrink_to_fit();
             by_reading_ranked.insert(rd, ranked);
         }
 
@@ -79,10 +74,12 @@ impl TankanjiIndex {
                 }
             }
         }
+        for v in joyo_by_reading.values_mut() {
+            v.shrink_to_fit();
+        }
 
         let mut idx = Self {
             by_reading_ranked,
-            readings_by_kanji,
             joyo_by_reading,
         };
         idx.extend_variants_tsv(DEFAULT_ITAIJI_TSV);
@@ -93,6 +90,8 @@ impl TankanjiIndex {
     /// - `base_char<TAB>v1,v2,...`: propagates EVERY reading of `base_char` to `v1,v2,...`
     /// - `@reading<TAB>c1,c2,...`: attaches direct readings for standalone rare kanji
     pub fn extend_variants_tsv(&mut self, raw: &str) {
+        let mut direct_rules: Vec<(String, Vec<char>)> = Vec::new();
+        let mut variant_rules: Vec<(char, Vec<char>)> = Vec::new();
         for line in raw.trim_start_matches('\u{feff}').lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -118,29 +117,49 @@ impl TankanjiIndex {
             if let Some(rd_raw) = key_col.strip_prefix('@') {
                 let rd = normalize_hiragana(rd_raw);
                 if !rd.is_empty() {
-                    let rlist = self.by_reading_ranked.entry(rd).or_default();
-                    for ch in variants {
-                        if !rlist.iter().any(|&(_, c)| c == ch) {
-                            rlist.push((1, ch));
-                        }
-                    }
+                    direct_rules.push((rd, variants));
                 }
             } else if let Some(base_ch) = key_col.chars().next() {
-                if let Some(rds) = self.readings_by_kanji.get(&base_ch) {
-                    for rd in rds {
+                variant_rules.push((base_ch, variants));
+            }
+        }
+
+        // Snapshot pre-itaiji base readings only for referenced base characters (non-transitive,
+        // avoiding a persistent 80k-node `readings_by_kanji` map in RAM).
+        if !variant_rules.is_empty() {
+            let mut needed_bases: HashMap<char, Vec<(String, u8)>> =
+                HashMap::with_capacity(variant_rules.len());
+            for &(base_ch, _) in &variant_rules {
+                needed_bases.entry(base_ch).or_default();
+            }
+            for (rd, rlist) in &self.by_reading_ranked {
+                for &(rank, ch) in rlist {
+                    if let Some(hits) = needed_bases.get_mut(&ch) {
+                        hits.push((rd.clone(), rank));
+                    }
+                }
+            }
+            for (base_ch, variants) in variant_rules {
+                if let Some(hits) = needed_bases.get(&base_ch) {
+                    for (rd, base_rank) in hits {
                         let Some(rlist) = self.by_reading_ranked.get_mut(rd) else {
                             continue;
                         };
-                        let base_rank = rlist
-                            .iter()
-                            .find(|&&(_, c)| c == base_ch)
-                            .map_or(2, |&(r, _)| r);
                         for &ch in &variants {
                             if !rlist.iter().any(|&(_, c)| c == ch) {
                                 rlist.push((base_rank.saturating_add(1), ch));
                             }
                         }
                     }
+                }
+            }
+        }
+
+        for (rd, variants) in direct_rules {
+            let rlist = self.by_reading_ranked.entry(rd).or_default();
+            for ch in variants {
+                if !rlist.iter().any(|&(_, c)| c == ch) {
+                    rlist.push((1, ch));
                 }
             }
         }

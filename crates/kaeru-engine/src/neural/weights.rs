@@ -8,8 +8,140 @@ const MAX_TENSOR_ELEMENTS: usize = 64 * 1024 * 1024;
 pub(super) type Matrix = Array2<f32>;
 pub(super) type Vocab = HashMap<char, usize>;
 
+pub(super) enum ExplorerEmbedding {
+    F32(Matrix),
+    Q8 {
+        rows: usize,
+        cols: usize,
+        scales: Vec<f32>,
+        data: Vec<i8>,
+    },
+}
+
+impl ExplorerEmbedding {
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        match self {
+            Self::F32(m) => m.ncols(),
+            Self::Q8 { cols, .. } => *cols,
+        }
+    }
+
+    pub fn gather(&self, ids: &[usize]) -> Matrix {
+        let cols = self.ncols();
+        let mut out = Matrix::zeros((ids.len(), cols));
+        match self {
+            Self::F32(m) => {
+                for (i, &id) in ids.iter().enumerate() {
+                    out.row_mut(i).assign(&m.row(id));
+                }
+            }
+            Self::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            } => {
+                let dst = out.as_slice_mut().unwrap();
+                for (i, &id) in ids.iter().enumerate() {
+                    let r = id.min(rows - 1);
+                    let sc = scales[r];
+                    let src = &data[r * cols..(r + 1) * cols];
+                    let row = &mut dst[i * cols..(i + 1) * cols];
+                    for (d, &q) in row.iter_mut().zip(src) {
+                        *d = (q as f32) * sc;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn add_row_into(&self, id: usize, dst: &mut [f32]) {
+        match self {
+            Self::F32(m) => {
+                let row = m.row(id);
+                for (d, &v) in dst.iter_mut().zip(row.iter()) {
+                    *d += v;
+                }
+            }
+            Self::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            } => {
+                let r = id.min(rows - 1);
+                let sc = scales[r];
+                let src = &data[r * cols..(r + 1) * cols];
+                for (d, &q) in dst.iter_mut().zip(src) {
+                    *d += (q as f32) * sc;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn write_row(&self, id: usize, dst: &mut [f32]) {
+        match self {
+            Self::F32(m) => {
+                let row = m.row(id);
+                for (d, &v) in dst.iter_mut().zip(row.iter()) {
+                    *d = v;
+                }
+            }
+            Self::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            } => {
+                let r = id.min(rows - 1);
+                let sc = scales[r];
+                let src = &data[r * cols..(r + 1) * cols];
+                for (d, &q) in dst.iter_mut().zip(src) {
+                    *d = (q as f32) * sc;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn dot_row(&self, id: usize, v: &[f32]) -> f32 {
+        match self {
+            Self::F32(m) => m
+                .row(id)
+                .iter()
+                .zip(v.iter())
+                .map(|(&a, &b)| a * b)
+                .sum(),
+            Self::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            } => {
+                let r = id.min(rows - 1);
+                let sc = scales[r];
+                let src = &data[r * cols..(r + 1) * cols];
+                let mut acc = 0.0_f32;
+                for (&q, &x) in src.iter().zip(v.iter()) {
+                    acc += (q as f32) * x;
+                }
+                acc * sc
+            }
+        }
+    }
+}
+
+enum RawWeight {
+    F32(Vec<f32>),
+    Q8 { scales: Vec<f32>, data: Vec<i8> },
+}
+
 pub(super) struct Weights {
-    tensors: HashMap<String, (Vec<usize>, Vec<f32>)>,
+    tensors: HashMap<String, (Vec<usize>, RawWeight)>,
     pub gru_width: usize,
     pub d_emb: usize,
     pub d_blk: usize,
@@ -109,11 +241,16 @@ impl Weights {
                         .checked_mul(4)
                         .ok_or_else(|| format!("Byte size overflow for {name}"))?;
                     let buf = read_exact_chunked(&mut r, bytes, &format!("f32 tensor {name}"))?;
-                    buf.as_chunks::<4>()
+                    let vec: Vec<f32> = buf
+                        .as_chunks::<4>()
                         .0
                         .iter()
                         .map(|&c| f32::from_le_bytes(c))
-                        .collect::<Vec<f32>>()
+                        .collect();
+                    if !vec.iter().all(|x| x.is_finite()) {
+                        return Err(format!("Non-finite explorer tensor {name}"));
+                    }
+                    RawWeight::F32(vec)
                 }
                 "q8" => {
                     if shape.len() != 2 {
@@ -130,20 +267,28 @@ impl Weights {
                         .iter()
                         .map(|&c| f32::from_le_bytes(c))
                         .collect();
-                    let qbuf = read_exact_chunked(&mut r, rows * cols, &format!("q8 data {name}"))?;
-                    let mut out = Vec::with_capacity(rows * cols);
-                    for (ri, &sc) in scales.iter().enumerate() {
-                        let row = &qbuf[ri * cols..(ri + 1) * cols];
-                        for &b in row {
-                            out.push((b as i8 as f32) * sc);
-                        }
+                    if !scales.iter().all(|&s| (128.0_f32 * s).is_finite()) {
+                        return Err(format!("Non-finite q8 scales in explorer tensor {name}"));
                     }
-                    out
+                    let qbuf = read_exact_chunked(&mut r, rows * cols, &format!("q8 data {name}"))?;
+                    if name == "base.base.emb.weight" {
+                        let data: Vec<i8> = qbuf.into_iter().map(|b| b as i8).collect();
+                        RawWeight::Q8 { scales, data }
+                    } else {
+                        let mut out = Vec::with_capacity(rows * cols);
+                        for (ri, &sc) in scales.iter().enumerate() {
+                            let row = &qbuf[ri * cols..(ri + 1) * cols];
+                            for &b in row {
+                                out.push((b as i8 as f32) * sc);
+                            }
+                        }
+                        RawWeight::F32(out)
+                    }
                 }
                 other => return Err(format!("Unknown explorer dtype {other:?} for {name}")),
             };
-            if !values.iter().all(|x| x.is_finite()) || tensors.contains_key(&name) {
-                return Err(format!("Non-finite or duplicate explorer tensor {name}"));
+            if tensors.contains_key(&name) {
+                return Err(format!("Duplicate explorer tensor {name}"));
             }
             tensors.insert(name, (shape, values));
         }
@@ -167,14 +312,49 @@ impl Weights {
     }
 
     fn take(&mut self, name: &str, expected: &[usize]) -> Result<Vec<f32>, String> {
-        let (shape, data) = self
+        let (shape, raw) = self
             .tensors
             .remove(name)
             .ok_or_else(|| format!("Missing explorer tensor {name}"))?;
         if shape != expected {
             return Err(format!("{name} has shape {shape:?}, expected {expected:?}"));
         }
-        Ok(data)
+        match raw {
+            RawWeight::F32(data) => Ok(data),
+            RawWeight::Q8 { scales, data } => {
+                let rows = expected[0];
+                let cols = expected[1];
+                let mut out = Vec::with_capacity(rows * cols);
+                for (ri, &sc) in scales.iter().enumerate() {
+                    let row = &data[ri * cols..(ri + 1) * cols];
+                    for &q in row {
+                        out.push((q as f32) * sc);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn embedding(&mut self, name: &str, rows: usize, cols: usize) -> Result<ExplorerEmbedding, String> {
+        let (shape, raw) = self
+            .tensors
+            .remove(name)
+            .ok_or_else(|| format!("Missing explorer tensor {name}"))?;
+        if shape != [rows, cols] {
+            return Err(format!("{name} has shape {shape:?}, expected [{rows}, {cols}]"));
+        }
+        match raw {
+            RawWeight::F32(data) => Ok(ExplorerEmbedding::F32(
+                Matrix::from_shape_vec((rows, cols), data).map_err(|e| e.to_string())?,
+            )),
+            RawWeight::Q8 { scales, data } => Ok(ExplorerEmbedding::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            }),
+        }
     }
 
     pub fn scalar(&mut self, name: &str) -> Result<f32, String> {
