@@ -737,6 +737,8 @@ impl ConversionPipelineFsm {
             if matches!(rw.source.as_ref(), "delegate_calc" | "delegate_number") {
                 rw.score = top_score + 1.0 - (idx as f32) * 0.05;
                 ctx.pool.push(CandidateLayer::ExplicitDelegate, rw);
+            } else if rw.source == "symbol" {
+                ctx.pool.push(CandidateLayer::ContextualAltsAndRewrites, rw);
             } else {
                 front_rewrites.push(rw);
             }

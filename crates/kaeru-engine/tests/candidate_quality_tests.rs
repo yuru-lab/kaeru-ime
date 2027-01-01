@@ -427,4 +427,59 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
         c_phrase.iter().any(|x| x == "スペースを2回") && c_phrase.len() >= 6,
         "`すぺーすをにかい` must offer `スペースを2回` and rich candidates, got {c_phrase:?}"
     );
+
+    // 11. High-cost bare 1-kanji verb stems and symbols must never hijack standalone word Rank #1-#2
+    let c_kaeru = conv(&mut eng, "", "かえる");
+    assert_ne!(
+        c_kaeru[0], "入",
+        "`かえる` must NOT be hijacked by high-cost bare kanji `入`, got {c_kaeru:?}"
+    );
+    assert!(
+        c_kaeru.iter().take(4).any(|x| x == "変える" || x == "帰る" || x == "返る"),
+        "`かえる` must offer everyday verbs in Top-4, got {c_kaeru:?}"
+    );
+    let c_utsu = conv(&mut eng, "", "うつ");
+    assert_ne!(
+        c_utsu[0], "映",
+        "`うつ` must NOT be hijacked by bare verb stem `映`, got {c_utsu:?}"
+    );
+    assert!(
+        c_utsu.iter().take(8).any(|x| x == "打つ") && c_utsu.iter().take(8).any(|x| x == "鬱"),
+        "`うつ` must offer both `打つ` and `鬱` in Top-8, got {c_utsu:?}"
+    );
+    let c_taishou = conv(&mut eng, "", "たいしょう");
+    assert!(
+        c_taishou.iter().take(3).all(|x| x != "㍽"),
+        "`たいしょう` must rank everyday homophones ahead of compatibility symbol `㍽`, got {c_taishou:?}"
+    );
+
+    // 12. Joyo 3+ kana single-kanji & 4-kana Itaiji variants must remain reachable in standalone lookup
+    let conv_wide = |e: &mut ConversionEngine, reading: &str| -> Vec<String> {
+        e.convert(&ConvertRequest {
+            reading: reading.to_string(),
+            left_context: String::new(),
+            raw_ascii: String::new(),
+            private: false,
+            max_candidates: 64,
+            budget_ms: 5000,
+            allow_typos: false,
+        })
+        .expect("convert ok")
+        .candidates
+        .into_iter()
+        .map(|c| c.text)
+        .collect()
+    };
+    let c_shou = conv_wide(&mut eng, "しょう");
+    for must in ["小", "正", "生", "勝"] {
+        assert!(
+            c_shou.iter().any(|x| x == must),
+            "`しょう` must retain Joyo single kanji `{must}`, got {c_shou:?}"
+        );
+    }
+    let c_watanabe = conv_wide(&mut eng, "わたなべ");
+    assert!(
+        c_watanabe.iter().any(|x| x == "邊"),
+        "`わたなべ` must retain 4-kana Itaiji variant `邊`, got {c_watanabe:?}"
+    );
 }

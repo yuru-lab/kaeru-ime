@@ -1691,16 +1691,18 @@ impl ConversionEngine {
         } else {
             HashSet::new()
         };
-        for item in exact_beams.iter().take(5) {
+        for (idx, item) in exact_beams.iter().take(5).enumerate() {
             // Skip bare single-kanji kun-yomi verb stems from `words.klex` (e.g. `はし -> 走`
-            // at cost 18299) that are not standalone entries in `vocab_trie`.
-            let is_unattested_single_kanji = norm_chars <= 3
-                && !exact_vocab.is_empty()
-                && item.text.chars().count() == 1
-                && item.text.chars().all(crate::reading_cursor::is_kanji)
-                && !exact_vocab.contains(&item.text);
+            // at cost 18299) and unattested 2-char compound splits (e.g. `はし -> は子`) that
+            // are not standalone entries in `vocab_trie`.
+            let is_unattested_for_homophone = !exact_vocab.is_empty()
+                && !exact_vocab.contains(&item.text)
+                && ((norm_chars <= 2 && idx > 0 && item.text != norm)
+                    || (norm_chars <= 3
+                        && item.text.chars().count() == 1
+                        && item.text.chars().all(crate::reading_cursor::is_kanji)));
             if !item.text.is_empty()
-                && !is_unattested_single_kanji
+                && !is_unattested_for_homophone
                 && !shortlist.contains(&item.text)
             {
                 shortlist.push(item.text.clone());

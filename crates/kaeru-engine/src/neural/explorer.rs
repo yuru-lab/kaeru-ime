@@ -368,6 +368,19 @@ impl Explorer {
                 .then_some((p.start, p.end, p0))
             })
             .collect();
+        let mut span_min_wcost: HashMap<(usize, usize), i64> = HashMap::new();
+        for p in &merged_e {
+            if p.end.saturating_sub(p.start) >= 2 {
+                span_min_wcost
+                    .entry((p.start, p.end))
+                    .and_modify(|cur| {
+                        if p.wcost < *cur {
+                            *cur = p.wcost;
+                        }
+                    })
+                    .or_insert(p.wcost);
+            }
+        }
         gate.check()?;
         let mut filtered_e = Vec::with_capacity(merged_e.len());
         let mut filtered_s = Vec::with_capacity(merged_s.len());
@@ -375,14 +388,24 @@ impl Explorer {
             if idx & 255 == 0 {
                 gate.check()?;
             }
-            let is_bare_okurigana_stem = (e.end - e.start) >= 2 && {
+            let span_len = e.end - e.start;
+            let single_kanji_cutoff = if span_len >= 3 { 13_000 } else { 15_500 };
+            let is_bare_or_high_cost_single_kanji = span_len >= 2 && {
                 let mut cs = e.surface.chars();
-                matches!(
-                    (cs.next(), cs.next()),
-                    (Some(c0), None) if okurigana_stems.contains(&(e.start, e.end, c0))
-                )
+                match (cs.next(), cs.next()) {
+                    (Some(c0), None) if ('\u{4E00}'..='\u{9FFF}').contains(&c0) => {
+                        okurigana_stems.contains(&(e.start, e.end, c0))
+                            || (e.wcost >= single_kanji_cutoff
+                                && span_min_wcost
+                                    .get(&(e.start, e.end))
+                                    .copied()
+                                    .unwrap_or(i64::MAX)
+                                    < 9_000)
+                    }
+                    _ => false,
+                }
             };
-            if !is_bare_okurigana_stem {
+            if !is_bare_or_high_cost_single_kanji {
                 filtered_e.push(e);
                 filtered_s.push(sc);
             }
