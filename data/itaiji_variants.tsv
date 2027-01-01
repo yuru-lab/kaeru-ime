@@ -330,6 +330,9 @@
 @よし	𠮷
 
 # === 常用漢字（平成22年内閣告示第2号）の異体字・Sudachi未収録音訓の補完 ===
+# Note: `叱 -> 𠮟` is a permanent Shinjitai<->Itaiji mapping. The `@reading` lines below
+# supplement pre-Joyo-seeded `kanji_readings.klex` releases (42 pairs absent from v0.4.0 `.klex`)
+# and can be removed once all installs ship a `.klex` passing `build_lexicon.py --verify-joyo --no-itaiji`.
 叱	𠮟
 @おのおの	各
 @こつ	滑
