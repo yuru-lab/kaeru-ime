@@ -1,0 +1,4 @@
+module CKaeruEngine {
+    header "../../../../../crates/kaeru-engine-ffi/include/kaeru_engine_ffi.h"
+    export *
+}

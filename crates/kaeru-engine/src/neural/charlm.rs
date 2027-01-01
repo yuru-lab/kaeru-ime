@@ -85,6 +85,41 @@ fn read_exact_chunked(r: &mut impl Read, total: usize, label: &str) -> Result<Ve
     Ok(out)
 }
 
+/// Stream symmetric Q8 weights directly into a single `Vec<i8>` without allocating a duplicate
+/// `Vec<u8>` buffer. `max_prealloc` bounds initial capacity to prevent OOM on truncated streams
+/// while letting file-backed opens allocate exact tensor sizes in one shot (zero doubling).
+fn read_exact_chunked_q8(
+    r: &mut impl Read,
+    total: usize,
+    max_prealloc: usize,
+    label: &str,
+) -> Result<Vec<i8>, String> {
+    let mut out = Vec::with_capacity(total.min(max_prealloc));
+    let mut buf = [0u8; 8192];
+    let mut remaining = total;
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        let n = r
+            .read(&mut buf[..want])
+            .map_err(|e| format!("Failed reading {label}: {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "Truncated {label}: expected {total} bytes, got {}",
+                out.len()
+            ));
+        }
+        for &b in &buf[..n] {
+            let v = b as i8;
+            if v == i8::MIN {
+                return Err(format!("Out-of-range symmetric q8 weight (-128) in {label}"));
+            }
+            out.push(v);
+        }
+        remaining -= n;
+    }
+    Ok(out)
+}
+
 /// Normalize hiragana (ぁ..ゖ) to katakana (ァ..ヶ), preserving katakana, ASCII, digits, and punctuation.
 pub fn to_katakana(text: &str) -> String {
     text.chars()
@@ -163,6 +198,22 @@ fn compute_q8_group32_bias(
     scales: &[f32],
     data: &[i8],
 ) -> Result<Vec<f32>, String> {
+    // Only AVX-VNNI (`vpdpbusd` u8×i8 with +128 input bias) reads `w_bias`; skipping it on
+    // aarch64 (macOS/iOS/Android) and non-VNNI x86_64 saves ~2 MiB of permanent dirty heap.
+    #[cfg(target_arch = "x86_64")]
+    let needs_bias = std::is_x86_feature_detected!("avxvnni")
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let needs_bias = false;
+    if !needs_bias {
+        if !scales.iter().all(|&s| (127.0_f32 * s).is_finite()) {
+            return Err("Non-finite q8_32 scale value".into());
+        }
+        let _ = (rows, cols, data);
+        return Ok(Vec::new());
+    }
+
     let groups = cols / 32;
     let mut bias = vec![0.0_f32; rows * groups];
     for r in 0..rows {
@@ -240,8 +291,9 @@ impl LinearWeight {
 struct EmbeddingTable {
     vocab_size: usize,
     d_emb: usize,
-    /// FP32 rows for fast O(1) token lookup.
-    lookup: Array2<f32>,
+    /// FP32 rows for F32 embeddings only (`None` for Q8/Q8Group32, where `gather()` dequantizes
+    /// only the active batch rows on the fly — saving 8.0 MiB of dirty heap RAM on every OS).
+    lookup: Option<Array2<f32>>,
     /// Linear weight for tied lm_head (F32 transposed or Q8 row-major).
     lm_head: LinearWeight,
 }
@@ -259,7 +311,7 @@ impl EmbeddingTable {
                 Ok(Self {
                     vocab_size,
                     d_emb,
-                    lookup,
+                    lookup: Some(lookup),
                     lm_head,
                 })
             }
@@ -267,21 +319,9 @@ impl EmbeddingTable {
                 if shape != [vocab_size, d_emb] {
                     return Err(format!("emb.weight: expected [{vocab_size}, {d_emb}], got {shape:?}"));
                 }
-                let mut dequant = vec![0.0_f32; vocab_size * d_emb];
-                for r in 0..vocab_size {
-                    let s = scales[r];
-                    let row_q = &data[r * d_emb..(r + 1) * d_emb];
-                    let row_f = &mut dequant[r * d_emb..(r + 1) * d_emb];
-                    for (dst, &q) in row_f.iter_mut().zip(row_q) {
-                        let val = (q as f32) * s;
-                        if !val.is_finite() {
-                            return Err("Non-finite dequantized emb.weight".into());
-                        }
-                        *dst = val;
-                    }
+                if !scales.iter().all(|&s| (127.0_f32 * s).is_finite()) {
+                    return Err("Non-finite dequantized emb.weight".into());
                 }
-                let lookup = Array2::from_shape_vec((vocab_size, d_emb), dequant)
-                    .map_err(|e| format!("emb.weight: {e}"))?;
                 let lm_head = LinearWeight::Q8 {
                     rows: vocab_size,
                     cols: d_emb,
@@ -291,7 +331,7 @@ impl EmbeddingTable {
                 Ok(Self {
                     vocab_size,
                     d_emb,
-                    lookup,
+                    lookup: None,
                     lm_head,
                 })
             }
@@ -299,23 +339,9 @@ impl EmbeddingTable {
                 if shape != [vocab_size, d_emb] || !d_emb.is_multiple_of(32) {
                     return Err(format!("emb.weight: expected [{vocab_size}, {d_emb}], got {shape:?}"));
                 }
-                let groups = d_emb / 32;
-                let mut dequant = vec![0.0_f32; vocab_size * d_emb];
-                for r in 0..vocab_size {
-                    for g in 0..groups {
-                        let s = scales[r * groups + g];
-                        let off = r * d_emb + g * 32;
-                        for k in 0..32 {
-                            let val = (data[off + k] as f32) * s;
-                            if !val.is_finite() {
-                                return Err("Non-finite dequantized q8_32 emb.weight".into());
-                            }
-                            dequant[off + k] = val;
-                        }
-                    }
+                if !scales.iter().all(|&s| (127.0_f32 * s).is_finite()) {
+                    return Err("Non-finite dequantized q8_32 emb.weight".into());
                 }
-                let lookup = Array2::from_shape_vec((vocab_size, d_emb), dequant)
-                    .map_err(|e| format!("emb.weight: {e}"))?;
                 let bias = compute_q8_group32_bias(vocab_size, d_emb, &scales, &data)?;
                 let lm_head = LinearWeight::Q8Group32 {
                     rows: vocab_size,
@@ -327,7 +353,7 @@ impl EmbeddingTable {
                 Ok(Self {
                     vocab_size,
                     d_emb,
-                    lookup,
+                    lookup: None,
                     lm_head,
                 })
             }
@@ -336,9 +362,42 @@ impl EmbeddingTable {
 
     fn gather(&self, ids: &[usize]) -> Array2<f32> {
         let mut out = Array2::zeros((ids.len(), self.d_emb));
-        for (i, &id) in ids.iter().enumerate() {
-            let clamped = if id < self.vocab_size { id } else { UNK_ID };
-            out.row_mut(i).assign(&self.lookup.row(clamped));
+        match (&self.lookup, &self.lm_head) {
+            (Some(lookup), _) => {
+                for (i, &id) in ids.iter().enumerate() {
+                    let clamped = if id < self.vocab_size { id } else { UNK_ID };
+                    out.row_mut(i).assign(&lookup.row(clamped));
+                }
+            }
+            (None, LinearWeight::Q8 { cols, scales, data, .. }) => {
+                let out_sl = out.as_slice_mut().unwrap();
+                for (i, &id) in ids.iter().enumerate() {
+                    let clamped = if id < self.vocab_size { id } else { UNK_ID };
+                    let s = scales[clamped];
+                    let src = &data[clamped * cols..(clamped + 1) * cols];
+                    let dst = &mut out_sl[i * cols..(i + 1) * cols];
+                    for (d, &q) in dst.iter_mut().zip(src) {
+                        *d = (q as f32) * s;
+                    }
+                }
+            }
+            (None, LinearWeight::Q8Group32 { cols, scales, data, .. }) => {
+                let groups = cols / 32;
+                let out_sl = out.as_slice_mut().unwrap();
+                for (i, &id) in ids.iter().enumerate() {
+                    let clamped = if id < self.vocab_size { id } else { UNK_ID };
+                    let dst = &mut out_sl[i * cols..(i + 1) * cols];
+                    let src = &data[clamped * cols..(clamped + 1) * cols];
+                    for g in 0..groups {
+                        let s = scales[clamped * groups + g];
+                        let off = g * 32;
+                        for k in 0..32 {
+                            dst[off + k] = (src[off + k] as f32) * s;
+                        }
+                    }
+                }
+            }
+            (None, LinearWeight::F32(_)) => unreachable!("F32 embedding always populates lookup"),
         }
         out
     }
@@ -377,10 +436,22 @@ pub struct CharLm {
 impl CharLm {
     pub fn open(path: &Path, threads: usize) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-        Self::read(BufReader::new(file), threads)
+        let file_len = file
+            .metadata()
+            .map(|m| usize::try_from(m.len()).unwrap_or(64 * 1024))
+            .unwrap_or(64 * 1024);
+        Self::read_with_prealloc(BufReader::new(file), threads, file_len.max(64 * 1024))
     }
 
-    pub fn read(mut r: impl Read, threads: usize) -> Result<Self, String> {
+    pub fn read(r: impl Read, threads: usize) -> Result<Self, String> {
+        Self::read_with_prealloc(r, threads, 64 * 1024)
+    }
+
+    fn read_with_prealloc(
+        mut r: impl Read,
+        threads: usize,
+        max_prealloc: usize,
+    ) -> Result<Self, String> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)
             .map_err(|e| format!("Missing CharLM magic: {e}"))?;
@@ -476,15 +547,12 @@ impl CharLm {
                     if !scales.iter().all(|v| v.is_finite()) {
                         return Err(format!("Non-finite scales in q8 tensor {name}"));
                     }
-                    let qbuf = read_exact_chunked(&mut r, numel, &format!("q8 data {name}"))?;
-                    let mut data = Vec::with_capacity(numel);
-                    for b in qbuf {
-                        let v = b as i8;
-                        if v == i8::MIN {
-                            return Err(format!("Out-of-range symmetric q8 weight (-128) in {name}"));
-                        }
-                        data.push(v);
-                    }
+                    let data = read_exact_chunked_q8(
+                        &mut r,
+                        numel,
+                        max_prealloc,
+                        &format!("q8 data {name}"),
+                    )?;
                     RawTensor::Q8 {
                         shape,
                         scales,
@@ -511,17 +579,12 @@ impl CharLm {
                     if !scales.iter().all(|v| v.is_finite()) {
                         return Err(format!("Non-finite scales in q8_32 tensor {name}"));
                     }
-                    let qbuf = read_exact_chunked(&mut r, numel, &format!("q8_32 data {name}"))?;
-                    let mut data = Vec::with_capacity(numel);
-                    for b in qbuf {
-                        let v = b as i8;
-                        if v == i8::MIN {
-                            return Err(format!(
-                                "Out-of-range symmetric q8_32 weight (-128) in {name}"
-                            ));
-                        }
-                        data.push(v);
-                    }
+                    let data = read_exact_chunked_q8(
+                        &mut r,
+                        numel,
+                        max_prealloc,
+                        &format!("q8_32 data {name}"),
+                    )?;
                     RawTensor::Q8Group32 {
                         shape,
                         scales,
@@ -3917,7 +3980,7 @@ mod tests {
             vocab_size: cfg.vocab_size,
             d_emb: cfg.d_emb,
             lm_head: LinearWeight::F32(lookup.t().as_standard_layout().into_owned()),
-            lookup,
+            lookup: Some(lookup),
         };
         let mut blocks = Vec::new();
         for i in 0..cfg.n_layers {
@@ -4476,5 +4539,83 @@ mod tests {
             lm.score_candidates_mean_continuation_gated("", &["あい"], &cancelled),
             Err(NeuralError::Cancelled)
         );
+    }
+
+    #[test]
+    fn q8_and_q8_group32_embedding_gather_matches_fp32_and_read_q8_rejects_bad_input() {
+        let vocab_size = 8usize;
+        let d_emb = 64usize; // 2 groups of 32
+
+        // 1. Symmetric Q8 per-row embedding gather vs explicit FP32 reference
+        let q8_scales: Vec<f32> = (0..vocab_size).map(|r| 0.01 * (r as f32 + 1.0)).collect();
+        let q8_data: Vec<i8> = (0..vocab_size * d_emb)
+            .map(|i| ((i % 253) as i32 - 126) as i8)
+            .collect();
+        let q8_table = EmbeddingTable::from_raw(
+            RawTensor::Q8 {
+                shape: vec![vocab_size, d_emb],
+                scales: q8_scales.clone(),
+                data: q8_data.clone(),
+            },
+            vocab_size,
+            d_emb,
+        )
+        .unwrap();
+        assert!(q8_table.lookup.is_none(), "Q8 embedding must not allocate FP32 lookup");
+        let ids = [0, 3, 7, 999]; // 999 must clamp to UNK_ID (1)
+        let got_q8 = q8_table.gather(&ids);
+        for (row_i, &raw_id) in ids.iter().enumerate() {
+            let clamped = if raw_id < vocab_size { raw_id } else { UNK_ID };
+            let s = q8_scales[clamped];
+            for c in 0..d_emb {
+                let expected = (q8_data[clamped * d_emb + c] as f32) * s;
+                assert_eq!(got_q8[[row_i, c]], expected, "Q8 gather mismatch at ({row_i}, {c})");
+            }
+        }
+
+        // 2. Q8Group32 per-32-element-group embedding gather vs explicit FP32 reference
+        let groups = d_emb / 32;
+        let g32_scales: Vec<f32> = (0..vocab_size * groups)
+            .map(|idx| 0.005 * (idx as f32 + 1.0))
+            .collect();
+        let g32_table = EmbeddingTable::from_raw(
+            RawTensor::Q8Group32 {
+                shape: vec![vocab_size, d_emb],
+                scales: g32_scales.clone(),
+                data: q8_data.clone(),
+            },
+            vocab_size,
+            d_emb,
+        )
+        .unwrap();
+        assert!(
+            g32_table.lookup.is_none(),
+            "Q8Group32 embedding must not allocate FP32 lookup"
+        );
+        let got_g32 = g32_table.gather(&ids);
+        for (row_i, &raw_id) in ids.iter().enumerate() {
+            let clamped = if raw_id < vocab_size { raw_id } else { UNK_ID };
+            for g in 0..groups {
+                let s = g32_scales[clamped * groups + g];
+                for k in 0..32 {
+                    let c = g * 32 + k;
+                    let expected = (q8_data[clamped * d_emb + c] as f32) * s;
+                    assert_eq!(
+                        got_g32[[row_i, c]],
+                        expected,
+                        "Q8Group32 gather mismatch at ({row_i}, {c})"
+                    );
+                }
+            }
+        }
+
+        // 3. read_exact_chunked_q8 rejects truncated streams and i8::MIN (-128 / 0x80)
+        let truncated: &[u8] = &[1, 2, 3];
+        assert!(read_exact_chunked_q8(&mut &truncated[..], 10, 64, "trunc").is_err());
+        let bad_min: &[u8] = &[1, 0x80, 2];
+        assert!(read_exact_chunked_q8(&mut &bad_min[..], 3, 64, "min").is_err());
+        let valid: &[u8] = &[0x01, 0xFF, 0x7F, 0x81];
+        let parsed = read_exact_chunked_q8(&mut &valid[..], 4, 64, "valid").unwrap();
+        assert_eq!(parsed, vec![1i8, -1i8, 127i8, -127i8]);
     }
 }

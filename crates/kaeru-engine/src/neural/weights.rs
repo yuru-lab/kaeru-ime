@@ -8,8 +8,140 @@ const MAX_TENSOR_ELEMENTS: usize = 64 * 1024 * 1024;
 pub(super) type Matrix = Array2<f32>;
 pub(super) type Vocab = HashMap<char, usize>;
 
+pub(super) enum ExplorerEmbedding {
+    F32(Matrix),
+    Q8 {
+        rows: usize,
+        cols: usize,
+        scales: Vec<f32>,
+        data: Vec<i8>,
+    },
+}
+
+impl ExplorerEmbedding {
+    #[inline]
+    pub fn ncols(&self) -> usize {
+        match self {
+            Self::F32(m) => m.ncols(),
+            Self::Q8 { cols, .. } => *cols,
+        }
+    }
+
+    pub fn gather(&self, ids: &[usize]) -> Matrix {
+        let cols = self.ncols();
+        let mut out = Matrix::zeros((ids.len(), cols));
+        match self {
+            Self::F32(m) => {
+                for (i, &id) in ids.iter().enumerate() {
+                    out.row_mut(i).assign(&m.row(id));
+                }
+            }
+            Self::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            } => {
+                let dst = out.as_slice_mut().unwrap();
+                for (i, &id) in ids.iter().enumerate() {
+                    let r = id.min(rows - 1);
+                    let sc = scales[r];
+                    let src = &data[r * cols..(r + 1) * cols];
+                    let row = &mut dst[i * cols..(i + 1) * cols];
+                    for (d, &q) in row.iter_mut().zip(src) {
+                        *d = (q as f32) * sc;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    pub fn add_row_into(&self, id: usize, dst: &mut [f32]) {
+        match self {
+            Self::F32(m) => {
+                let row = m.row(id);
+                for (d, &v) in dst.iter_mut().zip(row.iter()) {
+                    *d += v;
+                }
+            }
+            Self::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            } => {
+                let r = id.min(rows - 1);
+                let sc = scales[r];
+                let src = &data[r * cols..(r + 1) * cols];
+                for (d, &q) in dst.iter_mut().zip(src) {
+                    *d += (q as f32) * sc;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn write_row(&self, id: usize, dst: &mut [f32]) {
+        match self {
+            Self::F32(m) => {
+                let row = m.row(id);
+                for (d, &v) in dst.iter_mut().zip(row.iter()) {
+                    *d = v;
+                }
+            }
+            Self::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            } => {
+                let r = id.min(rows - 1);
+                let sc = scales[r];
+                let src = &data[r * cols..(r + 1) * cols];
+                for (d, &q) in dst.iter_mut().zip(src) {
+                    *d = (q as f32) * sc;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn dot_row(&self, id: usize, v: &[f32]) -> f32 {
+        match self {
+            Self::F32(m) => m
+                .row(id)
+                .iter()
+                .zip(v.iter())
+                .map(|(&a, &b)| a * b)
+                .sum(),
+            Self::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            } => {
+                let r = id.min(rows - 1);
+                let sc = scales[r];
+                let src = &data[r * cols..(r + 1) * cols];
+                let mut acc = 0.0_f32;
+                for (&q, &x) in src.iter().zip(v.iter()) {
+                    acc += (q as f32) * x;
+                }
+                acc * sc
+            }
+        }
+    }
+}
+
+enum RawWeight {
+    F32(Vec<f32>),
+    Q8 { scales: Vec<f32>, data: Vec<i8> },
+}
+
 pub(super) struct Weights {
-    tensors: HashMap<String, (Vec<usize>, Vec<f32>)>,
+    tensors: HashMap<String, (Vec<usize>, RawWeight)>,
     pub gru_width: usize,
     pub d_emb: usize,
     pub d_blk: usize,
@@ -109,11 +241,16 @@ impl Weights {
                         .checked_mul(4)
                         .ok_or_else(|| format!("Byte size overflow for {name}"))?;
                     let buf = read_exact_chunked(&mut r, bytes, &format!("f32 tensor {name}"))?;
-                    buf.as_chunks::<4>()
+                    let vec: Vec<f32> = buf
+                        .as_chunks::<4>()
                         .0
                         .iter()
                         .map(|&c| f32::from_le_bytes(c))
-                        .collect::<Vec<f32>>()
+                        .collect();
+                    if !vec.iter().all(|x| x.is_finite()) {
+                        return Err(format!("Non-finite explorer tensor {name}"));
+                    }
+                    RawWeight::F32(vec)
                 }
                 "q8" => {
                     if shape.len() != 2 {
@@ -130,20 +267,28 @@ impl Weights {
                         .iter()
                         .map(|&c| f32::from_le_bytes(c))
                         .collect();
-                    let qbuf = read_exact_chunked(&mut r, rows * cols, &format!("q8 data {name}"))?;
-                    let mut out = Vec::with_capacity(rows * cols);
-                    for (ri, &sc) in scales.iter().enumerate() {
-                        let row = &qbuf[ri * cols..(ri + 1) * cols];
-                        for &b in row {
-                            out.push((b as i8 as f32) * sc);
-                        }
+                    if !scales.iter().all(|&s| (128.0_f32 * s).is_finite()) {
+                        return Err(format!("Non-finite q8 scales in explorer tensor {name}"));
                     }
-                    out
+                    let qbuf = read_exact_chunked(&mut r, rows * cols, &format!("q8 data {name}"))?;
+                    if name == "base.base.emb.weight" {
+                        let data: Vec<i8> = qbuf.into_iter().map(|b| b as i8).collect();
+                        RawWeight::Q8 { scales, data }
+                    } else {
+                        let mut out = Vec::with_capacity(rows * cols);
+                        for (ri, &sc) in scales.iter().enumerate() {
+                            let row = &qbuf[ri * cols..(ri + 1) * cols];
+                            for &b in row {
+                                out.push((b as i8 as f32) * sc);
+                            }
+                        }
+                        RawWeight::F32(out)
+                    }
                 }
                 other => return Err(format!("Unknown explorer dtype {other:?} for {name}")),
             };
-            if !values.iter().all(|x| x.is_finite()) || tensors.contains_key(&name) {
-                return Err(format!("Non-finite or duplicate explorer tensor {name}"));
+            if tensors.contains_key(&name) {
+                return Err(format!("Duplicate explorer tensor {name}"));
             }
             tensors.insert(name, (shape, values));
         }
@@ -167,14 +312,49 @@ impl Weights {
     }
 
     fn take(&mut self, name: &str, expected: &[usize]) -> Result<Vec<f32>, String> {
-        let (shape, data) = self
+        let (shape, raw) = self
             .tensors
             .remove(name)
             .ok_or_else(|| format!("Missing explorer tensor {name}"))?;
         if shape != expected {
             return Err(format!("{name} has shape {shape:?}, expected {expected:?}"));
         }
-        Ok(data)
+        match raw {
+            RawWeight::F32(data) => Ok(data),
+            RawWeight::Q8 { scales, data } => {
+                let rows = expected[0];
+                let cols = expected[1];
+                let mut out = Vec::with_capacity(rows * cols);
+                for (ri, &sc) in scales.iter().enumerate() {
+                    let row = &data[ri * cols..(ri + 1) * cols];
+                    for &q in row {
+                        out.push((q as f32) * sc);
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    pub fn embedding(&mut self, name: &str, rows: usize, cols: usize) -> Result<ExplorerEmbedding, String> {
+        let (shape, raw) = self
+            .tensors
+            .remove(name)
+            .ok_or_else(|| format!("Missing explorer tensor {name}"))?;
+        if shape != [rows, cols] {
+            return Err(format!("{name} has shape {shape:?}, expected [{rows}, {cols}]"));
+        }
+        match raw {
+            RawWeight::F32(data) => Ok(ExplorerEmbedding::F32(
+                Matrix::from_shape_vec((rows, cols), data).map_err(|e| e.to_string())?,
+            )),
+            RawWeight::Q8 { scales, data } => Ok(ExplorerEmbedding::Q8 {
+                rows,
+                cols,
+                scales,
+                data,
+            }),
+        }
     }
 
     pub fn scalar(&mut self, name: &str) -> Result<f32, String> {
@@ -251,5 +431,90 @@ mod tests {
         huge.extend((h_huge.len() as u32).to_le_bytes());
         huge.extend(h_huge);
         assert!(Weights::read(&huge[..]).is_err());
+    }
+
+    #[test]
+    fn explorer_embedding_q8_and_on_demand_projections_match_fp32_precomputed() {
+        let rows = 16usize;
+        let cols = 96usize;
+        let d_bi = 32usize;
+        let scales: Vec<f32> = (0..rows).map(|r| 0.015 * (r as f32 + 1.0)).collect();
+        let data: Vec<i8> = (0..rows * cols)
+            .map(|i| ((i % 251) as i32 - 125) as i8)
+            .collect();
+        let fp32_flat: Vec<f32> = (0..rows)
+            .flat_map(|r| {
+                let s = scales[r];
+                data[r * cols..(r + 1) * cols]
+                    .iter()
+                    .map(move |&q| (q as f32) * s)
+            })
+            .collect();
+        let emb_mat = Matrix::from_shape_vec((rows, cols), fp32_flat).unwrap();
+        let emb_f32 = ExplorerEmbedding::F32(emb_mat.clone());
+        let emb_q8 = ExplorerEmbedding::Q8 {
+            rows,
+            cols,
+            scales,
+            data,
+        };
+
+        // 1. gather / add_row_into / write_row / dot_row parity
+        let ids = [0, 5, 15, 2];
+        assert_eq!(emb_q8.gather(&ids), emb_f32.gather(&ids));
+
+        let mut acc_q8 = vec![0.0_f32; cols];
+        let mut acc_f32 = vec![0.0_f32; cols];
+        for &id in &ids {
+            emb_q8.add_row_into(id, &mut acc_q8);
+            emb_f32.add_row_into(id, &mut acc_f32);
+        }
+        assert_eq!(acc_q8, acc_f32);
+
+        let mut row_q8 = vec![0.0_f32; cols];
+        let mut row_f32 = vec![0.0_f32; cols];
+        emb_q8.write_row(7, &mut row_q8);
+        emb_f32.write_row(7, &mut row_f32);
+        assert_eq!(row_q8, row_f32);
+
+        // 2. On-demand spelling_proj (`(q @ W_s) · E[id]`) vs precomputed `(E @ W_s^T)[id] · q`
+        let w_spell = Matrix::from_shape_fn((32, cols), |(r, c)| ((r * 13 + c * 7) % 19) as f32 * 0.05 - 0.45);
+        let q = Array1::from_shape_fn(32, |k| (k as f32 - 16.0) * 0.1);
+        let precomputed_spell = emb_mat.dot(&w_spell.t());
+        let q_emb = q.dot(&w_spell);
+        for id in [1, 4, 12] {
+            let expected = q.dot(&precomputed_spell.row(id));
+            let got = emb_q8.dot_row(id, q_emb.as_slice().unwrap());
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "spelling projection mismatch for id={id}: got={got}, expected={expected}"
+            );
+        }
+
+        // 3. On-demand bigram_proj (`(W_L E[prev]) · (W_R E[next])`) vs precomputed `left_b[prev] · right_b[next]`
+        let w_left = Matrix::from_shape_fn((d_bi, cols), |(r, c)| ((r * 11 + c * 3) % 17) as f32 * 0.04 - 0.3);
+        let w_right = Matrix::from_shape_fn((d_bi, cols), |(r, c)| ((r * 5 + c * 9) % 23) as f32 * 0.03 - 0.3);
+        let pre_l = emb_mat.dot(&w_left.t());
+        let pre_r = emb_mat.dot(&w_right.t());
+        let (prev, next) = (3, 11);
+        let expected_bi = pre_l.row(prev).dot(&pre_r.row(next));
+        let mut ep = vec![0.0_f32; cols];
+        let mut en = vec![0.0_f32; cols];
+        emb_q8.write_row(prev, &mut ep);
+        emb_q8.write_row(next, &mut en);
+        let wl_sl = w_left.as_slice().unwrap();
+        let wr_sl = w_right.as_slice().unwrap();
+        let mut got_bi = 0.0_f32;
+        for k in 0..d_bi {
+            let lr = &wl_sl[k * cols..(k + 1) * cols];
+            let rr = &wr_sl[k * cols..(k + 1) * cols];
+            let la: f32 = lr.iter().zip(&ep).map(|(&a, &b)| a * b).sum();
+            let ra: f32 = rr.iter().zip(&en).map(|(&a, &b)| a * b).sum();
+            got_bi += la * ra;
+        }
+        assert!(
+            (got_bi - expected_bi).abs() <= 1e-5 * expected_bi.abs().max(1.0),
+            "bigram projection mismatch: got={got_bi}, expected={expected_bi}"
+        );
     }
 }

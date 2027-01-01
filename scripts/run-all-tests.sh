@@ -6,10 +6,10 @@ cd "$ROOT"
 echo "[1/4] Building Kaeru Settings frontend (TypeScript + Vite)..."
 (cd apps/kaeru-settings && npm run build)
 
-echo "[2/4] Running Rust workspace tests + Clippy + macOS minimum-version checker tests..."
+echo "[2/4] Running Rust workspace tests + Clippy + Python tool/checker tests..."
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-python3 -m unittest tests/test_check_macos_min.py
+python3 -m unittest tests/test_check_macos_min.py tests/test_build_mobile_pack.py
 
 echo "[3/4] Running release build check..."
 cargo build --release --workspace

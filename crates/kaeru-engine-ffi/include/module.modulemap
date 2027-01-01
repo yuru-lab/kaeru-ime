@@ -1,0 +1,4 @@
+module CKaeruEngine {
+    header "kaeru_engine_ffi.h"
+    export *
+}

@@ -6,7 +6,7 @@ use super::{
     forms::{self, Radix},
     graph,
     network::{Block, Encoder},
-    weights::{Linear, Matrix, Norm, Vocab, Weights},
+    weights::{ExplorerEmbedding, Linear, Matrix, Norm, Vocab, Weights},
     InferenceGate, NeuralCandidate, NeuralError, NeuralLexicons,
 };
 use crate::{
@@ -79,12 +79,15 @@ fn transduce_latin_and_separators(
 /// Stage 1 lattice edge scorer (`explorer.k3`).
 pub(super) struct Explorer {
     vocab: Vocab,
-    embedding: Matrix,
+    /// Compact Q8/F32 embedding table (~0.8 MiB Q8 vs 3.0 MiB FP32).
+    embedding: ExplorerEmbedding,
     pub(super) transitions: Option<Matrix>,
-    bigram: Option<(Matrix, Matrix)>,
+    /// Compact `(char.left [d_bi, d_emb], char.right [d_bi, d_emb])` projections (24 KB vs 2.0 MiB precomputed).
+    bigram_proj: Option<(Matrix, Matrix)>,
     encoder: Encoder,
     query: Linear,
-    spelling: Matrix,
+    /// Compact `base.spelling.weight [32, d_emb]` projection (12 KB vs 1.0 MiB precomputed).
+    spelling_proj: Matrix,
     cost_weight: f32,
     project: Linear,
     norm: Norm,
@@ -114,29 +117,29 @@ impl Explorer {
         let d_emb = w.d_emb;
         let d_blk = w.d_blk;
         let d_bi = w.d_bi;
-        let embedding = w.matrix("base.base.emb.weight", 8192, d_emb)?;
+        let embedding = w.embedding("base.base.emb.weight", 8192, d_emb)?;
         let transitions = w
             .has("transitions")
             .then(|| w.matrix("transitions", 11, 10))
             .transpose()?;
-        let bigram = if w.has("char.left.weight") {
+        let bigram_proj = if w.has("char.left.weight") {
             Some((
-                embedding.dot(&w.matrix("char.left.weight", d_bi, d_emb)?.t()),
-                embedding.dot(&w.matrix("char.right.weight", d_bi, d_emb)?.t()),
+                w.matrix("char.left.weight", d_bi, d_emb)?,
+                w.matrix("char.right.weight", d_bi, d_emb)?,
             ))
         } else {
             None
         };
-        let spelling = embedding.dot(&w.matrix("base.spelling.weight", 32, d_emb)?.t());
+        let spelling_proj = w.matrix("base.spelling.weight", 32, d_emb)?;
         let encoder = Encoder::load(&mut w)?;
         Ok(Self {
             vocab,
             embedding,
             transitions,
-            bigram,
+            bigram_proj,
             encoder,
             query: w.linear("base.query", hidden, 59)?,
-            spelling,
+            spelling_proj,
             cost_weight: w.scalar("base.cost_weight")?,
             project: w.linear("base.base.project.0", hidden, d_emb)?,
             norm: w.norm("base.base.project.1", d_emb)?,
@@ -207,10 +210,13 @@ impl Explorer {
         let h = self.encoder.encode(&self.embedding, &ids, gate)?;
         gate.check()?;
 
+        let query = self.query.apply(h.slice(s![start.., ..]));
+        let query_emb = query.slice(s![.., ..32]).dot(&self.spelling_proj);
         let edge_gate = EdgeGate {
             model: self,
             chars: &chars,
-            query: self.query.apply(h.slice(s![start.., ..])),
+            query,
+            query_emb,
         };
 
         // Primary dictionary + words.klex extras (Mode F: full spans gated by neural EdgeGate).
@@ -543,20 +549,25 @@ impl Explorer {
         let mut left = hidden.dot(&self.ends.weight.slice(s![.., ..hidden.ncols()]).t());
         left += &self.ends.bias;
         let right = hidden.dot(&self.ends.weight.slice(s![.., hidden.ncols()..]).t());
-        let mut surface = Matrix::zeros((edges.len(), self.embedding.ncols()));
+        let d_emb = self.embedding.ncols();
+        let mut surface = Matrix::zeros((edges.len(), d_emb));
         let mut features = Matrix::zeros((edges.len(), 2));
         for (i, e) in edges.iter().enumerate() {
             if i & 127 == 0 {
                 gate.check()?;
             }
             let mut value = surface.row_mut(i);
+            let dst = value.as_slice_mut().unwrap();
             let mut cnt = 0usize;
             for c in e.surface.chars() {
-                value += &self.embedding.row(self.id(c));
+                self.embedding.add_row_into(self.id(c), dst);
                 cnt += 1;
             }
             if cnt > 0 {
-                value /= cnt as f32;
+                let inv = 1.0 / cnt as f32;
+                for x in dst.iter_mut() {
+                    *x *= inv;
+                }
             }
             features[[i, 0]] = edge_cost(e);
             features[[i, 1]] = (e.end - e.start).min(16) as f32 / 8.;
@@ -565,6 +576,11 @@ impl Explorer {
         let feat = self.scale.apply(features.view());
         let mut values = surface.dot(&self.word.t());
         let mut scores = Vec::with_capacity(edges.len());
+        let mut emb_prev = vec![0.0_f32; d_emb];
+        let mut emb_next = vec![0.0_f32; d_emb];
+        let d_bi = self.bigram_proj.as_ref().map_or(0, |(l, _)| l.nrows());
+        let mut left_bi = vec![0.0_f32; d_bi];
+        let mut right_bi = vec![0.0_f32; d_bi];
         for (i, e) in edges.iter().enumerate() {
             if i & 127 == 0 {
                 gate.check()?;
@@ -581,15 +597,35 @@ impl Explorer {
             let log_sigmoid = g.min(0.) - (-g.abs()).exp().ln_1p();
             let mut score =
                 raw + 0.4 * alignment(&projected, e, &surface, i) - edge_cost(e) + 0.4 * log_sigmoid;
-            if let Some((left_b, right_b)) = &self.bigram {
+            if let Some((w_left, w_right)) = &self.bigram_proj {
                 let mut ids = e.surface.chars().map(|ch| self.id(ch));
-                if let Some(mut prev) = ids.next() {
-                    let mut sum = 0.;
-                    let mut pairs = 0;
+                if let Some(prev) = ids.next() {
+                    self.embedding.write_row(prev, &mut emb_prev);
+                    let mut sum = 0.0_f32;
+                    let mut pairs = 0usize;
+                    let wl_sl = w_left.as_slice().unwrap();
+                    let wr_sl = w_right.as_slice().unwrap();
                     for next in ids {
-                        sum += left_b.row(prev).dot(&right_b.row(next));
+                        self.embedding.write_row(next, &mut emb_next);
+                        for k in 0..d_bi {
+                            let lr = &wl_sl[k * d_emb..(k + 1) * d_emb];
+                            let rr = &wr_sl[k * d_emb..(k + 1) * d_emb];
+                            let mut la = 0.0_f32;
+                            let mut ra = 0.0_f32;
+                            for j in 0..d_emb {
+                                la += lr[j] * emb_prev[j];
+                                ra += rr[j] * emb_next[j];
+                            }
+                            left_bi[k] = la;
+                            right_bi[k] = ra;
+                        }
+                        let mut dot = 0.0_f32;
+                        for k in 0..d_bi {
+                            dot += left_bi[k] * right_bi[k];
+                        }
+                        sum += dot;
                         pairs += 1;
-                        prev = next;
+                        std::mem::swap(&mut emb_prev, &mut emb_next);
                     }
                     if pairs > 0 {
                         score += 0.15 * (sum / pairs as f32).tanh();
@@ -606,6 +642,7 @@ struct EdgeGate<'a> {
     model: &'a Explorer,
     chars: &'a [char],
     query: Matrix,
+    query_emb: Matrix,
 }
 
 impl EdgeGate<'_> {
@@ -614,10 +651,12 @@ impl EdgeGate<'_> {
             return f32::NEG_INFINITY;
         };
         let row = self.query.row(start);
+        let q_emb = self.query_emb.row(start);
         let width = (end - start).min(16);
         let tag_idx = (tag as usize).min(9);
-        row.slice(s![..32])
-            .dot(&self.model.spelling.row(self.model.id(first)))
+        self.model
+            .embedding
+            .dot_row(self.model.id(first), q_emb.as_slice().unwrap())
             + row[32 + width]
             + row[49 + tag_idx]
             - self.model.cost_weight * (wcost as f32 / 2000.)
