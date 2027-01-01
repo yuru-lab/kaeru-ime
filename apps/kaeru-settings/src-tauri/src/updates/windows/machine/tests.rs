@@ -32,7 +32,7 @@ fn fixture(stage: &Path, channel: Channel, bad: Option<&str>) -> Plan {
         for file in installer::REQUIRED
             .iter()
             .copied()
-            .chain(["ggml.dll"])
+            .chain(["llama.dll", "ggml.dll"])
             .chain(bad)
         {
             zip.start_file(
@@ -380,4 +380,37 @@ fn recovery_rejects_substituted_index_plan_or_terminal_record() {
     fs::write(path.join("prior/update-index.json"), &plan.installed).unwrap();
     mark(path, "restored", &journal).unwrap();
     assert!(decision(path, &plan).is_err());
+}
+
+#[test]
+fn windows_zip_accepts_pure_rust_v2_and_rejects_unpaired_llama_dlls() {
+    let make_zip = |dir: &Path, extras: &[&str]| {
+        let zip_path = dir.join("pkg.zip");
+        let mut zip = ZipWriter::new(File::create_new(&zip_path).unwrap());
+        for file in installer::REQUIRED.iter().copied().chain(extras.iter().copied()) {
+            zip.start_file(
+                format!("kaeru-ime-windows-x64/{file}"),
+                SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(b"0.4.0").unwrap();
+        }
+        zip.finish().unwrap();
+        zip_path
+    };
+    for (extras, ok) in [
+        (&[][..], true),
+        (&["llama.dll", "ggml.dll"][..], true),
+        (&["llama.dll"][..], false),
+        (&["ggml.dll"][..], false),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let src = make_zip(d.path(), extras);
+        let dst = d.path().join("out");
+        assert_eq!(
+            installer::unpack(&src, &dst, "0.4.0").is_ok(),
+            ok,
+            "unexpected unpack result for extras {extras:?}"
+        );
+    }
 }

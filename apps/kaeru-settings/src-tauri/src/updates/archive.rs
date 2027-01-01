@@ -311,12 +311,6 @@ fn manifest(file: &mut File) -> io::Result<Tree> {
             return Err(invalid());
         }
     }
-    if !matches!(
-        tree.get(Path::new("lib/libllama.so")),
-        Some(Member::File { .. } | Member::Link(_))
-    ) {
-        return Err(invalid());
-    }
     Ok(tree)
 }
 

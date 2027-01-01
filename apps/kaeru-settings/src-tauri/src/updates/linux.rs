@@ -709,6 +709,57 @@ fn probe(root: &Path, state: &Installed) -> Result<(), String> {
         &state.version,
     )
 }
+pub(super) fn probe_args(
+    ime: &Path,
+    lib: &Path,
+    lexicon: &Path,
+    model: &Path,
+) -> Result<Vec<std::ffi::OsString>, String> {
+    const FAILED: &str = "新しい版の起動と変換を確認できませんでした。";
+    let mut args: Vec<std::ffi::OsString> = vec!["-E".into(), "-s".into(), "smoke.py".into()];
+    let libllama = lib.join("libllama.so");
+    if libllama.symlink_metadata().is_ok() {
+        args.extend([
+            "--".into(),
+            ime.as_os_str().to_os_string(),
+            "ibus-stdio".into(),
+            "--llama-dylib".into(),
+            libllama.into_os_string(),
+            "--model".into(),
+            model.as_os_str().to_os_string(),
+            "--lexicon-dir".into(),
+            lexicon.as_os_str().to_os_string(),
+        ]);
+        return Ok(args);
+    }
+    if !lexicon.join("vocab_trie.klex").is_file() {
+        return Err(FAILED.into());
+    }
+    let v2_dir = model.parent().map(|d| d.join("kaeru-v2-20m"));
+    if let Some(v2_dir) = v2_dir
+        .filter(|d| d.join("explorer.k3").is_file() && d.join("charlm.kclm").is_file())
+    {
+        args.extend([
+            "--".into(),
+            ime.as_os_str().to_os_string(),
+            "ibus-stdio".into(),
+            "--model-dir".into(),
+            v2_dir.into_os_string(),
+            "--lexicon-dir".into(),
+            lexicon.as_os_str().to_os_string(),
+        ]);
+    } else {
+        args.extend([
+            "--lexical-only".into(),
+            "--".into(),
+            ime.as_os_str().to_os_string(),
+            "ibus-stdio".into(),
+            "--demo-rules".into(),
+        ]);
+    }
+    Ok(args)
+}
+
 pub(super) fn probe_tree(
     profile_parent: &Path,
     bin: &Path,
@@ -729,8 +780,10 @@ pub(super) fn probe_tree(
             .env("XDG_DATA_HOME", profile)
             .env("XDG_CONFIG_HOME", profile)
             .env("XDG_CACHE_HOME", profile)
-            .env("XDG_STATE_HOME", profile)
-            .env("LD_LIBRARY_PATH", lib);
+            .env("XDG_STATE_HOME", profile);
+        if lib.is_dir() {
+            cmd.env("LD_LIBRARY_PATH", lib);
+        }
         cmd
     };
     let ime = profile.join("kaeru-ime");
@@ -759,16 +812,9 @@ pub(super) fn probe_tree(
         include_str!("../../../../../scripts/smoke-engine.py"),
     )
     .map_err(disk)?;
+    let args = probe_args(&ime, lib, lexicon, model)?;
     let result = isolated(Path::new("/usr/bin/python3"))
-        .args(["-E", "-s", "smoke.py", "--"])
-        .arg(ime)
-        .arg("ibus-stdio")
-        .arg("--llama-dylib")
-        .arg(lib.join("libllama.so"))
-        .arg("--model")
-        .arg(model)
-        .arg("--lexicon-dir")
-        .arg(lexicon)
+        .args(args)
         .stdout(Stdio::null())
         .status()
         .map_err(disk)?;

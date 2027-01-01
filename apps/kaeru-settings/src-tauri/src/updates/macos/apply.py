@@ -137,6 +137,28 @@ def signature(ime, settings, version):
     return rules[0]
 
 
+def probe_command(ime, home):
+    engine = ime / "Contents/MacOS/kaeru-ime"
+    lexicon = ime / "Contents/Resources/lexicon"
+    libllama = ime / "Contents/Frameworks/libllama.dylib"
+    models = home / "Library/Application Support/kaeru-ime/models"
+    if libllama.is_symlink() or libllama.exists():
+        return [
+            engine, "ibus-stdio", "--llama-dylib", libllama,
+            "--model", models / "kaeru-large-Q5_K_M.gguf",
+            "--lexicon-dir", lexicon,
+        ], False
+    require((lexicon / "vocab_trie.klex").is_file(),
+            "Missing packaged lexicon in Pure Rust update bundle.")
+    v2_dir = models / "kaeru-v2-20m"
+    if (v2_dir / "explorer.k3").is_file() and (v2_dir / "charlm.kclm").is_file():
+        return [
+            engine, "ibus-stdio", "--model-dir", v2_dir,
+            "--lexicon-dir", lexicon,
+        ], False
+    return [engine, "ibus-stdio", "--demo-rules"], True
+
+
 def probe(ime, settings, version, home, stage):
     with tempfile.TemporaryDirectory(dir=stage) as profile:
         env = dict(HOME=profile, CFFIXED_USER_HOME=profile, TMPDIR=profile,
@@ -145,10 +167,10 @@ def probe(ime, settings, version, home, stage):
         for binary, flag in [(engine, "--kaeru-version"), (settings / "Contents/MacOS/kaeru-settings", "--kaeru-probe")]:
             require(run(binary, flag, cwd=profile, env=env) == f"{version}\n".encode(),
                     "Startup probe returned the wrong version. Check the release binaries.")
-        run("/usr/bin/python3", "-E", "-s", stage / "smoke-engine.py", "--timeout", "30", "--",
-            engine, "ibus-stdio", "--llama-dylib", ime / "Contents/Frameworks/libllama.dylib",
-            "--model", home / "Library/Application Support/kaeru-ime/models/kaeru-large-Q5_K_M.gguf",
-            "--lexicon-dir", ime / "Contents/Resources/lexicon", cwd=profile, env=env)
+        command, lexical_only = probe_command(ime, home)
+        flags = ["--lexical-only"] if lexical_only else []
+        run("/usr/bin/python3", "-E", "-s", stage / "smoke-engine.py", "--timeout", "30",
+            *flags, "--", *command, cwd=profile, env=env)
 
 
 def restart(ime):

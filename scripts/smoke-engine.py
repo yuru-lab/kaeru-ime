@@ -2,7 +2,7 @@
 """Start a Kaeru engine and prove it converts Japanese with the neural engine.
 
 Usage:
-  python3 scripts/smoke-engine.py [--timeout SECONDS] -- <engine command...>
+  python3 scripts/smoke-engine.py [--timeout SECONDS] [--lexical-only] -- <engine command...>
   python scripts/smoke-engine.py --tsf-pipe  (Windows Setup runner only)
 
 The pipe check connects to the installed server and checks the same exact conversion.
@@ -25,7 +25,16 @@ import io
 import subprocess
 import sys
 import time
-from engine_probe import EXPECTED, ROMAJI, engine, inference_errors, Probe, require
+from engine_probe import (
+    EXPECTED,
+    LEXICAL_EXPECTED,
+    LEXICAL_ROMAJI,
+    ROMAJI,
+    Probe,
+    engine,
+    inference_errors,
+    require,
+)
 
 
 def check_tsf_server():
@@ -60,20 +69,34 @@ def main():
     if args == ["--check-connection"]:
         return check_tsf_server()
     timeout = 120.0
-    if len(args) >= 2 and args[0] == "--timeout":
-        timeout = float(args[1])
-        args = args[2:]
+    lexical_only = False
+    while args and args[0] != "--":
+        if args[0] == "--timeout" and len(args) >= 2:
+            timeout = float(args[1])
+            args = args[2:]
+        elif args[0] == "--lexical-only":
+            lexical_only = True
+            args = args[1:]
+        else:
+            sys.exit(__doc__)
     if args[:1] != ["--"] or len(args) < 2 or timeout <= 0:
         sys.exit(__doc__)
     try:
-        metrics = []
-        with engine(args[1:], timeout, metrics=metrics) as client:
-            client.smoke()
-        errors = inference_errors("startup", metrics)
-        require(not errors, str(errors))
+        if lexical_only:
+            with engine(args[1:], timeout, expected_engine="sample_dictionary") as client:
+                client.smoke_lexical()
+        else:
+            metrics = []
+            with engine(args[1:], timeout, metrics=metrics) as client:
+                client.smoke()
+            errors = inference_errors("startup", metrics)
+            require(not errors, str(errors))
     except Exception as exc:
         sys.exit(f"FAIL: {exc}. Check the engine command and stderr above.")
-    print(f"PASS: engine=kaeru_v2; {ROMAJI!r} + Space + Enter -> {EXPECTED!r}")
+    if lexical_only:
+        print(f"PASS: engine=sample_dictionary; {LEXICAL_ROMAJI!r} + Space + Enter -> {LEXICAL_EXPECTED!r}")
+    else:
+        print(f"PASS: engine=kaeru_v2; {ROMAJI!r} + Space + Enter -> {EXPECTED!r}")
 
 
 if __name__ == "__main__":

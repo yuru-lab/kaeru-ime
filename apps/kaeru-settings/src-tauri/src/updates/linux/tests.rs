@@ -14,6 +14,50 @@ fn guards(dir: &Path) {
 }
 
 #[test]
+fn probe_args_selects_legacy_pure_rust_v2_or_lexical_bridge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let ime = root.join("kaeru-ime");
+    let lib = root.join("lib");
+    let lex = root.join("lexicon");
+    let models = root.join("models");
+    let gguf = models.join("kaeru-large-Q5_K_M.gguf");
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(&lex).unwrap();
+    fs::create_dir_all(&models).unwrap();
+
+    // Pure Rust target without packaged lexicon fails closed.
+    assert!(
+        probe_args(&ime, &lib, &lex, &gguf).is_err(),
+        "Pure Rust probe must reject a package missing vocab_trie.klex"
+    );
+
+    // Pure Rust target before kaeru-v2-20m download uses lexical-only probe.
+    fs::write(lex.join("vocab_trie.klex"), "lex").unwrap();
+    let lexical = probe_args(&ime, &lib, &lex, &gguf).unwrap();
+    assert!(lexical.iter().any(|a| a == "--lexical-only"));
+    assert!(lexical.iter().any(|a| a == "--demo-rules"));
+    assert!(!lexical.iter().any(|a| a == "--llama-dylib"));
+
+    // Pure Rust target with explorer.k3 + charlm.kclm runs full neural --model-dir probe.
+    let v2 = models.join("kaeru-v2-20m");
+    fs::create_dir_all(&v2).unwrap();
+    fs::write(v2.join("explorer.k3"), "e").unwrap();
+    fs::write(v2.join("charlm.kclm"), "c").unwrap();
+    let neural = probe_args(&ime, &lib, &lex, &gguf).unwrap();
+    assert!(neural.iter().any(|a| a == "--model-dir"));
+    assert!(neural.iter().any(|a| a == v2.as_os_str()));
+    assert!(!neural.iter().any(|a| a == "--lexical-only"));
+
+    // Legacy target with lib/libllama.so keeps the exact legacy llama.cpp probe.
+    fs::write(lib.join("libllama.so"), "so").unwrap();
+    let legacy = probe_args(&ime, &lib, &lex, &gguf).unwrap();
+    assert!(legacy.iter().any(|a| a == "--llama-dylib"));
+    assert!(legacy.iter().any(|a| a == gguf.as_os_str()));
+    assert!(!legacy.iter().any(|a| a == "--model-dir"));
+}
+
+#[test]
 fn stale_click_cannot_consume_a_replacement_offer() {
     let mut offer = Some(Offer {
         token: "replacement".into(),

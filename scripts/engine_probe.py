@@ -12,6 +12,8 @@ import time
 
 ROMAJI = "kyouhaiitenki"
 EXPECTED = "今日はいい天気"
+LEXICAL_ROMAJI = "nihongo"
+LEXICAL_EXPECTED = "日本語"
 
 
 def require(condition, message):
@@ -128,9 +130,18 @@ class Probe:
         self.send("focus_out")
         return ms
 
+    def smoke_lexical(self, context="smoke"):
+        self.focus(context)
+        candidates, ms = self.convert(LEXICAL_ROMAJI)
+        require(candidates[0] == LEXICAL_EXPECTED,
+                f"{LEXICAL_ROMAJI} + Space + Enter committed {candidates[0]!r}, expected {LEXICAL_EXPECTED!r} "
+                f"({ms:.1f} ms). Check engine startup and --demo-rules.")
+        self.send("focus_out")
+        return ms
+
 
 @contextmanager
-def engine(command, timeout=120, config=None, metrics=None):
+def engine(command, timeout=120, config=None, metrics=None, expected_engine="kaeru_v2"):
     """Use a private config and collect stderr after exit to avoid pipe races."""
     with tempfile.TemporaryDirectory(prefix="kaeru-check-") as tmp:
         config_path = Path(tmp) / "config.json"
@@ -148,8 +159,8 @@ def engine(command, timeout=120, config=None, metrics=None):
                 try:
                     client = Probe(proc.stdout, proc.stdin, timeout)
                     ready = client.read("startup", startup=True)
-                    require(ready.get("type") == "ready" and ready.get("status", {}).get("engine") == "kaeru_v2",
-                            f"Expected kaeru_v2 ready. Check model and libllama arguments: {ready}")
+                    require(ready.get("type") == "ready" and ready.get("status", {}).get("engine") == expected_engine,
+                            f"Expected {expected_engine} ready. Check engine and model arguments: {ready}")
                     yield client
                     require(client.send("shutdown").get("type") == "shutdown", "Missing shutdown acknowledgement")
                     code = proc.wait(timeout=10)

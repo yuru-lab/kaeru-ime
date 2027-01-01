@@ -121,9 +121,13 @@ Publish a protected receipt alongside the retained directory before opening
 the gate. Resume incomplete publication from the terminal journal. A missing
 directory with a surviving receipt cannot authorize bootstrap.
 
-Setup uses a silent update mode. ZIP validates archive members before using a
+Setup uses a silent update mode. ZIP validates archive members (requiring `llama.dll` and `ggml*.dll` as a matched pair: both present for legacy builds, both absent for Pure Rust v2 builds) before using a
 dedicated script mode. Both skip normal launches, model operations, language
-preferences and per-user setup. A busy DLL blocks the update. Never assume an
+preferences and per-user setup. Target health checks accept a protected
+`kaeru-updater.exe` or `worker.exe` matching installed `kaeru-settings.exe`,
+and Pure Rust v2 targets without `llama.dll` verify `vocab_trie.klex` plus
+`--model-dir` when `kaeru-v2-20m` is present or an isolated lexical conversion
+probe before the new model is downloaded. A busy DLL blocks the update. Never assume an
 installer has stopped after a communication failure. If a crash leaves the gate closed, run the original version's
 `C:\Program Files\KaeruIME Updater\<version>\worker.exe --kaeru-windows-recover`
 as the desktop user. Authorization is required. Recovery derives its plan

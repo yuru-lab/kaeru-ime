@@ -460,3 +460,42 @@ class SwitchTests(unittest.TestCase):
                 brew.assert_not_called()
                 self.assertPair("0.3.0")
                 file.write_bytes(original)
+
+
+class ProbeCommandTests(unittest.TestCase):
+    def test_selects_legacy_pure_rust_v2_or_lexical_bridge(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            ime = home / "Library/Input Methods" / mac.IME
+            lex = ime / "Contents/Resources/lexicon"
+            lex.mkdir(parents=True)
+
+            # Pure Rust v2 bundle without packaged lexicon fails closed.
+            with self.assertRaisesRegex(RuntimeError, "lexicon"):
+                mac.probe_command(ime, home)
+
+            # Pure Rust v2 before kaeru-v2-20m download uses lexical-only probe.
+            (lex / "vocab_trie.klex").write_bytes(b"lex")
+            cmd, lexical_only = mac.probe_command(ime, home)
+            self.assertTrue(lexical_only)
+            self.assertIn("--demo-rules", cmd)
+            self.assertNotIn("--llama-dylib", cmd)
+
+            # Pure Rust v2 with explorer.k3 + charlm.kclm runs --model-dir neural probe.
+            v2_dir = home / "Library/Application Support/kaeru-ime/models/kaeru-v2-20m"
+            v2_dir.mkdir(parents=True)
+            (v2_dir / "explorer.k3").write_bytes(b"e")
+            (v2_dir / "charlm.kclm").write_bytes(b"c")
+            cmd, lexical_only = mac.probe_command(ime, home)
+            self.assertFalse(lexical_only)
+            self.assertIn("--model-dir", cmd)
+            self.assertIn(v2_dir, cmd)
+
+            # Legacy bundle with libllama.dylib keeps the exact legacy llama.cpp probe.
+            fw = ime / "Contents/Frameworks"
+            fw.mkdir(parents=True)
+            (fw / "libllama.dylib").write_bytes(b"dylib")
+            cmd, lexical_only = mac.probe_command(ime, home)
+            self.assertFalse(lexical_only)
+            self.assertIn("--llama-dylib", cmd)
+            self.assertNotIn("--model-dir", cmd)

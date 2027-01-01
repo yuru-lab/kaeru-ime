@@ -260,6 +260,58 @@ fn download_requires_exact_signed_size_after_redirect() {
 }
 
 #[test]
+fn accepts_pure_rust_archive_without_libllama_while_requiring_core_executables() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = [
+        "bin/kaeru-ime",
+        "bin/kaeru-settings",
+        "kaeru-ibus.sh",
+        "install.sh",
+    ];
+    let build = |skip: Option<&str>| {
+        let mut tar = Builder::new(GzEncoder::new(
+            tempfile::tempfile().unwrap(),
+            Compression::fast(),
+        ));
+        for (name, kind) in [
+            ("", EntryType::Directory),
+            ("bin", EntryType::Directory),
+            ("bin/kaeru-ime", EntryType::Regular),
+            ("bin/kaeru-settings", EntryType::Regular),
+            ("kaeru-ibus.sh", EntryType::Regular),
+            ("install.sh", EntryType::Regular),
+        ] {
+            if skip == Some(name) {
+                continue;
+            }
+            let mut header = Header::new_gnu();
+            let full = format!("kaeru-ime-linux-x64/{name}");
+            header.as_mut_bytes()[..full.len()].copy_from_slice(full.as_bytes());
+            header.set_mode(0o755);
+            header.set_size(0);
+            header.set_entry_type(kind);
+            header.set_cksum();
+            tar.append(&header, io::empty()).unwrap();
+        }
+        let mut file = tar.into_inner().unwrap().finish().unwrap();
+        file.rewind().unwrap();
+        file
+    };
+    let mut valid = build(None);
+    let tree = dir.path().join("pure-rust");
+    extract(&mut valid, &tree).expect("Pure Rust archive without lib/libllama.so must extract");
+    assert!(tree.join("bin/kaeru-ime").is_file());
+    for missing in core {
+        let mut incomplete = build(Some(missing));
+        let bad = dir.path().join(missing.replace('/', "_"));
+        assert!(
+            extract(&mut incomplete, &bad).is_err(),
+            "archive missing {missing} must be rejected"
+        );
+    }
+}
+
+#[test]
 fn expansion_budget_is_cumulative_and_checked_before_reading() {
     let mut budget = 5;
     fingerprint(&b"abc"[..], 3, 0, &mut budget).unwrap();
