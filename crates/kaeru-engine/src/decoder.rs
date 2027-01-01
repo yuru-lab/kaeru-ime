@@ -1848,51 +1848,10 @@ impl ConversionEngine {
         reading: &str,
         base_score: f32,
     ) -> Vec<CandidateItem> {
-        let is_kanji_ideograph = |c: char| {
-            matches!(
-                c,
-                '\u{4E00}'..='\u{9FFF}'
-                    | '\u{3400}'..='\u{4DBF}'
-                    | '\u{F900}'..='\u{FAFF}'
-                    | '\u{20000}'..='\u{2FA1F}'
-            )
-        };
-        // Vocab-normalized reading-priority step (`n_vocab / 24 = 8192 / 24 ≈ 341`),
-        // matching the frequency-vs-reading-rank balance so common secondary readings (`様` for `よう`)
-        // rank ahead of obscure primary-reading kanji.
-        const RANK_STEP: u32 = 341;
-        let mut items: Vec<((u8, u32), char)> = self
-            .tankanji
-            .lookup_ranked(reading)
-            .iter()
-            .map(|&(rank, ch)| {
-                let (is_rare, freq_key) = self.single_kanji_freq_key(ch);
-                let key = if is_rare == 0 && is_kanji_ideograph(ch) {
-                    (
-                        0u8,
-                        freq_key.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
-                    )
-                } else if is_rare == 0 {
-                    (
-                        1u8,
-                        freq_key.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
-                    )
-                } else {
-                    (
-                        2u8,
-                        (rank as u32)
-                            .saturating_mul(100_000)
-                            .saturating_add(freq_key),
-                    )
-                };
-                (key, ch)
-            })
-            .collect();
-        items.sort_unstable_by_key(|&(key, _)| key);
-        items
+        rank_tankanji_candidates(&self.tankanji, reading, |ch| self.single_kanji_freq_key(ch))
             .into_iter()
             .enumerate()
-            .map(|(i, (_, ch))| CandidateItem {
+            .map(|(i, ch)| CandidateItem {
                 text: ch.to_string(),
                 source: "tankanji".into(),
                 score: base_score - (i as f32) * 0.01,
@@ -2602,6 +2561,76 @@ const COMMON_ZERO_QUERY_PHRASES: &[&str] = &[
     "承知しました",
 ];
 
+/// Pure single-kanji candidate ranking shared by `ConversionEngine::ordered_tankanji_candidates`.
+///
+/// Tier 0: Official Joyo Kanji standalone readings (`data/joyo_kanji.tsv` col 2) so
+///   crowded 1/2-kana readings (`い`, `か`, `こう`) surface every official Joyo match
+///   ahead of secondary/nanori readings and non-Joyo kanji inside the 64-candidate window.
+/// Tier 1: Other in-vocab kanji (Jinmeiyo / JIS Level 2 / Kyujitai / Itaiji / secondary Joyo).
+/// Tier 2: In-vocab non-kanji symbols/kana.
+/// Tier 3: OOV rare kanji.
+pub(crate) fn rank_tankanji_candidates(
+    tankanji: &TankanjiIndex,
+    reading: &str,
+    mut freq_key_fn: impl FnMut(char) -> (u8, u32),
+) -> Vec<char> {
+    let is_kanji_ideograph = |c: char| {
+        matches!(
+            c,
+            '\u{4E00}'..='\u{9FFF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{F900}'..='\u{FAFF}'
+                | '\u{20000}'..='\u{2FA1F}'
+        )
+    };
+    // Vocab-normalized reading-priority step (`n_vocab / 24 = 8192 / 24 ≈ 341`),
+    // matching the frequency-vs-reading-rank balance so common secondary readings (`様` for `よう`)
+    // rank ahead of obscure primary-reading kanji.
+    const RANK_STEP: u32 = 341;
+    const OOV_JOYO_FREQ_KEY: u32 = 8_192;
+    let norm_reading = normalize_hiragana(reading);
+    let joyo_official = tankanji.joyo_chars(&norm_reading);
+    let mut items: Vec<((u8, u32), char)> = tankanji
+        .lookup_ranked(&norm_reading)
+        .iter()
+        .map(|&(rank, ch)| {
+            let (is_rare, freq_key) = freq_key_fn(ch);
+            let is_joyo_official = joyo_official.contains(&ch);
+            let key = if is_joyo_official && is_kanji_ideograph(ch) {
+                let base = if is_rare == 0 {
+                    freq_key
+                } else {
+                    OOV_JOYO_FREQ_KEY
+                };
+                (
+                    0u8,
+                    base.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
+                )
+            } else if is_rare == 0 && is_kanji_ideograph(ch) {
+                (
+                    1u8,
+                    freq_key.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
+                )
+            } else if is_rare == 0 {
+                (
+                    2u8,
+                    freq_key.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
+                )
+            } else {
+                (
+                    3u8,
+                    (rank as u32)
+                        .saturating_mul(100_000)
+                        .saturating_add(freq_key),
+                )
+            };
+            (key, ch)
+        })
+        .collect();
+    items.sort_unstable_by_key(|&(key, _)| key);
+    items.into_iter().map(|(_, ch)| ch).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2783,5 +2812,105 @@ mod tests {
         assert!(initially_disabled.get().is_err());
         initially_disabled.set_disabled(false);
         assert_eq!(initially_disabled.state(), ResidentState::Dormant);
+    }
+
+    fn build_synthetic_klex(entries: &[(char, &[&str])]) -> crate::lexicon::KanjiReadingsTable {
+        let mut rows: Vec<(u32, u32, u32)> = Vec::with_capacity(entries.len());
+        let mut pool: Vec<u8> = Vec::new();
+        let mut sorted: Vec<(char, &[&str])> = entries.to_vec();
+        sorted.sort_by_key(|&(ch, _)| ch as u32);
+        for (ch, rds) in sorted {
+            let blob = rds.join("\0");
+            let off = pool.len() as u32;
+            let len = blob.len() as u32;
+            pool.extend_from_slice(blob.as_bytes());
+            rows.push((ch as u32, off, len));
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"KRUKLX01");
+        bytes.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&(pool.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for (cp, off, len) in rows {
+            bytes.extend_from_slice(&cp.to_le_bytes());
+            bytes.extend_from_slice(&off.to_le_bytes());
+            bytes.extend_from_slice(&len.to_le_bytes());
+        }
+        bytes.extend_from_slice(&pool);
+        crate::lexicon::KanjiReadingsTable::from_bytes(bytes).expect("valid synthetic klex")
+    }
+
+    #[test]
+    fn rank_tankanji_candidates_prioritizes_official_joyo_tier_0_over_crowded_non_joyo() {
+        // Populate 70 crowded non-Joyo / secondary kanji on `い` plus official Joyo `囲` & `胃`,
+        // secondary Joyo `水` (non-official reading `い`), non-kanji `ゐ`, and rare OOV kanji `驫`.
+        // Also populate `しつ` with OOV Joyo `𠮟` (CJK Ext B) and non-Joyo `驫`.
+        let mut entries: Vec<(char, &[&str])> = Vec::new();
+        let crowded_non_joyo: Vec<char> = ('\u{4E02}'..='\u{4E48}').collect(); // 71 chars
+        assert!(crowded_non_joyo.len() >= 70);
+        for &ch in &crowded_non_joyo {
+            entries.push((ch, &["い"]));
+        }
+        entries.push(('囲', &["い"]));
+        entries.push(('胃', &["い"]));
+        entries.push(('水', &["すい", "い"]));
+        entries.push(('ゐ', &["い"]));
+        entries.push(('驫', &["い", "しつ"]));
+        entries.push(('髙', &["たか"]));
+        entries.push(('高', &["たか"]));
+        entries.push(('𠮟', &["しつ"]));
+
+        let table = build_synthetic_klex(&entries);
+        let idx = TankanjiIndex::from_kanji_table(&table);
+
+        // Give crowded non-Joyo & secondary `水` better raw freq_key (10) than `囲` (5000),
+        // and mark `𠮟` and `驫` as OOV (`is_rare = 1`).
+        let ranked_i = super::rank_tankanji_candidates(&idx, "い", |ch| match ch {
+            '囲' => (0, 5000),
+            '胃' => (0, 4000),
+            'ゐ' => (0, 5),
+            '驫' => (1, 999_999),
+            _ => (0, 10),
+        });
+        let pos = |target: char| {
+            ranked_i
+                .iter()
+                .position(|&c| c == target)
+                .unwrap_or_else(|| panic!("missing `{target}` in {ranked_i:?}"))
+        };
+        // Tier 0 (official Joyo readings `胃`, `囲`) strictly beat Tier 1 (crowded non-Joyo & secondary `水`)
+        assert!(pos('胃') < pos('囲'));
+        assert!(pos('囲') < 64, "`囲` must surface inside Top-64, got pos {}", pos('囲'));
+        assert!(pos('囲') < pos('水'), "official Joyo `囲` must beat secondary Joyo `水`");
+        assert!(pos('水') < pos('ゐ'), "Tier 1 in-vocab kanji must beat Tier 2 non-kanji `ゐ`");
+        assert!(pos('ゐ') < pos('驫'), "Tier 2 non-kanji must beat Tier 3 OOV kanji `驫`");
+
+        // OOV official Joyo `𠮟` (CJK Ext B) stays in Tier 0 ahead of OOV non-Joyo `驫`
+        let ranked_shitsu = super::rank_tankanji_candidates(&idx, "しつ", |ch| match ch {
+            '𠮟' => (1, 999_999),
+            '驫' => (0, 10),
+            _ => (0, 100),
+        });
+        let pos_shitsu = |target: char| {
+            ranked_shitsu
+                .iter()
+                .position(|&c| c == target)
+                .unwrap_or_else(|| panic!("missing `{target}` in {ranked_shitsu:?}"))
+        };
+        assert!(
+            pos_shitsu('𠮟') < pos_shitsu('驫'),
+            "OOV official Joyo `𠮟` must rank in Tier 0 ahead of non-Joyo `驫`"
+        );
+
+        // Non-Joyo Itaiji `髙` remains in Tier 1 directly after official Joyo `高`
+        let ranked_taka = super::rank_tankanji_candidates(&idx, "たか", |_| (0, 100));
+        let pos_taka = |target: char| {
+            ranked_taka
+                .iter()
+                .position(|&c| c == target)
+                .unwrap_or_else(|| panic!("missing `{target}` in {ranked_taka:?}"))
+        };
+        assert!(pos_taka('高') < pos_taka('髙'));
     }
 }

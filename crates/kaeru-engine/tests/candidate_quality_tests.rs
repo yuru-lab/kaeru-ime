@@ -482,4 +482,19 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
         c_watanabe.iter().any(|x| x == "邊"),
         "`わたなべ` must retain 4-kana Itaiji variant `邊`, got {c_watanabe:?}"
     );
+    // Crowded 1-kana readings must prioritize Joyo Kanji inside the 64-candidate lookup window
+    let c_i = conv_wide(&mut eng, "い");
+    for must in ["囲", "威", "胃", "偉", "違", "慰"] {
+        assert!(
+            c_i.iter().any(|x| x == must),
+            "`い` must surface Joyo kanji `{must}` inside Top-64, got {c_i:?}"
+        );
+    }
+    let c_ka = conv_wide(&mut eng, "か");
+    for must in ["果", "過", "化", "可"] {
+        assert!(
+            c_ka.iter().any(|x| x == must),
+            "`か` must surface Joyo kanji `{must}` inside Top-64, got {c_ka:?}"
+        );
+    }
 }

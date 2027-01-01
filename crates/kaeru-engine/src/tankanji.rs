@@ -4,7 +4,9 @@
 //!   1. Reads ALL 6,324+ single kanji readings from `KanjiReadingsTable` (`KRUKLX01`)
 //!   2. Loads standard Shinjitai↔Kyujitai/Itaiji propagation rules from `data/itaiji_variants.tsv`
 //!      (embedded default + runtime extensible via `extend_variants_tsv` / `extend_variants_file`)
-//!   3. Automatically propagates EVERY reading of a Shinjitai kanji (`高` -> `たか/こう/...`) to
+//!   3. Embeds official 2,136 Joyo Kanji standalone ON / bare-KUN readings from `data/joyo_kanji.tsv`
+//!      so `rank_tankanji_candidates` surfaces official Joyo readings in Tier 0 ahead of non-Joyo / secondary kanji
+//!   4. Automatically propagates EVERY reading of a Shinjitai kanji (`高` -> `たか/こう/...`) to
 //!      all its Kyujitai/Itaiji variants (`髙`).
 use crate::lexicon::KanjiReadingsTable;
 use crate::typo::normalize_hiragana;
@@ -12,17 +14,20 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const DEFAULT_ITAIJI_TSV: &str = include_str!("../../../data/itaiji_variants.tsv");
+const DEFAULT_JOYO_TSV: &str = include_str!("../../../data/joyo_kanji.tsv");
 
 /// O(1) reverse index mapping normalized hiragana readings to ALL matching single Kanji characters.
 #[derive(Clone, Debug, Default)]
 pub struct TankanjiIndex {
     by_reading_ranked: HashMap<String, Vec<(u8, char)>>,
     readings_by_kanji: HashMap<char, Vec<String>>,
+    joyo_by_reading: HashMap<String, Vec<char>>,
 }
 
 impl TankanjiIndex {
-    /// Builds an exhaustive `reading -> Vec<(rank, char)>` index from `KanjiReadingsTable` plus
-    /// standard Shinjitai↔Kyujitai/Itaiji propagation from `data/itaiji_variants.tsv`.
+    /// Builds an exhaustive `reading -> Vec<(rank, char)>` index from `KanjiReadingsTable`,
+    /// official Joyo standalone readings from `data/joyo_kanji.tsv`, and standard
+    /// Shinjitai↔Kyujitai/Itaiji propagation from `data/itaiji_variants.tsv`.
     pub fn from_kanji_table(table: &KanjiReadingsTable) -> Self {
         let mut buckets: HashMap<String, Vec<(usize, char)>> = HashMap::new();
         let mut readings_by_kanji: HashMap<char, Vec<String>> = HashMap::new();
@@ -52,9 +57,33 @@ impl TankanjiIndex {
             by_reading_ranked.insert(rd, ranked);
         }
 
+        let mut joyo_by_reading: HashMap<String, Vec<char>> = HashMap::with_capacity(1024);
+        for line in DEFAULT_JOYO_TSV.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let mut cols = t.split('\t');
+            let Some(ch) = cols.next().and_then(|s| s.chars().next()) else {
+                continue;
+            };
+            if let Some(rds_col) = cols.next() {
+                for rd_raw in rds_col.split(',') {
+                    let rd = normalize_hiragana(rd_raw);
+                    if !rd.is_empty() {
+                        let bucket = joyo_by_reading.entry(rd).or_default();
+                        if !bucket.contains(&ch) {
+                            bucket.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut idx = Self {
             by_reading_ranked,
             readings_by_kanji,
+            joyo_by_reading,
         };
         idx.extend_variants_tsv(DEFAULT_ITAIJI_TSV);
         idx
@@ -128,6 +157,19 @@ impl TankanjiIndex {
     /// Number of indexed readings.
     pub fn reading_count(&self) -> usize {
         self.by_reading_ranked.len()
+    }
+
+    /// Returns official Joyo Kanji whose standalone ON or bare-KUN reading matches `reading`.
+    #[inline]
+    pub fn joyo_chars(&self, reading: &str) -> &[char] {
+        if let Some(chars) = self.joyo_by_reading.get(reading) {
+            return chars.as_slice();
+        }
+        let norm = normalize_hiragana(reading);
+        self.joyo_by_reading
+            .get(&norm)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Returns ALL matching single kanji characters for `reading` paired with their
