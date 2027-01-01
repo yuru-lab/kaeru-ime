@@ -7,7 +7,7 @@
 - `KaeruKeyboardExtension/` — `UIInputViewController` prototype with:
   - Non-blocking UI-thread cancellation (`engine.cancel()` before every keystroke)
   - Automatic Jetsam memory release (`engine.handleMemoryWarning()` on `didReceiveMemoryWarning()`, `viewWillDisappear`, and 60s idle timer)
-  - Automatic secure-field privacy isolation (`textDocumentProxy.isSecureTextEntry` -> `isPrivate: true`)
+  - Automatic secure-field privacy isolation (`textDocumentProxy.isSecureTextEntry` bypasses preedit/engine/commit completely and forwards keystrokes directly)
 - `build-ios-xcframework.sh` — builds `libkaeru_engine_ffi.a` for `aarch64-apple-ios-sim` / `aarch64-apple-ios`, packages `KaeruEngineFFI.xcframework`, and verifies Swift compilation against `iphonesimulator` SDK.
 
 ## Building & Verifying (macOS with Xcode)
