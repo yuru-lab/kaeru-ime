@@ -385,15 +385,22 @@ impl ResidentEngine {
     pub fn set_cpu_threads(&mut self, cpu_threads: usize) {
         self.config_mut().cpu_threads = cpu_threads;
         if let Self::Loaded(engine) = self {
-            let resolved = crate::neural::resolve_cpu_threads(cpu_threads);
-            engine.neural.set_cpu_threads(resolved);
+            engine.neural.set_cpu_threads(cpu_threads);
+        }
+    }
+
+    /// Returns the active resolved thread count when loaded, or `None` when unloaded/disabled.
+    pub fn active_cpu_threads(&self) -> Option<usize> {
+        match self {
+            Self::Loaded(engine) => Some(engine.neural.cpu_threads()),
+            _ => None,
         }
     }
 
     /// Load weights on demand (`Dormant -> Loaded`). Fails closed into `Failed(cause)` and never
     /// retries on every keystroke until `reload_assets` or `set_disabled(false)`.
     pub fn get(&mut self) -> Result<&mut ConversionEngine, String> {
-        let threads = crate::neural::resolve_cpu_threads(self.config().cpu_threads);
+        let threads = self.config().cpu_threads;
         self.get_with(|assets| NeuralEngine::open_with_threads(assets, threads))
     }
 
@@ -1265,7 +1272,11 @@ impl ConversionEngine {
             Ok(res) => {
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if res.decode_calls > 0 {
-                    crate::release_metrics::record_neural_decode(res.decode_calls, elapsed_ms);
+                    crate::release_metrics::record_neural_decode(
+                        res.decode_calls,
+                        elapsed_ms,
+                        self.neural.cpu_threads(),
+                    );
                 }
                 let src = if res.used_beam {
                     "neural_beam"
@@ -1604,6 +1615,7 @@ impl ConversionEngine {
             .chars()
             .any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'));
         if has_kanji
+            && right.is_empty()
             && primary.text != norm
             && !has_unknown_katakana_run(&self.lexical.lexicon, &primary.text)
         {
@@ -3183,6 +3195,10 @@ mod tests {
         assert!(has_unknown_katakana_run(&KataLex, "キプを亡くした"));
         assert!(has_unknown_katakana_run(&KataLex, "今日のヨテウ"));
         assert!(!has_unknown_katakana_run(&KataLex, "普通に寝落ちしてただけだった"));
+        // Prolonged sound mark (`ー`) in pure hiragana (`すごーい`) must not trigger, while an
+        // unattested extended katakana fragment (`タイヤー`) must trigger.
+        assert!(!has_unknown_katakana_run(&KataLex, "すごーい"));
+        assert!(has_unknown_katakana_run(&KataLex, "タイヤー"));
     }
 
     #[test]

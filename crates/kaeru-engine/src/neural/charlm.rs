@@ -1,5 +1,8 @@
 //! Standalone Pure Rust 1-character causal Transformer LM (KRCLM001, FP32 & Q8) with Prefix-Trie scoring.
-use super::{pool::MatmulPool, InferenceGate, NeuralCandidate, NeuralError};
+use super::{
+    pool::{MatmulPool, MAX_CPU_THREADS},
+    InferenceGate, NeuralCandidate, NeuralError,
+};
 use crate::lattice::{transition_cost, Node};
 use ndarray::{s, Array2, ArrayView2};
 use serde::Deserialize;
@@ -372,20 +375,12 @@ pub struct CharLm {
 }
 
 impl CharLm {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_with_threads(path, 1)
-    }
-
-    pub fn open_with_threads(path: &Path, threads: usize) -> Result<Self, String> {
+    pub fn open(path: &Path, threads: usize) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
-        Self::read_with_threads(BufReader::new(file), threads)
+        Self::read(BufReader::new(file), threads)
     }
 
-    pub fn read(r: impl Read) -> Result<Self, String> {
-        Self::read_with_threads(r, 1)
-    }
-
-    pub fn read_with_threads(mut r: impl Read, threads: usize) -> Result<Self, String> {
+    pub fn read(mut r: impl Read, threads: usize) -> Result<Self, String> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)
             .map_err(|e| format!("Missing CharLM magic: {e}"))?;
@@ -649,10 +644,12 @@ impl CharLm {
     }
 
     pub fn set_threads(&mut self, threads: usize) {
-        let target = threads.clamp(1, 8);
+        let target = threads.clamp(1, MAX_CPU_THREADS);
         if self.threads() == target {
             return;
         }
+        // Drop and join existing workers before spawning replacement threads.
+        self.pool = None;
         self.pool = MatmulPool::new(target);
     }
 
@@ -4028,7 +4025,14 @@ mod tests {
     #[test]
     fn q8_parallel_matches_single_thread_bit_exact() {
         let pool = MatmulPool::new(4).expect("4T pool created");
-        for &(n_tokens, rows, cols) in &[(8, 512, 256), (5, 277, 128)] {
+        // Every shape strictly exceeds `PARALLEL_MIN_MACS` (1_000_000) so `MatmulPool` is
+        // guaranteed to execute; includes `n_tokens % 4 != 0` tail loops and final row shards
+        // not divisible by 16, 4, 3, or 2.
+        for &(n_tokens, rows, cols) in &[(8, 512, 256), (5, 1029, 256), (7, 1031, 256)] {
+            assert!(
+                rows >= PARALLEL_MIN_ROWS && n_tokens * rows * cols >= PARALLEL_MIN_MACS,
+                "test shape ({n_tokens},{rows},{cols}) must engage MatmulPool"
+            );
             let groups = cols / 32;
             let x = Array2::from_shape_fn((n_tokens, cols), |(t, c)| {
                 (((t * 41 + c * 19) % 113) as f32 - 56.0) * 0.03
@@ -4046,7 +4050,10 @@ mod tests {
 
             let q8_1t = q8_matmul(x.view(), rows, cols, &w_scales_row, &w_data, None);
             let q8_4t = q8_matmul(x.view(), rows, cols, &w_scales_row, &w_data, Some(&pool));
-            assert_eq!(q8_1t, q8_4t, "q8_matmul 4T must be bit-exact with 1T");
+            assert_eq!(
+                q8_1t, q8_4t,
+                "q8_matmul 4T must be bit-exact with 1T for ({n_tokens},{rows},{cols})"
+            );
 
             let g32_1t = q8_group32_matmul(
                 x.view(),
@@ -4068,9 +4075,28 @@ mod tests {
             );
             assert_eq!(
                 g32_1t, g32_4t,
-                "q8_group32_matmul 4T must be bit-exact with 1T"
+                "q8_group32_matmul 4T must be bit-exact with 1T for ({n_tokens},{rows},{cols})"
             );
         }
+
+        // Also cover parallel scalar fallback (`cols % 32 != 0`) above `PARALLEL_MIN_MACS`.
+        let (n_tokens, rows, cols) = (7, 601, 260);
+        assert!(rows >= PARALLEL_MIN_ROWS && n_tokens * rows * cols >= PARALLEL_MIN_MACS);
+        let x = Array2::from_shape_fn((n_tokens, cols), |(t, c)| {
+            (((t * 37 + c * 23) % 109) as f32 - 54.0) * 0.025
+        });
+        let w_data: Vec<i8> = (0..rows * cols)
+            .map(|i| (((i * 29 + 5) % 255) as i32 - 127) as i8)
+            .collect();
+        let w_scales: Vec<f32> = (0..rows)
+            .map(|i| 0.003 + ((i * 7) % 17) as f32 * 0.001)
+            .collect();
+        let scalar_1t = q8_matmul(x.view(), rows, cols, &w_scales, &w_data, None);
+        let scalar_4t = q8_matmul(x.view(), rows, cols, &w_scales, &w_data, Some(&pool));
+        assert_eq!(
+            scalar_1t, scalar_4t,
+            "q8_matmul scalar 4T must be bit-exact with 1T"
+        );
     }
 
     #[test]
@@ -4274,25 +4300,25 @@ mod tests {
         };
 
         // Bad magic
-        assert!(CharLm::read(&b"BADMAGIC"[..]).is_err());
+        assert!(CharLm::read(&b"BADMAGIC"[..], 1).is_err());
 
         // Oversized n_layers must fail cleanly without capacity overflow / OOM.
         let huge_layers = make_prefix(
             r#"{"arm":"t","cfg":{"d_emb":32,"d_model":32,"n_layers":1000000000000,"n_q_heads":2,"n_kv_heads":1,"head_dim":16,"d_ff":64,"vocab_size":8192,"window_size":32},"lm_params":1,"quant":"f32","tensors":[]}"#,
         );
-        assert!(CharLm::read(&huge_layers[..]).is_err());
+        assert!(CharLm::read(&huge_layers[..], 1).is_err());
 
         // Oversized window_size must fail cleanly at load time even when tensor count >= 9 * n_layers.
         let huge_win = make_prefix(
             r#"{"arm":"t","cfg":{"d_emb":32,"d_model":32,"n_layers":1,"n_q_heads":2,"n_kv_heads":1,"head_dim":16,"d_ff":64,"vocab_size":8192,"window_size":1000000000000},"lm_params":1,"quant":"f32","tensors":[["a",[1],"f32"],["b",[1],"f32"],["c",[1],"f32"],["d",[1],"f32"],["e",[1],"f32"],["f",[1],"f32"],["g",[1],"f32"],["h",[1],"f32"],["i",[1],"f32"]]}"#,
         );
-        assert!(CharLm::read(&huge_win[..]).is_err());
+        assert!(CharLm::read(&huge_win[..], 1).is_err());
 
         // Truncated huge tensor must fail cleanly without pre-allocating 256 MiB.
         let trunc_huge = make_prefix(
             r#"{"arm":"t","cfg":{"d_emb":32,"d_model":32,"n_layers":1,"n_q_heads":2,"n_kv_heads":1,"head_dim":16,"d_ff":64,"vocab_size":8192,"window_size":32},"lm_params":1,"quant":"f32","tensors":[["emb.weight",[8192,32],"f32"],["a",[1],"f32"],["b",[1],"f32"],["c",[1],"f32"],["d",[1],"f32"],["e",[1],"f32"],["f",[1],"f32"],["g",[1],"f32"],["h",[1],"f32"],["i",[1],"f32"]]}"#,
         );
-        assert!(CharLm::read(&trunc_huge[..]).is_err());
+        assert!(CharLm::read(&trunc_huge[..], 1).is_err());
 
         // Symmetric q8 tensor containing -128 (0x80) must be rejected.
         let mut bad_q8 = make_prefix(
@@ -4300,7 +4326,7 @@ mod tests {
         );
         bad_q8.extend_from_slice(&1.0_f32.to_le_bytes()); // 1 row scale
         bad_q8.extend_from_slice(&[0x80u8; 32]); // -128_i8
-        let err = CharLm::read(&bad_q8[..]).err().expect("must reject -128 q8 weight");
+        let err = CharLm::read(&bad_q8[..], 1).err().expect("must reject -128 q8 weight");
         assert!(err.contains("-128"), "unexpected error: {err}");
     }
 

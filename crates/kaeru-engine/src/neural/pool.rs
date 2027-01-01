@@ -16,6 +16,7 @@ use std::thread::{self, JoinHandle};
 
 const WORKER_SPIN_ITERS: usize = 400;
 const CALLER_SPIN_ITERS: usize = 4000;
+pub(crate) const MAX_CPU_THREADS: usize = 4;
 
 #[derive(Clone, Copy)]
 struct Job {
@@ -30,11 +31,6 @@ struct Job {
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
-struct ParkState {
-    gen: usize,
-    shutdown: bool,
-}
-
 struct Shared {
     generation: AtomicUsize,
     remaining: AtomicUsize,
@@ -42,7 +38,8 @@ struct Shared {
     shutdown: AtomicBool,
     panicked: AtomicBool,
     job: UnsafeCell<Option<Job>>,
-    park_mu: Mutex<ParkState>,
+    /// Mutex guarding worker Condvar parking; boolean holds the shutdown flag.
+    park_mu: Mutex<bool>,
     park_cv: Condvar,
 }
 
@@ -57,15 +54,15 @@ pub(crate) struct MatmulPool {
     workers: Vec<JoinHandle<()>>,
 }
 
-/// Resolves `cpu_threads` (`0` = Auto, `1..=8` = explicit) to an actual worker count.
+/// Resolves `cpu_threads` (`0` = Auto, `1..=4` = explicit) to an actual worker count.
 /// Auto uses half of logical CPUs clamped to `1..=4`, leaving cores free for host apps while
 /// delivering ~1.5x matmul speedup on multi-core laptops/desktops.
 pub fn resolve_cpu_threads(setting: usize) -> usize {
     if setting == 0 {
         std::thread::available_parallelism()
-            .map_or(1, |n| (n.get() / 2).clamp(1, 4))
+            .map_or(1, |n| (n.get() / 2).clamp(1, MAX_CPU_THREADS))
     } else {
-        setting.clamp(1, 8)
+        setting.clamp(1, MAX_CPU_THREADS)
     }
 }
 
@@ -73,7 +70,7 @@ impl MatmulPool {
     /// Creates a pool with `num_threads` total participants (`num_threads - 1` worker threads).
     /// Returns `None` when `num_threads <= 1`.
     pub(crate) fn new(num_threads: usize) -> Option<Self> {
-        let n = num_threads.clamp(1, 8);
+        let n = num_threads.clamp(1, MAX_CPU_THREADS);
         if n <= 1 {
             return None;
         }
@@ -84,10 +81,7 @@ impl MatmulPool {
             shutdown: AtomicBool::new(false),
             panicked: AtomicBool::new(false),
             job: UnsafeCell::new(None),
-            park_mu: Mutex::new(ParkState {
-                gen: 0,
-                shutdown: false,
-            }),
+            park_mu: Mutex::new(false),
             park_cv: Condvar::new(),
         });
         // Construct `pool` before spawning so a partial spawn error runs `Drop` and cleanly
@@ -127,8 +121,11 @@ impl MatmulPool {
             f(0);
             return;
         }
-        debug_assert!(n_chunks <= self.num_threads);
-        let n_chunks = n_chunks.min(self.num_threads);
+        assert!(
+            n_chunks <= self.num_threads,
+            "n_chunks ({n_chunks}) exceeds pool size ({})",
+            self.num_threads
+        );
 
         unsafe fn trampoline<F: Fn(usize) + Sync>(ctx: *const (), chunk_idx: usize) {
             // SAFETY: `ctx` points to the live `f` on `parallel_for`'s stack frame until
@@ -152,10 +149,9 @@ impl MatmulPool {
                 n_chunks,
             });
         }
-        let next_gen = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
         if self.shared.sleepers.load(Ordering::SeqCst) > 0 {
-            let mut park = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-            park.gen = next_gen;
+            let _park = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
             self.shared.park_cv.notify_all();
         }
 
@@ -190,8 +186,8 @@ impl Drop for MatmulPool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
         {
-            let mut park = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
-            park.shutdown = true;
+            let mut shutdown_flag = self.shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            *shutdown_flag = true;
             self.shared.park_cv.notify_all();
         }
         for handle in self.workers.drain(..) {
@@ -218,16 +214,19 @@ fn worker_loop(worker_id: usize, shared: Arc<Shared>) {
                 break;
             }
             shared.sleepers.fetch_add(1, Ordering::SeqCst);
-            let mut park = shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut shutdown_flag = shared.park_mu.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 cur_gen = shared.generation.load(Ordering::SeqCst);
-                if cur_gen != seen_gen || park.shutdown || shared.shutdown.load(Ordering::SeqCst) {
+                if cur_gen != seen_gen || *shutdown_flag || shared.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                park = shared.park_cv.wait(park).unwrap_or_else(|e| e.into_inner());
+                shutdown_flag = shared
+                    .park_cv
+                    .wait(shutdown_flag)
+                    .unwrap_or_else(|e| e.into_inner());
             }
-            let shut = park.shutdown || shared.shutdown.load(Ordering::Acquire);
-            drop(park);
+            let shut = *shutdown_flag || shared.shutdown.load(Ordering::Acquire);
+            drop(shutdown_flag);
             shared.sleepers.fetch_sub(1, Ordering::SeqCst);
             if cur_gen == seen_gen {
                 if shut {
@@ -316,6 +315,26 @@ mod tests {
         assert_eq!(super::resolve_cpu_threads(1), 1);
         assert_eq!(super::resolve_cpu_threads(2), 2);
         assert_eq!(super::resolve_cpu_threads(4), 4);
-        assert_eq!(super::resolve_cpu_threads(99), 8);
+        assert_eq!(super::resolve_cpu_threads(99), 4);
+    }
+
+    #[test]
+    fn pool_serializes_concurrent_callers_safely() {
+        let pool = MatmulPool::new(4).expect("pool created");
+        std::thread::scope(|s| {
+            for caller in 0..4 {
+                let p = &pool;
+                s.spawn(move || {
+                    for iter in 0..16 {
+                        let total = AtomicUsize::new(0);
+                        p.parallel_for(4, |chunk| {
+                            total.fetch_add(caller * 100 + iter + chunk + 1, Ordering::Relaxed);
+                        });
+                        let expected = 4 * (caller * 100 + iter) + 10;
+                        assert_eq!(total.load(Ordering::Acquire), expected);
+                    }
+                });
+            }
+        });
     }
 }

@@ -338,13 +338,23 @@ fn real_model_conversion_unload_reload_cancel_and_ajimee_parity() {
         );
     }
 
-    // 6. 60s idle unload drops weights while preserving shared Arc<LexicalPredictor> & reloads fast.
+    // 6. Live cpu_threads switching while Loaded, then 60s idle unload drops weights & worker
+    // pool while preserving shared Arc<LexicalPredictor> & reloads with persisted cpu_threads.
+    resident.set_cpu_threads(4);
+    assert_eq!(resident.active_cpu_threads(), Some(4));
+    resident.set_cpu_threads(1);
+    assert_eq!(resident.active_cpu_threads(), Some(1));
+    resident.set_cpu_threads(2);
+    assert_eq!(resident.active_cpu_threads(), Some(2));
+
     resident.unload();
     assert_eq!(resident.state(), ResidentState::Dormant);
+    assert_eq!(resident.active_cpu_threads(), None);
     assert!(Arc::ptr_eq(resident.lexical(), &lexical));
 
     let t_reload = Instant::now();
     let _ = resident.get().expect("reload after idle unload");
+    assert_eq!(resident.active_cpu_threads(), Some(2));
     let reload_ms = t_reload.elapsed().as_secs_f64() * 1000.0;
     eprintln!("SLICE1_RELOAD_MS: open={open_ms:.1}ms, reload={reload_ms:.1}ms");
 
