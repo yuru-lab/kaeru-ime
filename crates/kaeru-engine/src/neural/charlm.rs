@@ -2853,6 +2853,17 @@ fn collect_correction_matches(
     targets
 }
 
+/// Reading length thresholds selecting `PinchConfig` search presets.
+const PINCH_SHORT_READING_MAX_CHARS: usize = 5;
+const PINCH_MEDIUM_CLAUSE_MAX_CHARS: usize = 20;
+/// Bilingual katakana->ASCII loanword edges (3+ kana, e.g. `れでぃす -> Redis`) carry higher
+/// Explorer regret and lower Mode-1 char log-prob than katakana; protect them from early pruning.
+const BILINGUAL_LOANWORD_MIN_KANA: usize = 3;
+const BILINGUAL_LOANWORD_MAX_REGRET: f64 = 8.5;
+const BILINGUAL_LOANWORD_MARGIN_SLOTS: usize = 2;
+/// Upper bound on final-position candidate pool retained prior to Mode 2 / right-context rerank.
+const PINCH_FINAL_POOL_MAX: usize = 24;
+
 /// Configuration for Pinch-Point Local-CharLM decoding (adaptive beam that collapses to 1 on
 /// certain spans and evaluates CharLM only on ambiguous pinch spans + immediate right context).
 #[derive(Clone, Debug)]
@@ -2897,6 +2908,54 @@ impl Default for PinchConfig {
             corr_ctx_bonus: 1.8,
             corr_exact_bonus: 8.0,
             allow_exact_full: true,
+        }
+    }
+}
+
+impl PinchConfig {
+    /// Build a production `PinchConfig` tuned to the reading length and active disambiguation cues:
+    /// - Short (`<= 5` chars) or right-context/correction requests: wide beam + unconditional Mode 2
+    ///   for rich homophone/fullwidth dropdown diversity.
+    /// - Medium clause (`6..=20` chars): balanced beam and margin for sub-100ms everyday sentences.
+    /// - Long sentence (`> 20` chars): tight adaptive beam that collapses to 1 on certain spans.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_reading(
+        reading_len: usize,
+        top_k: usize,
+        w_path: f64,
+        w_lm: f64,
+        w_read: f64,
+        w_right: f64,
+        right_context: &str,
+        corrections: &[(String, String)],
+        allow_exact_full: bool,
+    ) -> Self {
+        let rich_short = reading_len <= PINCH_SHORT_READING_MAX_CHARS
+            || !right_context.is_empty()
+            || !corrections.is_empty();
+        let medium_clause = !rich_short && reading_len <= PINCH_MEDIUM_CLAUSE_MAX_CHARS;
+        let (max_regret, max_edges_per_pos, max_beam, beam_margin, tau_dual) = if rich_short {
+            (8.0, 24, 10, f64::INFINITY, f64::INFINITY)
+        } else if medium_clause {
+            (6.5, 18, 6, 6.5, 3.0)
+        } else {
+            (5.5, 16, 4, 4.0, 2.0)
+        };
+        Self {
+            max_regret,
+            max_edges_per_pos,
+            max_beam,
+            beam_margin,
+            top_k,
+            w_path,
+            w_lm,
+            w_read,
+            w_right,
+            tau_dual,
+            right_context: right_context.to_owned(),
+            corrections: corrections.to_vec(),
+            allow_exact_full,
+            ..Self::default()
         }
     }
 }
@@ -3143,13 +3202,13 @@ pub(crate) fn decode_pinch_point(
                 .get(&(pos, e.end, e.surface.clone()))
                 .copied()
                 .unwrap_or((0.0, 0.0));
-            let edge_max_regret = if (e.end - pos) >= 3
+            let edge_max_regret = if (e.end - pos) >= BILINGUAL_LOANWORD_MIN_KANA
                 && e.surface
                     .bytes()
                     .next()
                     .is_some_and(|b| b.is_ascii_alphabetic())
             {
-                cfg.max_regret.max(8.5)
+                cfg.max_regret.max(BILINGUAL_LOANWORD_MAX_REGRET)
             } else {
                 cfg.max_regret
             };
@@ -3294,7 +3353,12 @@ pub(crate) fn decode_pinch_point(
 
     let final_cap = cfg
         .top_k
-        .max(cfg.top_k.saturating_mul(2).max(cfg.max_beam).min(24));
+        .max(
+            cfg.top_k
+                .saturating_mul(2)
+                .max(cfg.max_beam)
+                .min(PINCH_FINAL_POOL_MAX),
+        );
 
     let prune_states = |mut cands: Vec<PState>, pos: usize| -> Vec<PState> {
         let cap = if pos == n { final_cap } else { cfg.max_beam };
@@ -3313,7 +3377,7 @@ pub(crate) fn decode_pinch_point(
             let sc = rank_at(&st, pos);
             if !kept.is_empty() && (best_sc - sc) > cfg.beam_margin {
                 let has_ascii = st.text.bytes().any(|b| b.is_ascii_alphabetic());
-                if has_ascii && ascii_extra < 2 {
+                if has_ascii && ascii_extra < BILINGUAL_LOANWORD_MARGIN_SLOTS {
                     ascii_extra += 1;
                 } else {
                     continue;
@@ -3334,6 +3398,78 @@ pub(crate) fn decode_pinch_point(
         parent_node: usize,
         last_tok: Option<usize>,
     }
+
+    // Shared batched CharLM edge expansion for Case 2 (single-word span) and Case 3 (multi-word step).
+    let expand_pinch_edges = |sess: &mut CharLmSession<'_>,
+                              beam: &mut [PState],
+                              step_edges: &[&SurvEdge],
+                              gate: &InferenceGate|
+     -> Result<Vec<(usize, PState)>, NeuralError> {
+        for st in beam.iter_mut() {
+            if let Some(tok) = st.pending_tok.take() {
+                st.node = sess.ensure_child(st.node, tok);
+            }
+        }
+        let edge_toks: Vec<Vec<usize>> =
+            step_edges.iter().map(|e| lm.encode(&e.surface)).collect();
+
+        let mut need_lp: Vec<usize> = Vec::new();
+        let mut step_records: Vec<StepRecord> =
+            Vec::with_capacity(beam.len() * step_edges.len());
+        for (si, st) in beam.iter().enumerate() {
+            for (ei, toks) in edge_toks.iter().enumerate() {
+                let mut cur = st.node;
+                let mut pairs = Vec::with_capacity(toks.len());
+                let last_idx = toks.len().saturating_sub(1);
+                let mut last_tok = None;
+                for (ti, &tok) in toks.iter().enumerate() {
+                    pairs.push((cur, tok));
+                    need_lp.push(cur);
+                    if ti < last_idx {
+                        cur = sess.ensure_child(cur, tok);
+                    } else {
+                        last_tok = Some(tok);
+                    }
+                }
+                step_records.push(StepRecord {
+                    state_idx: si,
+                    edge_idx: ei,
+                    pairs,
+                    parent_node: cur,
+                    last_tok,
+                });
+            }
+        }
+        sess.ensure_log_probs_gated(&need_lp, gate)?;
+
+        let mut expanded = Vec::with_capacity(step_records.len());
+        for rec in step_records {
+            let st = &beam[rec.state_idx];
+            let e = step_edges[rec.edge_idx];
+            let mut lm_add = 0.0_f64;
+            for (parent, tok) in rec.pairs {
+                lm_add += sess.log_prob(parent, tok);
+            }
+            let mut text = String::with_capacity(st.text.len() + e.surface.len());
+            text.push_str(&st.text);
+            text.push_str(&e.surface);
+            expanded.push((
+                e.end,
+                PState {
+                    node: rec.parent_node,
+                    pending_tok: rec.last_tok,
+                    pos_cat: e.pos_cat,
+                    path_score: st.path_score + tr(st.pos_cat, e.pos_cat) + e.score,
+                    lm_score: st.lm_score + lm_add,
+                    corr_b1: st.corr_b1 + e.corr_b1,
+                    corr_b2: st.corr_b2 + e.corr_b2,
+                    word_cost: st.word_cost + e.wcost,
+                    text,
+                },
+            ));
+        }
+        Ok(expanded)
+    };
 
     let mut session: Option<CharLmSession<'_>> = None;
     let mut deferred_prefix: Vec<usize> = Vec::new();
@@ -3404,70 +3540,14 @@ pub(crate) fn decode_pinch_point(
 
         if !has_internal_edges {
             // Case 2: Single-word span (`a -> b` only): one batched CharLM evaluation.
-            for st in &mut states {
-                if let Some(tok) = st.pending_tok.take() {
-                    st.node = sess.ensure_child(st.node, tok);
-                }
-            }
             let span_edges: Vec<&SurvEdge> = surv_by_start[a]
                 .iter()
                 .filter(|e| e.end == b)
                 .collect();
-            let edge_toks: Vec<Vec<usize>> =
-                span_edges.iter().map(|e| lm.encode(&e.surface)).collect();
-
-            let mut need_lp: Vec<usize> = Vec::new();
-            let mut step_records: Vec<StepRecord> =
-                Vec::with_capacity(states.len() * span_edges.len());
-            for (si, st) in states.iter().enumerate() {
-                for (ei, toks) in edge_toks.iter().enumerate() {
-                    let mut cur = st.node;
-                    let mut pairs = Vec::with_capacity(toks.len());
-                    let last_idx = toks.len().saturating_sub(1);
-                    let mut last_tok = None;
-                    for (ti, &tok) in toks.iter().enumerate() {
-                        pairs.push((cur, tok));
-                        need_lp.push(cur);
-                        if ti < last_idx {
-                            cur = sess.ensure_child(cur, tok);
-                        } else {
-                            last_tok = Some(tok);
-                        }
-                    }
-                    step_records.push(StepRecord {
-                        state_idx: si,
-                        edge_idx: ei,
-                        pairs,
-                        parent_node: cur,
-                        last_tok,
-                    });
-                }
-            }
-            sess.ensure_log_probs_gated(&need_lp, gate)?;
-
-            let mut next_states: Vec<PState> = Vec::with_capacity(step_records.len());
-            for rec in step_records {
-                let st = &states[rec.state_idx];
-                let e = span_edges[rec.edge_idx];
-                let mut lm_add = 0.0_f64;
-                for (parent, tok) in rec.pairs {
-                    lm_add += sess.log_prob(parent, tok);
-                }
-                let mut text = String::with_capacity(st.text.len() + e.surface.len());
-                text.push_str(&st.text);
-                text.push_str(&e.surface);
-                next_states.push(PState {
-                    node: rec.parent_node,
-                    pending_tok: rec.last_tok,
-                    pos_cat: e.pos_cat,
-                    path_score: st.path_score + tr(st.pos_cat, e.pos_cat) + e.score,
-                    lm_score: st.lm_score + lm_add,
-                    corr_b1: st.corr_b1 + e.corr_b1,
-                    corr_b2: st.corr_b2 + e.corr_b2,
-                    word_cost: st.word_cost + e.wcost,
-                    text,
-                });
-            }
+            let next_states: Vec<PState> = expand_pinch_edges(sess, &mut states, &span_edges, gate)?
+                .into_iter()
+                .map(|(_, st)| st)
+                .collect();
             states = prune_states(next_states, b);
             if states.is_empty() {
                 break;
@@ -3511,64 +3591,8 @@ pub(crate) fn decode_pinch_point(
                 if pos_edges.is_empty() {
                     continue;
                 }
-                for st in &mut cur_beam {
-                    if let Some(tok) = st.pending_tok.take() {
-                        st.node = sess.ensure_child(st.node, tok);
-                    }
-                }
-                let edge_toks: Vec<Vec<usize>> =
-                    pos_edges.iter().map(|e| lm.encode(&e.surface)).collect();
-
-                let mut need_lp: Vec<usize> = Vec::new();
-                let mut step_records: Vec<StepRecord> =
-                    Vec::with_capacity(cur_beam.len() * pos_edges.len());
-                for (si, st) in cur_beam.iter().enumerate() {
-                    for (ei, toks) in edge_toks.iter().enumerate() {
-                        let mut cur = st.node;
-                        let mut pairs = Vec::with_capacity(toks.len());
-                        let last_idx = toks.len().saturating_sub(1);
-                        let mut last_tok = None;
-                        for (ti, &tok) in toks.iter().enumerate() {
-                            pairs.push((cur, tok));
-                            need_lp.push(cur);
-                            if ti < last_idx {
-                                cur = sess.ensure_child(cur, tok);
-                            } else {
-                                last_tok = Some(tok);
-                            }
-                        }
-                        step_records.push(StepRecord {
-                            state_idx: si,
-                            edge_idx: ei,
-                            pairs,
-                            parent_node: cur,
-                            last_tok,
-                        });
-                    }
-                }
-                sess.ensure_log_probs_gated(&need_lp, gate)?;
-
-                for rec in step_records {
-                    let st = &cur_beam[rec.state_idx];
-                    let e = pos_edges[rec.edge_idx];
-                    let mut lm_add = 0.0_f64;
-                    for (parent, tok) in rec.pairs {
-                        lm_add += sess.log_prob(parent, tok);
-                    }
-                    let mut text = String::with_capacity(st.text.len() + e.surface.len());
-                    text.push_str(&st.text);
-                    text.push_str(&e.surface);
-                    span_beams[e.end - a].push(PState {
-                        node: rec.parent_node,
-                        pending_tok: rec.last_tok,
-                        pos_cat: e.pos_cat,
-                        path_score: st.path_score + tr(st.pos_cat, e.pos_cat) + e.score,
-                        lm_score: st.lm_score + lm_add,
-                        corr_b1: st.corr_b1 + e.corr_b1,
-                        corr_b2: st.corr_b2 + e.corr_b2,
-                        word_cost: st.word_cost + e.wcost,
-                        text,
-                    });
+                for (end_pos, next_st) in expand_pinch_edges(sess, &mut cur_beam, &pos_edges, gate)? {
+                    span_beams[end_pos - a].push(next_st);
                 }
             }
 

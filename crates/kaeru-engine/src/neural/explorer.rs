@@ -25,6 +25,14 @@ use std::{
 
 pub(super) const DEFAULT_LATIN_COST_BASE: i64 = 10_500;
 pub(super) const DEFAULT_EXPLORER_DEPTH: usize = 2;
+/// Dictionary cost below which a multi-kana span is considered to have well-attested everyday words.
+const ATTESTED_SPAN_WCOST_LIMIT: i64 = 9_000;
+/// Cost threshold above which bare 1-kanji stems on 2-kana spans (e.g. `うつ -> 映/移/写`,
+/// `はし -> 走`) are filtered from Explorer when everyday words exist on the same span.
+const BARE_SINGLE_KANJI_WCOST_2KANA: i64 = 15_500;
+/// Cost threshold above which bare 1-kanji archaic/stem entries on 3+-kana spans (e.g. `かえる -> 入`)
+/// are filtered when everyday words exist; removable once CharLM scores EOS directly.
+const BARE_SINGLE_KANJI_WCOST_3PLUS_KANA: i64 = 13_000;
 
 fn transduce_latin_and_separators(
     letters: &VocabTrie,
@@ -276,7 +284,7 @@ impl Explorer {
                     let is_single_char = matches!((cs.next(), cs.next()), (Some(_), None));
                     let is_bare_stem = is_single_char && {
                         let c0 = e.surface.chars().next().unwrap();
-                        e.cost >= 15_500
+                        (e.cost as i64) >= BARE_SINGLE_KANJI_WCOST_2KANA
                             || ((e.end_char - e.start_char) >= 2
                                 && multi_prefix.contains(&(e.start_char, e.end_char, c0)))
                     };
@@ -389,7 +397,11 @@ impl Explorer {
                 gate.check()?;
             }
             let span_len = e.end - e.start;
-            let single_kanji_cutoff = if span_len >= 3 { 13_000 } else { 15_500 };
+            let single_kanji_cutoff = if span_len >= 3 {
+                BARE_SINGLE_KANJI_WCOST_3PLUS_KANA
+            } else {
+                BARE_SINGLE_KANJI_WCOST_2KANA
+            };
             let is_bare_or_high_cost_single_kanji = span_len >= 2 && {
                 let mut cs = e.surface.chars();
                 match (cs.next(), cs.next()) {
@@ -400,7 +412,7 @@ impl Explorer {
                                     .get(&(e.start, e.end))
                                     .copied()
                                     .unwrap_or(i64::MAX)
-                                    < 9_000)
+                                    < ATTESTED_SPAN_WCOST_LIMIT)
                     }
                     _ => false,
                 }
@@ -444,7 +456,7 @@ impl Explorer {
             .collect();
         let mut attested_counts: HashMap<(usize, usize), usize> = HashMap::new();
         for e in base {
-            if e.end.saturating_sub(e.start) >= 2 && e.wcost < 9_000 {
+            if e.end.saturating_sub(e.start) >= 2 && e.wcost < ATTESTED_SPAN_WCOST_LIMIT {
                 *attested_counts.entry((e.start, e.end)).or_insert(0) += 1;
             }
         }

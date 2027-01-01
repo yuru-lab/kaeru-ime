@@ -262,9 +262,14 @@ pub struct NeuralEngine {
     charlm: CharLm,
 }
 
-/// Split long punctuated readings (`>= 20` chars) at clause/sentence terminators (`、` `。` `！`
-/// `？` `!` `?` `）` `」`) while keeping opening brackets (`（` `「`) attached so parenthetical
-/// right context stays intact, and merging tiny trailing fragments (`<= 3` chars).
+/// Clause-end punctuation splitting thresholds for long readings.
+const CLAUSE_SPLIT_TRIGGER_CHARS: usize = 20;
+const CLAUSE_MIN_CHARS: usize = 6;
+const CLAUSE_MERGE_TAIL_MAX_CHARS: usize = 3;
+
+/// Split long punctuated readings (`>= CLAUSE_SPLIT_TRIGGER_CHARS` chars) at clause/sentence
+/// terminators (`、` `。` `！` `？` `!` `?` `）` `」`) while keeping opening brackets (`（` `「`)
+/// attached so parenthetical right context stays intact, and merging tiny trailing fragments.
 pub(crate) fn split_clause_reading(reading: &str) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut cur = String::new();
@@ -272,13 +277,15 @@ pub(crate) fn split_clause_reading(reading: &str) -> Vec<String> {
     for ch in reading.chars() {
         cur.push(ch);
         cur_len += 1;
-        if matches!(ch, '、' | '。' | '！' | '？' | '!' | '?' | '）' | '」') && cur_len >= 6 {
+        if matches!(ch, '、' | '。' | '！' | '？' | '!' | '?' | '）' | '」')
+            && cur_len >= CLAUSE_MIN_CHARS
+        {
             chunks.push(std::mem::take(&mut cur));
             cur_len = 0;
         }
     }
     if !cur.is_empty() {
-        if cur_len <= 3 && !chunks.is_empty() {
+        if cur_len <= CLAUSE_MERGE_TAIL_MAX_CHARS && !chunks.is_empty() {
             chunks.last_mut().unwrap().push_str(&cur);
         } else {
             chunks.push(cur);
@@ -381,7 +388,7 @@ impl NeuralEngine {
             || !right_context.is_empty()
             || !corrections.is_empty();
 
-        if force_pinch && reading.chars().count() >= 20 {
+        if force_pinch && reading.chars().count() >= CLAUSE_SPLIT_TRIGGER_CHARS {
             let clauses = split_clause_reading(&reading);
             if clauses.len() > 1 && !correction_crosses_clause_split(&clauses, corrections) {
                 let mut running_left = left_context.to_owned();
@@ -584,56 +591,17 @@ impl NeuralEngine {
             });
         }
 
-        let rich_short = lattice.reading_len <= 5
-            || !right_context.is_empty()
-            || !corrections.is_empty();
-        let medium_clause = !rich_short && lattice.reading_len <= 20;
-        let cfg = PinchConfig {
-            max_regret: if rich_short {
-                8.0
-            } else if medium_clause {
-                6.5
-            } else {
-                5.5
-            },
-            max_edges_per_pos: if rich_short {
-                24
-            } else if medium_clause {
-                18
-            } else {
-                16
-            },
-            max_beam: if rich_short {
-                10
-            } else if medium_clause {
-                6
-            } else {
-                4
-            },
-            beam_margin: if rich_short {
-                f64::INFINITY
-            } else if medium_clause {
-                6.5
-            } else {
-                4.0
-            },
+        let cfg = PinchConfig::for_reading(
+            lattice.reading_len,
             top_k,
-            w_path: DEFAULT_W_PATH,
-            w_lm: DEFAULT_W_LM,
-            w_read: DEFAULT_W_READ,
-            w_right: DEFAULT_W_RIGHT,
-            tau_dual: if rich_short {
-                f64::INFINITY
-            } else if medium_clause {
-                3.0
-            } else {
-                2.0
-            },
-            right_context: right_context.to_owned(),
-            corrections: corrections.to_vec(),
+            DEFAULT_W_PATH,
+            DEFAULT_W_LM,
+            DEFAULT_W_READ,
+            DEFAULT_W_RIGHT,
+            right_context,
+            corrections,
             allow_exact_full,
-            ..PinchConfig::default()
-        };
+        );
         let (candidates, nodes_eval, _lm_rows) = decode_pinch_point(
             lattice.reading_len,
             &lattice.edges,
