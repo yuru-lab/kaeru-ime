@@ -3935,9 +3935,9 @@ mod tests {
         );
         assert!(CharLm::read(&huge_layers[..]).is_err());
 
-        // Oversized window_size must fail cleanly at load time.
+        // Oversized window_size must fail cleanly at load time even when tensor count >= 9 * n_layers.
         let huge_win = make_prefix(
-            r#"{"arm":"t","cfg":{"d_emb":32,"d_model":32,"n_layers":1,"n_q_heads":2,"n_kv_heads":1,"head_dim":16,"d_ff":64,"vocab_size":8192,"window_size":1000000000000},"lm_params":1,"quant":"f32","tensors":[]}"#,
+            r#"{"arm":"t","cfg":{"d_emb":32,"d_model":32,"n_layers":1,"n_q_heads":2,"n_kv_heads":1,"head_dim":16,"d_ff":64,"vocab_size":8192,"window_size":1000000000000},"lm_params":1,"quant":"f32","tensors":[["a",[1],"f32"],["b",[1],"f32"],["c",[1],"f32"],["d",[1],"f32"],["e",[1],"f32"],["f",[1],"f32"],["g",[1],"f32"],["h",[1],"f32"],["i",[1],"f32"]]}"#,
         );
         assert!(CharLm::read(&huge_win[..]).is_err());
 
@@ -3955,5 +3955,27 @@ mod tests {
         bad_q8.extend_from_slice(&[0x80u8; 32]); // -128_i8
         let err = CharLm::read(&bad_q8[..]).err().expect("must reject -128 q8 weight");
         assert!(err.contains("-128"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cancelled_session_flush_preserves_kv_cache_consistency() {
+        let lm = tiny_charlm();
+        let mut sess = lm.new_session("あ");
+        let eval_before = sess.nodes_evaluated();
+        let kv_lens_before: Vec<usize> = sess.k_cache.iter().map(Vec::len).collect();
+        let tok_id = lm.id('い');
+        let _child = sess.ensure_child(sess.root_node(), tok_id);
+
+        let cancelled = InferenceGate::from_cancel(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        assert_eq!(sess.flush_gated(&cancelled), Err(NeuralError::Cancelled));
+        assert_eq!(sess.nodes_evaluated(), eval_before);
+        let kv_lens_after: Vec<usize> = sess.k_cache.iter().map(Vec::len).collect();
+        assert_eq!(kv_lens_after, kv_lens_before);
+
+        // Subsequent ungated flush succeeds cleanly without corrupting KV indexing.
+        sess.flush_gated(&InferenceGate::none()).unwrap();
+        assert_eq!(sess.nodes_evaluated(), eval_before + 1);
     }
 }

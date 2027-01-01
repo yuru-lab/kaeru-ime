@@ -117,7 +117,7 @@
 
 - 現行 `ResidentEngine`（`Loaded`/`Dormant`）と `Session` 同期ロック境界: [crates/kaeru-engine/src/decoder.rs](../../crates/kaeru-engine/src/decoder.rs#L179-L225), [src/interaction/mod.rs](../../src/interaction/mod.rs#L189), [L601-L860](../../src/interaction/mod.rs#L601-L860)
 - 現行 60 秒アイドル解放とジョブ単位キャンセル: [src/ibus/prediction.rs](../../src/ibus/prediction.rs#L536), [L593-L608](../../src/ibus/prediction.rs#L593-L608)
-- Windows 非 mmap 実装の現状: [crates/kaeru-engine/src/lexicon.rs](../../crates/kaeru-engine/src/lexicon.rs#L124-L175)
+- Windows read-only mmap 実装（Slice 1 で `CreateFileMappingW` + `MapViewOfFile` 化済み）: [crates/kaeru-engine/src/lexicon.rs](../../crates/kaeru-engine/src/lexicon.rs#L124-L240)
 - 既出荷セルフアップデータの `libllama` / GGUF 必須検証: [apps/kaeru-settings/src-tauri/src/updates/archive.rs](../../apps/kaeru-settings/src-tauri/src/updates/archive.rs#L315-L320), [linux.rs](../../apps/kaeru-settings/src-tauri/src/updates/linux.rs#L139), [macos/apply.py](../../apps/kaeru-settings/src-tauri/src/updates/macos/apply.py#L149-L151), [windows/restart.rs](../../apps/kaeru-settings/src-tauri/src/updates/windows/restart.rs#L113-L117)
 - `Private` 入力での明示 `Space` 変換要件と 10pt 非劣化ゲート: [docs/models/input-privacy.md](../models/input-privacy.md#L52), [scripts/release_quality.py](../../scripts/release_quality.py#L100-L141), [scripts/release/quality-baseline.json](../../scripts/release/quality-baseline.json)
 - ロック済み `kaeru-v2-20m` 精度・速度・メモリ・パリティ実測: 開発評価ログ（`Kaeru-Bench blind JP-Core = 87.22 / Axis E = 94.64%`、`AJIMEE v1 NFKC = 88.00% / CER 1.018%`、`RssAnon = 44.2 MiB`、起動 `44.1 ms`、`1T p50 = 11.39 ms`）および Slice 1 統合テスト実測（`neural_engine_tests`: `TankanjiIndex` AJIMEE v1 raw exact `170/200 (85.00%)` で `single_kanji.tsv` と完全一致、`open = 34.6 ms`、60 秒解放後リロード `9.8 ms`）
