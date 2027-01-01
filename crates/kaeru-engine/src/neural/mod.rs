@@ -6,15 +6,18 @@
 //! - Stage 2 (`CharLm`, `charlm.kclm` ~18.39 MiB): 10-layer Dual-Mode causal Transformer
 //!   with AVX2/AVX-VNNI (x86_64) and NEON/dotprod (aarch64) SIMD, Batch Prefix-Trie sharing,
 //!   and stateless Phase 20a Bayesian correction memory.
-//! - Zero `llama.cpp` / C++ FFI dependencies; single-threaded deterministic execution with
-//!   cooperative `InferenceGate` cancellation and 60s idle weight unload (`ResidentEngine`).
+//! - Zero `llama.cpp` / C++ FFI dependencies; deterministic execution with bounded row-sharded
+//!   Q8 matmul parallelism (`cpu_threads`: Auto / 1T / 2T / 4T, bit-exact with 1T), cooperative
+//!   `InferenceGate` cancellation, and 60s idle weight + worker pool unload (`ResidentEngine`).
 pub mod charlm;
 mod explorer;
 mod forms;
 mod graph;
 mod network;
+mod pool;
 mod weights;
 
+pub use pool::resolve_cpu_threads;
 use crate::{lexicon::VocabTrie, tankanji::TankanjiIndex};
 use charlm::{decode_pinch_point, CharLm, PinchConfig};
 use explorer::{Explorer, DEFAULT_EXPLORER_DEPTH};
@@ -356,10 +359,24 @@ pub(crate) fn split_clause_whitespace(clause: &str) -> (&str, &str, &str) {
 
 impl NeuralEngine {
     pub fn open(assets: &NeuralAssets) -> Result<Self, String> {
+        Self::open_with_threads(assets, 0)
+    }
+
+    /// Opens the neural assets with `threads` (`0` = auto, `1..=4` = explicit).
+    pub fn open_with_threads(assets: &NeuralAssets, threads: usize) -> Result<Self, String> {
         assets.validate_headers()?;
         let explorer = Explorer::open(&assets.explorer_path)?;
-        let charlm = CharLm::open(&assets.charlm_path)?;
+        let charlm = CharLm::open(&assets.charlm_path, resolve_cpu_threads(threads))?;
         Ok(Self { explorer, charlm })
+    }
+
+    pub fn cpu_threads(&self) -> usize {
+        self.charlm.threads()
+    }
+
+    /// Updates `cpu_threads` (`0` = auto, `1..=4` = explicit) in-place without reloading weights.
+    pub fn set_cpu_threads(&mut self, threads: usize) {
+        self.charlm.set_threads(resolve_cpu_threads(threads));
     }
 
     pub fn charlm(&self) -> &CharLm {

@@ -63,6 +63,7 @@ interface UserConfig {
   private_enabled: boolean;
   ai_rerank_enabled: boolean;
   active_model: string;
+  cpu_threads: number;
   live_conversion_enabled: boolean;
   inline_prediction_enabled: boolean;
   zero_query_prediction_enabled: boolean;
@@ -205,7 +206,9 @@ function inputPage(c: UserConfig) {
       ${ai ? `
         ${state!.model_installed
           ? `${select("優先するモデル", "active_model", c.active_model,
-              { kaeru_v2_20m: "Kaeru v2（標準・重み約20MB・導入済み）" })}`
+              { kaeru_v2_20m: "Kaeru v2（標準・重み約20MB・導入済み）" })}
+            ${select("推論スレッド数", "cpu_threads", c.cpu_threads,
+              { 0: "自動（推奨）", 1: "1 スレッド（省電力）", 2: "2 スレッド", 4: "4 スレッド（高速）" })}`
           : `<div class="setting"><span>Kaeru v2 モデル（未導入）<small>現在は標準辞書のみで変換しています。AI 変換を使うにはモデルパック（ダウンロード約 98 MB / 展開後 約 288 MB）を取得してください。</small></span>
               <button type="button" id="download-v2-model">モデルをダウンロード</button></div>`}
         ${numberField("変換候補の上限", "max_candidates", 4, 64)}` : ""}
@@ -876,6 +879,8 @@ async function change(control: HTMLInputElement | HTMLSelectElement) {
     Object.assign(c, { [key]: Number(value) });
   } else if (key === "show_candidates_on_second_space" || key === "live_conversion_enabled") {
     c[key] = value === "true";
+  } else if (key === "cpu_threads") {
+    c.cpu_threads = Number(value);
   } else if (key === "active_style_preset" || key === "theme" || key === "active_model") {
     c[key] = value;
   } else return;

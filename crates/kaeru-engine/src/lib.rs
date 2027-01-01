@@ -39,9 +39,9 @@ pub use lexicon::{
     KanjiReadingsTable, LatticeEdge, LexiconEntry, LexiconProvider, PrefixEntry, VocabTrie,
 };
 pub use neural::{
-    DecodeMode, InferenceGate, NeuralAssets, NeuralCandidate, NeuralEngine, NeuralError,
-    NeuralLexicons, NeuralResult, ResidentState, CHARLM_FILENAME, CHARLM_MAGIC, EXPLORER_FILENAME,
-    EXPLORER_MAGIC,
+    resolve_cpu_threads, DecodeMode, InferenceGate, NeuralAssets, NeuralCandidate, NeuralEngine,
+    NeuralError, NeuralLexicons, NeuralResult, ResidentState, CHARLM_FILENAME, CHARLM_MAGIC,
+    EXPLORER_FILENAME, EXPLORER_MAGIC,
 };
 pub use personal::{
     can_trigger_zero_query, frecency_score, should_break_chain, BigramRecord, PersonalIndex,

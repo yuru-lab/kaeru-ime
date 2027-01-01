@@ -19,7 +19,8 @@ struct Inference {
     neural_chunk: bool,
 }
 
-// Both Explorer and CharLM run deterministically on the calling thread.
+// Conversion requests execute sequentially on the calling thread (CharLM may internally fan out
+// large Q8 matmul rows across its bounded `MatmulPool` and join before returning).
 thread_local! {
     static CURRENT: Cell<Option<Inference>> = const { Cell::new(None) };
 }
@@ -50,12 +51,17 @@ fn update(record: impl FnOnce(&mut Inference)) {
     }
 }
 
-pub(crate) fn record_neural_decode(calls: usize, ms: f64) {
+pub(crate) fn record_neural_decode(calls: usize, ms: f64, cpu_threads: usize) {
+    let threads = cpu_threads.clamp(1, i32::MAX as usize) as i32;
     update(|inference| {
         inference.decode_calls += calls.max(1);
         inference.decode_ms += ms;
         inference.max_decode_ms = inference.max_decode_ms.max(ms);
-        inference.min_cpu_threads = Some(1);
+        inference.min_cpu_threads = Some(
+            inference
+                .min_cpu_threads
+                .map_or(threads, |cur| cur.min(threads)),
+        );
     });
 }
 
@@ -193,10 +199,10 @@ mod tests {
     fn partial_success_retains_earlier_failures_and_timeouts() {
         let mut output = Vec::new();
         let result = measure_into(Some(&mut output), false, 200, || {
-            record_neural_decode(1, 5.0);
+            record_neural_decode(1, 5.0, 4);
             record_failure();
             record_deadline(Some(Instant::now()));
-            record_neural_decode(1, 3.0);
+            record_neural_decode(1, 3.0, 2);
             record_deadline(Some(Instant::now() + Duration::from_secs(60)));
             Ok(conversion(&["lexicon_exact", "neural_beam"]))
         })
@@ -207,6 +213,7 @@ mod tests {
         assert_eq!(metric["intent"], "full");
         assert_eq!(metric["budget_ms"], 200);
         assert_eq!(metric["decode_calls"], 2);
+        assert_eq!(metric["min_cpu_threads"], 2);
         assert_eq!(metric["inference_failed"], true);
         assert_eq!(metric["deadline_exceeded"], true);
         assert_eq!(metric["has_neural_candidate"], true);
@@ -230,7 +237,7 @@ mod tests {
     fn failed_request_does_not_leak_into_next_conversion() {
         let mut output = Vec::new();
         let result = measure_into(Some(&mut output), false, 100, || {
-            record_neural_decode(1, 4.0);
+            record_neural_decode(1, 4.0, 1);
             record_failure();
             record_deadline(Some(Instant::now()));
             Err("PRIVATE".into())
@@ -257,7 +264,7 @@ mod tests {
         for (source, neural) in [("neural_beam", true), ("lexicon_lattice", false)] {
             let mut output = Vec::new();
             measure_into(Some(&mut output), false, 100, || {
-                record_neural_decode(1, 2.0);
+                record_neural_decode(1, 2.0, 1);
                 record_chunks(&[
                     conversion(&["literal"]).candidates,
                     conversion(&[source]).candidates,

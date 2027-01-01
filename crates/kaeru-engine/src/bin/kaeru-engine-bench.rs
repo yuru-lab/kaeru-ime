@@ -1,8 +1,8 @@
 //! Hardware benchmark & interactive REPL for Kaeru IME Pure Rust v2 (`crates/kaeru-engine`).
 use kaeru_engine::{
-    ConversionEngine, ConvertRequest, DecoderMode, EngineConfig, EnglishAssist,
-    KanjiReadingsTable, NeuralAssets, NeuralEngine, NeuralLexicons, PersonalIndex, PredictRequest,
-    VocabTrie,
+    resolve_cpu_threads, ConversionEngine, ConvertRequest, DecoderMode, EngineConfig,
+    EnglishAssist, KanjiReadingsTable, NeuralAssets, NeuralEngine, NeuralLexicons, PersonalIndex,
+    PredictRequest, VocabTrie,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -55,7 +55,7 @@ fn run() -> Result<(), String> {
             "kaeru-engine-bench (Pure Rust v2)\n\
              Usage:\n\
                kaeru-engine-bench --model-dir DIR --lexicon-dir DIR [--mode beam|fast] \\\n\
-                 [--ajimee FILE | --repl]"
+                 [--threads 0|1|2|4] [--ajimee FILE | --repl]"
         );
         return Ok(());
     }
@@ -74,10 +74,15 @@ fn run() -> Result<(), String> {
         .unwrap_or("500")
         .parse()
         .map_err(|_| "invalid --budget-ms")?;
+    let threads_arg: usize = val(&args, "--threads")
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| "invalid --threads")?;
+    let resolved_threads = resolve_cpu_threads(threads_arg);
 
     let t_open = Instant::now();
     let assets = NeuralAssets::from_dir(&model_dir);
-    let neural = NeuralEngine::open(&assets)?;
+    let neural = NeuralEngine::open_with_threads(&assets, resolved_threads)?;
     let kanji = KanjiReadingsTable::open(&lex_dir.join("kanji_readings.klex"))?;
     let vocab = VocabTrie::open(&lex_dir.join("vocab_trie.klex"))?;
     let lexicons = Arc::new(NeuralLexicons::open(&lex_dir, Some(&model_dir))?);
@@ -90,6 +95,7 @@ fn run() -> Result<(), String> {
         PersonalIndex::new(500),
         EngineConfig {
             mode,
+            cpu_threads: threads_arg,
             ..EngineConfig::default()
         },
     );
@@ -97,7 +103,7 @@ fn run() -> Result<(), String> {
         engine = engine.with_english(eng);
     }
     eprintln!(
-        "[kaeru-engine-bench] loaded Pure Rust v2 in {:.1} ms",
+        "[kaeru-engine-bench] loaded Pure Rust v2 ({resolved_threads}T) in {:.1} ms",
         t_open.elapsed().as_secs_f64() * 1000.0
     );
 

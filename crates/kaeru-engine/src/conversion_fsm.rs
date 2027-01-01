@@ -93,6 +93,7 @@ struct PipelineContext {
     exact_beams: Vec<CandidateItem>,
     enrichment_score: f32,
     variants: Vec<(String, EditKind, f32)>,
+    verified_correction_ran: bool,
     is_chunked: bool,
     blocked: usize,
     pool: CandidatePool,
@@ -129,6 +130,7 @@ impl ConversionPipelineFsm {
             exact_beams: Vec::new(),
             enrichment_score: 0.,
             variants: Vec::new(),
+            verified_correction_ran: false,
             is_chunked: false,
             blocked: 0,
             pool: CandidatePool::new(),
@@ -165,6 +167,7 @@ impl ConversionPipelineFsm {
                     }
                 }
                 PipelineStage::VerifyCorrection => {
+                    ctx.verified_correction_ran = true;
                     let settled = engine.verify_correction(
                         &ctx.norm,
                         &ctx.effective_req,
@@ -178,12 +181,24 @@ impl ConversionPipelineFsm {
                     }
                 }
                 PipelineStage::ExpandReadings => {
-                    ctx.blocked += engine.expand_readings(
-                        &ctx.norm,
-                        &ctx.effective_req,
-                        &ctx.variants,
-                        &mut ctx.pool,
-                    );
+                    if ctx.verified_correction_ran {
+                        // `VerifyCorrection` already ran neural evaluation over `ctx.variants`;
+                        // avoid duplicating 5-6 neural decodes and run only fast lexical lattice
+                        // fallback for any missed manual repair (e.g. `kipuwonakusita`).
+                        engine.expand_readings_lexical(
+                            &ctx.norm,
+                            &ctx.effective_req,
+                            &ctx.variants,
+                            &mut ctx.pool,
+                        );
+                    } else {
+                        ctx.blocked += engine.expand_readings(
+                            &ctx.norm,
+                            &ctx.effective_req,
+                            &ctx.variants,
+                            &mut ctx.pool,
+                        );
+                    }
                     PipelineStage::EnrichCandidates
                 }
                 PipelineStage::RescoreContext => Self::step_rescore_context(engine, &mut ctx),

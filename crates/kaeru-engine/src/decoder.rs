@@ -115,6 +115,8 @@ pub struct EngineConfig {
     pub conversion_profile: String,
     /// Per-plugin ON/OFF flags for deterministic rewriters (date/weekday, calc, symbols, epoch, uuid, base).
     pub rewriters: crate::rewriters::RewriterConfig,
+    /// Worker thread count for large Q8 matmuls (`0` = auto, `1` = single-threaded, `2` / `4`).
+    pub cpu_threads: usize,
 }
 
 /// Resident Pure Rust v2 conversion & prediction engine.
@@ -379,10 +381,27 @@ impl ResidentEngine {
         };
     }
 
+    /// Live update of `cpu_threads` (`0` = auto, `1`, `2`, `4`) without reloading weights.
+    pub fn set_cpu_threads(&mut self, cpu_threads: usize) {
+        self.config_mut().cpu_threads = cpu_threads;
+        if let Self::Loaded(engine) = self {
+            engine.neural.set_cpu_threads(cpu_threads);
+        }
+    }
+
+    /// Returns the active resolved thread count when loaded, or `None` when unloaded/disabled.
+    pub fn active_cpu_threads(&self) -> Option<usize> {
+        match self {
+            Self::Loaded(engine) => Some(engine.neural.cpu_threads()),
+            _ => None,
+        }
+    }
+
     /// Load weights on demand (`Dormant -> Loaded`). Fails closed into `Failed(cause)` and never
     /// retries on every keystroke until `reload_assets` or `set_disabled(false)`.
     pub fn get(&mut self) -> Result<&mut ConversionEngine, String> {
-        self.get_with(NeuralEngine::open)
+        let threads = self.config().cpu_threads;
+        self.get_with(|assets| NeuralEngine::open_with_threads(assets, threads))
     }
 
     fn get_with(
@@ -1253,7 +1272,11 @@ impl ConversionEngine {
             Ok(res) => {
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if res.decode_calls > 0 {
-                    crate::release_metrics::record_neural_decode(res.decode_calls, elapsed_ms);
+                    crate::release_metrics::record_neural_decode(
+                        res.decode_calls,
+                        elapsed_ms,
+                        self.neural.cpu_threads(),
+                    );
                 }
                 let src = if res.used_beam {
                     "neural_beam"
@@ -1498,21 +1521,11 @@ impl ConversionEngine {
             return true;
         }
         // If no variant led, check whether the primary candidate is already natural (clean sentence)
-        // vs garbled/katakana fallback (`キプを亡くした` -> needs `ExpandReadings`).
+        // vs garbled/unknown katakana fallback (`キプを亡くした` -> needs `ExpandReadings`).
         let Some(primary) = pool.primary_exact() else {
             return false;
         };
-        let has_katakana_unknown = primary
-            .text
-            .chars()
-            .any(|c| ('\u{30A1}'..='\u{30F6}').contains(&c))
-            && !self
-                .lexical
-                .lexicon
-                .exact_lookup(norm, 8)
-                .iter()
-                .any(|e| e.surface == primary.text);
-        !has_katakana_unknown
+        !has_unknown_katakana_run(&self.lexical.lexicon, &primary.text)
     }
 
     /// Evaluates 1-edit-distance Japanese typo variants (`typo.rs`) using Explorer + CharLM
@@ -1528,6 +1541,41 @@ impl ConversionEngine {
     ) -> usize {
         self.evaluate_typo_variants(norm, req, variants, pool, false);
         0
+    }
+
+    /// Fast (< 0.5 ms) lexical lattice fallback over `variants` when `VerifyCorrection` already
+    /// evaluated `variants` neurally and only an unpromoted unknown-katakana fallback remains.
+    pub(crate) fn expand_readings_lexical(
+        &self,
+        norm: &str,
+        req: &ConvertRequest,
+        variants: &[(String, EditKind, f32)],
+        pool: &mut CandidatePool,
+    ) {
+        let base_score = pool.last_body_score(-10.0) - 2.0;
+        let personal = self.lexical.personal_for(req.private);
+        let aligner =
+            crate::reading_cursor::ReadingAligner::new(&self.lexical.kanji, personal.as_deref());
+        let eligible = crate::reading_cursor::ReadingAligner::correction_eligible(norm);
+        for (variant, kind, penalty) in variants.iter().take(6) {
+            let cands = self.lattice_candidates(variant, req, false, 2, base_score - penalty);
+            if let Some(best) = cands.into_iter().next() {
+                if !best.text.is_empty() && !is_noisy_lexicon_surface(&best.text, variant) {
+                    let edit_verified = eligible && aligner.verifies_repair(norm, &best.text);
+                    pool.add_repair(
+                        CandidateItem {
+                            text: best.text,
+                            source: "lexicon_typo".into(),
+                            score: best.score,
+                            edit_kind: *kind,
+                            reading_verified: edit_verified,
+                        },
+                        None,
+                        RepairEvidence::Manual,
+                    );
+                }
+            }
+        }
     }
 
     fn evaluate_typo_variants(
@@ -1553,6 +1601,36 @@ impl ConversionEngine {
             )
         };
         let gate = self.scoped_gate(req.budget_ms.min(1000));
+
+        // Clean-primary fast path: if the primary exact conversion already produced a fluent
+        // Kanji conversion (`primary.text != norm`, contains Kanji, no unknown katakana runs)
+        // with strong CharLM transitions (e.g. `今日はいい天気`, `普通に寝落ちしてただけだった`,
+        // `タイヤの空気圧とブレーキの効きを見る`), skip running 5-6 redundant Fast neural decodes
+        // over typo variants (~50-260 ms saved). Pure-kana surfaces (`こんにちわ`, `しゅみれーしょん`)
+        // always bypass this skip so orthographic repairs (`こんにちは`, `シミュレーション`) still run.
+        const CLEAN_PRIMARY_MIN_CHAR_LP: f32 = -6.8;
+        const CLEAN_PRIMARY_MEAN_LP: f32 = -3.8;
+        let has_kanji = primary
+            .text
+            .chars()
+            .any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'));
+        if has_kanji
+            && right.is_empty()
+            && primary.text != norm
+            && !has_unknown_katakana_run(&self.lexical.lexicon, &primary.text)
+        {
+            if let Ok(primary_sc) = self
+                .neural
+                .charlm()
+                .score_candidates_with_min_char_gated(&left, &[primary.text.as_str()], &gate)
+            {
+                let (sum, min_lp) = primary_sc[0];
+                let mean_lp = (sum / primary.text.chars().count().max(1) as f64) as f32;
+                if min_lp > CLEAN_PRIMARY_MIN_CHAR_LP && mean_lp > CLEAN_PRIMARY_MEAN_LP {
+                    return false;
+                }
+            }
+        }
 
         // Collect up to 6 distinct repaired candidate surfaces across top typo readings.
         // Use `DecodeMode::Fast` (~3-5 ms per variant) so multi-variant typo checks stay fast.
@@ -2603,6 +2681,36 @@ const COMMON_ZERO_QUERY_PHRASES: &[&str] = &[
     "承知しました",
 ];
 
+/// Returns true if `surface` contains any contiguous katakana run (with at least one katakana
+/// letter `'ァ'..='ヶ'`) that is NOT an attested katakana word in `lexicon` (e.g. `キプ`, `ヨテウ`,
+/// `マシア`), while returning false for normal katakana loanwords (`タイヤ`, `ブレーキ`).
+pub(crate) fn has_unknown_katakana_run(lexicon: &dyn LexiconProvider, surface: &str) -> bool {
+    let is_kata_letter = |c: char| ('\u{30A1}'..='\u{30F6}').contains(&c);
+    let is_kata_run = |c: char| is_kata_letter(c) || c == 'ー';
+    let mut run = String::new();
+    let check_run = |r: &str| -> bool {
+        if r.is_empty() || !r.chars().any(is_kata_letter) {
+            return false;
+        }
+        let hira = normalize_hiragana(r);
+        !lexicon
+            .exact_lookup(&hira, 8)
+            .iter()
+            .any(|e| e.surface == r && e.cost < 10_000)
+    };
+    for ch in surface.chars() {
+        if is_kata_run(ch) {
+            run.push(ch);
+        } else if !run.is_empty() {
+            if check_run(&run) {
+                return true;
+            }
+            run.clear();
+        }
+    }
+    check_run(&run)
+}
+
 /// Returns external `left_context` for mixed-segment conversion only when `private` is false,
 /// ensuring callers never carry external editor context into `running_ctx` or `ConvertRequest`
 /// during private-mode conversion.
@@ -3049,5 +3157,71 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing `{target}` in {ranked_taka:?}"))
         };
         assert!(pos_taka('高') < pos_taka('髙'));
+    }
+
+    #[test]
+    fn has_unknown_katakana_run_distinguishes_attested_loanwords_from_garbled_fragments() {
+        use crate::lexicon::{LatticeEdge, LexiconEntry, PrefixEntry};
+        struct KataLex;
+        impl LexiconProvider for KataLex {
+            fn exact_lookup(&self, reading: &str, _limit: usize) -> Vec<LexiconEntry> {
+                match reading {
+                    "たいや" => vec![LexiconEntry {
+                        surface: "タイヤ".into(),
+                        cost: 3200,
+                        pos_cat: 1,
+                        flags: 0,
+                    }],
+                    "ぶれーき" => vec![LexiconEntry {
+                        surface: "ブレーキ".into(),
+                        cost: 3400,
+                        pos_cat: 1,
+                        flags: 0,
+                    }],
+                    _ => Vec::new(),
+                }
+            }
+            fn prefix_lookup(&self, _prefix: &str, _limit: usize) -> Vec<PrefixEntry> {
+                Vec::new()
+            }
+            fn lattice_edges(&self, _reading: &str) -> Vec<LatticeEdge> {
+                Vec::new()
+            }
+        }
+        assert!(!has_unknown_katakana_run(
+            &KataLex,
+            "タイヤの空気圧とブレーキの効きを見る"
+        ));
+        assert!(has_unknown_katakana_run(&KataLex, "キプを亡くした"));
+        assert!(has_unknown_katakana_run(&KataLex, "今日のヨテウ"));
+        assert!(!has_unknown_katakana_run(&KataLex, "普通に寝落ちしてただけだった"));
+        // Prolonged sound mark (`ー`) in pure hiragana (`すごーい`) must not trigger, while an
+        // unattested extended katakana fragment (`タイヤー`) must trigger.
+        assert!(!has_unknown_katakana_run(&KataLex, "すごーい"));
+        assert!(has_unknown_katakana_run(&KataLex, "タイヤー"));
+    }
+
+    #[test]
+    fn resident_engine_set_cpu_threads_persists_across_states() {
+        let lexical = Arc::new(test_predictor());
+        let lexicons = Arc::new(NeuralLexicons::empty());
+        let tankanji = Arc::new(TankanjiIndex::default());
+        let assets = NeuralAssets::from_dir(std::path::Path::new("/nonexistent/v2-model"));
+        let mut resident = ResidentEngine::new_dormant(
+            assets,
+            lexicons,
+            tankanji,
+            lexical,
+            EngineConfig::default(),
+        );
+        assert_eq!(resident.config().cpu_threads, 0);
+        resident.set_cpu_threads(4);
+        assert_eq!(resident.config().cpu_threads, 4);
+        resident.set_disabled(true);
+        assert_eq!(resident.config().cpu_threads, 4);
+        resident.set_cpu_threads(1);
+        assert_eq!(resident.config().cpu_threads, 1);
+        resident.set_disabled(false);
+        assert_eq!(resident.config().cpu_threads, 1);
     }
 }

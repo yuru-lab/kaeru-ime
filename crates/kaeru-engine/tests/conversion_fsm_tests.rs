@@ -401,6 +401,17 @@ fn typed_correction_uses_the_same_fsm_before_and_after_space() {
         "strong ordinary agreement should avoid lexical search: {:?}",
         agreed.trace.stages
     );
+    // Attested loanwords (`タイヤ`, `ブレーキ`) must not falsely trigger unknown-katakana
+    // typo re-evaluation or duplicate `ExpandReadings` after `VerifyCorrection`.
+    req.raw_ascii = "taiyanokuukiatsutobure-kinokikiwomiru".into();
+    req.reading = roman_to_kana(&req.raw_ascii, true);
+    let loanword = engine.convert(&req).unwrap();
+    assert_eq!(loanword.candidates[0].text, "タイヤの空気圧とブレーキの効きを見る");
+    assert!(
+        !loanword.trace.stages.contains(&PipelineStage::ExpandReadings),
+        "attested loanwords must not fall through to ExpandReadings: {:?}",
+        loanword.trace.stages
+    );
     for (keys, expected) in [
         ("jissoushimashitta", "実装しました"),
         ("osewaninateorimasu", "お世話になっております"),
