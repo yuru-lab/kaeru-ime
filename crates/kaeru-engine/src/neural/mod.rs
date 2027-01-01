@@ -281,12 +281,13 @@ impl NeuralEngine {
         gate: &InferenceGate,
     ) -> Result<NeuralResult, NeuralError> {
         gate.check()?;
+        let reading = crate::typo::normalize_hiragana(reading);
         let top_k = top_k.max(1);
         let force_beam = mode == DecodeMode::Beam
             || !right_context.is_empty()
             || !corrections.is_empty();
         let lattice = self.explorer.score_lattice(
-            reading,
+            &reading,
             left_context,
             trie,
             tankanji,
@@ -329,7 +330,7 @@ impl NeuralEngine {
                 let top_texts: Vec<&str> = cands[..top_n].iter().map(|c| c.text.as_str()).collect();
                 let lm_r = self.charlm.score_candidates_with_reading_gated(
                     left_context,
-                    reading,
+                    &reading,
                     &top_texts,
                     true,
                     gate,
@@ -369,7 +370,7 @@ impl NeuralEngine {
             &lattice.edges,
             &lattice.scores,
             self.explorer.transitions.as_ref(),
-            reading,
+            &reading,
             left_context,
             &self.charlm,
             &cfg,
@@ -628,19 +629,30 @@ impl<L: LexiconProvider> ResidentNeuralEngine<L> {
                 lexical,
                 tankanji,
             };
-        } else if let Self::Disabled {
-            assets: Some(assets),
-            lexicons,
-            lexical,
-            tankanji,
-        } = self
-        {
-            *self = Self::Dormant {
-                assets: assets.clone(),
-                lexicons: Arc::clone(lexicons),
-                lexical: Arc::clone(lexical),
-                tankanji: Arc::clone(tankanji),
-            };
+        } else {
+            match self {
+                Self::Disabled {
+                    assets: Some(assets),
+                    lexicons,
+                    lexical,
+                    tankanji,
+                }
+                | Self::Failed {
+                    assets,
+                    lexicons,
+                    lexical,
+                    tankanji,
+                    ..
+                } => {
+                    *self = Self::Dormant {
+                        assets: assets.clone(),
+                        lexicons: Arc::clone(lexicons),
+                        lexical: Arc::clone(lexical),
+                        tankanji: Arc::clone(tankanji),
+                    };
+                }
+                _ => {}
+            }
         }
     }
 
@@ -729,7 +741,15 @@ mod tests {
         assert!(matches!(err2, Err(NeuralLoadError::Failed(_))));
         assert_eq!(attempts, 1, "Failed state must not retry on every keystroke");
 
-        // ConfigReload(enabled=true) clears Failed -> Dormant and shares same Arc<LexicalPredictor>.
+        // ConfigReload(enabled=true) via set_disabled(false) also clears Failed -> Dormant.
+        resident.set_disabled(false);
+        assert_eq!(resident.state(), ResidentState::Dormant);
+        assert!(Arc::ptr_eq(resident.lexical(), &lexical));
+        assert!(Arc::ptr_eq(resident.lexicons(), &lexicons));
+
+        // Transition back to Failed then verify reload_assets also clears Failed -> Dormant.
+        let _ = resident.get_with(|_| Err("missing explorer.k3".into()));
+        assert_eq!(resident.state(), ResidentState::Failed);
         resident.reload_assets(bad_assets.clone());
         assert_eq!(resident.state(), ResidentState::Dormant);
         assert!(Arc::ptr_eq(resident.lexical(), &lexical));

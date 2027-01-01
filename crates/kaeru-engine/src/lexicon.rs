@@ -168,7 +168,9 @@ mod win_mmap {
                 .map_err(|e| format!("metadata {}: {e}", path.display()))?
                 .len();
             let len = usize::try_from(len_u64)
-                .map_err(|_| format!("lexicon too large to map: {}", path.display()))?;
+                .ok()
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(|| format!("lexicon too large to map: {}", path.display()))?;
             if len == 0 {
                 return Err(format!("empty lexicon file: {}", path.display()));
             }
@@ -176,7 +178,7 @@ mod win_mmap {
             // The mapping object keeps the kernel section alive after `file` is closed.
             let mapping = unsafe {
                 CreateFileMappingW(
-                    file.as_raw_handle() as *mut c_void,
+                    file.as_raw_handle(),
                     std::ptr::null(),
                     PAGE_READONLY,
                     0,
@@ -259,7 +261,9 @@ impl MmapBlob {
                 .map_err(|e| format!("metadata {}: {e}", path.display()))?
                 .len();
             let len = usize::try_from(len_u64)
-                .map_err(|_| format!("lexicon too large to map: {}", path.display()))?;
+                .ok()
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(|| format!("lexicon too large to map: {}", path.display()))?;
             if len == 0 {
                 return Err(format!("empty lexicon file: {}", path.display()));
             }
@@ -604,6 +608,8 @@ pub trait LexiconProvider: Send + Sync {
 pub struct VocabTrie {
     blob: MmapBlob,
     num_nodes: usize,
+    num_edges: usize,
+    num_entries: usize,
     nodes_off: usize,
     edges_off: usize,
     entries_off: usize,
@@ -629,16 +635,30 @@ impl VocabTrie {
         let num_edges = read_u32(b, 12) as usize;
         let num_entries = read_u32(b, 16) as usize;
         let pool_len = read_u32(b, 20) as usize;
-        let nodes_off = 24;
-        let edges_off = nodes_off + num_nodes * 16;
-        let entries_off = edges_off + num_edges * 8;
-        let pool_off = entries_off + num_entries * 12;
-        if pool_off + pool_len > b.len() {
+        let nodes_off = 24usize;
+        let edges_off = num_nodes
+            .checked_mul(16)
+            .and_then(|n| nodes_off.checked_add(n))
+            .ok_or_else(|| "KRUVOC01 node table overflow".to_string())?;
+        let entries_off = num_edges
+            .checked_mul(8)
+            .and_then(|n| edges_off.checked_add(n))
+            .ok_or_else(|| "KRUVOC01 edge table overflow".to_string())?;
+        let pool_off = num_entries
+            .checked_mul(12)
+            .and_then(|n| entries_off.checked_add(n))
+            .ok_or_else(|| "KRUVOC01 entry table overflow".to_string())?;
+        let total = pool_off
+            .checked_add(pool_len)
+            .ok_or_else(|| "KRUVOC01 pool size overflow".to_string())?;
+        if total > b.len() {
             return Err("truncated KRUVOC01 file".into());
         }
         Ok(Self {
             blob,
             num_nodes,
+            num_edges,
+            num_entries,
             nodes_off,
             edges_off,
             entries_off,
@@ -649,13 +669,26 @@ impl VocabTrie {
 
     #[inline]
     fn node_fields(&self, node: usize) -> (usize, usize, usize, usize, i32) {
+        if node >= self.num_nodes {
+            return (0, 0, 0, 0, i32::MAX);
+        }
         let b = self.blob.as_slice();
         let o = self.nodes_off + node * 16;
         let edge_start = read_u32(b, o) as usize;
-        let edge_count = read_u16(b, o + 4) as usize;
-        let entry_count = read_u16(b, o + 6) as usize;
+        let raw_edge_count = read_u16(b, o + 4) as usize;
+        let raw_entry_count = read_u16(b, o + 6) as usize;
         let entry_start = read_u32(b, o + 8) as usize;
         let best_cost = read_i32(b, o + 12);
+        let edge_count = if edge_start <= self.num_edges {
+            raw_edge_count.min(self.num_edges - edge_start)
+        } else {
+            0
+        };
+        let entry_count = if entry_start <= self.num_entries {
+            raw_entry_count.min(self.num_entries - entry_start)
+        } else {
+            0
+        };
         (edge_start, edge_count, entry_count, entry_start, best_cost)
     }
 
@@ -672,7 +705,8 @@ impl VocabTrie {
                 let eo = self.edges_off + (edge_start + i) * 8;
                 let ec = read_u32(b, eo);
                 if ec == target {
-                    return Some(read_u32(b, eo + 4) as usize);
+                    let child = read_u32(b, eo + 4) as usize;
+                    return (child < self.num_nodes).then_some(child);
                 }
                 if ec > target {
                     return None;
@@ -695,7 +729,8 @@ impl VocabTrie {
             if lo < edge_count {
                 let eo = self.edges_off + (edge_start + lo) * 8;
                 if read_u32(b, eo) == target {
-                    return Some(read_u32(b, eo + 4) as usize);
+                    let child = read_u32(b, eo + 4) as usize;
+                    return (child < self.num_nodes).then_some(child);
                 }
             }
             None
@@ -704,6 +739,9 @@ impl VocabTrie {
 
     #[inline]
     pub(crate) fn read_entry_ref(&self, idx: usize) -> (&str, i16, u8, u8) {
+        if idx >= self.num_entries {
+            return ("", i16::MAX, 0, 0);
+        }
         let b = self.blob.as_slice();
         let o = self.entries_off + idx * 12;
         let soff = read_u32(b, o) as usize;
@@ -711,11 +749,11 @@ impl VocabTrie {
         let cost = read_i16(b, o + 6);
         let pos_cat = b[o + 8];
         let flags = b[o + 9];
-        let surface = if soff + slen <= self.pool_len {
-            std::str::from_utf8(&b[self.pool_off + soff..self.pool_off + soff + slen])
-                .unwrap_or("")
-        } else {
-            ""
+        let surface = match soff.checked_add(slen) {
+            Some(end) if end <= self.pool_len => {
+                std::str::from_utf8(&b[self.pool_off + soff..self.pool_off + end]).unwrap_or("")
+            }
+            _ => "",
         };
         (surface, cost, pos_cat, flags)
     }
@@ -1011,4 +1049,62 @@ fn mmap_blob_open_maps_file_and_rejects_empty() {
     }
     // Dropping MmapBlob must release any OS file mapping handle so removal succeeds on Windows.
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn corrupt_vocab_trie_never_panics_on_bad_indices_or_offsets() {
+    // 2 nodes, 2 edges, 2 entries, 2-byte pool with invalid UTF-8 and out-of-range indices.
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"KRUVOC01");
+    buf.extend_from_slice(&2u32.to_le_bytes()); // num_nodes
+    buf.extend_from_slice(&2u32.to_le_bytes()); // num_edges
+    buf.extend_from_slice(&2u32.to_le_bytes()); // num_entries
+    buf.extend_from_slice(&2u32.to_le_bytes()); // pool_len
+
+    // Node 0: edge_start=0, edge_count=99 (clamped to 2), entry_count=0, entry_start=0
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&99u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+
+    // Node 1: edge_start=999 (OOB), edge_count=5, entry_count=99 (clamped), entry_start=0
+    buf.extend_from_slice(&999u32.to_le_bytes());
+    buf.extend_from_slice(&5u16.to_le_bytes());
+    buf.extend_from_slice(&99u16.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&0i32.to_le_bytes());
+
+    // Edge 0: 'あ' -> child 1 (valid)
+    buf.extend_from_slice(&('あ' as u32).to_le_bytes());
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    // Edge 1: 'い' -> child 999 (OOB child must return None)
+    buf.extend_from_slice(&('い' as u32).to_le_bytes());
+    buf.extend_from_slice(&999u32.to_le_bytes());
+
+    // Entry 0: invalid UTF-8 in pool [0..2]
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&100i16.to_le_bytes());
+    buf.extend_from_slice(&[1, 0, 0, 0]);
+    // Entry 1: OOB pool offset (u32::MAX)
+    buf.extend_from_slice(&u32::MAX.to_le_bytes());
+    buf.extend_from_slice(&10u16.to_le_bytes());
+    buf.extend_from_slice(&100i16.to_le_bytes());
+    buf.extend_from_slice(&[1, 0, 0, 0]);
+
+    // Pool: 2 invalid UTF-8 bytes
+    buf.extend_from_slice(&[0xFF, 0xFE]);
+
+    let trie = VocabTrie::from_bytes(buf).unwrap();
+    assert!(trie.step(0, 'い').is_none());
+    assert_eq!(trie.step(0, 'あ'), Some(1));
+    assert!(trie.step(1, 'あ').is_none());
+    assert_eq!(trie.read_entry_ref(0).0, "");
+    assert_eq!(trie.read_entry_ref(1).0, "");
+    assert_eq!(trie.read_entry_ref(99).0, "");
+    let mut visited = 0usize;
+    trie.visit_prefixes_raw("あい", |_, _, _| visited += 1);
+    assert_eq!(visited, 1);
+    assert!(trie.edges_with_limit("あい", usize::MAX).iter().all(|e| !e.surface.is_empty()));
 }

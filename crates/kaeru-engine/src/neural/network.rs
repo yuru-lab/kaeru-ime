@@ -1,5 +1,8 @@
 //! BiGRU reading encoder and attention refinement block for the Pure Rust v2 Explorer.
-use super::weights::{Linear, Matrix, Norm, Weights};
+use super::{
+    weights::{Linear, Matrix, Norm, Weights},
+    InferenceGate, NeuralError,
+};
 use ndarray::{s, Array1, ArrayView2, Axis};
 
 struct Gru {
@@ -105,17 +108,27 @@ impl Encoder {
         })
     }
 
-    pub fn encode(&self, embedding: &Matrix, ids: &[usize]) -> Matrix {
+    pub fn encode(
+        &self,
+        embedding: &Matrix,
+        ids: &[usize],
+        gate: &InferenceGate,
+    ) -> Result<Matrix, NeuralError> {
+        gate.check()?;
         let width = self.gru_width;
         let len = ids.len();
         let x = embedding.select(Axis(0), ids);
         let mut lower = Matrix::zeros((len, 2 * width));
         self.layers[0][0].run(x.view(), false, &mut lower);
+        gate.check()?;
         self.layers[0][1].run(x.view(), true, &mut lower);
+        gate.check()?;
         let mut upper = Matrix::zeros((len, 2 * width));
         self.layers[1][0].run(lower.view(), false, &mut upper);
+        gate.check()?;
         self.layers[1][1].run(lower.view(), true, &mut upper);
-        upper
+        gate.check()?;
+        Ok(upper)
     }
 }
 

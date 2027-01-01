@@ -22,6 +22,33 @@ pub const MAX_REV_LEFT_TAIL: usize = 8;
 const RMS_EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 10000.0;
 const MAX_TENSOR_ELEMENTS: usize = 64 * 1024 * 1024;
+const MAX_N_LAYERS: usize = 64;
+const MAX_WINDOW_SIZE: usize = 4096;
+const MAX_VOCAB_SIZE: usize = 65536;
+const MAX_MODEL_DIM: usize = 16384;
+const LM_HEAD_CHUNK_ROWS: usize = 16;
+
+fn read_exact_chunked(r: &mut impl Read, total: usize, label: &str) -> Result<Vec<u8>, String> {
+    const CHUNK: usize = 64 * 1024;
+    let mut out = Vec::with_capacity(total.min(CHUNK));
+    let mut buf = [0u8; 8192];
+    let mut remaining = total;
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        let n = r
+            .read(&mut buf[..want])
+            .map_err(|e| format!("Failed reading {label}: {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "Truncated {label}: expected {total} bytes, got {}",
+                out.len()
+            ));
+        }
+        out.extend_from_slice(&buf[..n]);
+        remaining -= n;
+    }
+    Ok(out)
+}
 
 /// Normalize hiragana (ぁ..ゖ) to katakana (ァ..ヶ), preserving katakana, ASCII, digits, and punctuation.
 pub fn to_katakana(text: &str) -> String {
@@ -95,17 +122,26 @@ enum LinearWeight {
     },
 }
 
-fn compute_q8_group32_bias(rows: usize, cols: usize, scales: &[f32], data: &[i8]) -> Vec<f32> {
+fn compute_q8_group32_bias(
+    rows: usize,
+    cols: usize,
+    scales: &[f32],
+    data: &[i8],
+) -> Result<Vec<f32>, String> {
     let groups = cols / 32;
     let mut bias = vec![0.0_f32; rows * groups];
     for r in 0..rows {
         for g in 0..groups {
             let off = r * cols + g * 32;
             let sum: i32 = data[off..off + 32].iter().map(|&v| v as i32).sum();
-            bias[r * groups + g] = -128.0_f32 * (sum as f32) * scales[r * groups + g];
+            let val = -128.0_f32 * (sum as f32) * scales[r * groups + g];
+            if !val.is_finite() {
+                return Err("Non-finite q8_32 bias value".into());
+            }
+            bias[r * groups + g] = val;
         }
     }
-    bias
+    Ok(bias)
 }
 
 impl LinearWeight {
@@ -134,7 +170,7 @@ impl LinearWeight {
                 if shape != [expected_out, expected_in] || !expected_in.is_multiple_of(32) {
                     return Err(format!("{name}: expected [{expected_out}, {expected_in}] (cols%32==0), got {shape:?}"));
                 }
-                let bias = compute_q8_group32_bias(expected_out, expected_in, &scales, &data);
+                let bias = compute_q8_group32_bias(expected_out, expected_in, &scales, &data)?;
                 Ok(Self::Q8Group32 {
                     rows: expected_out,
                     cols: expected_in,
@@ -202,7 +238,11 @@ impl EmbeddingTable {
                     let row_q = &data[r * d_emb..(r + 1) * d_emb];
                     let row_f = &mut dequant[r * d_emb..(r + 1) * d_emb];
                     for (dst, &q) in row_f.iter_mut().zip(row_q) {
-                        *dst = (q as f32) * s;
+                        let val = (q as f32) * s;
+                        if !val.is_finite() {
+                            return Err("Non-finite dequantized emb.weight".into());
+                        }
+                        *dst = val;
                     }
                 }
                 let lookup = Array2::from_shape_vec((vocab_size, d_emb), dequant)
@@ -231,13 +271,17 @@ impl EmbeddingTable {
                         let s = scales[r * groups + g];
                         let off = r * d_emb + g * 32;
                         for k in 0..32 {
-                            dequant[off + k] = (data[off + k] as f32) * s;
+                            let val = (data[off + k] as f32) * s;
+                            if !val.is_finite() {
+                                return Err("Non-finite dequantized q8_32 emb.weight".into());
+                            }
+                            dequant[off + k] = val;
                         }
                     }
                 }
                 let lookup = Array2::from_shape_vec((vocab_size, d_emb), dequant)
                     .map_err(|e| format!("emb.weight: {e}"))?;
-                let bias = compute_q8_group32_bias(vocab_size, d_emb, &scales, &data);
+                let bias = compute_q8_group32_bias(vocab_size, d_emb, &scales, &data)?;
                 let lm_head = LinearWeight::Q8Group32 {
                     rows: vocab_size,
                     cols: d_emb,
@@ -332,15 +376,22 @@ impl CharLm {
             serde_json::from_slice(&header_bytes).map_err(|e| format!("Invalid JSON header: {e}"))?;
         let cfg = header.cfg;
         if cfg.d_emb == 0
+            || cfg.d_emb > MAX_MODEL_DIM
             || cfg.d_model == 0
+            || cfg.d_model > MAX_MODEL_DIM
             || cfg.d_ff == 0
+            || cfg.d_ff > MAX_MODEL_DIM
             || cfg.n_layers == 0
+            || cfg.n_layers > MAX_N_LAYERS
+            || cfg.n_layers * 9 > header.tensors.len()
             || cfg.n_q_heads == 0
             || cfg.n_kv_heads == 0
             || cfg.head_dim == 0
             || !cfg.head_dim.is_multiple_of(2)
             || cfg.vocab_size < 4
+            || cfg.vocab_size > MAX_VOCAB_SIZE
             || cfg.window_size == 0
+            || cfg.window_size > MAX_WINDOW_SIZE
             || cfg.n_q_heads.checked_mul(cfg.head_dim) != Some(cfg.d_model)
             || !cfg.n_q_heads.is_multiple_of(cfg.n_kv_heads)
         {
@@ -359,9 +410,7 @@ impl CharLm {
                     let bytes = numel
                         .checked_mul(4)
                         .ok_or_else(|| format!("Byte size overflow for {name}"))?;
-                    let mut buf = vec![0u8; bytes];
-                    r.read_exact(&mut buf)
-                        .map_err(|e| format!("Truncated f32 tensor {name}: {e}"))?;
+                    let buf = read_exact_chunked(&mut r, bytes, &format!("f32 tensor {name}"))?;
                     let data: Vec<f32> = buf
                         .as_chunks::<4>()
                         .0
@@ -378,9 +427,10 @@ impl CharLm {
                         return Err(format!("q8 tensor {name} must be 2D, got {shape:?}"));
                     }
                     let rows = shape[0];
-                    let mut sbuf = vec![0u8; rows * 4];
-                    r.read_exact(&mut sbuf)
-                        .map_err(|e| format!("Truncated q8 scales {name}: {e}"))?;
+                    let sbytes = rows
+                        .checked_mul(4)
+                        .ok_or_else(|| format!("Scale size overflow for {name}"))?;
+                    let sbuf = read_exact_chunked(&mut r, sbytes, &format!("q8 scales {name}"))?;
                     let scales: Vec<f32> = sbuf
                         .as_chunks::<4>()
                         .0
@@ -390,10 +440,15 @@ impl CharLm {
                     if !scales.iter().all(|v| v.is_finite()) {
                         return Err(format!("Non-finite scales in q8 tensor {name}"));
                     }
-                    let mut qbuf = vec![0u8; numel];
-                    r.read_exact(&mut qbuf)
-                        .map_err(|e| format!("Truncated q8 data {name}: {e}"))?;
-                    let data: Vec<i8> = qbuf.into_iter().map(|b| b as i8).collect();
+                    let qbuf = read_exact_chunked(&mut r, numel, &format!("q8 data {name}"))?;
+                    let mut data = Vec::with_capacity(numel);
+                    for b in qbuf {
+                        let v = b as i8;
+                        if v == i8::MIN {
+                            return Err(format!("Out-of-range symmetric q8 weight (-128) in {name}"));
+                        }
+                        data.push(v);
+                    }
                     RawTensor::Q8 {
                         shape,
                         scales,
@@ -404,10 +459,13 @@ impl CharLm {
                     if shape.len() != 2 || !shape[1].is_multiple_of(32) {
                         return Err(format!("q8_32 tensor {name} must be 2D with cols%32==0, got {shape:?}"));
                     }
-                    let n_scales = shape[0] * (shape[1] / 32);
-                    let mut sbuf = vec![0u8; n_scales * 4];
-                    r.read_exact(&mut sbuf)
-                        .map_err(|e| format!("Truncated q8_32 scales {name}: {e}"))?;
+                    let n_scales = shape[0]
+                        .checked_mul(shape[1] / 32)
+                        .ok_or_else(|| format!("Scale count overflow for {name}"))?;
+                    let sbytes = n_scales
+                        .checked_mul(4)
+                        .ok_or_else(|| format!("Scale size overflow for {name}"))?;
+                    let sbuf = read_exact_chunked(&mut r, sbytes, &format!("q8_32 scales {name}"))?;
                     let scales: Vec<f32> = sbuf
                         .as_chunks::<4>()
                         .0
@@ -417,10 +475,17 @@ impl CharLm {
                     if !scales.iter().all(|v| v.is_finite()) {
                         return Err(format!("Non-finite scales in q8_32 tensor {name}"));
                     }
-                    let mut qbuf = vec![0u8; numel];
-                    r.read_exact(&mut qbuf)
-                        .map_err(|e| format!("Truncated q8_32 data {name}: {e}"))?;
-                    let data: Vec<i8> = qbuf.into_iter().map(|b| b as i8).collect();
+                    let qbuf = read_exact_chunked(&mut r, numel, &format!("q8_32 data {name}"))?;
+                    let mut data = Vec::with_capacity(numel);
+                    for b in qbuf {
+                        let v = b as i8;
+                        if v == i8::MIN {
+                            return Err(format!(
+                                "Out-of-range symmetric q8_32 weight (-128) in {name}"
+                            ));
+                        }
+                        data.push(v);
+                    }
                     RawTensor::Q8Group32 {
                         shape,
                         scales,
@@ -615,6 +680,24 @@ impl CharLm {
         candidates: &[&str],
         skip_lcp: bool,
     ) -> Vec<f64> {
+        self.score_candidates_reverse_gated(
+            left_context,
+            right_context,
+            candidates,
+            skip_lcp,
+            &InferenceGate::none(),
+        )
+        .expect("ungated scoring cannot cancel")
+    }
+
+    pub fn score_candidates_reverse_gated(
+        &self,
+        left_context: &str,
+        right_context: &str,
+        candidates: &[&str],
+        skip_lcp: bool,
+        gate: &InferenceGate,
+    ) -> Result<Vec<f64>, NeuralError> {
         let mut prefix = Vec::with_capacity(2 + MAX_REV_RIGHT_CTX);
         prefix.push(SEP_R_ID);
         prefix.push(SEP_R_ID);
@@ -644,7 +727,7 @@ impl CharLm {
                 }
             })
             .collect();
-        self.score_candidate_ids_with_prefix(&prefix, &rev_cands, skip_lcp)
+        self.score_candidate_ids_with_prefix_gated(&prefix, &rev_cands, skip_lcp, gate)
     }
 
     /// Score `log P(right_context[:24] | left_context + candidate)` for each candidate in ONE
@@ -766,10 +849,13 @@ impl CharLm {
         for (row_idx, &node_idx) in unique_parents.iter().enumerate() {
             h_sel.row_mut(row_idx).assign(&h.row(node_idx));
         }
-        let logits = self.emb.lm_head.apply(h_sel.view());
+        let logits = self.apply_lm_head_gated(h_sel.view(), gate)?;
 
         let mut lse = vec![0.0_f64; unique_parents.len()];
         for (r, row) in logits.rows().into_iter().enumerate() {
+            if r & 15 == 0 {
+                gate.check()?;
+            }
             let slice = row.as_slice().unwrap();
             let mut max_v = f32::NEG_INFINITY;
             for &v in slice {
@@ -784,7 +870,13 @@ impl CharLm {
                     sum += ((v - max_v) as f64).exp();
                 }
             }
-            lse[r] = (max_v as f64) + sum.ln();
+            let row_lse = (max_v as f64) + sum.ln();
+            if !row_lse.is_finite() {
+                return Err(NeuralError::Model(
+                    "CharLM produced a non-finite logit in right-context scoring".into(),
+                ));
+            }
+            lse[r] = row_lse;
         }
 
         let mut scores = Vec::with_capacity(candidates.len());
@@ -794,6 +886,11 @@ impl CharLm {
                 let r = parent_to_row[p];
                 let clamped = if tok < self.cfg.vocab_size { tok } else { UNK_ID };
                 acc += (logits[[r, clamped]] as f64) - lse[r];
+            }
+            if !acc.is_finite() {
+                return Err(NeuralError::Model(
+                    "CharLM produced a non-finite right-context score".into(),
+                ));
             }
             scores.push(acc);
         }
@@ -947,11 +1044,14 @@ impl CharLm {
         for (row_idx, &node_idx) in unique_parents.iter().enumerate() {
             h_sel.row_mut(row_idx).assign(&h.row(node_idx));
         }
-        let logits = self.emb.lm_head.apply(h_sel.view());
+        let logits = self.apply_lm_head_gated(h_sel.view(), gate)?;
 
         // Compute log_sum_exp per selected row once (skipping terms < max-20 whose exp < 2e-9).
         let mut lse = vec![0.0_f64; unique_parents.len()];
         for (r, row) in logits.rows().into_iter().enumerate() {
+            if r & 15 == 0 {
+                gate.check()?;
+            }
             let slice = row.as_slice().unwrap();
             let mut max_v = f32::NEG_INFINITY;
             for &v in slice {
@@ -966,7 +1066,13 @@ impl CharLm {
                     sum += ((v - max_v) as f64).exp();
                 }
             }
-            lse[r] = (max_v as f64) + sum.ln();
+            let row_lse = (max_v as f64) + sum.ln();
+            if !row_lse.is_finite() {
+                return Err(NeuralError::Model(
+                    "CharLM produced a non-finite logit".into(),
+                ));
+            }
+            lse[r] = row_lse;
         }
 
         let mut scores = Vec::with_capacity(candidates_ids.len());
@@ -977,12 +1083,48 @@ impl CharLm {
                 let clamped = if tok < self.cfg.vocab_size { tok } else { UNK_ID };
                 acc += (logits[[r, clamped]] as f64) - lse[r];
             }
+            if !acc.is_finite() {
+                return Err(NeuralError::Model(
+                    "CharLM produced a non-finite candidate score".into(),
+                ));
+            }
             scores.push(acc);
         }
         Ok(scores)
     }
 
+    fn apply_lm_head_gated(
+        &self,
+        h_sel: ArrayView2<f32>,
+        gate: &InferenceGate,
+    ) -> Result<Array2<f32>, NeuralError> {
+        let total = h_sel.nrows();
+        if total <= LM_HEAD_CHUNK_ROWS {
+            gate.check()?;
+            return Ok(self.emb.lm_head.apply(h_sel));
+        }
+        let mut out = Array2::zeros((total, self.cfg.vocab_size));
+        let mut start = 0usize;
+        while start < total {
+            gate.check()?;
+            let end = (start + LM_HEAD_CHUNK_ROWS).min(total);
+            let chunk = self.emb.lm_head.apply(h_sel.slice(s![start..end, ..]));
+            out.slice_mut(s![start..end, ..]).assign(&chunk);
+            start = end;
+        }
+        Ok(out)
+    }
+
     pub fn new_session(&self, left_context: &str) -> CharLmSession<'_> {
+        self.new_session_gated(left_context, &InferenceGate::none())
+            .expect("ungated session cannot cancel")
+    }
+
+    pub fn new_session_gated(
+        &self,
+        left_context: &str,
+        gate: &InferenceGate,
+    ) -> Result<CharLmSession<'_>, NeuralError> {
         let mut ctx_ids: Vec<usize> = left_context
             .chars()
             .rev()
@@ -990,20 +1132,36 @@ impl CharLm {
             .map(|c| self.id(c))
             .collect();
         ctx_ids.reverse();
-        self.new_session_prefix_ids(&ctx_ids)
+        self.new_session_prefix_ids_gated(&ctx_ids, gate)
     }
 
     pub fn new_reading_session(&self, left_context: &str, reading: &str) -> CharLmSession<'_> {
+        self.new_reading_session_gated(left_context, reading, &InferenceGate::none())
+            .expect("ungated session cannot cancel")
+    }
+
+    pub fn new_reading_session_gated(
+        &self,
+        left_context: &str,
+        reading: &str,
+        gate: &InferenceGate,
+    ) -> Result<CharLmSession<'_>, NeuralError> {
         let prefix = self.build_reading_prefix_ids(left_context, reading);
-        self.new_session_prefix_ids(&prefix)
+        self.new_session_prefix_ids_gated(&prefix, gate)
     }
 
     pub fn new_session_ids(&self, left_context_ids: &[usize]) -> CharLmSession<'_> {
         let ctx_start = left_context_ids.len().saturating_sub(MAX_LEFT_CONTEXT);
-        self.new_session_prefix_ids(&left_context_ids[ctx_start..])
+        self.new_session_prefix_ids_gated(&left_context_ids[ctx_start..], &InferenceGate::none())
+            .expect("ungated session cannot cancel")
     }
 
-    fn new_session_prefix_ids(&self, prefix: &[usize]) -> CharLmSession<'_> {
+    fn new_session_prefix_ids_gated(
+        &self,
+        prefix: &[usize],
+        gate: &InferenceGate,
+    ) -> Result<CharLmSession<'_>, NeuralError> {
+        gate.check()?;
         let n_layers = self.cfg.n_layers;
         let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
         let ctx_end = prefix.len();
@@ -1033,8 +1191,8 @@ impl CharLm {
             sess.children.push(HashMap::new());
             sess.log_probs.push(None);
         }
-        sess.flush();
-        sess
+        sess.flush_gated(gate)?;
+        Ok(sess)
     }
 
     fn forward_trie_gated(
@@ -1074,7 +1232,7 @@ impl CharLm {
 
         let mut norm_buf = Array2::zeros((n_nodes, d_model));
         let mut attn_out = Array2::zeros((n_nodes, d_model));
-        let mut probs = Vec::with_capacity(window);
+        let mut probs = Vec::with_capacity(window.min(n_nodes));
 
         for block in &self.blocks {
             gate.check()?;
@@ -1126,15 +1284,16 @@ impl CharLm {
 
             let proj_o = block.wo.apply(attn_out.view());
             x += &proj_o;
+            gate.check()?;
 
             rms_norm_into(x.view(), &block.ff_norm, &mut norm_buf);
-            let mut gate = block.w_gate.apply(norm_buf.view());
+            let mut gate_buf = block.w_gate.apply(norm_buf.view());
             let up = block.w_up.apply(norm_buf.view());
-            for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            for (g, &u) in gate_buf.iter_mut().zip(up.iter()) {
                 let sig = 1.0 / (1.0 + (-*g).exp());
                 *g = (*g * sig) * u;
             }
-            let down = block.w_down.apply(gate.view());
+            let down = block.w_down.apply(gate_buf.view());
             x += &down;
         }
 
@@ -1405,7 +1564,7 @@ unsafe fn q8_matmul_avx2(
         let xs = x_scales[t];
         for r in 0..rows {
             let wr = &w_data[r * cols..(r + 1) * cols];
-            out[t * rows + r] = (dot_i8_avx2(xr, wr) as f32) * (xs * w_scales[r]);
+            out[t * rows + r] = (dot_i8_avx2(wr, xr) as f32) * (xs * w_scales[r]);
         }
         t += 1;
     }
@@ -2434,10 +2593,16 @@ impl<'a> CharLmSession<'a> {
 
         let mut norm_buf = Array2::zeros((m, d_model));
         let mut attn_out = Array2::zeros((m, d_model));
-        let mut probs = Vec::with_capacity(window);
+        let mut probs = Vec::with_capacity(window.min(end));
 
         for (layer_idx, block) in self.lm.blocks.iter().enumerate() {
-            gate.check()?;
+            if let Err(err) = gate.check() {
+                for prev in 0..layer_idx {
+                    self.k_cache[prev].truncate(start * kv_stride);
+                    self.v_cache[prev].truncate(start * kv_stride);
+                }
+                return Err(err);
+            }
             rms_norm_into(x.view(), &block.attn_norm, &mut norm_buf);
             let mut q = block.wq.apply(norm_buf.view());
             let mut k = block.wk.apply(norm_buf.view());
@@ -2491,15 +2656,22 @@ impl<'a> CharLmSession<'a> {
 
             let proj_o = block.wo.apply(attn_out.view());
             x += &proj_o;
+            if let Err(err) = gate.check() {
+                for prev in 0..=layer_idx {
+                    self.k_cache[prev].truncate(start * kv_stride);
+                    self.v_cache[prev].truncate(start * kv_stride);
+                }
+                return Err(err);
+            }
 
             rms_norm_into(x.view(), &block.ff_norm, &mut norm_buf);
-            let mut gate = block.w_gate.apply(norm_buf.view());
+            let mut gate_buf = block.w_gate.apply(norm_buf.view());
             let up = block.w_up.apply(norm_buf.view());
-            for (g, &u) in gate.iter_mut().zip(up.iter()) {
+            for (g, &u) in gate_buf.iter_mut().zip(up.iter()) {
                 let sig = 1.0 / (1.0 + (-*g).exp());
                 *g = (*g * sig) * u;
             }
-            let down = block.w_down.apply(gate.view());
+            let down = block.w_down.apply(gate_buf.view());
             x += &down;
         }
 
@@ -2549,9 +2721,12 @@ impl<'a> CharLmSession<'a> {
             let src = &self.hidden_out[u * d_emb..(u + 1) * d_emb];
             h_sel.row_mut(r).as_slice_mut().unwrap().copy_from_slice(src);
         }
-        let logits = self.lm.emb.lm_head.apply(h_sel.view());
+        let logits = self.lm.apply_lm_head_gated(h_sel.view(), gate)?;
         self.lm_head_rows += missing.len();
         for (r, &u) in missing.iter().enumerate() {
+            if r & 15 == 0 {
+                gate.check()?;
+            }
             let row = logits.row(r);
             let slice = row.as_slice().unwrap();
             let mut max_v = f32::NEG_INFINITY;
@@ -2567,7 +2742,13 @@ impl<'a> CharLmSession<'a> {
                     sum += ((v - max_v) as f64).exp();
                 }
             }
-            let lse = ((max_v as f64) + sum.ln()) as f32;
+            let lse_f64 = (max_v as f64) + sum.ln();
+            if !lse_f64.is_finite() {
+                return Err(NeuralError::Model(
+                    "CharLM produced a non-finite session logit".into(),
+                ));
+            }
+            let lse = lse_f64 as f32;
             let mut lp = Vec::with_capacity(vocab);
             for &v in slice {
                 lp.push(v - lse);
@@ -2625,14 +2806,15 @@ struct CorrTarget {
 /// 2) General Japanese okurigana stem transfer (e.g. `よむ->詠む` transfers to inflected `読んだ->詠んだ`).
 fn collect_correction_matches(
     reading: &str,
+    n_limit: usize,
     edges: &[Node],
     corrections: &[(String, String)],
 ) -> Vec<CorrTarget> {
-    if corrections.is_empty() {
+    if corrections.is_empty() || n_limit == 0 {
         return Vec::new();
     }
     let rd_hira: Vec<char> = to_hiragana(reading).chars().collect();
-    let n = rd_hira.len();
+    let n = rd_hira.len().min(n_limit);
     let mut targets: Vec<CorrTarget> = Vec::new();
     let mut seen: HashMap<(usize, usize, String), usize> = HashMap::new();
 
@@ -2734,6 +2916,13 @@ pub(crate) fn decode_lattice_beam(
     gate: &InferenceGate,
 ) -> Result<(Vec<NeuralCandidate>, usize, usize), NeuralError> {
     gate.check()?;
+    if edges.len() != scores.len() {
+        return Err(NeuralError::InvalidInput(format!(
+            "Lattice edge/score length mismatch: {} edges vs {} scores",
+            edges.len(),
+            scores.len()
+        )));
+    }
     if n == 0 || edges.is_empty() {
         return Ok((Vec::new(), 0, 0));
     }
@@ -2814,7 +3003,7 @@ pub(crate) fn decode_lattice_beam(
     //   Mode 2 standalone deficit: Δ2 = max(0, log P_read(base | r) - log P_read(corr | r))
     // Compensating α=0.85 of each standalone prior deficit (always < 1.0) neutralizes rare-name
     // and unusual-reading prior bias so CharLM's contextual likelihood governs transfer vs control.
-    let corr_targets = collect_correction_matches(reading, edges, &cfg.corrections);
+    let corr_targets = collect_correction_matches(reading, n, edges, &cfg.corrections);
     // Maps (start, end, surface) -> (mode1_bonus_units, mode2_bonus_units)
     let mut corr_map: HashMap<(usize, usize, String), (f64, f64)> = HashMap::new();
     if !corr_targets.is_empty() {
@@ -3081,9 +3270,9 @@ pub(crate) fn decode_lattice_beam(
     }
 
     let mut session = if cfg.use_reading_prefix {
-        lm.new_reading_session(left_context, reading)
+        lm.new_reading_session_gated(left_context, reading, gate)?
     } else {
-        lm.new_session(left_context)
+        lm.new_session_gated(left_context, gate)?
     };
     let mut beams: Vec<Vec<BeamState>> = vec![Vec::new(); n + 1];
     beams[0].push(BeamState {
@@ -3240,8 +3429,13 @@ pub(crate) fn decode_lattice_beam(
     if run_second_pass && cfg.w_rev > 0.0 {
         gate.check()?;
         let cand_strs: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
-        let rev_scores =
-            lm.score_candidates_reverse(left_context, &cfg.right_context, &cand_strs, true);
+        let rev_scores = lm.score_candidates_reverse_gated(
+            left_context,
+            &cfg.right_context,
+            &cand_strs,
+            true,
+            gate,
+        )?;
         for (c, rev_sc) in out.iter_mut().zip(rev_scores) {
             c.score += cfg.w_rev * rev_sc;
         }
@@ -3256,6 +3450,11 @@ pub(crate) fn decode_lattice_beam(
             c.score += cfg.w_right * rc_sc;
         }
         reranked = true;
+    }
+    if !out.iter().all(|c| c.score.is_finite()) {
+        return Err(NeuralError::Model(
+            "CharLM beam decoder produced a non-finite candidate score".into(),
+        ));
     }
     if reranked {
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -3397,7 +3596,7 @@ mod tests {
             let w_scales: Vec<f32> = (0..rows * groups)
                 .map(|i| 0.005 + ((i * 13) % 19) as f32 * 0.001)
                 .collect();
-            let w_bias = compute_q8_group32_bias(rows, cols, &w_scales, &w_data);
+            let w_bias = compute_q8_group32_bias(rows, cols, &w_scales, &w_data).unwrap();
             let fast = q8_group32_matmul(x.view(), rows, cols, &w_scales, &w_bias, &w_data);
             // Reference scalar calculation using identical x quantization.
             let mut x_q = vec![0_i8; n_tokens * cols];
@@ -3692,21 +3891,69 @@ mod tests {
             Node { start: 3, end: 6, surface: "読んだ".into(), wcost: 0, pos_cat: 3 },
         ];
         // Exact full repeat + katakana normalization.
-        let m_exact = collect_correction_matches("カナエ", &[], &[("カナエ".into(), "佳苗".into())]);
+        let m_exact = collect_correction_matches("カナエ", 3, &[], &[("カナエ".into(), "佳苗".into())]);
         assert_eq!(m_exact.len(), 1);
         assert_eq!((m_exact[0].start, m_exact[0].end, m_exact[0].surface.as_str(), m_exact[0].is_exact_full), (0, 3, "佳苗", true));
 
         // Contextual subspan match.
-        let m_sub = collect_correction_matches("かなえさん", &[], &[("カナエ".into(), "佳苗".into())]);
+        let m_sub = collect_correction_matches("かなえさん", 5, &[], &[("カナエ".into(), "佳苗".into())]);
         assert_eq!(m_sub.len(), 1);
         assert_eq!((m_sub[0].start, m_sub[0].end, m_sub[0].surface.as_str(), m_sub[0].is_exact_full), (0, 3, "佳苗", false));
 
+        // Leading whitespace with smaller lattice n_limit must never emit out-of-bounds spans.
+        let m_clamped = collect_correction_matches(" かなえ", 3, &[], &[("かなえ".into(), "佳苗".into())]);
+        assert!(m_clamped.iter().all(|t| t.end <= 3));
+
         // General okurigana stem transfer: ヨム->詠む transfers to existing inflected edge 読んだ -> 詠んだ.
-        let m_stem = collect_correction_matches("うたをよんだ", &edges, &[("ヨム".into(), "詠む".into())]);
+        let m_stem = collect_correction_matches("うたをよんだ", 6, &edges, &[("ヨム".into(), "詠む".into())]);
         assert!(
             m_stem.iter().any(|t| t.start == 3 && t.end == 6 && t.surface == "詠んだ" && !t.is_exact_full),
             "expected stem transfer 詠んだ in {:?}",
             m_stem.iter().map(|t| (&t.surface, t.start, t.end)).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn charlm_read_rejects_malicious_headers_truncated_bodies_and_i8_min() {
+        let make_prefix = |header_json: &str| {
+            let mut buf = b"KRCLM001".to_vec();
+            buf.push(0); // quant flag
+            for id in 4u32..8192 {
+                buf.extend_from_slice(&(0xE000 + id).to_le_bytes());
+            }
+            buf.extend_from_slice(&(header_json.len() as u32).to_le_bytes());
+            buf.extend_from_slice(header_json.as_bytes());
+            buf
+        };
+
+        // Bad magic
+        assert!(CharLm::read(&b"BADMAGIC"[..]).is_err());
+
+        // Oversized n_layers must fail cleanly without capacity overflow / OOM.
+        let huge_layers = make_prefix(
+            r#"{"arm":"t","cfg":{"d_emb":32,"d_model":32,"n_layers":1000000000000,"n_q_heads":2,"n_kv_heads":1,"head_dim":16,"d_ff":64,"vocab_size":8192,"window_size":32},"lm_params":1,"quant":"f32","tensors":[]}"#,
+        );
+        assert!(CharLm::read(&huge_layers[..]).is_err());
+
+        // Oversized window_size must fail cleanly at load time.
+        let huge_win = make_prefix(
+            r#"{"arm":"t","cfg":{"d_emb":32,"d_model":32,"n_layers":1,"n_q_heads":2,"n_kv_heads":1,"head_dim":16,"d_ff":64,"vocab_size":8192,"window_size":1000000000000},"lm_params":1,"quant":"f32","tensors":[]}"#,
+        );
+        assert!(CharLm::read(&huge_win[..]).is_err());
+
+        // Truncated huge tensor must fail cleanly without pre-allocating 256 MiB.
+        let trunc_huge = make_prefix(
+            r#"{"arm":"t","cfg":{"d_emb":32,"d_model":32,"n_layers":1,"n_q_heads":2,"n_kv_heads":1,"head_dim":16,"d_ff":64,"vocab_size":8192,"window_size":32},"lm_params":1,"quant":"f32","tensors":[["emb.weight",[8192,32],"f32"],["a",[1],"f32"],["b",[1],"f32"],["c",[1],"f32"],["d",[1],"f32"],["e",[1],"f32"],["f",[1],"f32"],["g",[1],"f32"],["h",[1],"f32"],["i",[1],"f32"]]}"#,
+        );
+        assert!(CharLm::read(&trunc_huge[..]).is_err());
+
+        // Symmetric q8 tensor containing -128 (0x80) must be rejected.
+        let mut bad_q8 = make_prefix(
+            r#"{"arm":"t","cfg":{"d_emb":32,"d_model":32,"n_layers":1,"n_q_heads":2,"n_kv_heads":1,"head_dim":16,"d_ff":64,"vocab_size":8192,"window_size":32},"lm_params":1,"quant":"q8","tensors":[["x",[1,32],"q8"],["a",[1],"f32"],["b",[1],"f32"],["c",[1],"f32"],["d",[1],"f32"],["e",[1],"f32"],["f",[1],"f32"],["g",[1],"f32"],["h",[1],"f32"]]}"#,
+        );
+        bad_q8.extend_from_slice(&1.0_f32.to_le_bytes()); // 1 row scale
+        bad_q8.extend_from_slice(&[0x80u8; 32]); // -128_i8
+        let err = CharLm::read(&bad_q8[..]).err().expect("must reject -128 q8 weight");
+        assert!(err.contains("-128"), "unexpected error: {err}");
     }
 }

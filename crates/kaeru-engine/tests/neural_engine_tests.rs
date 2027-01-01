@@ -51,13 +51,16 @@ fn neural_assets_and_lexicons_fail_closed_on_corrupt_or_missing_files() {
 }
 
 #[test]
+#[ignore = "requires local kaeru-v2-20m assets via KAERU_NEURAL_MODEL_DIR and KAERU_NEURAL_LEXICON_DIR"]
 fn real_model_conversion_unload_reload_cancel_and_ajimee_parity() {
-    let (Some(model_dir), Some(lex_dir)) = (
-        std::env::var_os("KAERU_NEURAL_MODEL_DIR").map(PathBuf::from),
-        std::env::var_os("KAERU_NEURAL_LEXICON_DIR").map(PathBuf::from),
-    ) else {
-        return;
-    };
+    let model_dir = PathBuf::from(
+        std::env::var_os("KAERU_NEURAL_MODEL_DIR")
+            .expect("KAERU_NEURAL_MODEL_DIR must be set when running ignored real-model test"),
+    );
+    let lex_dir = PathBuf::from(
+        std::env::var_os("KAERU_NEURAL_LEXICON_DIR")
+            .expect("KAERU_NEURAL_LEXICON_DIR must be set when running ignored real-model test"),
+    );
 
     let assets = NeuralAssets::from_dir(&model_dir);
     assets.validate_headers().expect("valid v2 model headers");
@@ -173,7 +176,40 @@ fn real_model_conversion_unload_reload_cancel_and_ajimee_parity() {
         control.candidates[0].text
     );
 
-    // 4. Cooperative cancellation aborts promptly.
+    // 3b. Whitespace-padded reading + corrections and internal whitespace must never panic.
+    let padded = engine
+        .convert(
+            "   かなえ ",
+            "",
+            "",
+            &corr,
+            &lexical.lexicon,
+            &tankanji,
+            &lexicons,
+            DecodeMode::Beam,
+            5,
+            &gate,
+        )
+        .unwrap();
+    assert_eq!(padded.candidates[0].text, "佳苗");
+
+    let spaced = engine
+        .convert(
+            "あ い",
+            "",
+            "",
+            &[],
+            &lexical.lexicon,
+            &tankanji,
+            &lexicons,
+            DecodeMode::Beam,
+            5,
+            &gate,
+        )
+        .unwrap();
+    assert!(!spaced.candidates.is_empty());
+
+    // 4. Cooperative cancellation aborts promptly both pre-entry and mid-flight on a 128-char reading.
     let cancel_flag = Arc::new(AtomicBool::new(true));
     let cancel_gate = InferenceGate::from_cancel(cancel_flag);
     let t_cancel = Instant::now();
@@ -191,6 +227,42 @@ fn real_model_conversion_unload_reload_cancel_and_ajimee_parity() {
     );
     assert_eq!(aborted.unwrap_err(), NeuralError::Cancelled);
     assert!(t_cancel.elapsed() < Duration::from_millis(5));
+
+    let mid_flag = Arc::new(AtomicBool::new(false));
+    let mid_trigger = Arc::clone(&mid_flag);
+    let cancel_sent = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let cancel_sent_bg = Arc::clone(&cancel_sent);
+    let bg = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        *cancel_sent_bg.lock().unwrap() = Some(Instant::now());
+        mid_trigger.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let long_reading = "きょうはいいてんきなのでこうえんへさんぽにいってからともだちとかふぇでこーひーをのんでえいがをみてばんごはんをたべてかえりました";
+    let mid_res = engine.convert(
+        long_reading,
+        "きのうはあめでしたが",
+        "",
+        &[],
+        &lexical.lexicon,
+        &tankanji,
+        &lexicons,
+        DecodeMode::Beam,
+        8,
+        &InferenceGate::from_cancel(mid_flag),
+    );
+    let abort_done = Instant::now();
+    bg.join().unwrap();
+    assert_eq!(mid_res.unwrap_err(), NeuralError::Cancelled);
+    let sent_at = cancel_sent.lock().unwrap().expect("cancel fired");
+    let abort_latency = abort_done.saturating_duration_since(sent_at);
+    eprintln!(
+        "SLICE1_MID_CANCEL_MS: {:.2}ms",
+        abort_latency.as_secs_f64() * 1000.0
+    );
+    assert!(
+        abort_latency < Duration::from_millis(25),
+        "mid-flight cancellation took too long: {abort_latency:?}"
+    );
 
     // 5. Optional AJIMEE v1 parity benchmark (`TankanjiIndex` vs historical `single_kanji.tsv`).
     if let Some(ajimee_path) = std::env::var_os("KAERU_AJIMEE_V1").map(PathBuf::from) {

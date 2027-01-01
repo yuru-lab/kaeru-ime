@@ -35,6 +35,9 @@ fn transduce_latin_and_separators(
     letters.visit_prefixes_raw(suffix, |width, start, count| {
         for rank in 0..count {
             let (word, _, _, _) = letters.read_entry_ref(start + rank);
+            if word.is_empty() {
+                continue;
+            }
             emit(
                 width,
                 word,
@@ -193,7 +196,7 @@ impl Explorer {
         ids.extend(to_katakana(&reading).chars().map(|c| self.id(c)));
 
         gate.check()?;
-        let h = self.encoder.encode(&self.embedding, &ids);
+        let h = self.encoder.encode(&self.embedding, &ids, gate)?;
         gate.check()?;
 
         let edge_gate = EdgeGate {
@@ -208,15 +211,17 @@ impl Explorer {
         if !base.is_empty() {
             base.remove(0);
         }
+        gate.check()?;
         if let Some(extras) = &lexicons.words {
             extras.extend(&reading, &mut base, usize::MAX);
         }
+        gate.check()?;
 
         // Expand Tankanji + bilingual_spare Latin/separator candidates.
         let mut extra = Vec::new();
         let mut extra_logits = Vec::new();
         let mut reserve = Vec::new();
-        self.expand_secondary(&reading, &base, tankanji, lexicons, |s_pos, e_pos, text, wcost| {
+        self.expand_secondary(&reading, &base, tankanji, lexicons, gate, |s_pos, e_pos, text, wcost| {
             let Some(g) = edge_gate.logit(s_pos, e_pos, text, 1, wcost) else {
                 // Keep gate-rejected Latin/spare edges (wcost < 18000) in reserve,
                 // never re-inject gate-rejected single-kanji kun-yomi bare stems (wcost >= 18000).
@@ -239,45 +244,54 @@ impl Explorer {
                 wcost,
                 pos_cat: 1,
             });
-        });
+        })?;
 
+        gate.check()?;
         let (mut edges, mut logits) =
             edge_gate.partition(base, include_reserve.then_some(&mut reserve));
         edges.append(&mut extra);
         logits.append(&mut extra_logits);
+        gate.check()?;
 
         // Append sparse reserve.klex edges (filtering bare single-kanji stems when inflected word exists)
         // and dynamic numeral/date/unit rules when beam reserve is requested.
         if include_reserve {
             if let Some(supplement) = &lexicons.reserve {
                 let more = supplement.edges_with_limit(&reading, usize::MAX);
-                reserve.extend(
-                    more.into_iter()
-                        .filter(|e| {
-                            let is_bare_stem = (e.end_char - e.start_char) >= 2
-                                && e.surface.chars().count() == 1
-                                && edges.iter().any(|p| {
-                                    p.start == e.start_char
-                                        && p.end == e.end_char
-                                        && p.surface.chars().count() >= 2
-                                        && p.surface.starts_with(e.surface.as_str())
-                                });
-                            !is_bare_stem
-                        })
-                        .map(|e| Node {
+                gate.check()?;
+                let multi_prefix: HashSet<(usize, usize, char)> = edges
+                    .iter()
+                    .filter_map(|p| {
+                        let mut cs = p.surface.chars();
+                        let first = cs.next()?;
+                        cs.next()?;
+                        Some((p.start, p.end, first))
+                    })
+                    .collect();
+                for (idx, e) in more.into_iter().enumerate() {
+                    if idx & 255 == 0 {
+                        gate.check()?;
+                    }
+                    let mut cs = e.surface.chars();
+                    let is_bare_stem = (e.end_char - e.start_char) >= 2
+                        && matches!((cs.next(), cs.next()), (Some(c0), None) if multi_prefix.contains(&(e.start_char, e.end_char, c0)));
+                    if !is_bare_stem {
+                        reserve.push(Node {
                             start: e.start_char,
                             end: e.end_char,
                             surface: e.surface,
                             wcost: e.cost as i64,
                             pos_cat: if e.pos_cat < 10 { e.pos_cat } else { 0 },
-                        }),
-                );
+                        });
+                    }
+                }
             }
+            gate.check()?;
             forms::append(self.rules, &reading, &edges, &mut reserve);
         }
 
         gate.check()?;
-        let (surface, base_scores) = self.score_edges(&h, start, &edges, &logits);
+        let (surface, base_scores) = self.score_edges(&h, start, &edges, &logits, gate)?;
         let mut mean = pool(h.nrows() - start, &edges, &surface, &base_scores);
         let mut state = h.dot(&self.initial.weight.slice(s![.., ..h.ncols()]).t());
         state += &self.initial.bias;
@@ -326,7 +340,7 @@ impl Explorer {
                 .iter()
                 .map(|e| edge_gate.raw(e.start, e.end, &e.surface, e.pos_cat, e.wcost))
                 .collect();
-            let (r_surface, mut r_scores) = self.score_edges(&h, start, &reserve, &r_logits);
+            let (r_surface, mut r_scores) = self.score_edges(&h, start, &reserve, &r_logits, gate)?;
             for (j, e) in reserve.iter().enumerate() {
                 r_scores[j] += alignment(&readout, e, &r_surface, j);
             }
@@ -338,30 +352,33 @@ impl Explorer {
             }
         }
 
+        let okurigana_stems: HashSet<(usize, usize, char)> = merged_e
+            .iter()
+            .filter_map(|p| {
+                let mut pc = p.surface.chars();
+                let p0 = pc.next()?;
+                let p1 = pc.next()?;
+                (('\u{4E00}'..='\u{9FFF}').contains(&p0)
+                    && ('\u{3041}'..='\u{3096}').contains(&p1))
+                .then_some((p.start, p.end, p0))
+            })
+            .collect();
+        gate.check()?;
         let mut filtered_e = Vec::with_capacity(merged_e.len());
         let mut filtered_s = Vec::with_capacity(merged_s.len());
-        for (e, sc) in merged_e.iter().zip(merged_s.iter().copied()) {
+        for (idx, (e, sc)) in merged_e.into_iter().zip(merged_s).enumerate() {
+            if idx & 255 == 0 {
+                gate.check()?;
+            }
             let is_bare_okurigana_stem = (e.end - e.start) >= 2 && {
                 let mut cs = e.surface.chars();
-                if let (Some(c0), None) = (cs.next(), cs.next()) {
-                    ('\u{4E00}'..='\u{9FFF}').contains(&c0)
-                        && merged_e.iter().any(|p| {
-                            if p.start != e.start || p.end != e.end {
-                                return false;
-                            }
-                            let mut pc = p.surface.chars();
-                            matches!(
-                                (pc.next(), pc.next()),
-                                (Some(p0), Some(p1))
-                                    if p0 == c0 && ('\u{3041}'..='\u{3096}').contains(&p1)
-                            )
-                        })
-                } else {
-                    false
-                }
+                matches!(
+                    (cs.next(), cs.next()),
+                    (Some(c0), None) if okurigana_stems.contains(&(e.start, e.end, c0))
+                )
             };
             if !is_bare_okurigana_stem {
-                filtered_e.push(e.clone());
+                filtered_e.push(e);
                 filtered_s.push(sc);
             }
         }
@@ -390,8 +407,9 @@ impl Explorer {
         base: &[Node],
         tankanji: &TankanjiIndex,
         lexicons: &NeuralLexicons,
+        gate: &InferenceGate,
         mut emit: impl FnMut(usize, usize, &str, i64),
-    ) {
+    ) -> Result<(), NeuralError> {
         let seen: HashSet<_> = base
             .iter()
             .map(|e| (e.start, e.end, e.surface.as_str()))
@@ -399,6 +417,7 @@ impl Explorer {
         let char_offsets: Vec<usize> = r.char_indices().map(|(b, _)| b).chain([r.len()]).collect();
         let n = char_offsets.len() - 1;
         for (i, (byte, ch)) in r.char_indices().enumerate() {
+            gate.check()?;
             let suffix = &r[byte..];
             let mut offer = |width: usize, word: &str, cost: i64| {
                 if !seen.contains(&(i, i + width, word)) {
@@ -413,6 +432,9 @@ impl Explorer {
             }
             for width in 1..=8.min(n - i) {
                 let sub = &r[char_offsets[i]..char_offsets[i + width]];
+                if sub.chars().any(char::is_whitespace) {
+                    continue;
+                }
                 let raw = tankanji.lookup_ranked(sub);
                 if raw.is_empty() {
                     continue;
@@ -440,6 +462,7 @@ impl Explorer {
                 transduce_latin_and_separators(letters, DEFAULT_LATIN_COST_BASE, suffix, offer);
             }
         }
+        Ok(())
     }
 
     fn score_edges(
@@ -448,7 +471,9 @@ impl Explorer {
         start: usize,
         edges: &[Node],
         logits: &[f32],
-    ) -> (Matrix, Vec<f32>) {
+        gate: &InferenceGate,
+    ) -> Result<(Matrix, Vec<f32>), NeuralError> {
+        gate.check()?;
         let hidden = h.slice(s![start.., ..]);
         let projected = self.norm.apply(self.project.apply(hidden));
         let mut left = hidden.dot(&self.ends.weight.slice(s![.., ..hidden.ncols()]).t());
@@ -457,6 +482,9 @@ impl Explorer {
         let mut surface = Matrix::zeros((edges.len(), self.embedding.ncols()));
         let mut features = Matrix::zeros((edges.len(), 2));
         for (i, e) in edges.iter().enumerate() {
+            if i & 127 == 0 {
+                gate.check()?;
+            }
             let mut value = surface.row_mut(i);
             let mut cnt = 0usize;
             for c in e.surface.chars() {
@@ -469,10 +497,14 @@ impl Explorer {
             features[[i, 0]] = edge_cost(e);
             features[[i, 1]] = (e.end - e.start).min(16) as f32 / 8.;
         }
+        gate.check()?;
         let feat = self.scale.apply(features.view());
         let mut values = surface.dot(&self.word.t());
         let mut scores = Vec::with_capacity(edges.len());
         for (i, e) in edges.iter().enumerate() {
+            if i & 127 == 0 {
+                gate.check()?;
+            }
             let mut v = values.row_mut(i);
             v += &left.row(e.start);
             v += &right.row(e.end - 1);
@@ -502,7 +534,7 @@ impl Explorer {
             }
             scores.push(score);
         }
-        (surface, scores)
+        Ok((surface, scores))
     }
 }
 
@@ -514,7 +546,9 @@ struct EdgeGate<'a> {
 
 impl EdgeGate<'_> {
     fn raw(&self, start: usize, end: usize, text: &str, tag: u8, wcost: i64) -> f32 {
-        let first = text.chars().next().expect("nonempty dictionary edge");
+        let Some(first) = text.chars().next() else {
+            return f32::NEG_INFINITY;
+        };
         let row = self.query.row(start);
         let width = (end - start).min(16);
         let tag_idx = (tag as usize).min(9);
@@ -526,8 +560,8 @@ impl EdgeGate<'_> {
     }
 
     fn logit(&self, start: usize, end: usize, text: &str, tag: u8, wcost: i64) -> Option<f32> {
+        let first = text.chars().next()?;
         let g = self.raw(start, end, text, tag, wcost);
-        let first = text.chars().next().expect("nonempty dictionary edge");
         let width = end - start;
         let required = matches!(first, '0'..='9' | '０'..='９' | 'A'..='Z' | 'Ａ'..='Ｚ')
             || (width == 1 && first == self.chars[start] && text.len() == first.len_utf8());

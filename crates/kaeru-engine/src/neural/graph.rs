@@ -59,7 +59,7 @@ impl Extras {
                 let mut word_rank = 0_i64;
                 for offset in 0..count {
                     let (w, wcost, tag, flags) = self.0.read_entry_ref(start + offset);
-                    if seen.contains(&(i, j, w)) {
+                    if w.is_empty() || seen.contains(&(i, j, w)) {
                         if flags == 0 {
                             word_rank += 1;
                         }
@@ -105,7 +105,7 @@ impl Extras {
 type Beam = Vec<NeuralCandidate>;
 
 fn offer(limit: usize, beam: &mut Beam, score: f64, word_cost: i64, text: &str, suffix: &str) {
-    if beam.len() == limit && score < beam[limit - 1].score {
+    if limit == 0 || (beam.len() == limit && score < beam[limit - 1].score) {
         return;
     }
     let word = [text, suffix].concat();
@@ -135,6 +135,9 @@ pub(super) fn decode_fast(
     transitions: Option<&super::weights::Matrix>,
     limit: usize,
 ) -> Beam {
+    if limit == 0 || n == 0 || edges.is_empty() {
+        return Beam::new();
+    }
     let transition = |p: usize, t: usize| {
         transitions.map_or_else(
             || -(transition_cost(if p == 10 { 255 } else { p as u8 }, t as u8) as f64) / 2000.,

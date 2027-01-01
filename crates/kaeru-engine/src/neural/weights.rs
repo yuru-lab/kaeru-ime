@@ -25,6 +25,25 @@ struct SlimHeader {
     tensors: Vec<(String, Vec<usize>, String)>,
 }
 
+fn read_exact_chunked(r: &mut impl Read, total: usize, label: &str) -> Result<Vec<u8>, String> {
+    const CHUNK: usize = 64 * 1024;
+    let mut out = Vec::with_capacity(total.min(CHUNK));
+    let mut buf = [0u8; 8192];
+    let mut remaining = total;
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        let n = r
+            .read(&mut buf[..want])
+            .map_err(|e| format!("Failed reading {label}: {e}"))?;
+        if n == 0 {
+            return Err(format!("Truncated {label}: expected {total} bytes, got {}", out.len()));
+        }
+        out.extend_from_slice(&buf[..n]);
+        remaining -= n;
+    }
+    Ok(out)
+}
+
 fn read_u32(r: &mut impl Read) -> Result<u32, String> {
     let mut bytes = [0; 4];
     r.read_exact(&mut bytes)
@@ -89,9 +108,7 @@ impl Weights {
                     let bytes = n
                         .checked_mul(4)
                         .ok_or_else(|| format!("Byte size overflow for {name}"))?;
-                    let mut buf = vec![0; bytes];
-                    r.read_exact(&mut buf)
-                        .map_err(|e| format!("Truncated f32 tensor {name}: {e}"))?;
+                    let buf = read_exact_chunked(&mut r, bytes, &format!("f32 tensor {name}"))?;
                     buf.as_chunks::<4>()
                         .0
                         .iter()
@@ -106,18 +123,14 @@ impl Weights {
                     let sbytes = rows
                         .checked_mul(4)
                         .ok_or_else(|| format!("Scale size overflow for {name}"))?;
-                    let mut sbuf = vec![0; sbytes];
-                    r.read_exact(&mut sbuf)
-                        .map_err(|e| format!("Truncated q8 scales for {name}: {e}"))?;
+                    let sbuf = read_exact_chunked(&mut r, sbytes, &format!("q8 scales {name}"))?;
                     let scales: Vec<f32> = sbuf
                         .as_chunks::<4>()
                         .0
                         .iter()
                         .map(|&c| f32::from_le_bytes(c))
                         .collect();
-                    let mut qbuf = vec![0u8; rows * cols];
-                    r.read_exact(&mut qbuf)
-                        .map_err(|e| format!("Truncated q8 data for {name}: {e}"))?;
+                    let qbuf = read_exact_chunked(&mut r, rows * cols, &format!("q8 data {name}"))?;
                     let mut out = Vec::with_capacity(rows * cols);
                     for (ri, &sc) in scales.iter().enumerate() {
                         let row = &qbuf[ri * cols..(ri + 1) * cols];

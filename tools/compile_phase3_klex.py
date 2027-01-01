@@ -7,6 +7,12 @@ import json
 import mmap
 from pathlib import Path
 from struct import unpack_from
+import sys
+
+if __package__ in (None, ""):
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
 
 from tools.build_lexicon import write_vocab_trie_klex
 
@@ -127,6 +133,8 @@ def compile_spare_klex(spare_jsonl: Path, out_klex: Path) -> dict[str, int]:
             for rank, item in enumerate(words):
                 surf = item[0]
                 entries.append((surf, min(32767, rank), 1, 0))
+            if r in buckets:
+                raise ValueError(f"{spare_jsonl} line {line_no}: duplicate reading {r!r}")
             buckets[r] = entries
     return write_vocab_trie_klex(out_klex, buckets)
 

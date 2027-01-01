@@ -28,10 +28,9 @@
 
 ### 1. 本番モジュール昇格と 3 OS mmap・協調キャンセル（Slice 1）
 - `crates/kaeru-engine/src/phase3/` から本番に必要な最小コンポーネントだけを `crates/kaeru-engine/src/neural/` へ整理・昇格する（`crates/kaeru-engine/Cargo.toml` に `ndarray = "0.17"` を正式追加）：
-  - `neural/explorer.rs`: `Explorer`（`explorer.k3`（マジック `KRUPH3SL`）INT8 BiGRU 辺スコアラー＋`forms.rs` 動的数詞規則）。**`Arc<LexicalPredictor<L>>` を借用**して `VocabTrie`（103 MiB）・`words.klex`・`bilingual_spare.klex`・`reserve.klex`・`TankanjiIndex` を共有し、辞書の二重読込を防ぐ。
-  - `neural/charlm.rs`: `CharLm`（`charlm.kclm`（マジック `KRCLM001`）`q8_32 --emb-q8` 10 層 Dual-Mode Transformer、Batch Prefix-Trie 共有、x86_64 AVX2/AVX-VNNI + aarch64 NEON/dotprod SIMD）。
-  - `neural/beam.rs`: ラティスビーム復号・2 段高速スキップ（`tau_skip=2.2, tau_dual=1.5`）・Phase 20a ベイズ較正付き訂正記憶（`BeamConfig::corrections`）。
-  - `neural/mod.rs`: バックエンド非依存の `InferenceGate { cancel: Arc<AtomicBool>, deadline: Option<Instant> }`（旧 `llama_ffi::GenerationGate` を置換）および `RepairEvidence`（旧 `llama_ffi::DraftConfidence` を置換）。
+  - `neural/explorer.rs` + `neural/weights.rs` + `neural/network.rs` + `neural/forms.rs`: `Explorer`（`explorer.k3`（マジック `KRUPH3SL`）INT8 BiGRU 辺スコアラー＋`forms.rs` 動的数詞規則）。**`VocabTrie`・`TankanjiIndex`・`NeuralLexicons`（`words.klex`・`bilingual_spare.klex`・`reserve.klex`）を借用**して辞書の二重読込を防ぐ。
+  - `neural/charlm.rs` + `neural/graph.rs`: `CharLm`（`charlm.kclm`（マジック `KRCLM001`）`q8_32 --emb-q8` 10 層 Dual-Mode Transformer、Batch Prefix-Trie 共有、x86_64 AVX2/AVX-VNNI + aarch64 NEON/dotprod SIMD、ラティスビーム復号・Phase 20a ベイズ較正付き訂正記憶）および `words.klex` mmap 読込＋2 段高速スキップ復号（`tau_skip=2.2, tau_dual=1.5`）。
+  - `neural/mod.rs`: `NeuralEngine`, `NeuralLexicons`, `ResidentNeuralEngine<L>`（Slice 3 で `decoder.rs` `ResidentEngine` へ統合）, バックエンド非依存の `InferenceGate { cancel: Arc<AtomicBool>, deadline: Option<Instant> }`（旧 `llama_ffi::GenerationGate` を置換）および `RepairEvidence`（旧 `llama_ffi::DraftConfidence` を置換）。
 - **Windows Win32 read-only mmap の必須化（Slice 1）**:
   - 現行の `crates/kaeru-engine/src/lexicon.rs:124-175` は `#[cfg(not(unix))]` で `std::fs::read`（ヒープ `Vec<u8>`）を使っており、5 つの `.klex` ファイル（計 `~379 MiB`）で専用 RAM が約 10 倍に膨張し起動 `< 150 ms` も破綻する。
   - Slice 1 で `lexicon.rs` の Windows 実装を Win32 `CreateFileMappingW(PAGE_READONLY)` + `MapViewOfFile(FILE_MAP_READ)`（`Drop` で `UnmapViewOfFile` + `CloseHandle`）へ書き換え、3 OS すべてで read-only mmap を達成する。
@@ -46,7 +45,7 @@
 
 | 機能 / 内部契約 | 既存実装（GGUF / `llama.cpp`） | 新実装（Pure Rust v2） |
 |---|---|---|
-| **本変換（通常・ライブ・長文）** | `LlamaRuntime` 読み制約ビーム探索 | `Explorer` (`1.47 ms`) → `CharLm`（Mode 1 + Mode 2, `w_read=0.5, w_path=0.35`）。ライブ変換は 2 段高速スキップ、明示 Space / 曖昧入力はラティスビーム（`beam=16, max_regret=10`）。長文（35 文字以上かつ読点あり）は読点区切りで順次文脈引き継ぎ。 |
+| **本変換（通常・ライブ・長文）** | `LlamaRuntime` 読み制約ビーム探索 | `Explorer` (`1.47 ms`) → `CharLm`（Mode 1 + Mode 2, `w_read=0.5, w_path=0.35`）。ライブ変換は 2 段高速スキップ、明示 Space / 曖昧入力はラティスビーム（24 文字以下・右文脈・訂正ありは `beam=10, max_regret=8.0`、25 文字以上は `beam=8, max_regret=6.0`）。長文（35 文字以上かつ読点あり）は読点区切りで順次文脈引き継ぎ。 |
 | **左右文脈（後方同音判別）** | PUA `U+EE07` (`BOR`) プロンプト | `CharLm` Mode 1 右文脈採点（`w_right=1.5`、`Kaeru-Bench blind Axis E = 94.64% / E1 = 100%` 実証済み）。 |
 | **文節伸縮（`←/→`, `Shift+←/→`）** | `segment_and_candidates` + `LlamaRuntime` | 既存 `segmenter.rs` + `Explorer`/`CharLm` による部分読み変換（左右確定文脈付き）。 |
 | **日本語タイポ修復 & `CandidatePool`** | PUA `U+EE09` + `llama_ffi::DraftConfidence` | `typo.rs`（`expand_typo_variants` / `expand_qwerty_soft_variants` / `rescue_stranded_romaji_consonant`）で 1 編集距離の候補読みを生成 → 元読み候補と修復読み候補を `CharLm` Mode 1 で対照採点。`CandidatePool`（`candidate_pool.rs`）の `DraftConfidence` をバックエンド非依存の `RepairEvidence { nat_gain, min_char_logp, edit_verified }` へ置換し、クリーンガードと `is_repair` 非学習を維持する。 |
@@ -100,7 +99,7 @@
 
 | 区分 | 対象ファイル | 主な担当 Slice |
 |---|---|---|
-| **コアエンジン新規・昇格** | `crates/kaeru-engine/Cargo.toml`（`ndarray = "0.17"`）, `crates/kaeru-engine/src/neural/{mod.rs,explorer.rs,charlm.rs,beam.rs,forms.rs}`, `crates/kaeru-engine/src/lexicon.rs`（Win32 `CreateFileMappingW` + `MapViewOfFile` mmap） | Slice 1 |
+| **コアエンジン新規・昇格** | `crates/kaeru-engine/Cargo.toml`（`ndarray = "0.17"`）, `crates/kaeru-engine/src/neural/{mod.rs,explorer.rs,charlm.rs,graph.rs,forms.rs,network.rs,weights.rs}`, `crates/kaeru-engine/src/lexicon.rs`（Win32 `CreateFileMappingW` + `MapViewOfFile` mmap） | Slice 1 |
 | **コアエンジン改修** | `crates/kaeru-engine/src/{lib.rs,decoder.rs,conversion_fsm.rs,candidate_pool.rs,personal.rs,typo.rs,release_metrics.rs}` | Slice 1–3 |
 | **コアエンジン削除・ベンチ更新** | 削除: `crates/kaeru-engine/src/{llama_ffi.rs,parallelism.rs,completion.rs}`, `crates/kaeru-engine/llama-cpp-tag`, 実験用 `src/phase3/` 残骸, `knowledge.kgraph` 配線。更新: `crates/kaeru-engine/src/bin/kaeru-engine-bench.rs`, `crates/kaeru-engine/tests/{candidate_quality_tests.rs,conversion_fsm_tests.rs,llama_and_personal_tests.rs}` | Slice 6（テスト一部は Slice 1–2） |
 | **常駐デーモン・設定・学習・診断** | `src/{main.rs,engine.rs,config.rs,learning.rs,diag_log.rs}`, `src/interaction/{mod.rs,ranking.rs}`, `src/ibus/prediction.rs` | Slice 3（旧フラグ・`GOMP_SPINCOUNT` 削除は Slice 6） |
@@ -121,7 +120,7 @@
 - Windows 非 mmap 実装の現状: [crates/kaeru-engine/src/lexicon.rs](../../crates/kaeru-engine/src/lexicon.rs#L124-L175)
 - 既出荷セルフアップデータの `libllama` / GGUF 必須検証: [apps/kaeru-settings/src-tauri/src/updates/archive.rs](../../apps/kaeru-settings/src-tauri/src/updates/archive.rs#L315-L320), [linux.rs](../../apps/kaeru-settings/src-tauri/src/updates/linux.rs#L139), [macos/apply.py](../../apps/kaeru-settings/src-tauri/src/updates/macos/apply.py#L149-L151), [windows/restart.rs](../../apps/kaeru-settings/src-tauri/src/updates/windows/restart.rs#L113-L117)
 - `Private` 入力での明示 `Space` 変換要件と 10pt 非劣化ゲート: [docs/models/input-privacy.md](../models/input-privacy.md#L52), [scripts/release_quality.py](../../scripts/release_quality.py#L100-L141), [scripts/release/quality-baseline.json](../../scripts/release/quality-baseline.json)
-- ロック済み `kaeru-v2-20m` 精度・速度・メモリ・パリティ実測: [docs/plans/kaeru-charlm-results.md](kaeru-charlm-results.md) §11.4–11.5（`Kaeru-Bench blind JP-Core = 87.22 / Axis E = 94.64%`、`AJIMEE v1 = 88.00% / CER 1.018%`、`RssAnon = 44.2 MiB`、起動 `44.1 ms`、`1T p50 = 11.39 ms`、AJIMEE v1 mmap パリティ `200/200`）
+- ロック済み `kaeru-v2-20m` 精度・速度・メモリ・パリティ実測: 開発評価ログ（`Kaeru-Bench blind JP-Core = 87.22 / Axis E = 94.64%`、`AJIMEE v1 NFKC = 88.00% / CER 1.018%`、`RssAnon = 44.2 MiB`、起動 `44.1 ms`、`1T p50 = 11.39 ms`）および Slice 1 統合テスト実測（`neural_engine_tests`: `TankanjiIndex` AJIMEE v1 raw exact `170/200 (85.00%)` で `single_kanji.tsv` と完全一致、`open = 34.6 ms`、60 秒解放後リロード `9.8 ms`）
 - Private HF 配置済みアセット: `Yurup/kaeru-models-v2`（commit `425e8dac`, `private=True`）
 
 ---
