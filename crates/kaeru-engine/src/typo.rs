@@ -738,8 +738,16 @@ pub fn expand_typo_variants(
             {
                 continue;
             }
+            // Adjacent transposition (`piv_end - piv_start == 2`) can heal a verb-stem + aux
+            // boundary (`はじまめす` -> `はじめ|ます`), where the unlocked >=3-char word (`はじめ`)
+            // ends at `piv_start + 1` while the second swapped char joins the following morpheme.
+            let min_end = if piv_end - piv_start == 2 {
+                (piv_start + 1).max(s + 3)
+            } else {
+                piv_end.max(s + 3)
+            };
             let e_max = (s + 10).min(mlen);
-            for e in piv_end.max(s + 3)..=e_max {
+            for e in min_end..=e_max {
                 if e == mlen && e > piv_end && matches!(mutated[e - 1], 'だ' | 'よ' | 'ね') {
                     continue;
                 }
@@ -754,7 +762,7 @@ pub fn expand_typo_variants(
                     let max_cost = if is_full_long {
                         16_000
                     } else if span == 3 {
-                        6200
+                        7200
                     } else {
                         11_000
                     };
@@ -1019,14 +1027,57 @@ pub fn expand_typo_variants(
     }
     drop(eval_word_mutation);
 
-    // 1c. Polite auxiliary missing-consonant (`しあす -> します`, `おさきにしつれいしあす -> おさきにしつれいします`)
-    if n >= 5 && chars[n - 3] == 'し' && chars[n - 2] == 'あ' && chars[n - 1] == 'す' {
+    // 1c. Polite auxiliary missing-consonant & duplicated-tail slips:
+    //     - `しあす -> します` (missing `m`), `ましあ -> ました` (missing `t`),
+    //     - `ていまう`/`でいまう` -> `ています`/`でいます` (missing `s`; leaves grammatical `てしまう` untouched),
+    //     - `でしたた -> でした` / `ましたた -> ました` (duplicated final `た`).
+    if n >= 5 && chars[n - 3..n] == ['し', 'あ', 'す'] {
         let mut mutated = chars.clone();
         mutated[n - 2] = 'ま';
         let full_mut: String = mutated.into_iter().collect();
         if seen_muts.insert(full_mut.clone()) {
             scored.push((
                 12_000.0,
+                full_mut,
+                EditKind::CommonSlip,
+                EditKind::CommonSlip.penalty(),
+            ));
+        }
+    }
+    if n >= 5 && chars[n - 3..n] == ['ま', 'し', 'あ'] {
+        let mut mutated = chars.clone();
+        mutated[n - 1] = 'た';
+        let full_mut: String = mutated.into_iter().collect();
+        if seen_muts.insert(full_mut.clone()) {
+            scored.push((
+                12_000.0,
+                full_mut,
+                EditKind::CommonSlip,
+                EditKind::CommonSlip.penalty(),
+            ));
+        }
+    }
+    if n >= 6 && matches!(chars[n - 4], 'て' | 'で') && chars[n - 3..n] == ['い', 'ま', 'う'] {
+        let mut mutated = chars.clone();
+        mutated[n - 1] = 'す';
+        let full_mut: String = mutated.into_iter().collect();
+        if seen_muts.insert(full_mut.clone()) {
+            scored.push((
+                12_000.0,
+                full_mut,
+                EditKind::CommonSlip,
+                EditKind::CommonSlip.penalty(),
+            ));
+        }
+    }
+    if n >= 5
+        && matches!(chars[n - 4], 'で' | 'ま')
+        && chars[n - 3..n] == ['し', 'た', 'た']
+    {
+        let full_mut: String = chars[..n - 1].iter().collect();
+        if seen_muts.insert(full_mut.clone()) {
+            scored.push((
+                11_000.0,
                 full_mut,
                 EditKind::CommonSlip,
                 EditKind::CommonSlip.penalty(),
@@ -1228,4 +1279,95 @@ pub fn expand_qwerty_soft_variants(
     lexicon: &dyn LexiconProvider,
 ) -> Vec<(String, EditKind, f32)> {
     expand_typo_variants(reading, lexicon)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexicon::{LatticeEdge, LexiconEntry, PrefixEntry};
+    use std::collections::HashMap;
+
+    struct MiniLexicon {
+        entries: HashMap<String, Vec<LexiconEntry>>,
+    }
+
+    impl MiniLexicon {
+        fn new(rows: &[(&str, &str, i16, u8)]) -> Self {
+            let mut entries: HashMap<String, Vec<LexiconEntry>> = HashMap::new();
+            for &(r, s, cost, pos_cat) in rows {
+                entries.entry(r.to_string()).or_default().push(LexiconEntry {
+                    surface: s.to_string(),
+                    cost,
+                    pos_cat,
+                    flags: 0,
+                });
+            }
+            Self { entries }
+        }
+    }
+
+    impl LexiconProvider for MiniLexicon {
+        fn exact_lookup(&self, reading: &str, limit: usize) -> Vec<LexiconEntry> {
+            self.entries
+                .get(reading)
+                .map(|v| v.iter().take(limit).cloned().collect())
+                .unwrap_or_default()
+        }
+
+        fn prefix_lookup(&self, _prefix: &str, _limit: usize) -> Vec<PrefixEntry> {
+            Vec::new()
+        }
+
+        fn lattice_edges(&self, reading: &str) -> Vec<LatticeEdge> {
+            let chars: Vec<char> = reading.chars().collect();
+            let mut edges = Vec::new();
+            for s in 0..chars.len() {
+                for e in (s + 1)..=chars.len() {
+                    let sub: String = chars[s..e].iter().collect();
+                    if let Some(list) = self.entries.get(&sub) {
+                        for item in list {
+                            edges.push(LatticeEdge {
+                                start_char: s,
+                                end_char: e,
+                                surface: item.surface.clone(),
+                                cost: item.cost,
+                                pos_cat: item.pos_cat,
+                                flags: item.flags,
+                            });
+                        }
+                    }
+                }
+            }
+            edges
+        }
+    }
+
+    #[test]
+    fn expand_typo_variants_recovers_polite_slips_yotei_cost_and_verb_aux_transposition() {
+        let lex = MiniLexicon::new(&[
+            ("きょう", "今日", 2800, 1),
+            ("の", "の", 1200, 6),
+            ("よてい", "予定", 6356, 1),
+            ("かいぎ", "会議", 3200, 1),
+            ("を", "を", 1200, 6),
+            ("はじめ", "始め", 5767, 1),
+            ("ます", "ます", 2500, 7),
+            ("たべて", "食べて", 3500, 3),
+            ("しまう", "しまう", 3200, 3),
+        ]);
+
+        let has = |reading: &str, want: &str| {
+            expand_typo_variants(reading, &lex)
+                .iter()
+                .any(|(v, _, _)| v == want)
+        };
+
+        assert!(has("きょうのよてう", "きょうのよてい"));
+        assert!(has("かいぎをはじまめす", "かいぎをはじめます"));
+        assert!(has("こうちくしていまう", "こうちくしています"));
+        assert!(has("でんしゃにのりおくれましあ", "でんしゃにのりおくれました"));
+        assert!(has("おつかれさまでしたた", "おつかれさまでした"));
+        // Clean grammatical `てしまう` must never mutate into `てします`
+        assert!(!has("たべてしまう", "たべてします"));
+    }
 }

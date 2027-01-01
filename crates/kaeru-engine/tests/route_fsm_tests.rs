@@ -113,6 +113,29 @@ fn route_fsm_enforces_provenance_and_mutually_exclusive_routes() {
             full_raw: "fsmdemoderukasubekidesune".into(),
         }
     );
+    assert_eq!(
+        ConversionRouteFsm::classify(
+            &roman_to_kana("pdfwohiraku", true),
+            "pdfwohiraku",
+            true,
+            None,
+            &lex,
+        ),
+        ConversionRoute::MixedAsciiJapanese {
+            segments: vec![
+                MixedSegment::Ascii {
+                    raw_span: "pdf".into(),
+                    resolved_word: "pdf".into(),
+                    is_english_dict: false,
+                },
+                MixedSegment::Japanese {
+                    kana: "をひらく".into(),
+                    raw: "wohiraku".into(),
+                },
+            ],
+            full_raw: "pdfwohiraku".into(),
+        }
+    );
     // Multiple embedded English words in one sentence -> flat 4-segment sequence (zero recursion!)
     assert_eq!(
         ConversionRouteFsm::classify(

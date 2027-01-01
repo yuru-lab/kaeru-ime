@@ -100,11 +100,15 @@ impl<'a> Popup<'a> {
                 .map_or(0, |tail| tail.chars().count());
             let coverage = len / (len + suffix as f32);
             // A strong score against unrelated spellings is weak evidence of
-            // intent. Require a matching stem before replacing the typed word.
-            let extends = suffix > 0 && !known && !self.converted.contains(text);
+            // intent. Require a matching stem (or an unconfident incomplete prefix
+            // where the dictionary completion is corroborated by CharLM).
+            let extends = !known
+                && !self.converted.contains(text)
+                && (suffix > 0 || (model > 0. && (phonetic || self.confidence < 0.35)));
             let prior = 0.67 / (1. + 0.22 * i as f32) + 0.08 * lexical.clamp(-2., 2.);
+            let corroborated = extends && model > 0.;
             // Both prompts use the same left context. Avoid counting it twice.
-            let context = if extends && phonetic && model == 0. {
+            let context = if suffix > 0 && !known && !self.converted.contains(text) && phonetic && model == 0. {
                 margin
             } else {
                 margin.clamp(-0.15, 0.)
@@ -112,11 +116,23 @@ impl<'a> Popup<'a> {
             rows.push((
                 text.as_str(),
                 Evidence {
-                    prior: if model > 0. { prior.max(0.55) } else { prior },
+                    prior: if corroborated {
+                        prior.max(0.68)
+                    } else if model > 0. {
+                        prior.max(0.55)
+                    } else {
+                        prior
+                    },
                     model,
                     context,
-                    cost: (if phonetic && model > 0. { 0.8 } else { 0.15 }) * (1. - coverage),
-                    corroborated: extends && model > 0.,
+                    cost: (if corroborated {
+                        0.30
+                    } else if phonetic && model > 0. {
+                        0.8
+                    } else {
+                        0.15
+                    }) * (1. - coverage),
+                    corroborated,
                     ..Evidence::default()
                 },
             ));
@@ -191,5 +207,44 @@ mod tests {
         assert_eq!(first(-6., -1.), ["ありがたい"]);
         assert_eq!(first(-1., -1.), ["ありが"]);
         assert_eq!(first(f32::NAN, -1.), ["ありが"]);
+    }
+
+    #[test]
+    fn corroborated_kanji_prefix_completion_leads_unconfident_fragment_only() {
+        let comp = Completion {
+            text: "新幹線".into(),
+            mean_log_prob: -0.3,
+        };
+        let mut unconfident = Popup::new(vec!["しんかんせ".into()], "しんかんせ");
+        unconfident.confidence = 0.0;
+        assert_eq!(
+            unconfident.rank(
+                vec!["新幹線".into()],
+                &[-1.5],
+                &[],
+                std::slice::from_ref(&comp),
+                2
+            ),
+            ["新幹線", "しんかんせ"]
+        );
+
+        let mut confident = Popup::new(vec!["しんかんせ".into()], "しんかんせ");
+        confident.confidence = 1.0;
+        assert_eq!(
+            confident.rank(vec!["新幹線".into()], &[-1.5], &[], &[comp], 2),
+            ["しんかんせ", "新幹線"]
+        );
+
+        // Without CharLM corroboration, the fragment stays Rank #1
+        assert_eq!(
+            Popup::new(vec!["しんかんせ".into()], "しんかんせ").rank(
+                vec!["新幹線".into()],
+                &[-1.5],
+                &[],
+                &[],
+                2,
+            ),
+            ["しんかんせ", "新幹線"]
+        );
     }
 }

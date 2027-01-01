@@ -64,7 +64,12 @@ impl RepairEvidence {
             return false;
         }
         // Guard against uncertain character transitions masking an unnatural rewrite.
-        if ev.min_char_logp < -3.2 {
+        // In a character-level LM, particle-to-kanji word boundaries (`の予`, `を始`, `がい`)
+        // routinely sit around -3.5..-6.0 nats while broken katakana/nonsense sits at -7.5..-12.0.
+        // Keep the strict -3.2 floor for modest gains, and relax to -6.2 only when the repair
+        // delivers an overwhelming CharLM gain (>= 6.0 nats, >400x more likely).
+        let min_char_floor = if ev.nat_gain >= 6.0 { -6.2 } else { -3.2 };
+        if ev.min_char_logp < min_char_floor {
             return false;
         }
         let decisive = ev.min_char_logp >= -1.2;
@@ -528,6 +533,24 @@ mod tests {
                 Neural(NeuralRepairEvidence {
                     min_char_logp: -4.0,
                     ..strong
+                }),
+                "ああ",
+            ),
+            (
+                10.,
+                Neural(NeuralRepairEvidence {
+                    nat_gain: 10.0,
+                    min_char_logp: -5.0,
+                    edit_verified: true,
+                }),
+                "あ",
+            ),
+            (
+                10.,
+                Neural(NeuralRepairEvidence {
+                    nat_gain: 10.0,
+                    min_char_logp: -7.0,
+                    edit_verified: true,
                 }),
                 "ああ",
             ),

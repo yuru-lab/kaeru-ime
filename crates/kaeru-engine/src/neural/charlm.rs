@@ -681,6 +681,60 @@ impl CharLm {
         Ok(out)
     }
 
+    /// Scores each candidate's internal continuation naturalness (mean log-prob per character).
+    /// When `left_context` is empty and a candidate has >= 2 chars, excludes the cold-start
+    /// `BOS -> char[0]` transition so short 3–4 char words (`新幹線`, `図書館`, `携帯電話`)
+    /// are judged on internal coherence rather than first-character entropy.
+    pub fn score_candidates_mean_continuation_gated(
+        &self,
+        left_context: &str,
+        candidates: &[&str],
+        gate: &InferenceGate,
+    ) -> Result<Vec<f32>, NeuralError> {
+        gate.check()?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sess = self.new_session_gated(left_context, gate)?;
+        let mut paths: Vec<Vec<(usize, usize)>> = Vec::with_capacity(candidates.len());
+        let mut parents: Vec<usize> = Vec::new();
+        for cand in candidates {
+            let mut cur = sess.root_node();
+            let mut steps = Vec::new();
+            for ch in cand.chars() {
+                let tok = self.id(ch);
+                parents.push(cur);
+                steps.push((cur, tok));
+                cur = sess.ensure_child(cur, tok);
+            }
+            paths.push(steps);
+        }
+        if !parents.is_empty() {
+            sess.ensure_log_probs_gated(&parents, gate)?;
+        }
+        let mut out = Vec::with_capacity(candidates.len());
+        for steps in &paths {
+            if steps.is_empty() {
+                out.push(f32::NEG_INFINITY);
+                continue;
+            }
+            let skip = usize::from(left_context.is_empty() && steps.len() > 1);
+            let mut sum = 0.0_f64;
+            for &(p, tok) in &steps[skip..] {
+                sum += sess.log_prob(p, tok);
+            }
+            let denom = (steps.len() - skip).max(1) as f64;
+            let mean = (sum / denom) as f32;
+            if !mean.is_finite() {
+                return Err(NeuralError::Model(
+                    "CharLM produced a non-finite continuation score".into(),
+                ));
+            }
+            out.push(mean);
+        }
+        Ok(out)
+    }
+
     pub fn encode(&self, text: &str) -> Vec<usize> {
         text.chars().map(|c| self.id(c)).collect()
     }

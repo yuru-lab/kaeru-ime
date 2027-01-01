@@ -1258,14 +1258,11 @@ impl ConversionEngine {
         _after_ascii: bool,
     ) -> Result<(Vec<String>, usize), String> {
         self.check_gate()?;
-        let (left, right) = if req.private {
-            (String::new(), String::new())
-        } else {
-            (
-                Self::sanitize_left_context(running_ctx, 32),
-                Self::sanitize_right_context(running_ctx, 24),
-            )
-        };
+        // Callers already omit external `req.left_context` when `req.private` is true, so
+        // `running_ctx` contains only already-composed segments of the current utterance
+        // (e.g. `"python"` before `"でかく"` -> `"で書く"`).
+        let left = Self::sanitize_left_context(running_ctx, 32);
+        let right = Self::sanitize_right_context(running_ctx, 24);
         let gate = self.scoped_gate(req.budget_ms);
         let corrections = if req.private {
             Vec::new()
@@ -1436,7 +1433,24 @@ impl ConversionEngine {
             });
         }
         if let Some(p) = pool {
-            if items.len() >= 2 && norm_chars > 0 {
+            let top_is_unattested_prefix = items.first().is_some_and(|top| {
+                let exact_hit = self
+                    .lexical
+                    .lexicon
+                    .exact_lookup(norm, 6)
+                    .iter()
+                    .any(|e| e.surface == top.text && e.cost < 8500);
+                !exact_hit
+                    && self
+                        .lexical
+                        .lexicon
+                        .prefix_lookup(norm, 4)
+                        .iter()
+                        .any(|e| e.reading.len() > norm.len() && e.cost < 6500)
+            });
+            if top_is_unattested_prefix {
+                p.set_confidence(0.0);
+            } else if items.len() >= 2 && norm_chars > 0 {
                 let gap = ((items[0].score - items[1].score) / norm_chars as f32).clamp(0.0, 1.0);
                 if gap.is_finite() {
                     p.set_confidence(gap);
@@ -2267,10 +2281,12 @@ impl ConversionEngine {
         }
         if !lex_pool.is_empty() {
             let refs: Vec<&str> = lex_pool.iter().map(String::as_str).collect();
-            if let Ok(scores) = self.neural.score_candidates(&left, &refs, false, &gate) {
-                for (text, sc) in lex_pool.into_iter().zip(scores) {
-                    let len = text.chars().count().max(1) as f32;
-                    let mean_lp = (sc as f32) / len;
+            if let Ok(mean_lps) = self
+                .neural
+                .charlm()
+                .score_candidates_mean_continuation_gated(&left, &refs, &gate)
+            {
+                for (text, mean_lp) in lex_pool.into_iter().zip(mean_lps) {
                     if mean_lp.is_finite() && mean_lp >= -2.2 {
                         out.push(Completion {
                             text,
@@ -2283,7 +2299,18 @@ impl ConversionEngine {
 
         // 2. Attested continuations scored conditionally on `left + top` so CharLM judges
         //    only the grammatical/semantic naturalness of the appended suffix (0% hallucination).
-        if let Some(top) = converted.filter(|s| !s.is_empty()) {
+        //    Skip appending boilerplate suffixes onto incomplete mid-word fragments (e.g. `しんかんせ`,
+        //    `図書カ`, `こんに`) when real lexical prefix completions already exist.
+        let top_is_complete_word = converted.is_some_and(|top| {
+            out.is_empty()
+                || self
+                    .lexical
+                    .lexicon
+                    .exact_lookup(&norm, 6)
+                    .iter()
+                    .any(|e| e.surface == top && e.cost < 8500)
+        });
+        if let Some(top) = converted.filter(|s| !s.is_empty() && top_is_complete_word) {
             let mut suffixes: Vec<String> = Vec::new();
             let mut seen_suffix: HashSet<String> = HashSet::new();
             let mut push_suffix = |suffix: String| {
@@ -2481,7 +2508,11 @@ impl ConversionEngine {
             budget_ms: 140,
             allow_typos: false,
         };
-        let mut running_ctx = left_context.to_string();
+        let mut running_ctx = if private {
+            String::new()
+        } else {
+            left_context.to_string()
+        };
         let mut per_seg: Vec<(bool, Vec<String>)> = Vec::with_capacity(segments.len());
         let mut failed = false;
         for (i, seg) in segments.iter().enumerate() {

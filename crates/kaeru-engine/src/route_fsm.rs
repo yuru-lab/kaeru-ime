@@ -147,91 +147,105 @@ impl ConversionRouteFsm {
 
         let mut best: Option<(f32, usize, usize, String, bool)> = None;
 
-        // Tier 1 & 2: Byte-level English dictionary / distance-1 spell search around `[d_bs..d_be]`
-        if let Some(eng) = english {
-            let bs_min = d_bs.saturating_sub(8);
-            let be_max = (d_be + 8).min(raw.len());
-            for bs in bs_min..=d_bs {
-                if !raw.is_char_boundary(bs) {
+        // Tier 1 & 2: Byte-level English dictionary / curated Latin tech-entry (`data/extra_dict.tsv`)
+        // / distance-1 spell search around `[d_bs..d_be]`. Checking `latin_entry(word)` catches
+        // acronyms whose trailing consonant collides with 3-letter romaji digraphs (e.g. `pdf` + `wo`
+        // tokenized as `p|d|fwo` in `pdfwohiraku`) even when absent from `english_freq.tsv`.
+        const LATIN_DICT_FALLBACK_LOG_FREQ: f32 = 14.0;
+        let bs_min = d_bs.saturating_sub(8);
+        let be_max = (d_be + 8).min(raw.len());
+        for bs in bs_min..=d_bs {
+            if !raw.is_char_boundary(bs) {
+                continue;
+            }
+            for be in d_be..=be_max {
+                if !raw.is_char_boundary(be) || be <= bs {
                     continue;
                 }
-                for be in d_be..=be_max {
-                    if !raw.is_char_boundary(be) || be <= bs {
-                        continue;
-                    }
-                    let word = &raw[bs..be];
-                    if !(2..=24).contains(&word.len())
-                        || !word.bytes().all(|b| b.is_ascii_alphabetic())
-                    {
-                        continue;
-                    }
-                    let exact_lf = eng.word_log_freq(word);
-                    let spell_fix = if exact_lf.is_none() && word.len() >= 4 {
+                let word = &raw[bs..be];
+                if !(2..=24).contains(&word.len())
+                    || !word.bytes().all(|b| b.is_ascii_alphabetic())
+                {
+                    continue;
+                }
+                let eng_lf = english.and_then(|eng| eng.word_log_freq(word));
+                let exact_lf = eng_lf.or_else(|| {
+                    crate::lexicon::latin_entry(word)
+                        .filter(|entry| !entry.readings.is_empty())
+                        .map(|_| LATIN_DICT_FALLBACK_LOG_FREQ)
+                });
+                let spell_fix = if exact_lf.is_none() && word.len() >= 4 {
+                    english.and_then(|eng| {
                         let fixed = eng.correct_word(None, word);
                         let dl = damerau_levenshtein(
                             word.to_ascii_lowercase().as_bytes(),
                             fixed.to_ascii_lowercase().as_bytes(),
                         );
                         (dl == 1 && !fixed.eq_ignore_ascii_case(word)).then_some(fixed)
-                    } else {
-                        None
-                    };
-                    if exact_lf.is_none() && spell_fix.is_none() {
-                        continue;
-                    }
-                    let left_kana = roman_to_kana(&raw[..bs], true);
-                    if left_kana.chars().any(|c| c.is_ascii_alphabetic()) {
-                        continue;
-                    }
-                    let right_kana = roman_to_kana(&raw[be..], true);
-                    let left_clean = bs == 0
-                        || left_kana
-                            .chars()
-                            .last()
-                            .is_some_and(Self::is_jp_boundary_char);
-                    let right_clean = be == raw.len()
-                        || right_kana
-                            .chars()
-                            .next()
-                            .is_some_and(|c| Self::is_jp_boundary_char(c) || c == 'っ');
-                    let is_interior = bs > 0 && be < raw.len();
-                    if is_interior && !(left_clean && right_clean) {
-                        continue;
-                    }
-                    if !(bs == 0 && be == raw.len()) && !left_clean && !right_clean {
-                        continue;
-                    }
-                    if right_kana
+                    })
+                } else {
+                    None
+                };
+                if exact_lf.is_none() && spell_fix.is_none() {
+                    continue;
+                }
+                let left_kana = roman_to_kana(&raw[..bs], true);
+                if left_kana.chars().any(|c| c.is_ascii_alphabetic()) {
+                    continue;
+                }
+                let right_kana = roman_to_kana(&raw[be..], true);
+                let left_clean = bs == 0
+                    || left_kana
+                        .chars()
+                        .last()
+                        .is_some_and(Self::is_jp_boundary_char);
+                let right_clean = be == raw.len()
+                    || right_kana
                         .chars()
                         .next()
-                        .is_some_and(|c| c.is_ascii_alphabetic())
-                    {
-                        continue;
+                        .is_some_and(|c| Self::is_jp_boundary_char(c) || c == 'っ');
+                let is_interior = bs > 0 && be < raw.len();
+                if is_interior && !(left_clean && right_clean) {
+                    continue;
+                }
+                if !(bs == 0 && be == raw.len()) && !left_clean && !right_clean {
+                    continue;
+                }
+                if right_kana
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+                {
+                    continue;
+                }
+                let b_bonus = (if left_clean { 18.0 } else { 0.0 })
+                    + (if right_clean { 18.0 } else { 0.0 });
+                if let Some(lf) = exact_lf {
+                    let partial_2char_pen = if word.len() <= 2 && !(bs == 0 && be == raw.len()) {
+                        -45.0
+                    } else {
+                        0.0
+                    };
+                    let sc = 100.0
+                        + lf * 1.5
+                        + (word.len() as f32) * 3.0
+                        + b_bonus
+                        + partial_2char_pen;
+                    if best.as_ref().is_none_or(|b| sc > b.0) {
+                        best = Some((sc, bs, be, word.to_string(), eng_lf.is_some()));
                     }
-                    let b_bonus =
-                        (if left_clean { 18.0 } else { 0.0 }) + (if right_clean { 18.0 } else { 0.0 });
-                    if let Some(lf) = exact_lf {
-                        let partial_2char_pen =
-                            if word.len() <= 2 && !(bs == 0 && be == raw.len()) {
-                                -45.0
-                            } else {
-                                0.0
-                            };
-                        let sc =
-                            100.0 + lf * 1.5 + (word.len() as f32) * 3.0 + b_bonus + partial_2char_pen;
-                        if best.as_ref().is_none_or(|b| sc > b.0) {
-                            best = Some((sc, bs, be, word.to_string(), true));
-                        }
-                    } else if let Some(fixed) = spell_fix {
-                        let full_span_bonus = if bs == 0 && be == raw.len() {
-                            55.0 + eng.word_log_freq(&fixed).unwrap_or(10.0) * 1.2
-                        } else {
-                            0.0
-                        };
-                        let sc = 60.0 + (word.len() as f32) * 2.0 + b_bonus + full_span_bonus;
-                        if best.as_ref().is_none_or(|b| sc > b.0) {
-                            best = Some((sc, bs, be, fixed, false));
-                        }
+                } else if let Some(fixed) = spell_fix {
+                    let full_span_bonus = if bs == 0 && be == raw.len() {
+                        55.0 + english
+                            .and_then(|eng| eng.word_log_freq(&fixed))
+                            .unwrap_or(10.0)
+                            * 1.2
+                    } else {
+                        0.0
+                    };
+                    let sc = 60.0 + (word.len() as f32) * 2.0 + b_bonus + full_span_bonus;
+                    if best.as_ref().is_none_or(|b| sc > b.0) {
+                        best = Some((sc, bs, be, fixed, false));
                     }
                 }
             }
