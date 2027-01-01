@@ -1,0 +1,242 @@
+//! `KRUPH3SL` slim binary weight loader for the Pure Rust v2 Explorer (`explorer.k3`).
+use ndarray::{Array1, Array2, ArrayView2};
+use std::{collections::HashMap, io::Read};
+
+pub(super) const EXPLORER_MAGIC: &[u8; 8] = b"KRUPH3SL";
+const MAX_TENSOR_ELEMENTS: usize = 64 * 1024 * 1024;
+
+pub(super) type Matrix = Array2<f32>;
+pub(super) type Vocab = HashMap<char, usize>;
+
+pub(super) struct Weights {
+    tensors: HashMap<String, (Vec<usize>, Vec<f32>)>,
+    pub gru_width: usize,
+    pub d_emb: usize,
+    pub d_blk: usize,
+    pub d_bi: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct SlimHeader {
+    d_emb: usize,
+    gru_width: usize,
+    d_blk: usize,
+    d_bi: usize,
+    tensors: Vec<(String, Vec<usize>, String)>,
+}
+
+fn read_u32(r: &mut impl Read) -> Result<u32, String> {
+    let mut bytes = [0; 4];
+    r.read_exact(&mut bytes)
+        .map_err(|e| format!("Truncated explorer header: {e}"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+impl Weights {
+    pub fn read(mut r: impl Read) -> Result<(Vocab, Self), String> {
+        let mut magic = [0; 8];
+        r.read_exact(&mut magic)
+            .map_err(|e| format!("Missing explorer signature: {e}"))?;
+        if &magic != EXPLORER_MAGIC {
+            return Err("Expected KRUPH3SL magic in explorer.k3.".into());
+        }
+        let mut vocab = Vocab::new();
+        for id in 4..8192 {
+            let ch = char::from_u32(read_u32(&mut r)?)
+                .ok_or_else(|| format!("Invalid Unicode at character ID {id}"))?;
+            if vocab.insert(ch, id).is_some() {
+                return Err(format!("Repeated character at ID {id}"));
+            }
+        }
+        let size = read_u32(&mut r)? as usize;
+        if size > 32768 {
+            return Err(format!(
+                "Explorer tensor header has {size} bytes, maximum 32768"
+            ));
+        }
+        let mut header = vec![0; size];
+        r.read_exact(&mut header)
+            .map_err(|e| format!("Truncated explorer tensor header: {e}"))?;
+        let meta: SlimHeader = serde_json::from_slice(&header)
+            .map_err(|e| format!("Invalid explorer tensor header: {e}"))?;
+        if !matches!(meta.gru_width, 96 | 128 | 288 | 784) {
+            return Err(format!(
+                "Unsupported explorer gru_width {}, expected one of 96, 128, 288, 784",
+                meta.gru_width
+            ));
+        }
+        if meta.d_emb == 0 || meta.d_bi == 0 {
+            return Err(format!(
+                "Unsupported explorer dimensions d_emb={} d_bi={}, expected positive values",
+                meta.d_emb, meta.d_bi
+            ));
+        }
+        if meta.d_blk == 0 || !meta.d_blk.is_multiple_of(32) {
+            return Err(format!(
+                "Unsupported explorer d_blk {}, expected positive multiple of 32",
+                meta.d_blk
+            ));
+        }
+        let mut tensors = HashMap::new();
+        for (name, shape, dtype) in meta.tensors {
+            let n = shape
+                .iter()
+                .try_fold(1usize, |v, &x| v.checked_mul(x))
+                .filter(|&v| v > 0 && v <= MAX_TENSOR_ELEMENTS)
+                .ok_or_else(|| format!("Invalid explorer tensor shape for {name}: {shape:?}"))?;
+            let values = match dtype.as_str() {
+                "f32" => {
+                    let bytes = n
+                        .checked_mul(4)
+                        .ok_or_else(|| format!("Byte size overflow for {name}"))?;
+                    let mut buf = vec![0; bytes];
+                    r.read_exact(&mut buf)
+                        .map_err(|e| format!("Truncated f32 tensor {name}: {e}"))?;
+                    buf.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect::<Vec<f32>>()
+                }
+                "q8" => {
+                    if shape.len() != 2 {
+                        return Err(format!("q8 tensor {name} must be 2D, got {shape:?}"));
+                    }
+                    let (rows, cols) = (shape[0], shape[1]);
+                    let sbytes = rows
+                        .checked_mul(4)
+                        .ok_or_else(|| format!("Scale size overflow for {name}"))?;
+                    let mut sbuf = vec![0; sbytes];
+                    r.read_exact(&mut sbuf)
+                        .map_err(|e| format!("Truncated q8 scales for {name}: {e}"))?;
+                    let scales: Vec<f32> = sbuf
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| f32::from_le_bytes(c))
+                        .collect();
+                    let mut qbuf = vec![0u8; rows * cols];
+                    r.read_exact(&mut qbuf)
+                        .map_err(|e| format!("Truncated q8 data for {name}: {e}"))?;
+                    let mut out = Vec::with_capacity(rows * cols);
+                    for (ri, &sc) in scales.iter().enumerate() {
+                        let row = &qbuf[ri * cols..(ri + 1) * cols];
+                        for &b in row {
+                            out.push((b as i8 as f32) * sc);
+                        }
+                    }
+                    out
+                }
+                other => return Err(format!("Unknown explorer dtype {other:?} for {name}")),
+            };
+            if !values.iter().all(|x| x.is_finite()) || tensors.contains_key(&name) {
+                return Err(format!("Non-finite or duplicate explorer tensor {name}"));
+            }
+            tensors.insert(name, (shape, values));
+        }
+        if r.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+            return Err("Trailing bytes in explorer.k3".into());
+        }
+        Ok((
+            vocab,
+            Self {
+                tensors,
+                gru_width: meta.gru_width,
+                d_emb: meta.d_emb,
+                d_blk: meta.d_blk,
+                d_bi: meta.d_bi,
+            },
+        ))
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.tensors.contains_key(name)
+    }
+
+    fn take(&mut self, name: &str, expected: &[usize]) -> Result<Vec<f32>, String> {
+        let (shape, data) = self
+            .tensors
+            .remove(name)
+            .ok_or_else(|| format!("Missing explorer tensor {name}"))?;
+        if shape != expected {
+            return Err(format!("{name} has shape {shape:?}, expected {expected:?}"));
+        }
+        Ok(data)
+    }
+
+    pub fn scalar(&mut self, name: &str) -> Result<f32, String> {
+        Ok(self.take(name, &[])?[0])
+    }
+    pub fn vector(&mut self, name: &str, n: usize) -> Result<Array1<f32>, String> {
+        Ok(Array1::from(self.take(name, &[n])?))
+    }
+    pub fn matrix(&mut self, name: &str, m: usize, n: usize) -> Result<Matrix, String> {
+        Matrix::from_shape_vec((m, n), self.take(name, &[m, n])?).map_err(|e| e.to_string())
+    }
+    pub fn linear(&mut self, name: &str, input: usize, output: usize) -> Result<Linear, String> {
+        Ok(Linear {
+            weight: self.matrix(&format!("{name}.weight"), output, input)?,
+            bias: self.vector(&format!("{name}.bias"), output)?,
+        })
+    }
+    pub fn norm(&mut self, name: &str, width: usize) -> Result<Norm, String> {
+        Ok(Norm(
+            self.vector(&format!("{name}.weight"), width)?,
+            self.vector(&format!("{name}.bias"), width)?,
+        ))
+    }
+}
+
+pub(super) struct Linear {
+    pub weight: Matrix,
+    pub bias: Array1<f32>,
+}
+
+impl Linear {
+    pub fn apply(&self, x: ArrayView2<f32>) -> Matrix {
+        let mut out = x.dot(&self.weight.t());
+        out += &self.bias;
+        out
+    }
+}
+
+pub(super) struct Norm(Array1<f32>, Array1<f32>);
+
+impl Norm {
+    pub fn apply(&self, mut x: Matrix) -> Matrix {
+        for mut row in x.rows_mut() {
+            let mean = row.sum() / row.len() as f32;
+            row -= mean;
+            let inv = (row.dot(&row) / row.len() as f32 + 1e-5).sqrt().recip();
+            row *= inv;
+            row *= &self.0;
+            row += &self.1;
+        }
+        x
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_magic_and_truncated_explorer_weights() {
+        assert!(Weights::read(&b"wrongfmt"[..]).is_err());
+        assert!(Weights::read(&b"KRUPH3SL"[..]).is_err());
+        let mut data = EXPLORER_MAGIC.to_vec();
+        data.extend((4u32..8192).flat_map(u32::to_le_bytes));
+        let header = br#"{"d_emb":64,"gru_width":999,"d_blk":64,"d_bi":32,"tensors":[]}"#;
+        data.extend((header.len() as u32).to_le_bytes());
+        data.extend(header);
+        assert!(Weights::read(&data[..]).is_err());
+
+        // Oversized tensor shape must fail cleanly instead of attempting OOM allocation.
+        let mut huge = EXPLORER_MAGIC.to_vec();
+        huge.extend((4u32..8192).flat_map(u32::to_le_bytes));
+        let h_huge = br#"{"d_emb":64,"gru_width":96,"d_blk":64,"d_bi":32,"tensors":[["x",[100000000,100],"f32"]]}"#;
+        huge.extend((h_huge.len() as u32).to_le_bytes());
+        huge.extend(h_huge);
+        assert!(Weights::read(&huge[..]).is_err());
+    }
+}

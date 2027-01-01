@@ -13,6 +13,7 @@ pub mod input_fsm;
 pub mod lattice;
 pub mod lexicon;
 pub mod llama_ffi;
+pub mod neural;
 mod parallelism;
 pub mod personal;
 pub mod ranking;

@@ -122,13 +122,124 @@ fn latin_dictionary_entries_work_in_both_directions_without_external_assets() {
     }
 }
 
-/// Read-only memory-mapped file (falls back to heap buffer on non-Unix).
+#[cfg(windows)]
+mod win_mmap {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileMappingW(
+            hfile: *mut c_void,
+            lpattributes: *const c_void,
+            flprotect: u32,
+            dwmaximumsizehigh: u32,
+            dwmaximumsizelow: u32,
+            lpname: *const u16,
+        ) -> *mut c_void;
+        fn MapViewOfFile(
+            hfilemappingobject: *mut c_void,
+            dwdesiredaccess: u32,
+            dwfileoffsethigh: u32,
+            dwfileoffsetlow: u32,
+            dwnumberofbytestomap: usize,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(lpbaseaddress: *const c_void) -> i32;
+        fn CloseHandle(hobject: *mut c_void) -> i32;
+    }
+
+    pub(super) struct WinMapping {
+        mapping: *mut c_void,
+        ptr: *const u8,
+        len: usize,
+    }
+
+    impl WinMapping {
+        pub(super) fn open(path: &Path) -> Result<Self, String> {
+            let file =
+                File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+            let len_u64 = file
+                .metadata()
+                .map_err(|e| format!("metadata {}: {e}", path.display()))?
+                .len();
+            let len = usize::try_from(len_u64)
+                .map_err(|_| format!("lexicon too large to map: {}", path.display()))?;
+            if len == 0 {
+                return Err(format!("empty lexicon file: {}", path.display()));
+            }
+            // SAFETY: `file` is a valid open read-only handle; passing 0, 0 maps the full file.
+            // The mapping object keeps the kernel section alive after `file` is closed.
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    file.as_raw_handle() as *mut c_void,
+                    std::ptr::null(),
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if mapping.is_null() {
+                return Err(format!(
+                    "CreateFileMappingW failed for {}: {}",
+                    path.display(),
+                    std::io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: `mapping` is a valid PAGE_READONLY mapping of at least `len` bytes.
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+            if view.is_null() {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: `mapping` is non-null and owned exclusively here.
+                unsafe {
+                    CloseHandle(mapping);
+                }
+                return Err(format!("MapViewOfFile failed for {}: {err}", path.display()));
+            }
+            Ok(Self {
+                mapping,
+                ptr: view as *const u8,
+                len,
+            })
+        }
+
+        #[inline]
+        pub(super) fn as_slice(&self) -> &[u8] {
+            // SAFETY: `ptr` points to a valid read-only mapped view of `len` bytes for `self`'s lifetime.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for WinMapping {
+        fn drop(&mut self) {
+            // SAFETY: `ptr` and `mapping` were returned by MapViewOfFile / CreateFileMappingW.
+            unsafe {
+                UnmapViewOfFile(self.ptr as *const c_void);
+                CloseHandle(self.mapping);
+            }
+        }
+    }
+
+    pub(super) enum WinBlob {
+        Mapped(WinMapping),
+        Owned(Vec<u8>),
+    }
+}
+
+/// Read-only memory-mapped file (Unix `mmap` + Windows `CreateFileMappingW`/`MapViewOfFile`).
 pub struct MmapBlob {
     #[cfg(unix)]
     ptr: *mut libc::c_void,
     #[cfg(unix)]
     len: usize,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    inner: win_mmap::WinBlob,
+    #[cfg(not(any(unix, windows)))]
     buf: Vec<u8>,
 }
 
@@ -143,10 +254,12 @@ impl MmapBlob {
             use std::os::unix::io::AsRawFd;
             let file =
                 File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
-            let len = file
+            let len_u64 = file
                 .metadata()
                 .map_err(|e| format!("metadata {}: {e}", path.display()))?
-                .len() as usize;
+                .len();
+            let len = usize::try_from(len_u64)
+                .map_err(|_| format!("lexicon too large to map: {}", path.display()))?;
             if len == 0 {
                 return Err(format!("empty lexicon file: {}", path.display()));
             }
@@ -165,7 +278,13 @@ impl MmapBlob {
             }
             Ok(Self { ptr, len })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: win_mmap::WinBlob::Mapped(win_mmap::WinMapping::open(path)?),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let buf =
                 std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -202,7 +321,16 @@ impl MmapBlob {
             }
             Ok(Self { ptr, len })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if data.is_empty() {
+                return Err("empty blob".into());
+            }
+            Ok(Self {
+                inner: win_mmap::WinBlob::Owned(data),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             if data.is_empty() {
                 return Err("empty blob".into());
@@ -217,7 +345,12 @@ impl MmapBlob {
         unsafe {
             std::slice::from_raw_parts(self.ptr as *const u8, self.len)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        match &self.inner {
+            win_mmap::WinBlob::Mapped(m) => m.as_slice(),
+            win_mmap::WinBlob::Owned(b) => b,
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             &self.buf
         }
@@ -570,7 +703,7 @@ impl VocabTrie {
     }
 
     #[inline]
-    fn read_entry(&self, idx: usize) -> LexiconEntry {
+    pub(crate) fn read_entry_ref(&self, idx: usize) -> (&str, i16, u8, u8) {
         let b = self.blob.as_slice();
         let o = self.entries_off + idx * 12;
         let soff = read_u32(b, o) as usize;
@@ -581,12 +714,42 @@ impl VocabTrie {
         let surface = if soff + slen <= self.pool_len {
             std::str::from_utf8(&b[self.pool_off + soff..self.pool_off + soff + slen])
                 .unwrap_or("")
-                .to_string()
         } else {
-            String::new()
+            ""
         };
+        (surface, cost, pos_cat, flags)
+    }
+
+    /// Visit all reading prefixes of `text` stored in this mmap trie without allocating.
+    /// Yields `(width_chars, entry_start, entry_count)`.
+    pub(crate) fn visit_prefixes_raw(
+        &self,
+        text: &str,
+        mut visit: impl FnMut(usize, usize, usize),
+    ) {
+        if self.num_nodes == 0 {
+            return;
+        }
+        let mut node = 0usize;
+        let mut width = 0usize;
+        for ch in text.chars() {
+            let Some(next) = self.step(node, ch) else {
+                break;
+            };
+            node = next;
+            width += 1;
+            let (_, _, entry_count, entry_start, _) = self.node_fields(node);
+            if entry_count > 0 {
+                visit(width, entry_start, entry_count);
+            }
+        }
+    }
+
+    #[inline]
+    fn read_entry(&self, idx: usize) -> LexiconEntry {
+        let (surface, cost, pos_cat, flags) = self.read_entry_ref(idx);
         LexiconEntry {
-            surface,
+            surface: surface.to_string(),
             cost,
             pos_cat,
             flags,
@@ -706,6 +869,12 @@ impl LexiconProvider for VocabTrie {
     }
 
     fn lattice_edges(&self, reading: &str) -> Vec<LatticeEdge> {
+        self.edges_with_limit(reading, 12)
+    }
+}
+
+impl VocabTrie {
+    pub(crate) fn edges_with_limit(&self, reading: &str, limit: usize) -> Vec<LatticeEdge> {
         let chars: Vec<char> = reading.chars().collect();
         let n = chars.len();
         let mut edges = Vec::new();
@@ -723,8 +892,7 @@ impl LexiconProvider for VocabTrie {
                     let (_, _, entry_count, entry_start, _) = self.node_fields(node);
                     if entry_count > 0 {
                         let end = start + offset + 1;
-                        // Keep top 12 entries per span for rich yet fast lattice search
-                        for i in 0..entry_count.min(12) {
+                        for i in 0..entry_count.min(limit) {
                             let e = self.read_entry(entry_start + i);
                             if !e.surface.is_empty() {
                                 edges.push(LatticeEdge {
@@ -817,4 +985,30 @@ fn lexicon_filter_rejects_corrupted_kana_and_unrequested_digits() {
     {
         assert!(!is_noisy_lexicon_surface(surface, reading), "{surface:?}");
     }
+}
+
+#[test]
+fn mmap_blob_open_maps_file_and_rejects_empty() {
+    let dir = std::env::temp_dir().join(format!(
+        "kaeru-mmap-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let empty = dir.join("empty.klex");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(MmapBlob::open(&empty).is_err());
+
+    let payload = b"KRUVOC01_test_payload_for_read_only_mmap";
+    let valid = dir.join("valid.klex");
+    std::fs::write(&valid, payload).unwrap();
+    {
+        let blob = MmapBlob::open(&valid).unwrap();
+        assert_eq!(blob.as_slice(), payload);
+    }
+    // Dropping MmapBlob must release any OS file mapping handle so removal succeeds on Windows.
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -1,0 +1,591 @@
+//! Stage 1 Explorer (`explorer.k3`): INT8 BiGRU lattice scorer borrowing shared mmap lexicons.
+//!
+//! Holds only model weights (~1.47 MiB) and dynamic numeral/date rules; never owns or duplicates
+//! `VocabTrie`, `TankanjiIndex`, or `NeuralLexicons`, so 60s idle unload drops weights only.
+use super::{
+    forms::{self, Radix},
+    graph,
+    network::{Block, Encoder},
+    weights::{Linear, Matrix, Norm, Vocab, Weights},
+    InferenceGate, NeuralCandidate, NeuralError, NeuralLexicons,
+};
+use crate::{
+    lattice::{LatticeBuilder, Node},
+    lexicon::VocabTrie,
+    tankanji::TankanjiIndex,
+    typo::{normalize_hiragana, to_katakana},
+};
+use ndarray::{s, Array1, Axis};
+use std::{
+    collections::HashSet,
+    fs::File,
+    io::BufReader,
+    path::Path,
+};
+
+pub(super) const DEFAULT_LATIN_COST_BASE: i64 = 10_500;
+pub(super) const DEFAULT_EXPLORER_DEPTH: usize = 2;
+
+fn transduce_latin_and_separators(
+    letters: &VocabTrie,
+    latin_cost_base: i64,
+    suffix: &str,
+    mut emit: impl FnMut(usize, &str, i64),
+) {
+    letters.visit_prefixes_raw(suffix, |width, start, count| {
+        for rank in 0..count {
+            let (word, _, _, _) = letters.read_entry_ref(start + rank);
+            emit(
+                width,
+                word,
+                (latin_cost_base - 450 * (width as i64 - 1)).max(3000),
+            );
+        }
+    });
+    let is_kana = |ch: char| matches!(ch, 'ぁ'..='ゖ' | 'ー');
+    let mut input = suffix.chars().peekable();
+    let mut out = String::new();
+    let mut weight = 17_000;
+    for width in 1..=10 {
+        let Some(ch) = input.next().filter(|&c| is_kana(c)) else {
+            break;
+        };
+        out.push(if ch == 'ー' {
+            ch
+        } else {
+            char::from_u32(ch as u32 + 0x60).unwrap()
+        });
+        if !input.peek().is_some_and(|&c| is_kana(c)) {
+            break;
+        }
+        out.push('・');
+        emit(width, &out, weight);
+        out.pop();
+        weight += 900;
+    }
+}
+
+/// Stage 1 lattice edge scorer (`explorer.k3`).
+pub(super) struct Explorer {
+    vocab: Vocab,
+    embedding: Matrix,
+    pub(super) transitions: Option<Matrix>,
+    bigram: Option<(Matrix, Matrix)>,
+    encoder: Encoder,
+    query: Linear,
+    spelling: Matrix,
+    cost_weight: f32,
+    project: Linear,
+    norm: Norm,
+    ends: Linear,
+    word: Matrix,
+    tag: Matrix,
+    length: Matrix,
+    scale: Linear,
+    score: Linear,
+    initial: Linear,
+    block: Block,
+    rules: &'static Radix,
+}
+
+pub(super) struct ScoredLattice {
+    pub(super) reading_len: usize,
+    pub(super) edges: Vec<Node>,
+    pub(super) scores: Vec<f32>,
+}
+
+impl Explorer {
+    pub(super) fn open(path: &Path) -> Result<Self, String> {
+        let file =
+            File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        let (vocab, mut w) = Weights::read(BufReader::new(file))?;
+        let hidden = 2 * w.gru_width;
+        let d_emb = w.d_emb;
+        let d_blk = w.d_blk;
+        let d_bi = w.d_bi;
+        let embedding = w.matrix("base.base.emb.weight", 8192, d_emb)?;
+        let transitions = w
+            .has("transitions")
+            .then(|| w.matrix("transitions", 11, 10))
+            .transpose()?;
+        let bigram = if w.has("char.left.weight") {
+            Some((
+                embedding.dot(&w.matrix("char.left.weight", d_bi, d_emb)?.t()),
+                embedding.dot(&w.matrix("char.right.weight", d_bi, d_emb)?.t()),
+            ))
+        } else {
+            None
+        };
+        let spelling = embedding.dot(&w.matrix("base.spelling.weight", 32, d_emb)?.t());
+        let encoder = Encoder::load(&mut w)?;
+        Ok(Self {
+            vocab,
+            embedding,
+            transitions,
+            bigram,
+            encoder,
+            query: w.linear("base.query", hidden, 59)?,
+            spelling,
+            cost_weight: w.scalar("base.cost_weight")?,
+            project: w.linear("base.base.project.0", hidden, d_emb)?,
+            norm: w.norm("base.base.project.1", d_emb)?,
+            ends: w.linear("base.base.ends", 2 * hidden, d_emb)?,
+            word: w.matrix("base.base.word.weight", d_emb, d_emb)?,
+            tag: w.matrix("base.base.tag.weight", 10, d_emb)?,
+            length: w.matrix("base.base.length.weight", 17, d_emb)?,
+            scale: w.linear("base.base.scale", 2, d_emb)?,
+            score: w.linear("base.base.score", d_emb, 1)?,
+            initial: w.linear("add.project", hidden + d_emb, d_blk)?,
+            block: Block::load(&mut w)?,
+            rules: forms::shared_rules(),
+        })
+    }
+
+    fn id(&self, c: char) -> usize {
+        self.vocab.get(&c).copied().unwrap_or(1)
+    }
+
+    /// Build and score the Mode-F lattice (full VocabTrie + words.klex + Tankanji + Latin +
+    /// optional reserve.klex & dynamic rules) using Explorer's learned neural EdgeGate.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn score_lattice(
+        &self,
+        reading: &str,
+        left_context: &str,
+        trie: &VocabTrie,
+        tankanji: &TankanjiIndex,
+        lexicons: &NeuralLexicons,
+        depth: usize,
+        include_reserve: bool,
+        gate: &InferenceGate,
+    ) -> Result<ScoredLattice, NeuralError> {
+        gate.check()?;
+        if !(1..=6).contains(&depth) {
+            return Err(NeuralError::InvalidInput(format!(
+                "Expected 1..6 explorer steps, got {depth}"
+            )));
+        }
+        let reading = normalize_hiragana(reading);
+        let chars: Vec<_> = reading.chars().collect();
+        let n = chars.len();
+        if n == 0 {
+            return Ok(ScoredLattice {
+                reading_len: 0,
+                edges: Vec::new(),
+                scores: Vec::new(),
+            });
+        }
+        if n > 128 {
+            return Err(NeuralError::InvalidInput(format!(
+                "Reading length {n} exceeds 128-char limit; split at phrase boundary"
+            )));
+        }
+
+        let mut ids: Vec<_> = left_context
+            .chars()
+            .rev()
+            .take(32)
+            .map(|c| self.id(c))
+            .collect();
+        ids.reverse();
+        ids.push(3);
+        let start = ids.len();
+        ids.extend(to_katakana(&reading).chars().map(|c| self.id(c)));
+
+        gate.check()?;
+        let h = self.encoder.encode(&self.embedding, &ids);
+        gate.check()?;
+
+        let edge_gate = EdgeGate {
+            model: self,
+            chars: &chars,
+            query: self.query.apply(h.slice(s![start.., ..])),
+        };
+
+        // Primary dictionary + words.klex extras (Mode F: full spans gated by neural EdgeGate).
+        let mut base = LatticeBuilder::new(trie, None)
+            .nodes_from_edges(&reading, trie.edges_with_limit(&reading, usize::MAX));
+        if !base.is_empty() {
+            base.remove(0);
+        }
+        if let Some(extras) = &lexicons.words {
+            extras.extend(&reading, &mut base, usize::MAX);
+        }
+
+        // Expand Tankanji + bilingual_spare Latin/separator candidates.
+        let mut extra = Vec::new();
+        let mut extra_logits = Vec::new();
+        let mut reserve = Vec::new();
+        self.expand_secondary(&reading, &base, tankanji, lexicons, |s_pos, e_pos, text, wcost| {
+            let Some(g) = edge_gate.logit(s_pos, e_pos, text, 1, wcost) else {
+                // Keep gate-rejected Latin/spare edges (wcost < 18000) in reserve,
+                // never re-inject gate-rejected single-kanji kun-yomi bare stems (wcost >= 18000).
+                if include_reserve && wcost < 18_000 {
+                    reserve.push(Node {
+                        start: s_pos,
+                        end: e_pos,
+                        surface: text.into(),
+                        wcost,
+                        pos_cat: 1,
+                    });
+                }
+                return;
+            };
+            extra_logits.push(g);
+            extra.push(Node {
+                start: s_pos,
+                end: e_pos,
+                surface: text.into(),
+                wcost,
+                pos_cat: 1,
+            });
+        });
+
+        let (mut edges, mut logits) =
+            edge_gate.partition(base, include_reserve.then_some(&mut reserve));
+        edges.append(&mut extra);
+        logits.append(&mut extra_logits);
+
+        // Append sparse reserve.klex edges (filtering bare single-kanji stems when inflected word exists)
+        // and dynamic numeral/date/unit rules when beam reserve is requested.
+        if include_reserve {
+            if let Some(supplement) = &lexicons.reserve {
+                let more = supplement.edges_with_limit(&reading, usize::MAX);
+                reserve.extend(
+                    more.into_iter()
+                        .filter(|e| {
+                            let is_bare_stem = (e.end_char - e.start_char) >= 2
+                                && e.surface.chars().count() == 1
+                                && edges.iter().any(|p| {
+                                    p.start == e.start_char
+                                        && p.end == e.end_char
+                                        && p.surface.chars().count() >= 2
+                                        && p.surface.starts_with(e.surface.as_str())
+                                });
+                            !is_bare_stem
+                        })
+                        .map(|e| Node {
+                            start: e.start_char,
+                            end: e.end_char,
+                            surface: e.surface,
+                            wcost: e.cost as i64,
+                            pos_cat: if e.pos_cat < 10 { e.pos_cat } else { 0 },
+                        }),
+                );
+            }
+            forms::append(self.rules, &reading, &edges, &mut reserve);
+        }
+
+        gate.check()?;
+        let (surface, base_scores) = self.score_edges(&h, start, &edges, &logits);
+        let mut mean = pool(h.nrows() - start, &edges, &surface, &base_scores);
+        let mut state = h.dot(&self.initial.weight.slice(s![.., ..h.ncols()]).t());
+        state += &self.initial.bias;
+        let project = |m: &Matrix| m.dot(&self.initial.weight.slice(s![.., h.ncols()..]).t());
+        state
+            .slice_mut(s![start.., ..])
+            .scaled_add(16., &project(&mean));
+        let mut memory = None;
+        let mut scores = base_scores.clone();
+        let mut last_readout = None;
+
+        for t in 0..depth {
+            gate.check()?;
+            let readout = self
+                .block
+                .step(&mut state, &mut memory)
+                .slice_move(s![start.., ..]);
+            for (i, e) in edges.iter().enumerate() {
+                scores[i] = base_scores[i] + alignment(&readout, e, &surface, i);
+            }
+            if t + 1 == depth {
+                if !scores.iter().all(|v| v.is_finite()) {
+                    return Err(NeuralError::Model(
+                        "Explorer produced a non-finite edge score. Check explorer.k3".into(),
+                    ));
+                }
+                last_readout = Some(readout);
+            } else {
+                let next = pool(mean.nrows(), &edges, &surface, &scores);
+                state
+                    .slice_mut(s![start.., ..])
+                    .scaled_add(16., &project(&(&next - &mean)));
+                mean = next;
+            }
+        }
+
+        // Merge scored reserve edges and filter bare okurigana-less single-kanji stems.
+        let mut merged_e = Vec::with_capacity(edges.len() + reserve.len());
+        let mut merged_s = Vec::with_capacity(scores.len() + reserve.len());
+        merged_e.extend(edges);
+        merged_s.extend(scores);
+        if !reserve.is_empty() {
+            gate.check()?;
+            let readout = last_readout.expect("depth >= 1");
+            let r_logits: Vec<_> = reserve
+                .iter()
+                .map(|e| edge_gate.raw(e.start, e.end, &e.surface, e.pos_cat, e.wcost))
+                .collect();
+            let (r_surface, mut r_scores) = self.score_edges(&h, start, &reserve, &r_logits);
+            for (j, e) in reserve.iter().enumerate() {
+                r_scores[j] += alignment(&readout, e, &r_surface, j);
+            }
+            for (node, sc) in reserve.into_iter().zip(r_scores) {
+                if sc.is_finite() {
+                    merged_e.push(node);
+                    merged_s.push(sc);
+                }
+            }
+        }
+
+        let mut filtered_e = Vec::with_capacity(merged_e.len());
+        let mut filtered_s = Vec::with_capacity(merged_s.len());
+        for (e, sc) in merged_e.iter().zip(merged_s.iter().copied()) {
+            let is_bare_okurigana_stem = (e.end - e.start) >= 2 && {
+                let mut cs = e.surface.chars();
+                if let (Some(c0), None) = (cs.next(), cs.next()) {
+                    ('\u{4E00}'..='\u{9FFF}').contains(&c0)
+                        && merged_e.iter().any(|p| {
+                            if p.start != e.start || p.end != e.end {
+                                return false;
+                            }
+                            let mut pc = p.surface.chars();
+                            matches!(
+                                (pc.next(), pc.next()),
+                                (Some(p0), Some(p1))
+                                    if p0 == c0 && ('\u{3041}'..='\u{3096}').contains(&p1)
+                            )
+                        })
+                } else {
+                    false
+                }
+            };
+            if !is_bare_okurigana_stem {
+                filtered_e.push(e.clone());
+                filtered_s.push(sc);
+            }
+        }
+
+        Ok(ScoredLattice {
+            reading_len: n,
+            edges: filtered_e,
+            scores: filtered_s,
+        })
+    }
+
+    /// Top-K Viterbi decode directly on Explorer scores (used by 2-stage fast skip mode).
+    pub(super) fn decode_fast(&self, lattice: &ScoredLattice, limit: usize) -> Vec<NeuralCandidate> {
+        graph::decode_fast(
+            lattice.reading_len,
+            &lattice.edges,
+            &lattice.scores,
+            self.transitions.as_ref(),
+            limit,
+        )
+    }
+
+    fn expand_secondary(
+        &self,
+        r: &str,
+        base: &[Node],
+        tankanji: &TankanjiIndex,
+        lexicons: &NeuralLexicons,
+        mut emit: impl FnMut(usize, usize, &str, i64),
+    ) {
+        let seen: HashSet<_> = base
+            .iter()
+            .map(|e| (e.start, e.end, e.surface.as_str()))
+            .collect();
+        let char_offsets: Vec<usize> = r.char_indices().map(|(b, _)| b).chain([r.len()]).collect();
+        let n = char_offsets.len() - 1;
+        for (i, (byte, ch)) in r.char_indices().enumerate() {
+            let suffix = &r[byte..];
+            let mut offer = |width: usize, word: &str, cost: i64| {
+                if !seen.contains(&(i, i + width, word)) {
+                    emit(i, i + width, word, cost);
+                }
+            };
+
+            // Single-character katakana fallback + TankanjiIndex single-kanji readings (Mode F).
+            if ('ぁ'..='ゖ').contains(&ch) {
+                let kata = char::from_u32(ch as u32 + 0x60).unwrap();
+                offer(1, kata.encode_utf8(&mut [0; 4]), 15_500);
+            }
+            for width in 1..=8.min(n - i) {
+                let sub = &r[char_offsets[i]..char_offsets[i + width]];
+                let raw = tankanji.lookup_ranked(sub);
+                if raw.is_empty() {
+                    continue;
+                }
+                // Rank single-kanji candidates by Explorer's frequency-ordered 8,192 vocab ID
+                // (primary reading priority first, then corpus frequency), avoiding codepoint bias.
+                let mut ordered: Vec<(u8, usize, char)> = raw
+                    .iter()
+                    .map(|&(prio, kch)| {
+                        (
+                            prio.min(1),
+                            self.vocab.get(&kch).copied().unwrap_or(usize::MAX),
+                            kch,
+                        )
+                    })
+                    .collect();
+                ordered.sort_unstable();
+                let mut buf = [0u8; 4];
+                for (rank, &(_, _, kch)) in ordered.iter().enumerate() {
+                    offer(width, kch.encode_utf8(&mut buf), 18_000 + rank as i64 * 25);
+                }
+            }
+
+            if let Some(letters) = &lexicons.bilingual_spare {
+                transduce_latin_and_separators(letters, DEFAULT_LATIN_COST_BASE, suffix, offer);
+            }
+        }
+    }
+
+    fn score_edges(
+        &self,
+        h: &Matrix,
+        start: usize,
+        edges: &[Node],
+        logits: &[f32],
+    ) -> (Matrix, Vec<f32>) {
+        let hidden = h.slice(s![start.., ..]);
+        let projected = self.norm.apply(self.project.apply(hidden));
+        let mut left = hidden.dot(&self.ends.weight.slice(s![.., ..hidden.ncols()]).t());
+        left += &self.ends.bias;
+        let right = hidden.dot(&self.ends.weight.slice(s![.., hidden.ncols()..]).t());
+        let mut surface = Matrix::zeros((edges.len(), self.embedding.ncols()));
+        let mut features = Matrix::zeros((edges.len(), 2));
+        for (i, e) in edges.iter().enumerate() {
+            let mut value = surface.row_mut(i);
+            let mut cnt = 0usize;
+            for c in e.surface.chars() {
+                value += &self.embedding.row(self.id(c));
+                cnt += 1;
+            }
+            if cnt > 0 {
+                value /= cnt as f32;
+            }
+            features[[i, 0]] = edge_cost(e);
+            features[[i, 1]] = (e.end - e.start).min(16) as f32 / 8.;
+        }
+        let feat = self.scale.apply(features.view());
+        let mut values = surface.dot(&self.word.t());
+        let mut scores = Vec::with_capacity(edges.len());
+        for (i, e) in edges.iter().enumerate() {
+            let mut v = values.row_mut(i);
+            v += &left.row(e.start);
+            v += &right.row(e.end - 1);
+            v += &self.tag.row((e.pos_cat as usize).min(9));
+            v += &self.length.row((e.end - e.start).min(16));
+            v += &feat.row(i);
+            v.mapv_inplace(f32::tanh);
+            let raw = v.dot(&self.score.weight.row(0)) + self.score.bias[0];
+            let g = logits[i];
+            let log_sigmoid = g.min(0.) - (-g.abs()).exp().ln_1p();
+            let mut score =
+                raw + 0.4 * alignment(&projected, e, &surface, i) - edge_cost(e) + 0.4 * log_sigmoid;
+            if let Some((left_b, right_b)) = &self.bigram {
+                let mut ids = e.surface.chars().map(|ch| self.id(ch));
+                if let Some(mut prev) = ids.next() {
+                    let mut sum = 0.;
+                    let mut pairs = 0;
+                    for next in ids {
+                        sum += left_b.row(prev).dot(&right_b.row(next));
+                        pairs += 1;
+                        prev = next;
+                    }
+                    if pairs > 0 {
+                        score += 0.15 * (sum / pairs as f32).tanh();
+                    }
+                }
+            }
+            scores.push(score);
+        }
+        (surface, scores)
+    }
+}
+
+struct EdgeGate<'a> {
+    model: &'a Explorer,
+    chars: &'a [char],
+    query: Matrix,
+}
+
+impl EdgeGate<'_> {
+    fn raw(&self, start: usize, end: usize, text: &str, tag: u8, wcost: i64) -> f32 {
+        let first = text.chars().next().expect("nonempty dictionary edge");
+        let row = self.query.row(start);
+        let width = (end - start).min(16);
+        let tag_idx = (tag as usize).min(9);
+        row.slice(s![..32])
+            .dot(&self.model.spelling.row(self.model.id(first)))
+            + row[32 + width]
+            + row[49 + tag_idx]
+            - self.model.cost_weight * (wcost as f32 / 2000.)
+    }
+
+    fn logit(&self, start: usize, end: usize, text: &str, tag: u8, wcost: i64) -> Option<f32> {
+        let g = self.raw(start, end, text, tag, wcost);
+        let first = text.chars().next().expect("nonempty dictionary edge");
+        let width = end - start;
+        let required = matches!(first, '0'..='9' | '０'..='９' | 'A'..='Z' | 'Ａ'..='Ｚ')
+            || (width == 1 && first == self.chars[start] && text.len() == first.len_utf8());
+        (required || g >= -6.).then_some(g)
+    }
+
+    fn partition(
+        &self,
+        mut edges: Vec<Node>,
+        mut rejected: Option<&mut Vec<Node>>,
+    ) -> (Vec<Node>, Vec<f32>) {
+        let mut logits = Vec::with_capacity(edges.len());
+        edges.retain_mut(|e| {
+            if e.pos_cat >= 10 {
+                e.pos_cat = 0;
+            }
+            if let Some(g) = self.logit(e.start, e.end, &e.surface, e.pos_cat, e.wcost) {
+                logits.push(g);
+                true
+            } else {
+                if let Some(buffer) = &mut rejected {
+                    buffer.push(Node {
+                        surface: std::mem::take(&mut e.surface),
+                        ..*e
+                    });
+                }
+                false
+            }
+        });
+        (edges, logits)
+    }
+}
+
+fn edge_cost(e: &Node) -> f32 {
+    e.wcost as f32 / 2000.
+}
+
+fn alignment(q: &Matrix, e: &Node, surface: &Matrix, i: usize) -> f32 {
+    let v = surface.row(i);
+    (q.row(e.start).dot(&v) + q.row(e.end - 1).dot(&v)) * 0.5
+}
+
+fn pool(n: usize, edges: &[Node], surface: &Matrix, scores: &[f32]) -> Matrix {
+    let mut peak = vec![f32::NEG_INFINITY; n];
+    for (e, &s) in edges.iter().zip(scores) {
+        peak[e.start] = peak[e.start].max(s);
+    }
+    let mut denom = Array1::<f32>::zeros(n);
+    let mut mean = Matrix::zeros((n, surface.ncols()));
+    for (i, e) in edges.iter().enumerate() {
+        let w = (scores[i] - peak[e.start]).exp();
+        denom[e.start] += w;
+        mean.row_mut(e.start).scaled_add(w, &surface.row(i));
+    }
+    for i in 0..n {
+        if denom[i] == 0.0 {
+            denom[i] = 1.0;
+        }
+    }
+    mean / denom.insert_axis(Axis(1))
+}

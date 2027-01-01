@@ -3155,6 +3155,21 @@ fn promote_shared_word(words: &mut Vec<CandidateItem>, surface: String) -> bool 
 }
 
 impl<L: LexiconProvider> LexicalPredictor<L> {
+    pub fn new(
+        kanji: KanjiReadingsTable,
+        lexicon: L,
+        graph: Option<KnowledgeGraph>,
+        english: Option<EnglishAssist>,
+    ) -> Self {
+        Self {
+            kanji,
+            lexicon,
+            graph,
+            english,
+            personal: Mutex::new(Arc::new(PersonalIndex::default())),
+        }
+    }
+
     /// Fast `<0.2ms` contextual English word completion using loaded `EnglishAssist`.
     pub fn predict_english_word(
         &self,
