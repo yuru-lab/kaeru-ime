@@ -4,7 +4,9 @@
 //!   1. Reads ALL 6,324+ single kanji readings from `KanjiReadingsTable` (`KRUKLX01`)
 //!   2. Loads standard Shinjitai↔Kyujitai/Itaiji propagation rules from `data/itaiji_variants.tsv`
 //!      (embedded default + runtime extensible via `extend_variants_tsv` / `extend_variants_file`)
-//!   3. Automatically propagates EVERY reading of a Shinjitai kanji (`高` -> `たか/こう/...`) to
+//!   3. Embeds official 2,136 Joyo Kanji standalone ON / bare-KUN readings from `data/joyo_kanji.tsv`
+//!      so `rank_tankanji_candidates` surfaces official Joyo readings in Tier 0 ahead of non-Joyo / secondary kanji
+//!   4. Automatically propagates EVERY reading of a Shinjitai kanji (`高` -> `たか/こう/...`) to
 //!      all its Kyujitai/Itaiji variants (`髙`).
 use crate::lexicon::KanjiReadingsTable;
 use crate::typo::normalize_hiragana;
@@ -23,8 +25,9 @@ pub struct TankanjiIndex {
 }
 
 impl TankanjiIndex {
-    /// Builds an exhaustive `reading -> Vec<(rank, char)>` index from `KanjiReadingsTable` plus
-    /// standard Shinjitai↔Kyujitai/Itaiji propagation from `data/itaiji_variants.tsv`.
+    /// Builds an exhaustive `reading -> Vec<(rank, char)>` index from `KanjiReadingsTable`,
+    /// official Joyo standalone readings from `data/joyo_kanji.tsv`, and standard
+    /// Shinjitai↔Kyujitai/Itaiji propagation from `data/itaiji_variants.tsv`.
     pub fn from_kanji_table(table: &KanjiReadingsTable) -> Self {
         let mut buckets: HashMap<String, Vec<(usize, char)>> = HashMap::new();
         let mut readings_by_kanji: HashMap<char, Vec<String>> = HashMap::new();

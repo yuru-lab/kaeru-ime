@@ -4,6 +4,8 @@
 Inputs (100% permissive license, zero CC-BY-SA):
   - SudachiDict CSV (Apache-2.0, Works Applications)
   - data/extra_dict.tsv (BSD-3-Clause, Kaeru IME)
+  - data/joyo_kanji.tsv (official 2,136 Joyo Kanji standalone readings for seeding & --verify-joyo)
+  - data/itaiji_variants.tsv (Shinjitai<->Itaiji & legacy .klex supplements for --verify-joyo)
 
 Outputs:
   - kanji_readings.klex (KRUKLX01): Single-kanji readings + multi-char jukujikun/foreign readings
@@ -146,6 +148,16 @@ def apply_itaiji_tsv_to_readings(
                     kanji_readings[ch].update(base_rds)
 
 
+def _is_bare_verb_stem(pos1: str, surface: str, reading: str, cost: int) -> bool:
+    return (
+        pos1 == "動詞"
+        and len(surface) == 1
+        and is_kanji(surface)
+        and len(reading) >= 2
+        and cost >= BARE_VERB_STEM_MIN_COST
+    )
+
+
 def verify_joyo_klex(
     klex_path: Path,
     joyo_tsv: Path,
@@ -160,7 +172,7 @@ def verify_joyo_klex(
             kanji_readings[ch].add(kata_to_hira(r))
 
     itaiji_applied = False
-    if itaiji_tsv is not None and itaiji_tsv.is_file():
+    if itaiji_tsv is not None:
         apply_itaiji_tsv_to_readings(kanji_readings, itaiji_tsv)
         itaiji_applied = True
 
@@ -333,13 +345,7 @@ def extract_kanji_and_vocab(
             pcat = pos_category(pos1, pos2)
             # Clamp cost into i16
             c16 = max(-32000, min(32000, eff_cost))
-            is_bare_verb_stem = (
-                pos1 == "動詞"
-                and len(surface) == 1
-                and is_kanji(surface)
-                and len(reading) >= 2
-                and eff_cost >= BARE_VERB_STEM_MIN_COST
-            )
+            is_bare_verb_stem = _is_bare_verb_stem(pos1, surface, reading, eff_cost)
             if is_bare_verb_stem:
                 filtered_bare_verb_stems += 1
             if not (cost == 0 and is_non_canonical and any(is_kanji(c) for c in surface)) and not is_bare_verb_stem:
@@ -392,13 +398,7 @@ def extract_kanji_and_vocab(
                     continue
                 pcat = pos_category(pos1, pos2)
                 c16 = max(-32000, min(32000, cost))
-                if (
-                    pos1 == "動詞"
-                    and len(surface) == 1
-                    and is_kanji(surface)
-                    and len(reading) >= 2
-                    and cost >= BARE_VERB_STEM_MIN_COST
-                ):
+                if _is_bare_verb_stem(pos1, surface, reading, cost):
                     filtered_bare_verb_stems += 1
                     continue
                 prev = vocab[reading].get(surface)
@@ -450,7 +450,7 @@ def extract_kanji_and_vocab(
     # Seed official 2,136 Joyo Kanji standalone readings (ON + bare KUN) from data/joyo_kanji.tsv
     # so freshly built kanji_readings.klex achieves 100% official coverage natively.
     joyo_seeded = 0
-    if joyo_tsv is not None and joyo_tsv.is_file():
+    if joyo_tsv is not None:
         for kanji, standalone_rds in load_joyo_kanji_tsv(joyo_tsv):
             for rd in standalone_rds:
                 if is_valid_reading(rd):
@@ -694,7 +694,6 @@ def main():
     ap.add_argument("--notcore-csv", type=Path, default=None, help="Optional filtered slang/neologism notcore_lex.csv")
     ap.add_argument("--extra-tsv", type=Path, action="append", default=None)
     ap.add_argument("--joyo-tsv", type=Path, default=REPO_ROOT / "data/joyo_kanji.tsv", help="Official Joyo Kanji TSV for seeding and --verify-joyo")
-    ap.add_argument("--no-joyo", action="store_true", help="Skip Joyo Kanji seeding during build")
     ap.add_argument("--itaiji-tsv", type=Path, default=REPO_ROOT / "data/itaiji_variants.tsv", help="Itaiji variant TSV applied during --verify-joyo")
     ap.add_argument("--no-itaiji", action="store_true", help="In --verify-joyo mode, verify kanji_readings.klex standalone without itaiji_variants.tsv")
     ap.add_argument("--verify-joyo", type=Path, default=None, metavar="KLEX_PATH", help="Audit an existing kanji_readings.klex for 100%% Joyo Kanji coverage and exit")
@@ -754,11 +753,11 @@ def main():
 
     extra_tsvs = args.extra_tsv if args.extra_tsv else [REPO_ROOT / "data/extra_dict.tsv"]
     joyo_tsv: Path | None = None
-    if not args.no_joyo and not args.skip_kanji:
+    if not args.skip_kanji:
         if not args.joyo_tsv.is_file():
             print(
                 f"ERROR: Joyo Kanji TSV not found: {args.joyo_tsv} "
-                "(pass --joyo-tsv data/joyo_kanji.tsv or --no-joyo to skip seeding)",
+                "(pass --joyo-tsv data/joyo_kanji.tsv)",
                 file=sys.stderr,
             )
             sys.exit(2)
