@@ -3391,12 +3391,14 @@ pub(crate) fn decode_lattice_beam(
         || cfg.w_rev > 0.0
         || (!cfg.right_context.is_empty() && cfg.w_right > 0.0);
     let pool_cap = if needs_rerank {
-        (cfg.top_k * 2).max(cfg.beam_width).clamp(cfg.top_k, 24)
+        cfg.top_k
+            .max(cfg.top_k.saturating_mul(2).max(cfg.beam_width).min(24))
     } else {
         cfg.top_k
     };
-    let mut out = Vec::with_capacity(pool_cap);
-    let mut out_corr_b2 = Vec::with_capacity(pool_cap);
+    let alloc_cap = pool_cap.min(final_states.len());
+    let mut out = Vec::with_capacity(alloc_cap);
+    let mut out_corr_b2 = Vec::with_capacity(alloc_cap);
     for st in final_states {
         if seen.insert(st.text.clone(), ()).is_some() {
             continue;
@@ -3977,5 +3979,44 @@ mod tests {
         // Subsequent ungated flush succeeds cleanly without corrupting KV indexing.
         sess.flush_gated(&InferenceGate::none()).unwrap();
         assert_eq!(sess.nodes_evaluated(), eval_before + 1);
+    }
+
+    #[test]
+    fn decode_lattice_beam_handles_top_k_above_24_without_panicking() {
+        let lm = tiny_charlm();
+        let edges = vec![
+            Node {
+                start: 0,
+                end: 1,
+                surface: "あ".into(),
+                wcost: 0,
+                pos_cat: 1,
+            },
+            Node {
+                start: 0,
+                end: 1,
+                surface: "い".into(),
+                wcost: 100,
+                pos_cat: 1,
+            },
+        ];
+        let cfg = BeamConfig {
+            top_k: 30,
+            w_read: 0.5,
+            ..BeamConfig::default()
+        };
+        let (cands, _, _) = decode_lattice_beam(
+            1,
+            &edges,
+            &[1.0, 0.9],
+            None,
+            "あ",
+            "",
+            &lm,
+            &cfg,
+            &InferenceGate::none(),
+        )
+        .unwrap();
+        assert_eq!(cands.len(), 2);
     }
 }
