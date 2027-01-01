@@ -15,9 +15,22 @@ import argparse
 import csv
 import json
 import struct
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+
+# Bare 1-kanji verb stem entries in SudachiDict (e.g. `入` for `かえる` at cost 14467,
+# `映` for `うつ`) carry high cost because okurigana-less single-kanji verb stems are
+# almost never intended as standalone words. Filter them from vocab_trie while still
+# keeping their kanji readings in kanji_readings.klex.
+BARE_VERB_STEM_MIN_COST = 12000
+
+# Frequency boost applied to official Joyo Kanji standalone readings seeded from
+# data/joyo_kanji.tsv so they always rank ahead of rare/nanori readings and never
+# get dropped by the per-kanji reading cap.
+JOYO_OFFICIAL_READING_BOOST = 1000
+EXPECTED_JOYO_COUNT = 2136
 
 
 def kata_to_hira(s: str) -> str:
@@ -33,7 +46,144 @@ def kata_to_hira(s: str) -> str:
 
 def is_kanji(ch: str) -> bool:
     o = ord(ch)
-    return (0x4E00 <= o <= 0x9FFF) or (0x3400 <= o <= 0x4DBF) or ch == "々"
+    return (
+        (0x4E00 <= o <= 0x9FFF)
+        or (0x3400 <= o <= 0x4DBF)
+        or (0xF900 <= o <= 0xFAFF)
+        or (0x20000 <= o <= 0x2FA1F)
+        or ch == "々"
+    )
+
+
+def load_joyo_kanji_tsv(joyo_tsv: Path) -> list[tuple[str, list[str]]]:
+    """Load official Joyo Kanji & standalone (ON + bare KUN) readings from TSV."""
+    entries: list[tuple[str, list[str]]] = []
+    for line in joyo_tsv.read_text(encoding="utf-8").splitlines():
+        trimmed = line.strip()
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        cols = trimmed.split("\t")
+        if not cols or not cols[0]:
+            continue
+        kanji = cols[0][0]
+        standalone_raw = cols[1] if len(cols) >= 2 else ""
+        standalone_rds = [
+            kata_to_hira(r.strip())
+            for r in standalone_raw.split(",")
+            if r.strip()
+        ]
+        entries.append((kanji, standalone_rds))
+    return entries
+
+
+def read_kanji_readings_klex(klex_path: Path) -> dict[str, list[str]]:
+    """Decode single-kanji readings from a KRUKLX01 binary file."""
+    data = klex_path.read_bytes()
+    if len(data) < 24 or data[:8] != b"KRUKLX01":
+        raise ValueError(
+            f"invalid kanji_readings.klex header in {klex_path}: "
+            f"expected 8-byte magic KRUKLX01 (got {data[:8]!r}, size={len(data)} bytes)"
+        )
+    num_single, num_multi, pool_len, _reserved = struct.unpack_from("<IIII", data, 8)
+    pool_offset = 24 + num_single * 12 + num_multi * 12
+    if pool_offset + pool_len > len(data):
+        raise ValueError(
+            f"truncated KRUKLX01 file {klex_path}: expected >= {pool_offset + pool_len} bytes, got {len(data)}"
+        )
+    pool = data[pool_offset : pool_offset + pool_len]
+    out: dict[str, list[str]] = {}
+    pos = 24
+    for _ in range(num_single):
+        cp, off, ln = struct.unpack_from("<III", data, pos)
+        pos += 12
+        ch = chr(cp)
+        blob = pool[off : off + ln].decode("utf-8")
+        out[ch] = [r for r in blob.split("\x00") if r]
+    return out
+
+
+def apply_itaiji_tsv_to_readings(
+    kanji_readings: dict[str, set[str]],
+    itaiji_tsv: Path,
+) -> None:
+    """Mirror crates/kaeru-engine/src/tankanji.rs::extend_variants_tsv."""
+    raw = itaiji_tsv.read_text(encoding="utf-8").lstrip("\ufeff")
+    for line in raw.splitlines():
+        trimmed = line.strip()
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        parts = trimmed.split("\t")
+        if len(parts) < 2:
+            continue
+        key_col = parts[0].strip()
+        val_col = parts[1].strip()
+        if not key_col or not val_col:
+            continue
+        variants = [s.strip()[0] for s in val_col.split(",") if s.strip()]
+        if not variants:
+            continue
+        if key_col.startswith("@"):
+            rd = kata_to_hira(key_col[1:].strip())
+            if rd:
+                for ch in variants:
+                    kanji_readings[ch].add(rd)
+        else:
+            base_ch = key_col[0]
+            base_rds = set(kanji_readings.get(base_ch, ()))
+            if base_rds:
+                for ch in variants:
+                    kanji_readings[ch].update(base_rds)
+
+
+def verify_joyo_klex(
+    klex_path: Path,
+    joyo_tsv: Path,
+    itaiji_tsv: Path | None = None,
+) -> tuple[bool, dict]:
+    """Verify 100% Joyo Kanji (2,136 chars) and official standalone ON/bare-KUN coverage."""
+    entries = load_joyo_kanji_tsv(joyo_tsv)
+    raw_map = read_kanji_readings_klex(klex_path)
+    kanji_readings: dict[str, set[str]] = defaultdict(set)
+    for ch, rds in raw_map.items():
+        for r in rds:
+            kanji_readings[ch].add(kata_to_hira(r))
+
+    itaiji_applied = False
+    if itaiji_tsv is not None and itaiji_tsv.is_file():
+        apply_itaiji_tsv_to_readings(kanji_readings, itaiji_tsv)
+        itaiji_applied = True
+
+    missing_kanji: list[str] = []
+    missing_pairs: list[list[str]] = []
+    checked_pairs = 0
+    for ch, standalone_rds in entries:
+        rds = kanji_readings.get(ch, set())
+        if not rds:
+            missing_kanji.append(ch)
+        for rd in standalone_rds:
+            checked_pairs += 1
+            if rd not in rds:
+                missing_pairs.append([ch, rd])
+
+    ok = (
+        len(entries) == EXPECTED_JOYO_COUNT
+        and not missing_kanji
+        and not missing_pairs
+    )
+    report = {
+        "ok": ok,
+        "klex_path": str(klex_path),
+        "joyo_tsv": str(joyo_tsv),
+        "itaiji_applied": itaiji_applied,
+        "joyo_count": len(entries),
+        "expected_joyo_count": EXPECTED_JOYO_COUNT,
+        "checked_pairs": checked_pairs,
+        "missing_kanji_count": len(missing_kanji),
+        "missing_kanji": missing_kanji,
+        "missing_pairs_count": len(missing_pairs),
+        "missing_pairs": missing_pairs,
+    }
+    return ok, report
 
 
 def is_hiragana(ch: str) -> bool:
@@ -111,6 +261,7 @@ def extract_kanji_and_vocab(
     extra_tsvs: list[Path],
     max_entries_per_reading: int = 24,
     notcore_slang_csv: Path | None = None,
+    joyo_tsv: Path | None = None,
 ):
     t0 = time.time()
     # reading -> {surface: (min_cost, pos_cat, flags)}
@@ -123,6 +274,7 @@ def extract_kanji_and_vocab(
     # First pass: collect all valid entries from SudachiDict (Apache-2.0)
     raw_rows = 0
     kept_rows = 0
+    filtered_bare_verb_stems = 0
     with sudachi_csv.open("r", encoding="utf-8", newline="") as f:
         reader = csv.reader(f)
         for row in reader:
@@ -170,7 +322,16 @@ def extract_kanji_and_vocab(
             pcat = pos_category(pos1, pos2)
             # Clamp cost into i16
             c16 = max(-32000, min(32000, eff_cost))
-            if not (cost == 0 and is_non_canonical and any(is_kanji(c) for c in surface)):
+            is_bare_verb_stem = (
+                pos1 == "動詞"
+                and len(surface) == 1
+                and is_kanji(surface)
+                and len(reading) >= 2
+                and eff_cost >= BARE_VERB_STEM_MIN_COST
+            )
+            if is_bare_verb_stem:
+                filtered_bare_verb_stems += 1
+            if not (cost == 0 and is_non_canonical and any(is_kanji(c) for c in surface)) and not is_bare_verb_stem:
                 prev = vocab[reading].get(surface)
                 if prev is None or c16 < prev[0]:
                     vocab[reading][surface] = (c16, pcat, 0)
@@ -220,6 +381,15 @@ def extract_kanji_and_vocab(
                     continue
                 pcat = pos_category(pos1, pos2)
                 c16 = max(-32000, min(32000, cost))
+                if (
+                    pos1 == "動詞"
+                    and len(surface) == 1
+                    and is_kanji(surface)
+                    and len(reading) >= 2
+                    and cost >= BARE_VERB_STEM_MIN_COST
+                ):
+                    filtered_bare_verb_stems += 1
+                    continue
                 prev = vocab[reading].get(surface)
                 if prev is None or c16 < prev[0]:
                     vocab[reading][surface] = (c16, pcat, 0)
@@ -265,6 +435,17 @@ def extract_kanji_and_vocab(
             else:
                 multi_readings[surface][reading] = min(cost, 4500)
             extra_count += 1
+
+    # Seed official 2,136 Joyo Kanji standalone readings (ON + bare KUN) from data/joyo_kanji.tsv
+    # so freshly built kanji_readings.klex achieves 100% official coverage natively.
+    joyo_seeded = 0
+    if joyo_tsv is not None and joyo_tsv.is_file():
+        for kanji, standalone_rds in load_joyo_kanji_tsv(joyo_tsv):
+            for rd in standalone_rds:
+                if is_valid_reading(rd):
+                    if rd not in single_kanji[kanji]:
+                        joyo_seeded += 1
+                    single_kanji[kanji][rd] += JOYO_OFFICIAL_READING_BOOST
 
     # Second pass: decompose 2-kanji compounds where 1 kanji already has known readings to enrich single_kanji!
     known_single = {k: set(v.keys()) for k, v in single_kanji.items()}
@@ -341,8 +522,10 @@ def extract_kanji_and_vocab(
     stats = {
         "raw_rows": raw_rows,
         "kept_rows": kept_rows,
+        "filtered_bare_verb_stems": filtered_bare_verb_stems,
         "notcore_slang_rows": notcore_added,
         "extra_rows": extra_count,
+        "joyo_seeded_readings": joyo_seeded,
         "unique_readings": len(pruned_vocab),
         "total_vocab_entries": total_vocab_entries,
         "single_kanji_count": len(single_kanji),
@@ -499,16 +682,53 @@ def main():
     ap.add_argument("--sudachi-csv", type=Path, default=Path(".experiments/v2-assets/sudachi/small_lex.csv"))
     ap.add_argument("--notcore-csv", type=Path, default=None, help="Optional filtered slang/neologism notcore_lex.csv")
     ap.add_argument("--extra-tsv", type=Path, action="append", default=None)
+    ap.add_argument("--joyo-tsv", type=Path, default=Path("data/joyo_kanji.tsv"), help="Official Joyo Kanji TSV for seeding and --verify-joyo")
+    ap.add_argument("--itaiji-tsv", type=Path, default=Path("data/itaiji_variants.tsv"), help="Itaiji variant TSV applied during --verify-joyo")
+    ap.add_argument("--no-itaiji", action="store_true", help="In --verify-joyo mode, verify kanji_readings.klex standalone without itaiji_variants.tsv")
+    ap.add_argument("--verify-joyo", type=Path, default=None, metavar="KLEX_PATH", help="Audit an existing kanji_readings.klex for 100%% Joyo Kanji coverage and exit")
     ap.add_argument("--out-dir", type=Path, default=Path(".experiments/v2-assets/lexicon"))
     ap.add_argument("--max-per-reading", type=int, default=24)
     ap.add_argument("--skip-kanji", action="store_true", help="Only write vocab_trie.klex")
     ap.add_argument("--skip-vocab", action="store_true", help="Only write kanji_readings.klex")
     args = ap.parse_args()
+
+    if args.verify_joyo is not None:
+        if not args.verify_joyo.is_file():
+            print(
+                f"ERROR: --verify-joyo target not found: {args.verify_joyo} "
+                "(pass an existing kanji_readings.klex path)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if not args.joyo_tsv.is_file():
+            print(
+                f"ERROR: Joyo Kanji TSV not found: {args.joyo_tsv} "
+                "(pass --joyo-tsv data/joyo_kanji.tsv from repo root)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        itaiji_path = None if args.no_itaiji else args.itaiji_tsv
+        ok, report = verify_joyo_klex(args.verify_joyo, args.joyo_tsv, itaiji_path)
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        if not ok:
+            print(
+                f"FAIL: Joyo Kanji verification failed for {args.verify_joyo} "
+                f"(joyo_count={report['joyo_count']}/{EXPECTED_JOYO_COUNT}, "
+                f"missing_kanji={report['missing_kanji_count']}, "
+                f"missing_pairs={report['missing_pairs_count']}). "
+                "Rebuild kanji_readings.klex with --joyo-tsv data/joyo_kanji.tsv "
+                "or supplement missing readings in data/itaiji_variants.tsv.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        sys.exit(0)
+
     extra_tsvs = args.extra_tsv if args.extra_tsv else [Path("data/extra_dict.tsv")]
+    joyo_tsv = args.joyo_tsv if args.joyo_tsv.is_file() else None
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     single_kanji, filtered_multi, pruned_vocab, stats = extract_kanji_and_vocab(
-        args.sudachi_csv, extra_tsvs, args.max_per_reading, args.notcore_csv
+        args.sudachi_csv, extra_tsvs, args.max_per_reading, args.notcore_csv, joyo_tsv=joyo_tsv
     )
 
     klex_path = args.out_dir / "kanji_readings.klex"

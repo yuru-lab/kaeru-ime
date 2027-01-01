@@ -134,6 +134,12 @@ fn tankanji_covers_all_2136_joyo_kanji_and_official_readings() {
         );
     }
 
+    assert!(base_idx.is_joyo('𠮟'));
+    assert!(!base_idx.is_joyo('髙'));
+    assert!(base_idx.is_joyo_reading("い", '囲'));
+    assert!(!base_idx.is_joyo_reading("い", '水'));
+    assert!(base_idx.is_joyo_reading("いばら", '茨'));
+
     // When real kanji_readings.klex is present, assert 100% (2,136/2,136) Joyo Kanji coverage
     // and 100% of all official ON-yomi and bare-kanji KUN-yomi.
     let kpath = std::env::var_os("KAERU_NEURAL_LEXICON_DIR")

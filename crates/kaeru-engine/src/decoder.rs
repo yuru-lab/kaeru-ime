@@ -1860,26 +1860,45 @@ impl ConversionEngine {
         // Vocab-normalized reading-priority step (`n_vocab / 24 = 8192 / 24 ≈ 341`),
         // matching the frequency-vs-reading-rank balance so common secondary readings (`様` for `よう`)
         // rank ahead of obscure primary-reading kanji.
+        // Tier 0: Official Joyo Kanji standalone readings (`data/joyo_kanji.tsv` col 2) so
+        //   crowded 1/2-kana readings (`い`, `か`, `こう`) surface every official Joyo match
+        //   ahead of secondary/nanori readings and non-Joyo kanji inside the 64-candidate window.
+        // Tier 1: Other in-vocab kanji (Jinmeiyo / JIS Level 2 / Kyujitai / Itaiji / secondary Joyo).
+        // Tier 2: In-vocab non-kanji symbols/kana.
+        // Tier 3: OOV rare kanji.
         const RANK_STEP: u32 = 341;
+        const OOV_JOYO_FREQ_KEY: u32 = 8_192;
+        let norm_reading = normalize_hiragana(reading);
         let mut items: Vec<((u8, u32), char)> = self
             .tankanji
-            .lookup_ranked(reading)
+            .lookup_ranked(&norm_reading)
             .iter()
             .map(|&(rank, ch)| {
                 let (is_rare, freq_key) = self.single_kanji_freq_key(ch);
-                let key = if is_rare == 0 && is_kanji_ideograph(ch) {
+                let is_joyo_official = self.tankanji.is_joyo_reading(&norm_reading, ch);
+                let key = if is_joyo_official && is_kanji_ideograph(ch) {
+                    let base = if is_rare == 0 {
+                        freq_key
+                    } else {
+                        OOV_JOYO_FREQ_KEY
+                    };
                     (
                         0u8,
-                        freq_key.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
+                        base.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
                     )
-                } else if is_rare == 0 {
+                } else if is_rare == 0 && is_kanji_ideograph(ch) {
                     (
                         1u8,
                         freq_key.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
                     )
-                } else {
+                } else if is_rare == 0 {
                     (
                         2u8,
+                        freq_key.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
+                    )
+                } else {
+                    (
+                        3u8,
                         (rank as u32)
                             .saturating_mul(100_000)
                             .saturating_add(freq_key),
