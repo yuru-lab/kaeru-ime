@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real-operation E2E test suite for 100% Mozc-free Kaeru IME (IBus + crates/kaeru-engine + libllama.so).
+"""Real-operation E2E test suite for 100% Mozc-free Kaeru IME (IBus + Pure Rust v2 crates/kaeru-engine).
 
 Runs on a completely isolated `ibus-daemon` socket so it NEVER touches the live desktop session.
 """
@@ -73,7 +73,7 @@ def run_ibus_e2e(installed=False, unclassified=False):
             "prediction_debounce_ms": 60,
             "private_enabled": False,
             "ai_rerank_enabled": True,
-            "active_model": "kaeru_large",
+            "active_model": "kaeru_v2_20m",
             "show_candidates_on_second_space": True,
             "toggle_ascii_key": True,
             "theme": "system",
@@ -181,7 +181,7 @@ def run_ibus_e2e(installed=False, unclassified=False):
             ctx.focus_in()
             pump(30)
             assert bus.set_global_engine("kaeru-ime"), "failed to set kaeru-ime engine"
-            # Wait for v2 GGUF models to finish loading
+            # Wait for Pure Rust v2 engine to finish loading
             pump(1200)
             if unclassified:
                 # An unclassified key permanently blocks this field's host-text access.

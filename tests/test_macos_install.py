@@ -127,8 +127,11 @@ exec /bin/mv "$@"''')
         self.invoke()
         calls = self.home / "calls"
         calls.write_text("")
-        model = self.home / "Library/Application Support/kaeru-ime/models/kaeru-large-Q5_K_M.gguf"
+        model_dir = self.home / "Library/Application Support/kaeru-ime/models/kaeru-v2-20m"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        model = model_dir / "explorer.k3"
         model.write_text("user")
+        (model_dir / "charlm.kclm").write_text("user")
         self.invoke()
         self.assertEqual(calls.read_text(), "")
         self.assertEqual(model.read_text(), "user")
@@ -159,9 +162,9 @@ exec /bin/mv "$@"''')
         self.assertIn("Injected download failure", self.invoke(fail=True))
         for path in (self.ime, self.settings, self.receipt, self.home / "calls"):
             self.assertFalse(path.exists(), f"Published {path} before model setup succeeded")
-        self.stub("archive/download-model.sh", 'echo downloaded > "$2"')
+        self.stub("archive/download-model.sh", 'mkdir -p "$1" && echo downloaded > "$1/explorer.k3" && echo downloaded > "$1/charlm.kclm"')
         self.invoke()
-        model = self.home / "Library/Application Support/kaeru-ime/models/kaeru-large-Q5_K_M.gguf"
+        model = self.home / "Library/Application Support/kaeru-ime/models/kaeru-v2-20m/explorer.k3"
         self.assertEqual(model.read_text(), "downloaded\n")
         self.assertIn("lsregister", (self.home / "calls").read_text())
         self.assertEqual(self.receipt.read_text(), "archive 0.2.10\n")
@@ -216,19 +219,22 @@ fi''')
         self.assertEqual(self.receipt.read_text(), "source 0.2.10\n")
         self.assertFalse((self.ime.parent / ".kaeru-clients").exists())
 
-    def test_installed_launcher_prefers_bundled_lexicon_and_framework(self):
+    def test_installed_launcher_prefers_bundled_lexicon_and_v2_model_dir(self):
         self.invoke()
         contents = self.ime / "Contents"
         launcher = contents / "MacOS/kaeru-macos-engine.sh"
         shutil.copy(ROOT / "platforms/macos" / launcher.name, launcher)
-        (contents / "Frameworks").mkdir()
-        (contents / "Frameworks/libllama.dylib").touch()
+        v2_dir = self.home / "Library/Application Support/kaeru-ime/models/kaeru-v2-20m"
+        v2_dir.mkdir(parents=True, exist_ok=True)
+        (v2_dir / "explorer.k3").write_bytes(b"e")
+        (v2_dir / "charlm.kclm").write_bytes(b"c")
         (launcher.parent / "kaeru-ime").write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
-        result = subprocess.run(["bash", launcher], env=dict(HOME=str(self.home), PATH="/usr/bin:/bin",
-                                KAERU_MODEL="synthetic.gguf"), check=True, capture_output=True, text=True)
+        result = subprocess.run(["bash", launcher], env=dict(HOME=str(self.home), PATH="/usr/bin:/bin"),
+                                check=True, capture_output=True, text=True)
         args = result.stdout.splitlines()
-        for option, path in [("--lexicon-dir", "Resources/lexicon"), ("--llama-dylib", "Frameworks/libllama.dylib")]:
-            self.assertEqual(Path(args[args.index(option)+1]), contents / path)
+        self.assertEqual(Path(args[args.index("--lexicon-dir") + 1]), contents / "Resources/lexicon")
+        self.assertEqual(Path(args[args.index("--model-dir") + 1]), v2_dir)
+        self.assertNotIn("--llama-dylib", args)
 
     def test_brew_handoff_preserves_pair_and_rejects_other_transactions(self):
         self.invoke(brew=True)

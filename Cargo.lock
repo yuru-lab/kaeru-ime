@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "kaeru-engine"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "libc",
  "ndarray",
@@ -1960,7 +1960,7 @@ dependencies = [
 
 [[package]]
 name = "kaeru-ime"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "chacha20poly1305",
  "chrono",
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "kaeru-settings"
-version = "0.3.6"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "hex",

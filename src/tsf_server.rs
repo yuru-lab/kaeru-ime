@@ -2,8 +2,8 @@
 //!
 //! Architecture (2-process isolation, identical to Mozc / Google Japanese Input):
 //! - `kaeru_tsf.dll` runs ultra-lightweight inside every Windows app (Notepad, Chrome, VS Code, UWP).
-//! - This single resident server holds the 210 MiB neural model (`zenz-v3.2-small`, SudachiDict `.klex`,
-//!   and Micro-GraphRAG `.kgraph`) and shares one `IbusBridge` (with per-window `context_id` isolation!)
+//! - This single resident server holds the Pure Rust v2 neural model (`kaeru-v2-20m`: `explorer.k3`,
+//!   `charlm.kclm`, and read-only `.klex` lexicons) and shares one `IbusBridge` (with per-window `context_id` isolation!)
 //!   across all connected applications in the same Windows logon session.
 use crate::diag_log::{log, Cause, IpcOp, LogEvent};
 use crate::ibus::IbusBridge;

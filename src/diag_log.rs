@@ -32,8 +32,8 @@ macro_rules! codes {
 codes!(Mode { Ibus => "ibus", Stdio => "ibus_stdio", TsfServer => "tsf_server" });
 codes!(Step {
     Dictionary => "dictionary", KanjiLexicon => "kanji_lexicon", VocabLexicon => "vocab_lexicon",
-    LlamaLibrary => "llama_library", Model => "model", Graph => "graph", English => "english",
-    Rescorer => "rescorer", Options => "options", Ibus => "ibus",
+    NeuralLexicons => "neural_lexicons", Model => "model", English => "english",
+    Options => "options", Ibus => "ibus",
 });
 codes!(Outcome { Ok => "ok", Skipped => "skipped" });
 codes!(Store { Config => "config", Learning => "learning", Stats => "stats" });
@@ -69,17 +69,14 @@ macro_rules! causes {
 
 causes! {
     FileMissing => ("file_missing", "必要なファイルが見つかりません。", "該当するファイルの配置先を確認し、不足するモデルは download-model で取得してください。"),
-    NotAModelFile => ("not_a_model_file", "モデルの形式が GGUF ではありません。", "GGUF ファイルを指定してください。"),
-    LibraryRefused => ("library_refused", "共有ライブラリを読み込めません。", "ライブラリと依存ファイルの配置と CPU 対応を確認してください。"),
-    IncompatibleLibrary => ("incompatible_library", "必要な関数がライブラリにありません。", "同じリリースに含まれるライブラリを使用してください。"),
+    NotAModelFile => ("not_a_model_file", "モデルの形式が Kaeru v2（explorer.k3 / charlm.kclm）ではありません。", "kaeru-v2-20m モデルディレクトリを指定してください。"),
+    LibraryRefused => ("library_refused", "共有ライブラリを読み込めません。", "システムライブラリと依存ファイルの配置を確認してください。"),
+    IncompatibleLibrary => ("incompatible_library", "必要な関数がライブラリにありません。", "対応するシステムライブラリのバージョンを確認してください。"),
     LexiconCorrupt => ("lexicon_corrupt", "辞書データを解釈できません。", "対応する .klex ファイルを再配置してください。"),
     InvalidCommand => ("invalid_command", "入力要求を解析できません。", "クライアントとサーバーのバージョンを揃えてください。"),
     InvalidOptions => ("invalid_options", "起動オプションが不正です。", "起動引数を --help と照合してください。"),
-    ModelRejected => ("model_rejected", "推論エンジンがモデルを読み込めません。", "モデルの互換性と空きメモリを確認してください。"),
-    ModelContextFailed => ("model_context_failed", "モデルの推論領域を初期化できません。", "GPU 設定と空きメモリを確認してください。"),
-    ModelBatchFailed => ("model_batch_failed", "推論バッチを確保できません。", "空きメモリを増やして再起動してください。"),
+    ModelRejected => ("model_rejected", "推論エンジンがモデルを読み込めません。", "モデルファイルの整合性と空きメモリを確認してください。"),
     InvalidDictionary => ("invalid_dictionary", "ユーザー辞書を読み込めません。", "辞書の形式と文字コードを確認してください。"),
-    InvalidGraph => ("invalid_graph", "関連語グラフを読み込めません。", "knowledge.kgraph を再配置してください。"),
     InvalidEnglish => ("invalid_english", "英語補助辞書を読み込めません。", "英語辞書ファイルを確認してください。"),
     UnsupportedPlatform => ("unsupported_platform", "この OS では指定の入力方式を使えません。", "OS に対応したランチャーを使ってください。"),
     InvalidConfig => ("invalid_config", "設定ファイルを解析できません。", "config.json の構文と値を確認してください。"),

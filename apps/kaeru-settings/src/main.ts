@@ -68,8 +68,6 @@ interface UserConfig {
   zero_query_prediction_enabled: boolean;
   auto_ascii_enabled: boolean;
   show_candidates_on_second_space: boolean;
-  gpu_offload: boolean;
-  v2_threads: number;
   toggle_ascii_key: boolean;
   theme: string;
   check_for_updates: boolean;
@@ -99,6 +97,7 @@ interface AppState {
   config: UserConfig;
   stats: LocalStats;
   avg_response_ms: number;
+  model_installed: boolean;
   installed_assets: InstalledAssetInfo[];
 }
 
@@ -204,12 +203,12 @@ function inputPage(c: UserConfig) {
     <section><h2>AI変換の設定</h2><div class="group">
       ${toggle("AIで変換候補を並べ替える", "ai_rerank_enabled", ai)}
       ${ai ? `
-        ${select("優先するモデル", "active_model", c.active_model,
-          { kaeru_large: "Kaeru Large", kaeru_medium: "Kaeru Medium", kaeru_small: "Kaeru Small" })}
-        ${numberField("変換候補の上限", "max_candidates", 4, 64)}
-        ${select("CPUスレッド数の上限", "v2_threads", c.v2_threads, { 1: "1", 2: "2", 4: "4" })}
-        ${toggle("GPUを使う（対応環境のみ）", "gpu_offload", c.gpu_offload)}
-        <p>モデルやCPU・GPUの変更は、変換エンジンの再起動後に反映されます。</p>` : ""}
+        ${state!.model_installed
+          ? `${select("優先するモデル", "active_model", c.active_model,
+              { kaeru_v2_20m: "Kaeru v2（標準・重み約20MB・導入済み）" })}`
+          : `<div class="setting"><span>Kaeru v2 モデル（未導入）<small>現在は標準辞書のみで変換しています。AI 変換を使うにはモデルパック（ダウンロード約 98 MB / 展開後 約 288 MB）を取得してください。</small></span>
+              <button type="button" id="download-v2-model">モデルをダウンロード</button></div>`}
+        ${numberField("変換候補の上限", "max_candidates", 4, 64)}` : ""}
     </div></section>`;
 }
 
@@ -860,10 +859,10 @@ async function change(control: HTMLInputElement | HTMLSelectElement) {
       Object.assign(c, { [key]: control.checked });
       if (key === "ai_rerank_enabled") {
         c.prediction_ai_rerank = control.checked;
-        if (control.checked && c.active_model === "none") c.active_model = "kaeru_large";
+        if (control.checked && c.active_model === "none") c.active_model = "kaeru_v2_20m";
       }
     }
-  } else if (control.type === "number" || key === "v2_threads") {
+  } else if (control.type === "number") {
     if (!control.checkValidity()) {
       notify(control.validationMessage, true);
       control.value = String(c[key as keyof UserConfig]);
@@ -880,9 +879,7 @@ async function change(control: HTMLInputElement | HTMLSelectElement) {
   } else if (key === "active_style_preset" || key === "theme" || key === "active_model") {
     c[key] = value;
   } else return;
-  const restart = c.active_model !== state.config.active_model || key === "v2_threads" || key === "gpu_offload";
   await save(c);
-  if (restart && !await invoke<boolean>("restart_ibus_engine")) notify("反映するには変換エンジンを再起動してください");
 }
 
 async function submitWord(form: HTMLFormElement, data: FormData, reading: string, surface: string) {
@@ -1039,6 +1036,20 @@ async function click(button: HTMLButtonElement) {
     return main.querySelector("table")?.scrollIntoView({ block: "start" });
   }
   if (id === "retry") return showPage(page);
+  if (id === "download-v2-model") {
+    button.disabled = true;
+    button.textContent = "ダウンロード中…";
+    try {
+      const updated = await updateState("download_v2_model");
+      if (updated) notify("Kaeru v2 モデルを導入し、変換エンジンを再起動しました");
+    } finally {
+      if (button.isConnected) {
+        button.disabled = false;
+        button.textContent = "モデルをダウンロード";
+      }
+    }
+    return;
+  }
   if (id === "recreate") {
     return confirmRecreate("learning", () => void run(async () => {
       await invoke("recreate", { store: "learning", expected: "unreadable" });

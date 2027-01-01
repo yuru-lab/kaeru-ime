@@ -1,9 +1,9 @@
 # Kaeru IME Auxiliary Dictionary (補助辞書)
 # License: BSD-3-Clause (Kaeru IME)
-# Format (TSV): reading<TAB>surface<TAB>category[<TAB>graph_hubs]
+# Format (TSV): reading<TAB>surface<TAB>category[<TAB>context_hints]
 #   - Column 0-1 (reading, surface) are consumed by runtime TSV loaders (src/config.rs) & build_lexicon.py (.klex)
 #   - Column 2 (category) controls POS tagging & conflict-safe cost in build_lexicon.py
-#   - Column 3 (comma-separated graph_hubs) injects symmetric contextual co-occurrence edges into knowledge.kgraph
+#   - Column 3 (optional comma-separated domain hints) is kept for reference metadata
 
 # === 定番英略語・IT／日常略語 (tech) ===
 あい	AI	ai	生成AI,LLM,ChatGPT,Gemini,Claude

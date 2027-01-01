@@ -1,28 +1,19 @@
-# Build the official single-file Windows GUI Setup Installer (`dist\KaeruIME-Setup-0.3.6-x64.exe`)
-# using Inno Setup 6. Bundles ONLY permissive-licensed binaries, lexicon, graph, and upstream licenses.
+# Build the official single-file Windows GUI Setup Installer (`dist\KaeruIME-Setup-0.4.0-x64.exe`)
+# using Inno Setup 6. Bundles ONLY permissive-licensed Pure Rust binaries, lexicon, and upstream licenses.
 param(
-    [string]$Version = "0.3.6",
-    [string]$LlamaDir = "",
+    [string]$Version = "0.4.0",
     [string]$LexDir = ""
 )
 $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-if ([string]::IsNullOrEmpty($LlamaDir)) {
-    $expLlama = Join-Path $Root ".experiments\llama-build-v2\bin\Release"
-    if (Test-Path (Join-Path $expLlama "llama.dll")) {
-        $LlamaDir = $expLlama
-    } elseif (Test-Path "C:\ProgramData\KaeruIME\llama.dll") {
-        $LlamaDir = "C:\ProgramData\KaeruIME"
-    } else {
-        $LlamaDir = $expLlama
-    }
-}
 if ([string]::IsNullOrEmpty($LexDir)) {
     $expLex = Join-Path $Root ".experiments\v2-assets\lexicon"
     $progLex = "C:\ProgramData\KaeruIME\lexicon"
     $localLex = Join-Path $env:LOCALAPPDATA "KaeruIME\lexicon"
-    if (Test-Path (Join-Path $expLex "vocab_trie.klex")) {
+    if ($env:KAERU_LEXICON_DIR -and (Test-Path (Join-Path $env:KAERU_LEXICON_DIR "vocab_trie.klex"))) {
+        $LexDir = $env:KAERU_LEXICON_DIR
+    } elseif (Test-Path (Join-Path $expLex "vocab_trie.klex")) {
         $LexDir = $expLex
     } elseif (Test-Path (Join-Path $progLex "vocab_trie.klex")) {
         $LexDir = $progLex
@@ -52,20 +43,18 @@ $Stage = Join-Path $OutDir "inno-stage"
 if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force -Path $Stage, (Join-Path $Stage "data"), (Join-Path $Stage "lexicon"), (Join-Path $Stage "licenses") | Out-Null
 
-# 1. Core binaries & DLLs
+# 1. Core Pure Rust binaries & TSF COM DLL
 Copy-Item -Force (Join-Path $Root "target\release\kaeru-ime.exe") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\kaeru-tsf\target\release\kaeru_tsf.dll") $Stage
 Copy-Item -Force (Join-Path $Root "target\release\kaeru-settings.exe") $Stage
-Copy-Item -Force (Join-Path $LlamaDir "llama.dll") $Stage
-Copy-Item -Force (Join-Path $LlamaDir "ggml*.dll") $Stage
 
 # 2. Runtime data tables (BSD-3-Clause)
 foreach ($f in @("symbols.tsv", "itaiji_variants.tsv", "extra_dict.tsv")) {
     Copy-Item -Force (Join-Path $Root "data\$f") (Join-Path $Stage "data")
 }
 
-# 3. Permissive lexicon & Micro-GraphRAG assets (Apache-2.0 / ODC-By 1.0 / MIT)
-foreach ($f in @("vocab_trie.klex", "kanji_readings.klex", "knowledge.kgraph", "english_freq.tsv", "english_bigram.tsv")) {
+# 3. Permissive lexicon assets (Apache-2.0 / MIT)
+foreach ($f in @("vocab_trie.klex", "kanji_readings.klex", "english_freq.tsv", "english_bigram.tsv")) {
     $src = Join-Path $LexDir $f
     if (-not (Test-Path $src)) { throw "Missing lexicon asset: $src" }
     Copy-Item -Force $src (Join-Path $Stage "lexicon")
@@ -86,13 +75,11 @@ Kaeru IME Windows Installer (Permissive Bundle)
 Included components:
 - Kaeru IME & data/*.tsv: BSD-3-Clause (see LICENSE)
 - vocab_trie.klex, kanji_readings.klex: Compiled from SudachiDict (Apache-2.0 + LEGAL) and Kaeru IME extra_dict.tsv
-- knowledge.kgraph: Derived from FineWeb-2 jpn_Jpan (ODC-By 1.0) + SudachiPy (Apache-2.0)
 - english_freq.tsv, english_bigram.tsv: SymSpell (MIT, Copyright (c) 2018 Wolf Garbe)
-- llama.dll & ggml*.dll: llama.cpp (MIT)
 See licenses\ directory for full upstream LICENSE and LEGAL notices.
 
-External neural models (Kaeru Large / Medium / Small, CC-BY-SA 4.0) are NOT bundled in this installer
-and are downloaded directly from Hugging Face during setup.
+External neural model pack (Kaeru v2 / kaeru-v2-20m) is NOT bundled in this installer
+and is downloaded directly from Hugging Face during setup.
 "@ | Set-Content -Encoding UTF8 (Join-Path $Stage "NOTICE.txt")
 
 # 5. Helper scripts

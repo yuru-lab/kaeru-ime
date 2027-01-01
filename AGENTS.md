@@ -1,16 +1,16 @@
 # Repository guidelines
 
-Kaeru IME (`yuru-lab/kaeru-ime`) is a 100% local-first Japanese/bilingual AI Input Method Editor written in Rust for Linux (IBus), macOS (InputMethodKit), and Windows 11 (TSF). It combines an OS-agnostic neural conversion and prediction engine (`crates/kaeru-engine`), a resident multi-context IME controller and IPC server (`src/`), a cross-platform Tauri settings app (`apps/kaeru-settings`), thin OS-native frontends (`platforms/`), offline lexicon/graph builders (`tools/`), and the Kaeru-Bench evaluation suite (`benchmarks/kaeru_bench`).
+Kaeru IME (`yuru-lab/kaeru-ime`) is a 100% local-first Japanese/bilingual AI Input Method Editor written in Rust for Linux (IBus), macOS (InputMethodKit), and Windows 11 (TSF). It combines an OS-agnostic neural conversion and prediction engine (`crates/kaeru-engine`), a resident multi-context IME controller and IPC server (`src/`), a cross-platform Tauri settings app (`apps/kaeru-settings`), thin OS-native frontends (`platforms/`), offline lexicon builder (`tools/`), and the Kaeru-Bench evaluation suite (`benchmarks/kaeru_bench`).
 
 ## Map
-- `crates/kaeru-engine/` — OS-agnostic Pure Rust conversion/prediction engine (FSM pipeline, romaji, typo recovery, rewriters, symbols, English assist, mmap binary lexicons `.klex`/`.kgraph`, dynamic `llama.cpp` FFI, and `kaeru-engine-bench`).
+- `crates/kaeru-engine/` — OS-agnostic Pure Rust conversion/prediction engine (FSM pipeline, romaji, typo recovery, rewriters, symbols, English assist, mmap binary lexicons `.klex`, Pure Rust v2 `Explorer` + Dual-Mode `CharLm` inference, and `kaeru-engine-bench`).
 - `src/` — `kaeru-ime` CLI and resident daemon (`Session`, `IbusBridge`/`ImeController`, Linux IBus C-FFI, JSONL `ibus-stdio`, Windows Named Pipe `tsf-server`, config/history/stats persistence).
 - `apps/kaeru-settings/` — Tauri v2 + TypeScript/Vite desktop settings UI (`kaeru-settings`).
 - `platforms/linux/`, `platforms/macos/`, `platforms/windows/` — OS frontends, launchers, and installers (IBus scripts; Swift InputMethodKit bundle; standalone Rust TSF COM DLL crate `platforms/windows/kaeru-tsf` and Inno Setup scripts).
 - `data/` — BSD-3-Clause TSV dictionaries (`demo_dictionary.tsv`, `extra_dict.tsv`, `itaiji_variants.tsv`, `symbols.tsv`).
 - `tests/` — Integration tests (`protocol.rs`, `chaos_and_live_conversion.rs`) and live 19-scenario IBus E2E suite (`test_ibus_e2e.py`).
 - `scripts/` — Full test runner (`run-all-tests.sh`), benchmark CLI (`kaeru-bench`), and release packaging/model scripts (`scripts/release/`).
-- `tools/` — Offline lexicon (`build_lexicon.py`) and Micro-GraphRAG (`build_knowledge_graph.py`) builders.
+- `tools/` — Offline lexicon builder (`build_lexicon.py`).
 - `benchmarks/` — Self-contained `kaeru_bench` v1.0 suite (`dev` + `blind`, 1,668 cases) and leaderboard.
 - `docs/` — The design, kept current: start at [docs/README.md](docs/README.md). Benchmark reports live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
@@ -42,7 +42,7 @@ All commands run from the repository root unless noted. (On machines using `mise
   ```bash
   ./scripts/run-all-tests.sh
   ```
-- **Live 19-scenario IBus E2E suite (Linux; requires local GGUF model, `.klex` lexicon, `libllama.so`, and release `kaeru-ime`)**:
+- **Live 19-scenario IBus E2E suite (Linux; requires local Pure Rust v2 model pack, `.klex` lexicon, and release `kaeru-ime`)**:
   ```bash
   /usr/bin/python3 tests/test_ibus_e2e.py
   ```
@@ -51,9 +51,9 @@ All commands run from the repository root unless noted. (On machines using `mise
   cargo clippy --manifest-path platforms/windows/kaeru-tsf/Cargo.toml -- -D warnings
   cargo build --release --manifest-path platforms/windows/kaeru-tsf/Cargo.toml
   ```
-- **Engine startup check** (real libllama at `crates/kaeru-engine/llama-cpp-tag`, model and lexicon; local `.experiments/llama-build-v2` must be rebuilt at that tag):
+- **Engine startup check** (real Pure Rust v2 model pack and lexicon):
   ```bash
-  LD_LIBRARY_PATH=LIB_DIR python3 scripts/smoke-engine.py -- target/release/kaeru-ime ibus-stdio --llama-dylib LIB_DIR/libllama.so --model MODEL.gguf --lexicon-dir LEX_DIR
+  python3 scripts/smoke-engine.py -- target/release/kaeru-ime ibus-stdio --model-dir MODEL_DIR --lexicon-dir LEX_DIR
   ```
 - **Kaeru-Bench summary**:
   ```bash
@@ -66,7 +66,7 @@ All commands run from the repository root unless noted. (On machines using `mise
   - Embedded build: build `apps/kaeru-settings` first (`npm run build`), then run `cargo run -p kaeru-settings` (or `./target/release/kaeru-settings`).
   - Frontend-only dev server: `(cd apps/kaeru-settings && npm run dev)` serves `http://localhost:1420` (note: live config/history/stats calls require the Tauri backend via `npx tauri dev`).
 - **IME daemon / headless protocol**:
-  - Headless JSONL test mode without GGUF assets: `cargo run -- ibus-stdio --demo-rules`.
+  - Headless JSONL test mode without neural model assets: `cargo run -- ibus-stdio --demo-rules`.
   - Local Linux/macOS system install: `./kaeru.sh install` (Windows: `.\kaeru.ps1 installer -Run`).
 - **Taking screenshots**: `<Confirm preferred command/tool for capturing Kaeru Settings and IME popup screenshots; no automated screenshot script is currently checked in (docs/images/settings-{light,dark}.png exist as static assets). Without an automated capture command, UI proposals describe screens in words and mark them unverified.>`
 
@@ -107,8 +107,8 @@ All commands run from the repository root unless noted. (On machines using `mise
   - `rust-linux` (`ubuntu-latest`): `apps/kaeru-settings` `npm ci && npm run build`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`.
   - `rust-windows` (`windows-latest`): frontend build, `cargo test --workspace --lib`, workspace and `platforms/windows/kaeru-tsf` clippy `-D warnings`, release builds.
   - `rust-macos` (`macos-latest`): frontend build, `cargo test --workspace --lib`, release build.
-  - `engine-smoke` (`ubuntu-latest`): builds llama.cpp at `crates/kaeru-engine/llama-cpp-tag`, downloads the model and lexicon, and runs `scripts/smoke-engine.py` (the engine must convert).
+  - `engine-smoke` (`ubuntu-latest`): downloads the pinned Pure Rust v2 model pack and lexicon and runs `scripts/smoke-engine.py` (the engine must convert).
   - Branch protection rules on `main`: `<confirm which status checks are required in GitHub settings>`.
 - **Local verification before merge**: run `./scripts/run-all-tests.sh` (or the individual frontend/test/clippy commands) and verify locally with `./kaeru.sh install` where OS-level IME behavior changes.
-- **Release**: triggered manually by the owner via `.github/workflows/release.yml` (`workflow_dispatch` with the Cargo `version` and required `lexicon_url`), which builds `llama.cpp`, packages and smoke-tests Linux (`.deb`, `.tar.gz`), macOS (`KaeruIME.app` `.tar.gz`), and Windows (Setup `.exe`, `.zip`), and publishes `v<version>` to GitHub Releases only after [release verification](docs/models/release-quality.md) passes for all three platforms.
+- **Release**: triggered manually by the owner via `.github/workflows/release.yml` (`workflow_dispatch` with the Cargo `version` and required `lexicon_url`), which packages and smoke-tests Linux (`.deb`, `.tar.gz`), macOS (`KaeruIME.app` `.tar.gz`), and Windows (Setup `.exe`, `.zip`), and publishes `v<version>` to GitHub Releases only after [release verification](docs/models/release-quality.md) passes for all three platforms.
 - **Post-release verification**: `<confirm release verification checklist, e.g., Homebrew cask update via scripts/release/generate-homebrew-cask.sh and clean-install checks>`.

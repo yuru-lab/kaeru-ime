@@ -129,7 +129,7 @@ if ($Hashes.Count -ne $Files.Count -or ($Hashes -notmatch '^[0-9A-F]{64}$')) {
     throw "Missing installation hashes. Check all three Kaeru binaries and retry."
 }
 $WorkerHome = Join-Path $Updater $Version
-$Worker = Join-Path $WorkerHome "worker.exe"
+$Worker = Join-Path $WorkerHome "kaeru-updater.exe"
 foreach ($Folder in $Updater,$WorkerHome) {
     if (-not (Test-Path -LiteralPath $Folder)) { New-Item -ItemType Directory -Path $Folder | Out-Null }
     Assert-Protected $Folder

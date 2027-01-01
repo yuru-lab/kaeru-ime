@@ -14,12 +14,12 @@ python3 -m unittest tests/test_check_macos_min.py
 echo "[3/4] Running release build check..."
 cargo build --release --workspace
 
-if { [[ -f "$ROOT/models/kaeru-large-Q5_K_M.gguf" ]] \
-    || [[ -f "$ROOT/.experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf" ]]; } \
-  && [[ -f "$ROOT/.experiments/v2-assets/lexicon/kanji_readings.klex" ]] \
-  && { [[ -f "$ROOT/.experiments/llama-build-v2/bin/libllama.so" ]] || [[ -f "$ROOT/.experiments/llama-build/bin/libllama.so" ]]; }; then
-  echo "[4/4] Running 19-scenario Mozc-free E2E suite (IBus + kaeru-engine + libllama.so)..."
-  /usr/bin/python3 tests/test_ibus_e2e.py
+MODEL_DIR="${KAERU_MODEL_DIR:-$ROOT/models/kaeru-v2-20m}"
+LEX_DIR="${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}"
+if [[ -f "$MODEL_DIR/explorer.k3" && -f "$MODEL_DIR/charlm.kclm" ]] \
+  && [[ -f "$LEX_DIR/kanji_readings.klex" ]]; then
+  echo "[4/4] Running 19-scenario Mozc-free E2E suite (IBus + Pure Rust v2 kaeru-engine)..."
+  KAERU_MODEL_DIR="$MODEL_DIR" KAERU_LEXICON_DIR="$LEX_DIR" /usr/bin/python3 tests/test_ibus_e2e.py
 else
-  echo "[4/4] Skipping live IBus E2E suite (local model, lexicon, or libllama.so not found)."
+  echo "[4/4] Skipping live IBus E2E suite (local Pure Rust v2 model or lexicon not found)."
 fi

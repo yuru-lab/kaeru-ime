@@ -7,8 +7,8 @@ $env:PSModulePath = "$PSHOME\Modules"
 $InstallDir = $PSScriptRoot
 $DllPath = Join-Path $InstallDir "kaeru_tsf.dll"
 $ModelDir = Join-Path $InstallDir "models"
-$ModelDst = Join-Path $ModelDir "kaeru-large-Q5_K_M.gguf"
-$LegacyModel = Join-Path $env:LOCALAPPDATA "KaeruIME\models\kaeru-large-Q5_K_M.gguf"
+$ModelDstDir = Join-Path $ModelDir "kaeru-v2-20m"
+$UserModelDir = Join-Path $env:LOCALAPPDATA "KaeruIME\models\kaeru-v2-20m"
 
 # 1. Grant Read+Execute to ALL APPLICATION PACKAGES (S-1-15-2-1), LPAC (S-1-15-2-2: SearchHost/StartMenu), & Users (S-1-5-32-545)
 #    so Windows 11 AppContainer / LPAC apps (Notepad, Edge, Search, StartMenu, Settings) can load kaeru_tsf.dll!
@@ -40,15 +40,16 @@ try {
     }
 } catch {}
 
-# 4. Ensure default Kaeru Large (CC-BY-SA 4.0) model is present (reuse existing or download from Hugging Face)
+# 4. Ensure official Kaeru v2 (kaeru-v2-20m) neural pack is present (reuse existing or download from Hugging Face)
 New-Item -ItemType Directory -Force -Path $ModelDir | Out-Null
-if (-not (Test-Path $ModelDst)) {
-    if (Test-Path $LegacyModel) {
-        Copy-Item -Force $LegacyModel $ModelDst
+if (-not ((Test-Path (Join-Path $ModelDstDir "explorer.k3")) -and (Test-Path (Join-Path $ModelDstDir "charlm.kclm")))) {
+    if ((Test-Path (Join-Path $UserModelDir "explorer.k3")) -and (Test-Path (Join-Path $UserModelDir "charlm.kclm"))) {
+        New-Item -ItemType Directory -Force -Path $ModelDstDir | Out-Null
+        Copy-Item -Force (Join-Path $UserModelDir "*") $ModelDstDir
     } else {
         $DlScript = Join-Path $InstallDir "download-model.ps1"
         if (Test-Path $DlScript) {
-            & $DlScript -Tier large -Dest $ModelDst
+            & $DlScript -DestDir $ModelDstDir
         }
     }
 }

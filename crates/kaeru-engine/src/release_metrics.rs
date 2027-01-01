@@ -19,8 +19,7 @@ struct Inference {
     neural_chunk: bool,
 }
 
-// Both the primary model and the optional rescorer return to the FSM's thread.
-// Never access this from llama.cpp's abort callback, which can run on a worker.
+// Both Explorer and CharLM run deterministically on the calling thread.
 thread_local! {
     static CURRENT: Cell<Option<Inference>> = const { Cell::new(None) };
 }
@@ -51,35 +50,13 @@ fn update(record: impl FnOnce(&mut Inference)) {
     }
 }
 
-// Count only the first prompt. Rescoring within a search is not cross-edit reuse.
-pub(crate) fn record_prefix(tokens: usize, reused: usize) {
+pub(crate) fn record_neural_decode(calls: usize, ms: f64) {
     update(|inference| {
-        if inference.first_prefix_tokens == 0 {
-            inference.first_prefix_tokens = tokens;
-            inference.reused_tokens = reused;
-        }
+        inference.decode_calls += calls.max(1);
+        inference.decode_ms += ms;
+        inference.max_decode_ms = inference.max_decode_ms.max(ms);
+        inference.min_cpu_threads = Some(1);
     });
-}
-
-pub(crate) fn measure_decode(threads: Option<i32>, run: impl FnOnce() -> i32) -> i32 {
-    let start = enabled().then(Instant::now);
-    let rc = run();
-    update(|inference| {
-        if let Some(start) = start {
-            let ms = start.elapsed().as_secs_f64() * 1000.;
-            inference.decode_ms += ms;
-            inference.max_decode_ms = inference.max_decode_ms.max(ms);
-            if let Some(n) = threads {
-                inference.min_cpu_threads = Some(inference.min_cpu_threads.unwrap_or(n).min(n));
-            }
-        }
-        if rc == 0 {
-            inference.decode_calls += 1;
-        } else {
-            inference.failed = true;
-        }
-    });
-    rc
 }
 
 pub(crate) fn record_failure() {
@@ -92,12 +69,17 @@ pub(crate) fn record_deadline(deadline: Option<Instant>) {
     });
 }
 
-// The assembled source is "cursor_beam_chunked" even when every chunk fell back.
+// The assembled source is "neural_chunked" even when every chunk fell back.
 pub(crate) fn record_chunks(chunks: &[Vec<CandidateItem>]) {
     update(|inference| {
-        inference.neural_chunk |= chunks
-            .iter()
-            .any(|chunk| chunk.first().is_some_and(|c| c.source == "cursor_beam"));
+        inference.neural_chunk |= chunks.iter().any(|chunk| {
+            chunk.first().is_some_and(|c| {
+                matches!(
+                    c.source.as_str(),
+                    "neural_beam" | "neural_fast" | "cursor_beam"
+                )
+            })
+        });
     });
 }
 
@@ -143,13 +125,12 @@ fn measure_into(
     let neural = candidates
         .iter()
         .any(|candidate| match candidate.source.as_str() {
-            "cursor_beam"
+            "neural_beam"
+            | "neural_fast"
+            | "cursor_beam"
             | "kaeru_neural_typo"
-            | "neural_lattice"
-            | "raw_greedy"
-            | "hybrid_verified_draft"
-            | "hybrid_typo_draft" => true,
-            "cursor_beam_chunked" => inference.neural_chunk,
+            | "neural_lattice" => true,
+            "neural_chunked" | "cursor_beam_chunked" => inference.neural_chunk,
             _ => false,
         });
     // Keep typed text, candidates, context and error strings out of release logs.
@@ -193,7 +174,7 @@ mod tests {
                     reading_verified: true,
                 })
                 .collect(),
-            mode: DecoderMode::ReadingCursorBeam,
+            mode: DecoderMode::NeuralBeam,
             elapsed_us: 0,
             hallucination_blocked: 0,
             confidence: 0.,
@@ -212,14 +193,12 @@ mod tests {
     fn partial_success_retains_earlier_failures_and_timeouts() {
         let mut output = Vec::new();
         let result = measure_into(Some(&mut output), false, 200, || {
-            measure_decode(Some(4), || 0);
-            record_prefix(9, 4);
-            record_prefix(12, 11);
-            measure_decode(Some(2), || -1);
+            record_neural_decode(1, 5.0);
+            record_failure();
             record_deadline(Some(Instant::now()));
-            measure_decode(Some(4), || 0);
+            record_neural_decode(1, 3.0);
             record_deadline(Some(Instant::now() + Duration::from_secs(60)));
-            Ok(conversion(&["lexicon_exact", "cursor_beam"]))
+            Ok(conversion(&["lexicon_exact", "neural_beam"]))
         })
         .unwrap();
         assert_eq!(result.candidates[0].text, "PRIVATE");
@@ -228,8 +207,6 @@ mod tests {
         assert_eq!(metric["intent"], "full");
         assert_eq!(metric["budget_ms"], 200);
         assert_eq!(metric["decode_calls"], 2);
-        assert_eq!(metric["first_prefix_tokens"], 9);
-        assert_eq!(metric["reused_tokens"], 4);
         assert_eq!(metric["inference_failed"], true);
         assert_eq!(metric["deadline_exceeded"], true);
         assert_eq!(metric["has_neural_candidate"], true);
@@ -240,7 +217,7 @@ mod tests {
     #[test]
     fn automatic_partial_result_is_rejected_even_without_logging() {
         let result = measure_into(None::<Vec<u8>>, true, 500, || {
-            measure_decode(Some(2), || -1);
+            record_failure();
             Ok(conversion(&["literal"]))
         });
         assert!(
@@ -253,7 +230,7 @@ mod tests {
     fn failed_request_does_not_leak_into_next_conversion() {
         let mut output = Vec::new();
         let result = measure_into(Some(&mut output), false, 100, || {
-            measure_decode(Some(4), || 0);
+            record_neural_decode(1, 4.0);
             record_failure();
             record_deadline(Some(Instant::now()));
             Err("PRIVATE".into())
@@ -277,15 +254,15 @@ mod tests {
 
     #[test]
     fn chunked_fallback_alone_is_not_neural_evidence() {
-        for (source, neural) in [("cursor_beam", true), ("lexicon_lattice", false)] {
+        for (source, neural) in [("neural_beam", true), ("lexicon_lattice", false)] {
             let mut output = Vec::new();
             measure_into(Some(&mut output), false, 100, || {
-                measure_decode(Some(4), || 0);
+                record_neural_decode(1, 2.0);
                 record_chunks(&[
                     conversion(&["literal"]).candidates,
                     conversion(&[source]).candidates,
                 ]);
-                Ok(conversion(&["cursor_beam_chunked"]))
+                Ok(conversion(&["neural_chunked"]))
             })
             .unwrap();
             let metric = parse(output);

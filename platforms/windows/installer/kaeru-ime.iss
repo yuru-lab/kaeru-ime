@@ -1,10 +1,10 @@
 ; Kaeru IME Official Windows 11 Setup Script (Inno Setup 6)
-; Produces a standard, single-file GUI installer (`KaeruIME-Setup-0.3.6-x64.exe`)
+; Produces a standard, single-file GUI installer (`KaeruIME-Setup-0.4.0-x64.exe`)
 ; with Japanese/English wizard UI, Windows "Apps & Features" uninstall integration,
 ; TSF registration, Win+Space setup, and automatic Hugging Face model download.
 
 #ifndef AppVersion
-  #define AppVersion "0.3.6"
+  #define AppVersion "0.4.0"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\..\dist\inno-stage"
@@ -55,8 +55,8 @@ japanese.BackupFailed=以前のフォルダを退避できません。C:\Program
 english.BackupFailed=Cannot preserve the previous folder. Close apps using C:\ProgramData\KaeruIME and retry.
 japanese.FilesBusy=Kaeru IME のファイルを置き換えられません。入力を確定し、Kaeru と使用中のアプリを閉じて再試行してください。
 english.FilesBusy=Cannot replace Kaeru files. Finish input, close Kaeru and affected apps, then retry.
-japanese.PostInstallStatus=TSF IME の登録および AI モデル (Kaeru Large / kaeru-large, CC-BY-SA 4.0) のセットアップを実行しています...
-english.PostInstallStatus=Registering Windows TSF IME and setting up neural model (kaeru-large, CC-BY-SA 4.0)...
+japanese.PostInstallStatus=TSF IME の登録および Kaeru v2 モデル (kaeru-v2-20m) のセットアップを実行しています...
+english.PostInstallStatus=Registering Windows TSF IME and setting up Kaeru v2 model (kaeru-v2-20m)...
 japanese.SettingsShortcut=Kaeru IME 設定
 english.SettingsShortcut=Kaeru IME Settings
 japanese.UninstallShortcut=Kaeru IME をアンインストール
@@ -64,18 +64,22 @@ english.UninstallShortcut=Uninstall Kaeru IME
 japanese.LaunchSettings=Kaeru IME 設定を開く
 english.LaunchSettings=Open Kaeru IME Settings
 
+[InstallDelete]
+; Remove legacy native inference DLLs and deprecated knowledge graph left over from pre-v0.4.0 installations
+Type: files; Name: "{app}\llama.dll"
+Type: files; Name: "{app}\ggml*.dll"
+Type: files; Name: "{app}\lexicon\knowledge.kgraph"
+
 [Files]
-; Core binaries & runtime DLLs (BSD-3-Clause / MIT)
+; Core Pure Rust binaries & TSF COM DLL (BSD-3-Clause)
 Source: "{#StageDir}\kaeru-ime.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\kaeru_tsf.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\kaeru-settings.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\llama.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\ggml*.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Runtime TSV data tables (BSD-3-Clause)
 Source: "{#StageDir}\data\*"; DestDir: "{app}\data"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; Permissive lexicon & Micro-GraphRAG pack (Apache-2.0 / ODC-By 1.0 / MIT)
+; Permissive lexicon pack (Apache-2.0 / MIT)
 Source: "{#StageDir}\lexicon\*"; DestDir: "{app}\lexicon"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 ; Full upstream LICENSE & LEGAL notices

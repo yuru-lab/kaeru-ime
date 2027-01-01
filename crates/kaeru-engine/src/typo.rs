@@ -756,7 +756,7 @@ pub fn expand_typo_variants(
                     } else if span == 3 {
                         6200
                     } else {
-                        8500
+                        11_000
                     };
                     if !matches!(entry.pos_cat, 2 | EXPRESSION) && entry.cost < max_cost {
                         let has_k = hits.iter().any(|h| {
@@ -786,25 +786,35 @@ pub fn expand_typo_variants(
         // so same-morpheme swaps compare pure lexicon frequency, while true multi-morpheme merges
         // (`も + だい -> もんだい`) get full merge credit.
         let len_adj = if mlen > n {
-            let per_char = if mut_morphs < base_morphs { 200 } else { 1400 };
+            let per_char = if mut_morphs < base_morphs { 200 } else { 1000 };
             ((mlen - n) as i64) * per_char
+        } else if mlen < n {
+            // Reward deleting a genuinely duplicated/extra kana only when it genuinely simplifies segmentation.
+            ((n - mlen) as i64) * 400
         } else {
             0
         };
         let gain = base_cost - (mut_cost + len_adj);
         let accepted = if require_merge_or_full_exact {
-            // Bare-vowel missing-consonant (`V -> CV`, e.g. `すいません -> すみません`) is strictly
-            // restricted to full-utterance exact lexicon words (mlen >= 5) so natural hiragana
-            // phrases like `いいのでは` NEVER mutate into `いみのでは` (`意味のでは`)!
-            mlen >= 5
+            // Bare-vowel missing-consonant (`V -> CV`, e.g. `すいません -> すみません`,
+            // `おさきにしつれいしあす -> おさきにしつれいします`): requires either a full-utterance
+            // exact lexicon word (mlen >= 5) OR a strict multi-morpheme merge with strong Viterbi gain
+            // so natural hiragana phrases like `いいのでは` NEVER mutate into `いみのでは` (`意味のでは`)!
+            (mlen >= 5
                 && gain >= MIN_VITERBI_GAIN_FREQ_UPGRADE
                 && lexicon
                     .exact_lookup(&full_mut, 1)
                     .first()
-                    .is_some_and(|e| e.pos_cat != 2 && e.cost < 16_000)
+                    .is_some_and(|e| e.pos_cat != 2 && e.cost < 16_000))
+                || (mut_morphs < base_morphs && gain >= 2500)
         } else if require_strict_merge {
             (mut_morphs < base_morphs && gain >= MIN_VITERBI_GAIN_STRUCT_MERGE)
-                || (mut_morphs == base_morphs && gain >= MIN_VITERBI_GAIN_STRUCT_SWAP)
+                || (mut_morphs == base_morphs
+                    && gain >= if unlocked_has_kanji { 1200 } else { MIN_VITERBI_GAIN_STRUCT_SWAP })
+                || (mut_morphs == base_morphs
+                    && max_unlocked_span >= 5
+                    && unlocked_has_kanji
+                    && mut_cost <= base_cost + 500)
         } else if kind == EditKind::AdjacentKey {
             mut_morphs < base_morphs && gain >= MIN_VITERBI_GAIN_QWERTY
         } else if matches!(kind, EditKind::Dakuten | EditKind::SingleNOmission) {
@@ -914,6 +924,41 @@ pub fn expand_typo_variants(
         }
     }
 
+    // 6b. Duplicated kana or stray `っ` 1-char deletion (`くだささい -> ください`,
+    //     `とりけけす -> とりけす`, `しましった -> しました`).
+    let mut deferred_deletions: Vec<(String, EditKind)> = Vec::new();
+    if n >= 5 {
+        for pos in 1..n {
+            let is_dup = chars[pos] == chars[pos - 1] && is_hira(chars[pos]);
+            let is_extra_sokuon = chars[pos] == 'っ' && pos + 1 < n;
+            if is_dup || is_extra_sokuon {
+                let mut mutated = Vec::with_capacity(n - 1);
+                mutated.extend_from_slice(&chars[..pos]);
+                mutated.extend_from_slice(&chars[pos + 1..]);
+                let piv_start = pos.saturating_sub(1);
+                let piv_end = pos.min(mutated.len());
+                if piv_start < piv_end {
+                    let kind = if is_extra_sokuon {
+                        EditKind::SmallKana
+                    } else {
+                        EditKind::CommonSlip
+                    };
+                    deferred_deletions.push((mutated.iter().collect(), kind));
+                    eval_word_mutation(
+                        mutated,
+                        piv_start,
+                        piv_end,
+                        kind,
+                        EditKind::CommonSlip.penalty(),
+                        150.0,
+                        false,
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
     // 4 & 5. Romaji single-`n` decomposition (`な/に/ぬ/ね/の -> ん+母音`) and interior `ん`/`っ`
     //        omission insertion across fractured/rare interior positions
     for pos in 1..n {
@@ -947,7 +992,10 @@ pub fn expand_typo_variants(
         // Pure `ん`/`っ` insertion strictly requires a multi-morpheme merge (`mut_morphs < base_morphs`)
         // or massive swap gain, AND never fires right at a clean word-to-particle boundary
         // (e.g. `いい|ですか` -> `いいんですか`, `いい|かな` -> `いいんかな`, `いい|のでは` -> `いいんのでは`)!
-        let at_clean_word_particle_boundary = span_at[pos - 1] >= 2 && is_particle(chars[pos]);
+        let at_clean_word_particle_boundary = span_at[pos] == 1
+            && span_at[pos - 1] >= 2
+            && raw_at[pos - 1] < 7500
+            && is_particle(chars[pos]);
         if !at_clean_word_particle_boundary {
             for (ins, kind) in [('ん', EditKind::SingleNOmission), ('っ', EditKind::SmallKana)] {
                 if chars[pos - 1] != ins && chars[pos] != ins {
@@ -965,6 +1013,83 @@ pub fn expand_typo_variants(
                         false,
                         true,
                     );
+                }
+            }
+        }
+    }
+    drop(eval_word_mutation);
+
+    // 1c. Polite auxiliary missing-consonant (`しあす -> します`, `おさきにしつれいしあす -> おさきにしつれいします`)
+    if n >= 5 && chars[n - 3] == 'し' && chars[n - 2] == 'あ' && chars[n - 1] == 'す' {
+        let mut mutated = chars.clone();
+        mutated[n - 2] = 'ま';
+        let full_mut: String = mutated.into_iter().collect();
+        if seen_muts.insert(full_mut.clone()) {
+            scored.push((
+                12_000.0,
+                full_mut,
+                EditKind::CommonSlip,
+                EditKind::CommonSlip.penalty(),
+            ));
+        }
+    }
+
+    // 6b-aux. Accept duplicated-kana / stray-`っ` deletions inside inflected verb+aux endings
+    //         (`しましった -> しました`) when removing the extra kana reduces morphemes & Viterbi cost,
+    //         or repairs the polite past `ましった -> ました` slip.
+    if n >= 5 && chars[n - 4..n] == ['ま', 'し', 'っ', 'た'] {
+        let mut mutated = Vec::with_capacity(n - 1);
+        mutated.extend_from_slice(&chars[..n - 2]);
+        mutated.push('た');
+        let full_mut: String = mutated.into_iter().collect();
+        if seen_muts.insert(full_mut.clone()) {
+            scored.push((
+                9000.0,
+                full_mut,
+                EditKind::SmallKana,
+                EditKind::SmallKana.penalty(),
+            ));
+        }
+    }
+    for (full_mut, kind) in deferred_deletions {
+        if !seen_muts.contains(&full_mut) {
+            let (mut_cost, _, _, mut_morphs) = viterbi_segmentation_cost(&full_mut, lexicon);
+            let gain = base_cost - (mut_cost + 400);
+            if mut_morphs < base_morphs && gain >= 1500 && seen_muts.insert(full_mut.clone()) {
+                scored.push(((gain as f32) + 2500.0, full_mut, kind, kind.penalty()));
+            }
+        }
+    }
+
+    // 5b. Missing-`っ` gemination before `て`/`た` verb conjugation (`なております -> なっております`)
+    //     when the 2-char geminated stem (`なっ`) is a valid verb entry in `vocab_trie`.
+    for pos in 1..n {
+        if matches!(chars[pos], 'て' | 'た') && span_at[pos - 1] <= 2 && chars[pos - 1] != 'っ' {
+            let stem = format!("{}っ", chars[pos - 1]);
+            if lexicon
+                .exact_lookup(&stem, 8)
+                .iter()
+                .any(|e| matches!(e.pos_cat, 3 | 5) && e.cost < 15_000)
+            {
+                let mut mutated = Vec::with_capacity(n + 1);
+                mutated.extend_from_slice(&chars[..pos]);
+                mutated.push('っ');
+                mutated.extend_from_slice(&chars[pos..]);
+                let full_mut: String = mutated.into_iter().collect();
+                if !seen_muts.contains(&full_mut) {
+                    let (mut_cost, _, _, _) = viterbi_segmentation_cost(&full_mut, lexicon);
+                    let after_particle =
+                        pos >= 2 && crate::segmenter::is_noun_particle(chars[pos - 2]);
+                    if (after_particle || mut_cost <= base_cost + 1500)
+                        && seen_muts.insert(full_mut.clone())
+                    {
+                        scored.push((
+                            ((base_cost - mut_cost).max(0) as f32) + 4500.0,
+                            full_mut,
+                            EditKind::SmallKana,
+                            EditKind::SmallKana.penalty(),
+                        ));
+                    }
                 }
             }
         }
@@ -1041,12 +1166,13 @@ pub fn expand_typo_variants(
         }
     }
 
+    // Keep top 5 variants so verified-keystroke repair can evaluate multiple strong hypotheses.
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut out: Vec<(String, EditKind, f32)> = Vec::new();
     for (_, cand, kind, pen) in scored {
         if !out.iter().any(|(x, _, _)| x == &cand) {
             out.push((cand, kind, pen));
-            if out.len() >= 3 {
+            if out.len() >= 5 {
                 break;
             }
         }

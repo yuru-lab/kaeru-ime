@@ -247,7 +247,7 @@ def extract_kanji_and_vocab(
             pcat = {"verb": 3, "expression": 10}.get(category, 2 if category in proper_categories else 1)
             # Conflict-safe cost: avoid hijacking everyday common words on short ambiguous readings
             # (e.g. かのう->可能 vs 叶, かえる->帰る vs Kaeru, ほたる->蛍 vs ホタル), while still keeping
-            # the entry comfortably inside VocabTrie (<9000) so Micro-GraphRAG can promote it in context!
+            # the entry comfortably inside VocabTrie (<9000) so contextual neural scoring can promote it!
             existing = vocab.get(reading)
             existing_min = min(
                 (v[0] for s, v in existing.items() if s != surface),

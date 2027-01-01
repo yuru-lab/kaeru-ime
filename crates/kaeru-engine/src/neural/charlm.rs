@@ -607,6 +607,82 @@ impl CharLm {
         self.vocab.get(&c).copied().unwrap_or(UNK_ID)
     }
 
+    #[inline]
+    pub fn vocab_id(&self, c: char) -> Option<usize> {
+        self.vocab.get(&c).copied()
+    }
+
+    /// Score candidates with Mode 1 and return `(total_logp, min_char_logp)` per candidate.
+    pub fn score_candidates_with_min_char_gated(
+        &self,
+        left_context: &str,
+        candidates: &[&str],
+        gate: &InferenceGate,
+    ) -> Result<Vec<(f64, f32)>, NeuralError> {
+        gate.check()?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sess = self.new_session_gated(left_context, gate)?;
+        let mut paths: Vec<Vec<(usize, usize)>> = Vec::with_capacity(candidates.len());
+        let mut parents: Vec<usize> = Vec::new();
+        for cand in candidates {
+            let mut cur = sess.root_node();
+            let mut steps = Vec::new();
+            for ch in cand.chars() {
+                let tok = self.id(ch);
+                parents.push(cur);
+                steps.push((cur, tok));
+                cur = sess.ensure_child(cur, tok);
+            }
+            paths.push(steps);
+        }
+        if !parents.is_empty() {
+            sess.ensure_log_probs_gated(&parents, gate)?;
+        }
+        let mut out = Vec::with_capacity(candidates.len());
+        let base_steps = paths.first();
+        for (ci, steps) in paths.iter().enumerate() {
+            let lcp = if ci > 0 {
+                base_steps.map_or(0, |base| {
+                    base.iter()
+                        .zip(steps.iter())
+                        .take_while(|(a, b)| a.1 == b.1)
+                        .count()
+                })
+            } else {
+                0
+            };
+            let skip_bos_first = left_context.is_empty() && steps.len() > 1;
+            let eval_start = if ci > 0 && lcp < steps.len() {
+                lcp.max(usize::from(skip_bos_first))
+            } else {
+                usize::from(skip_bos_first)
+            };
+            let mut sum = 0.0_f64;
+            let mut min_lp: Option<f32> = None;
+            for (idx, &(p, tok)) in steps.iter().enumerate() {
+                let lp = sess.log_prob(p, tok);
+                sum += lp;
+                if idx >= eval_start {
+                    let lp32 = lp as f32;
+                    min_lp = Some(match min_lp {
+                        Some(cur) => cur.min(lp32),
+                        None => lp32,
+                    });
+                }
+            }
+            let min_lp = min_lp.unwrap_or(0.0);
+            if !sum.is_finite() || !min_lp.is_finite() {
+                return Err(NeuralError::Model(
+                    "CharLM produced a non-finite candidate score".into(),
+                ));
+            }
+            out.push((sum, min_lp));
+        }
+        Ok(out)
+    }
+
     pub fn encode(&self, text: &str) -> Vec<usize> {
         text.chars().map(|c| self.id(c)).collect()
     }

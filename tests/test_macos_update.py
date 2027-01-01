@@ -274,16 +274,16 @@ class SwitchTests(unittest.TestCase):
         archive = self.stage / "target" / mac.PACKAGE
         prefix = f"{mac.BASE}/{mac.IME}/Contents/Frameworks/"
         with tarfile.open(archive, "w:gz") as tar:
-            tar.addfile(tarfile.TarInfo(prefix + "libllama.1.0.dylib"))
-            for name, target in (("libllama.dylib", "libllama.1.dylib"),
-                                 ("libllama.1.dylib", "libllama.1.0.dylib")):
+            tar.addfile(tarfile.TarInfo(prefix + "libhelper.1.0.dylib"))
+            for name, target in (("libhelper.dylib", "libhelper.1.dylib"),
+                                 ("libhelper.1.dylib", "libhelper.1.0.dylib")):
                 link = tarfile.TarInfo(prefix + name)
                 link.type = tarfile.SYMTYPE
                 link.linkname = target
                 tar.addfile(link)
         tree = mac.unpack(archive, self.stage)
         framework = tree / "Contents/Frameworks"
-        self.assertEqual((framework / "libllama.dylib").resolve(strict=True), (framework / "libllama.1.0.dylib").resolve(strict=True))
+        self.assertEqual((framework / "libhelper.dylib").resolve(strict=True), (framework / "libhelper.1.0.dylib").resolve(strict=True))
 
     def test_link_sidecar_cannot_create_a_regular_file_before_linking(self):
         archive = self.stage / "target" / mac.PACKAGE
@@ -309,7 +309,7 @@ class SwitchTests(unittest.TestCase):
     def test_framework_link_cannot_leave_frameworks(self):
         archive = self.stage / "target" / mac.PACKAGE
         with tarfile.open(archive, "w:gz") as tar:
-            link = tarfile.TarInfo(f"{mac.BASE}/{mac.IME}/Contents/Frameworks/libllama.dylib")
+            link = tarfile.TarInfo(f"{mac.BASE}/{mac.IME}/Contents/Frameworks/libhelper.dylib")
             link.type = tarfile.SYMTYPE
             link.linkname = "../elsewhere.dylib"
             tar.addfile(link)
@@ -463,7 +463,7 @@ class SwitchTests(unittest.TestCase):
 
 
 class ProbeCommandTests(unittest.TestCase):
-    def test_selects_legacy_pure_rust_v2_or_lexical_bridge(self):
+    def test_selects_pure_rust_v2_or_lexical_fallback_and_rejects_legacy_dylibs(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)
             ime = home / "Library/Input Methods" / mac.IME
@@ -477,18 +477,23 @@ class ProbeCommandTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "lexicon"):
                 mac.probe_command(ime, home, "0.4.0")
 
-            # Valid KRUVOC01 lexicon: legacy < 0.4.0 without libllama.dylib fails closed.
+            # Valid KRUVOC01 lexicon: pre-v0.4.0 versions fail closed.
             (lex / "vocab_trie.klex").write_bytes(b"KRUVOC01payload")
-            with self.assertRaisesRegex(RuntimeError, "libllama"):
-                mac.probe_command(ime, home, "0.3.7")
+            with self.assertRaisesRegex(RuntimeError, "pre-v0.4.0"):
+                mac.probe_command(ime, home, "0.3.9")
 
-            # Orphan libggml without libllama.dylib fails closed even on 0.4.0.
+            # Legacy native dylibs (including dangling symlinks) fail closed on 0.4.0.
             fw = ime / "Contents/Frameworks"
             fw.mkdir(parents=True)
-            (fw / "libggml.0.dylib").write_bytes(b"ggml")
-            with self.assertRaisesRegex(RuntimeError, "libggml"):
+            for name in ("libllama.dylib", "libggml.0.dylib"):
+                (fw / name).write_bytes(b"dylib")
+                with self.assertRaisesRegex(RuntimeError, "legacy native inference dylib"):
+                    mac.probe_command(ime, home, "0.4.0")
+                (fw / name).unlink()
+            (fw / "libllama.dylib").symlink_to("missing.dylib")
+            with self.assertRaisesRegex(RuntimeError, "legacy native inference dylib"):
                 mac.probe_command(ime, home, "0.4.0")
-            (fw / "libggml.0.dylib").unlink()
+            (fw / "libllama.dylib").unlink()
 
             # Partial kaeru-v2-20m (only explorer.k3) falls back to lexical-only probe.
             v2_dir = home / "Library/Application Support/kaeru-ime/models/kaeru-v2-20m"
@@ -497,7 +502,6 @@ class ProbeCommandTests(unittest.TestCase):
             cmd, lexical_only = mac.probe_command(ime, home, "0.4.0")
             self.assertTrue(lexical_only)
             self.assertIn("--demo-rules", cmd)
-            self.assertNotIn("--llama-dylib", cmd)
 
             # Complete kaeru-v2-20m runs --model-dir neural probe.
             (v2_dir / "charlm.kclm").write_bytes(b"c")
@@ -505,17 +509,3 @@ class ProbeCommandTests(unittest.TestCase):
             self.assertFalse(lexical_only)
             self.assertIn("--model-dir", cmd)
             self.assertIn(v2_dir, cmd)
-
-            # Dangling libllama.dylib symlink does not fall through to Pure Rust v2.
-            (fw / "libllama.dylib").symlink_to("missing.dylib")
-            cmd, lexical_only = mac.probe_command(ime, home, "0.4.0")
-            self.assertFalse(lexical_only)
-            self.assertIn("--llama-dylib", cmd)
-            (fw / "libllama.dylib").unlink()
-
-            # Legacy bundle with libllama.dylib keeps the exact legacy llama.cpp probe.
-            (fw / "libllama.dylib").write_bytes(b"dylib")
-            cmd, lexical_only = mac.probe_command(ime, home, "0.3.6")
-            self.assertFalse(lexical_only)
-            self.assertIn("--llama-dylib", cmd)
-            self.assertNotIn("--model-dir", cmd)

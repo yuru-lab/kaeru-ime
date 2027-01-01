@@ -311,17 +311,14 @@ fn manifest(file: &mut File) -> io::Result<Tree> {
             return Err(invalid());
         }
     }
-    let has_llama = matches!(
-        tree.get(Path::new("lib/libllama.so")),
-        Some(Member::File { .. } | Member::Link(_))
-    );
-    let has_ggml = tree.keys().any(|p| {
+    let has_legacy_native = tree.keys().any(|p| {
         p.parent() == Some(Path::new("lib"))
             && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with("libggml") && (n.ends_with(".so") || n.contains(".so."))
+                (n.starts_with("libllama") || n.starts_with("libggml"))
+                    && (n.ends_with(".so") || n.contains(".so."))
             })
     });
-    if has_ggml && !has_llama {
+    if has_legacy_native {
         return Err(invalid());
     }
     Ok(tree)

@@ -1,75 +1,29 @@
 //! End-to-end tests for `ConversionPipelineFsm`, `CandidatePool`, and `ConversionTrace`.
 use kaeru_engine::{
-    romaji::roman_to_kana, CandidateLayer, ConversionEngine, ConvertRequest, DecoderMode,
-    EngineConfig, EnglishAssist, KanjiReadingsTable, KnowledgeGraph, LlamaConfig, LlamaRuntime,
-    PersonalIndex, PipelineStage, PromptFormat, VocabTrie,
+    romaji::roman_to_kana, CandidateLayer, ConversionEngine, ConvertRequest, EngineConfig,
+    EnglishAssist, KanjiReadingsTable, NeuralAssets, NeuralEngine, NeuralLexicons, PersonalIndex,
+    PipelineStage, VocabTrie,
 };
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 
-const ZENZ: &str = ".experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf";
-
-fn try_load_real_engine(model: &str) -> Option<ConversionEngine<VocabTrie>> {
-    try_load_with_sequences(model, 6)
-}
-
-fn try_load_with_sequences(model: &str, n_seq_max: u32) -> Option<ConversionEngine<VocabTrie>> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dylib_candidates: &[&str] = if cfg!(windows) {
-        &[
-            ".experiments/llama-build-v2/bin/Release/llama.dll",
-            ".experiments/llama-build-v2/bin/llama.dll",
-        ]
-    } else if cfg!(target_os = "macos") {
-        &[".experiments/llama-build-v2/bin/libllama.dylib"]
-    } else {
-        &[".experiments/llama-build-v2/bin/libllama.so"]
-    };
-    let dylib = dylib_candidates
-        .iter()
-        .map(|rel| root.join(rel))
-        .find(|p| p.is_file())?;
-    let model = root.join(model);
-    let lex_dir = root.join(".experiments/v2-assets/lexicon");
-    if !model.is_file()
-        || !lex_dir.join("kanji_readings.klex").is_file()
-        || !lex_dir.join("vocab_trie.klex").is_file()
-    {
-        return None;
-    }
+fn try_load_real_engine() -> Option<ConversionEngine> {
+    let model_dir = std::env::var_os("KAERU_NEURAL_MODEL_DIR").map(PathBuf::from)?;
+    let lex_dir = std::env::var_os("KAERU_NEURAL_LEXICON_DIR").map(PathBuf::from)?;
+    let assets = NeuralAssets::from_dir(&model_dir);
+    let neural = NeuralEngine::open(&assets).ok()?;
     let kanji = KanjiReadingsTable::open(&lex_dir.join("kanji_readings.klex")).ok()?;
     let vocab = VocabTrie::open(&lex_dir.join("vocab_trie.klex")).ok()?;
-    let llama = LlamaRuntime::load(
-        &dylib,
-        &model,
-        LlamaConfig {
-            n_ctx: 512,
-            n_batch: 192,
-            n_seq_max,
-            n_threads: 4,
-            n_gpu_layers: 0,
-            gpt2_pretokenizer_compat: true,
-        },
-    )
-    .ok()?;
+    let lexicons = Arc::new(NeuralLexicons::open(&lex_dir, Some(&model_dir)).ok()?);
     let mut eng = ConversionEngine::new(
-        llama,
+        neural,
+        assets,
+        lexicons,
         kanji,
         vocab,
         PersonalIndex::new(200),
-        EngineConfig {
-            mode: DecoderMode::ReadingCursorBeam,
-            prompt_format: PromptFormat::ZenzV3,
-            beam_width: 1,
-            rescore_alpha: 0.0,
-            ..Default::default()
-        },
+        EngineConfig::default(),
     );
-    let gpath = lex_dir.join("knowledge.kgraph");
-    if gpath.is_file() {
-        if let Ok(g) = KnowledgeGraph::open(&gpath) {
-            eng = eng.with_graph(g);
-        }
-    }
     if let Ok(ea) = EnglishAssist::load_from_dir(&lex_dir) {
         eng = eng.with_english(ea);
     }
@@ -78,8 +32,8 @@ fn try_load_with_sequences(model: &str, n_seq_max: u32) -> Option<ConversionEngi
 
 #[test]
 fn conversion_fsm_traces_all_routes_and_layer_invariants() {
-    let Some(mut eng) = try_load_real_engine(ZENZ) else {
-        eprintln!("skipping conversion_fsm_tests: local model/lexicon assets not present");
+    let Some(mut eng) = try_load_real_engine() else {
+        eprintln!("skipping conversion_fsm_tests: KAERU_NEURAL_MODEL_DIR / KAERU_NEURAL_LEXICON_DIR not set");
         return;
     };
 
@@ -151,16 +105,9 @@ fn conversion_fsm_traces_all_routes_and_layer_invariants() {
         allow_typos: true,
         ..Default::default()
     };
-    let (promote, demand) = std::sync::mpsc::channel();
-    promote.send(()).unwrap();
     let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let prepared = eng
-        .with_inference_limits(
-            end,
-            Default::default(),
-            Some(kaeru_engine::llama_ffi::GenerationGate { until: end, demand }),
-            |engine| engine.convert(&req_kou),
-        )
+        .with_inference_limits(end, Default::default(), |engine| engine.convert(&req_kou))
         .unwrap();
     let full_res = eng.convert(&req_kou).unwrap();
     assert_eq!(prepared.trace, full_res.trace);
@@ -268,7 +215,7 @@ fn automatic_cancellation_survives_new_stage_and_next_manual_conversion_recovers
     use std::sync::{atomic::AtomicBool, Arc};
     use std::time::{Duration, Instant};
 
-    let Some(mut engine) = try_load_real_engine(ZENZ) else {
+    let Some(mut engine) = try_load_real_engine() else {
         eprintln!("skipping cancellation test: local model/lexicon assets not present");
         return;
     };
@@ -281,37 +228,18 @@ fn automatic_cancellation_survives_new_stage_and_next_manual_conversion_recovers
     let budget = Duration::from_secs(2);
     for (cancelled, deadline) in [(true, Instant::now() + budget), (false, Instant::now())] {
         let cancel = Arc::new(AtomicBool::new(cancelled));
-        let result = engine.with_inference_limits(deadline, cancel, None, |eng| {
-            eng.llama.set_deadline(budget);
-            assert!(eng.llama.is_aborted(), "new stage ignored the job limit");
-            eng.llama.clear_deadline();
-            eng.convert(&req)
-        });
+        let result = engine.with_inference_limits(deadline, cancel, |eng| eng.convert(&req));
         assert!(
             result.is_err(),
             "stopped preview resumed at the next decode stage: {result:?}"
         );
-        assert!(
-            !engine.llama.is_aborted(),
-            "job limit leaked into manual conversion"
-        );
     }
-
-    // Interrupt a CPU decode inside llama.cpp, leaving a potentially partial KV prefix.
-    let tokens = engine.llama.tokenize_prompt_str("あしたのかいぎ").unwrap();
-    engine.llama.set_deadline(Duration::ZERO);
-    let interrupted = engine.llama.eval_prefix_cached(&tokens);
-    engine.llama.clear_deadline();
-    assert!(
-        interrupted.is_err(),
-        "expired CPU decode should abort in llama.cpp: {interrupted:?}"
-    );
     assert_eq!(engine.convert(&req).unwrap().candidates[0].text, expected);
 }
 
 #[test]
 fn full_prediction_rescores_the_same_contextual_pool() {
-    let Some(mut engine) = try_load_real_engine(ZENZ) else {
+    let Some(mut engine) = try_load_real_engine() else {
         eprintln!("skipping prediction test: local model/lexicon assets not present");
         return;
     };
@@ -346,12 +274,10 @@ fn full_prediction_rescores_the_same_contextual_pool() {
 
 #[test]
 fn ordinary_clause_endings_keep_the_kanji_alternative_without_typo_repair() {
-    // Match the resident decoder's KV capacity and self-rescoring for short inputs.
-    let Some(mut engine) = try_load_with_sequences("models/kaeru-large-Q5_K_M.gguf", 10) else {
-        eprintln!("skipping clause test: install Kaeru Large, lexicon and libllama");
+    let Some(mut engine) = try_load_real_engine() else {
+        eprintln!("skipping clause test: KAERU_NEURAL_MODEL_DIR not set");
         return;
     };
-    engine.config.self_rescore_alpha = 0.35;
     let mut req = ConvertRequest {
         allow_typos: false,
         max_candidates: 48,
@@ -389,8 +315,8 @@ fn ordinary_clause_endings_keep_the_kanji_alternative_without_typo_repair() {
 
 #[test]
 fn typed_correction_uses_the_same_fsm_before_and_after_space() {
-    let Some(mut engine) = try_load_real_engine("models/kaeru-large-Q5_K_M.gguf") else {
-        eprintln!("skipping typed correction test: install Kaeru Large, lexicon and libllama");
+    let Some(mut engine) = try_load_real_engine() else {
+        eprintln!("skipping typed correction test: KAERU_NEURAL_MODEL_DIR / KAERU_NEURAL_LEXICON_DIR not set");
         return;
     };
     let mut req = ConvertRequest {
@@ -401,7 +327,7 @@ fn typed_correction_uses_the_same_fsm_before_and_after_space() {
     };
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let automatic = engine
-        .with_inference_limits(until, Default::default(), None, |e| e.convert(&req))
+        .with_inference_limits(until, Default::default(), |e| e.convert(&req))
         .unwrap();
     let manual = engine.convert(&req).unwrap();
     assert_eq!(manual.trace, automatic.trace);
@@ -504,8 +430,8 @@ fn typed_correction_uses_the_same_fsm_before_and_after_space() {
 
 #[test]
 fn registrations_are_ordered_and_private_conversion_excludes_personal_lattice_edges() {
-    let Some(mut engine) = try_load_real_engine("models/kaeru-large-Q5_K_M.gguf") else {
-        eprintln!("skipping dictionary test: install Kaeru Large, lexicon and libllama");
+    let Some(mut engine) = try_load_real_engine() else {
+        eprintln!("skipping dictionary test: KAERU_NEURAL_MODEL_DIR / KAERU_NEURAL_LEXICON_DIR not set");
         return;
     };
     let lexical = engine.lexical_predictor();
@@ -557,8 +483,8 @@ fn registrations_are_ordered_and_private_conversion_excludes_personal_lattice_ed
 
 #[test]
 fn mixed_number_compounds_preserve_digits_without_left_context() {
-    let Some(mut engine) = try_load_real_engine("models/kaeru-large-Q5_K_M.gguf") else {
-        eprintln!("skipping compound test: install Kaeru Large, lexicon and libllama");
+    let Some(mut engine) = try_load_real_engine() else {
+        eprintln!("skipping compound test: KAERU_NEURAL_MODEL_DIR / KAERU_NEURAL_LEXICON_DIR not set");
         return;
     };
     for (reading, narrow, wide) in [

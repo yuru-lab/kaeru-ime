@@ -4,7 +4,6 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::interaction::{Delivery, Prepared};
-use kaeru_engine::llama_ffi::GenerationGate;
 use kaeru_engine::{apply_kana_transform, to_fullwidth_ascii, KanaTransform, PreeditBuffer};
 
 const AMBIGUOUS_PAUSE: Duration = Duration::from_millis(110);
@@ -34,7 +33,6 @@ pub(super) struct Job {
     id: u64,
     pub kind: Request,
     show_at: Instant,
-    generate_at: Instant,
     deadline: Instant,
 }
 
@@ -271,11 +269,7 @@ impl Prediction {
 
     fn run(choices: Choices, kind: Request, now: Instant, show_at: Instant) -> Phase {
         let deadline = now + Duration::from_millis(1600);
-        let lead = show_at
-            .saturating_duration_since(now)
-            .saturating_sub(Duration::from_millis(120));
         let job = Job {
-            generate_at: now + lead.min(Duration::from_millis(64)),
             id: fresh(),
             kind,
             show_at,
@@ -559,7 +553,6 @@ struct Active {
     result: mpsc::Receiver<Output>,
     prepared: mpsc::Receiver<Prepared>,
     demanded: Arc<AtomicBool>,
-    promote: Option<mpsc::Sender<()>>,
 }
 
 impl Predictions {
@@ -581,9 +574,7 @@ impl Predictions {
     pub fn start(
         &mut self,
         job: Job,
-        task: impl FnOnce(Instant, Arc<AtomicBool>, Option<GenerationGate>, Delivery<'_>) -> Vec<String>
-            + Send
-            + 'static,
+        task: impl FnOnce(Instant, Arc<AtomicBool>, Delivery<'_>) -> Vec<String> + Send + 'static,
     ) {
         self.cancel();
         if self.worker.is_none() {
@@ -593,22 +584,9 @@ impl Predictions {
         let (tx, result) = mpsc::channel();
         let (full, prepared) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (promote, gate) = if job.generate_at > Instant::now() {
-            let (tx, demand) = mpsc::channel();
-            (
-                Some(tx),
-                Some(GenerationGate {
-                    until: job.generate_at,
-                    demand,
-                }),
-            )
-        } else {
-            (None, None)
-        };
         let demanded = Arc::new(AtomicBool::new(false));
         self.active = Some(Active {
             demanded: demanded.clone(),
-            promote,
             job,
             cancel: cancel.clone(),
             prepared,
@@ -620,7 +598,6 @@ impl Predictions {
                 let words = task(
                     job.deadline,
                     cancel,
-                    gate,
                     Delivery {
                         full,
                         demanded,
@@ -637,7 +614,7 @@ impl Predictions {
 
     pub fn cancel(&mut self) {
         if let Some(active) = self.active.take() {
-            active.cancel.store(true, Ordering::Relaxed);
+            active.cancel.store(true, Ordering::Release);
             if let Some(worker) = &self.worker {
                 worker.slot.lock().unwrap().take();
             }
@@ -648,9 +625,6 @@ impl Predictions {
     pub fn take_full(&self, job: Job) -> Option<Prepared> {
         let active = self.active.as_ref().filter(|a| a.job == job)?;
         active.demanded.store(true, Ordering::Release);
-        if let Some(promote) = &active.promote {
-            let _ = promote.send(());
-        }
         active
             .prepared
             .recv_timeout(job.deadline.saturating_duration_since(Instant::now()))
@@ -853,15 +827,6 @@ mod tests {
             );
             let job = p.job().unwrap();
             assert_eq!(job.show_at, due);
-            assert_eq!(
-                job.generate_at.duration_since(t).as_millis(),
-                match delay {
-                    60 => 1,
-                    150 => 30,
-                    _ => 65,
-                },
-                "prefill must leave room for generation before the {delay} ms popup"
-            );
             assert_eq!(p.conversion_job(due), Some(job));
             assert_eq!(p.conversion_job(job.deadline), None);
             if start < delay {
@@ -911,7 +876,7 @@ mod tests {
     }
 
     #[test]
-    fn space_promotes_the_current_prefill_and_edit_releases_it_without_generating() {
+    fn space_marks_demanded_and_edit_cancels_active_worker() {
         for promote in [true, false] {
             let mut work = Predictions::default();
             let now = Instant::now();
@@ -925,29 +890,35 @@ mod tests {
                 },
                 now,
             );
-            let mut job = p.conversion_job(now).unwrap();
-            job.generate_at = job.deadline;
-            let (tx, rx) = mpsc::channel();
-            work.start(job, move |_, cancel, gate, delivery| {
-                tx.send(None).unwrap();
-                let demanded = gate.unwrap().demand.recv_timeout(Duration::from_secs(2));
-                assert_eq!(delivery.demanded.load(Ordering::Acquire), demanded.is_ok());
-                tx.send(Some((demanded, cancel.load(Ordering::Relaxed))))
+            let job = p.conversion_job(now).unwrap();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            work.start(job, move |_, cancel, delivery| {
+                started_tx.send(()).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline
+                    && !delivery.demanded.load(Ordering::Acquire)
+                    && !cancel.load(Ordering::Acquire)
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                done_tx
+                    .send((
+                        delivery.demanded.load(Ordering::Acquire),
+                        cancel.load(Ordering::Acquire),
+                    ))
                     .unwrap();
                 vec![]
             });
-            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), None);
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             let expected = if promote {
                 assert!(work.take_full(job).is_none());
-                (Ok(()), false)
+                (true, false)
             } else {
                 work.cancel();
-                (Err(mpsc::RecvTimeoutError::Disconnected), true)
+                (false, true)
             };
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-                Some(expected)
-            );
+            assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), expected);
         }
     }
 

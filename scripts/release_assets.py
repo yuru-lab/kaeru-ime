@@ -29,7 +29,7 @@ def prepare(url, root, baseline):
             f"Lexicon SHA-256 {actual} differs from {baseline['lexicon_sha256']}. Verify the pack and baseline.")
     subprocess.run(["tar", "-xzf", str(archive), "-C", str(root)], check=True)
     lex = root / "kaeru-lexicon"
-    for name in ("vocab_trie.klex", "kanji_readings.klex", "knowledge.kgraph", "english_freq.tsv", "english_bigram.tsv"):
+    for name in ("vocab_trie.klex", "kanji_readings.klex", "english_freq.tsv", "english_bigram.tsv"):
         require((lex / name).is_file(), f"Missing dictionary {lex / name}. Check the archive layout.")
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
         print(f"KAERU_LEXICON_DIR={lex}", file=env)

@@ -202,7 +202,7 @@ fn resident_reports_only_codes_and_demo_stays_off() {
 fn startup_failure_names_the_asset_before_ready() {
     let dir = scratch();
     let output = stdio(&dir.join("config.json"))
-        .args(["--user-config", "--model", "kanaria", "--lexicon-dir"])
+        .args(["--user-config", "--model-dir", "kanaria", "--lexicon-dir"])
         .arg(&dir)
         .output()
         .unwrap();

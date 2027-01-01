@@ -30,9 +30,9 @@ pub(crate) fn fixture(dir: &Path, version: &str, key: &Ed25519KeyPair) {
             fs::set_permissions(tree.join(path), fs::Permissions::from_mode(0o755)).unwrap();
         }
         fs::create_dir(tree.join("lib")).unwrap();
-        fs::write(tree.join("lib/libllama.so.1.0"), "library").unwrap();
-        symlink("libllama.so.1.0", tree.join("lib/libllama.so.1")).unwrap();
-        symlink("libllama.so.1", tree.join("lib/libllama.so")).unwrap();
+        fs::write(tree.join("lib/libkaeru_helper.so.1.0"), "library").unwrap();
+        symlink("libkaeru_helper.so.1.0", tree.join("lib/libkaeru_helper.so.1")).unwrap();
+        symlink("libkaeru_helper.so.1", tree.join("lib/libkaeru_helper.so")).unwrap();
     }
     let mut archive = Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     archive.follow_symlinks(false);
@@ -77,15 +77,15 @@ fn signed_staging_and_recovery_verify_every_member_and_cached_byte() {
         "unexpected file escaped the recovery check"
     );
     fs::remove_file(tree.join("extra")).unwrap();
-    let lib = tree.join("lib/libllama.so");
+    let lib = tree.join("lib/libkaeru_helper.so");
     fs::remove_file(&lib).unwrap();
-    symlink("libllama.so.1.0", &lib).unwrap();
+    symlink("libkaeru_helper.so.1.0", &lib).unwrap();
     assert!(
         recover().is_err(),
         "library symlink substitution went undetected"
     );
     fs::remove_file(&lib).unwrap();
-    symlink("libllama.so.1", &lib).unwrap();
+    symlink("libkaeru_helper.so.1", &lib).unwrap();
     let exe = tree.join("bin/kaeru-ime");
     fs::write(&exe, "0.2.11").unwrap();
     assert!(
@@ -171,9 +171,9 @@ fn malformed_members_never_reach_the_filesystem() {
         ("fifo", EntryType::Fifo, ""),
         ("device", EntryType::Char, ""),
         ("hard", EntryType::Link, "install.sh"),
-        ("lib/libggml.so", EntryType::Symlink, "../install.sh"),
-        ("lib/libggml.so", EntryType::Symlink, "libggml.so.1"),
-        ("lib/libggml.so", EntryType::Symlink, "libggml.so"),
+        ("lib/libkaeru.so", EntryType::Symlink, "../install.sh"),
+        ("lib/libkaeru.so", EntryType::Symlink, "libkaeru.so.1"),
+        ("lib/libkaeru.so", EntryType::Symlink, "libkaeru.so"),
         ("bin/link", EntryType::Symlink, "kaeru-settings"),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -187,7 +187,6 @@ fn malformed_members_never_reach_the_filesystem() {
             ("bin/kaeru-settings", EntryType::Regular, ""),
             ("install.sh", EntryType::Regular, ""),
             ("kaeru-ibus.sh", EntryType::Regular, ""),
-            ("lib/libllama.so", EntryType::Regular, ""),
             (path, kind, link),
         ] {
             let mut header = Header::new_gnu();
@@ -260,7 +259,7 @@ fn download_requires_exact_signed_size_after_redirect() {
 }
 
 #[test]
-fn accepts_pure_rust_archive_without_libllama_while_requiring_core_executables() {
+fn accepts_pure_rust_archive_and_rejects_legacy_native_libraries() {
     let dir = tempfile::tempdir().unwrap();
     let core = [
         "bin/kaeru-ime",
@@ -299,7 +298,7 @@ fn accepts_pure_rust_archive_without_libllama_while_requiring_core_executables()
     };
     let mut valid = build(None);
     let tree = dir.path().join("pure-rust");
-    extract(&mut valid, &tree).expect("Pure Rust archive without lib/libllama.so must extract");
+    extract(&mut valid, &tree).expect("Pure Rust archive must extract");
     assert!(tree.join("bin/kaeru-ime").is_file());
     for missing in core {
         let mut incomplete = build(Some(missing));
@@ -310,36 +309,38 @@ fn accepts_pure_rust_archive_without_libllama_while_requiring_core_executables()
         );
     }
 
-    // Shipping libggml without libllama.so must still be rejected.
-    let mut tar = Builder::new(GzEncoder::new(
-        tempfile::tempfile().unwrap(),
-        Compression::fast(),
-    ));
-    for (name, kind) in [
-        ("", EntryType::Directory),
-        ("bin", EntryType::Directory),
-        ("lib", EntryType::Directory),
-        ("bin/kaeru-ime", EntryType::Regular),
-        ("bin/kaeru-settings", EntryType::Regular),
-        ("kaeru-ibus.sh", EntryType::Regular),
-        ("install.sh", EntryType::Regular),
-        ("lib/libggml.so.0", EntryType::Regular),
-    ] {
-        let mut header = Header::new_gnu();
-        let full = format!("kaeru-ime-linux-x64/{name}");
-        header.as_mut_bytes()[..full.len()].copy_from_slice(full.as_bytes());
-        header.set_mode(0o755);
-        header.set_size(0);
-        header.set_entry_type(kind);
-        header.set_cksum();
-        tar.append(&header, io::empty()).unwrap();
+    // Legacy C++ shared libraries are forbidden in Pure Rust v2 archives.
+    for forbidden in ["lib/libllama.so", "lib/libggml.so.0"] {
+        let mut tar = Builder::new(GzEncoder::new(
+            tempfile::tempfile().unwrap(),
+            Compression::fast(),
+        ));
+        for (name, kind) in [
+            ("", EntryType::Directory),
+            ("bin", EntryType::Directory),
+            ("lib", EntryType::Directory),
+            ("bin/kaeru-ime", EntryType::Regular),
+            ("bin/kaeru-settings", EntryType::Regular),
+            ("kaeru-ibus.sh", EntryType::Regular),
+            ("install.sh", EntryType::Regular),
+            (forbidden, EntryType::Regular),
+        ] {
+            let mut header = Header::new_gnu();
+            let full = format!("kaeru-ime-linux-x64/{name}");
+            header.as_mut_bytes()[..full.len()].copy_from_slice(full.as_bytes());
+            header.set_mode(0o755);
+            header.set_size(0);
+            header.set_entry_type(kind);
+            header.set_cksum();
+            tar.append(&header, io::empty()).unwrap();
+        }
+        let mut legacy = tar.into_inner().unwrap().finish().unwrap();
+        legacy.rewind().unwrap();
+        assert!(
+            extract(&mut legacy, &dir.path().join(forbidden.replace('/', "_"))).is_err(),
+            "archive shipping {forbidden} must be rejected"
+        );
     }
-    let mut orphan_ggml = tar.into_inner().unwrap().finish().unwrap();
-    orphan_ggml.rewind().unwrap();
-    assert!(
-        extract(&mut orphan_ggml, &dir.path().join("orphan-ggml")).is_err(),
-        "archive with libggml but no libllama.so must be rejected"
-    );
 }
 
 #[test]

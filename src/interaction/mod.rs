@@ -17,8 +17,8 @@ use std::collections::HashSet;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-type Model = kaeru_engine::decoder::ResidentEngine<kaeru_engine::VocabTrie>;
-type NeuralEngine = kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>;
+type Model = kaeru_engine::decoder::ResidentEngine;
+type NeuralEngine = kaeru_engine::ConversionEngine;
 
 pub(crate) struct Delivery<'a> {
     pub repairs: &'a mut Vec<String>,
@@ -172,6 +172,17 @@ struct Neural {
 }
 
 impl Neural {
+    fn convert_lexical_fallback(
+        &self,
+        request: &kaeru_engine::ConvertRequest,
+        rewriters: &kaeru_engine::RewriterConfig,
+    ) -> Conversion {
+        Conversion {
+            result: self.lexical.convert_lexical(request, rewriters),
+            segments: Vec::new(),
+        }
+    }
+
     fn convert(
         &self,
         request: &kaeru_engine::ConvertRequest,
@@ -187,8 +198,14 @@ impl Neural {
             }
         }
         let mut state = self.lock();
-        let engine = state.get()?;
-        let result = engine.convert(request)?;
+        let rewriters = state.config().rewriters.clone();
+        let Ok(engine) = state.get() else {
+            return Ok(self.convert_lexical_fallback(request, &rewriters));
+        };
+        let result = match engine.convert(request) {
+            Ok(res) => res,
+            Err(_) => return Ok(self.convert_lexical_fallback(request, &rewriters)),
+        };
         log_neural_conversion(&result, request.reading.chars().count(), request.private);
         Ok(Conversion::new(engine, request, result, rules))
     }
@@ -256,6 +273,7 @@ pub(crate) type TestConvertFn = fn(&str, &str, &str) -> Vec<String>;
 struct LearnedWords {
     words: Vec<(String, String)>,
     standalone: bool,
+    explicit_correction: Option<(String, String)>,
 }
 
 pub struct Session {
@@ -389,6 +407,26 @@ impl Session {
                 v2.clear_if_pending(&mut state);
             }
             v2.lexical.personal_mut().clear_session_context();
+        }
+    }
+
+    pub(crate) fn record_explicit_correction(&mut self, reading: &str, surface: &str) {
+        if !self.engine.learning_enabled() || reading.trim().is_empty() || surface.trim().is_empty()
+        {
+            return;
+        }
+        if self.staging.is_some() {
+            // Delivery confirmation is active (macOS/Windows): only record if host delivery
+            // succeeds and learning was not excluded or revoked.
+            if let Some(pending) = self.pending_learning.as_mut() {
+                pending.explicit_correction = Some((reading.to_owned(), surface.to_owned()));
+            }
+            return;
+        }
+        if let Some(v2) = self.v2.as_ref() {
+            v2.lexical
+                .personal_mut()
+                .record_explicit_correction(reading, surface);
         }
     }
 
@@ -538,6 +576,7 @@ impl Session {
         let learned = LearnedWords {
             words,
             standalone: single,
+            explicit_correction: None,
         };
         if self.staging.is_some() {
             self.pending_learning = Some(learned);
@@ -570,18 +609,29 @@ impl Session {
             .standalone
             .then(|| (normalize(&learning.words[0].0), learning.words[0].1.clone()))
             .filter(|(_, s)| !kaeru_engine::should_break_chain(s));
-        if self
+        let explicit = learning.explicit_correction;
+        let words_empty = learning.words.is_empty();
+        let learned_ok = self
             .engine
             .learning
-            .learn(learning.words.clone(), previous.clone(), revoked)
-        {
+            .learn(learning.words.clone(), previous.clone(), revoked.clone());
+        if learned_ok {
             self.last_word = next;
             if let Some(v2) = self.v2.as_ref() {
-                self.engine.learning.reflect(
-                    &mut v2.lexical.personal_mut(),
-                    &learning.words,
-                    previous.as_ref(),
-                );
+                let mut personal = v2.lexical.personal_mut();
+                self.engine
+                    .learning
+                    .reflect(&mut personal, &learning.words, previous.as_ref());
+                if let Some((r, s)) = explicit {
+                    personal.record_explicit_correction(&r, &s);
+                }
+            }
+        } else if words_empty
+            && !revoked.load(std::sync::atomic::Ordering::Acquire)
+            && self.engine.learning_enabled()
+        {
+            if let (Some(v2), Some((r, s))) = (self.v2.as_ref(), explicit) {
+                v2.lexical.personal_mut().record_explicit_correction(&r, &s);
             }
         } else if !self.engine.learning_enabled() {
             self.refresh_personal_learning();
@@ -655,14 +705,7 @@ impl Session {
         context: String,
         cfg: Arc<crate::config::UserConfig>,
         prefix: (Vec<String>, Vec<f32>),
-    ) -> impl FnOnce(
-        Instant,
-        Arc<AtomicBool>,
-        Option<kaeru_engine::llama_ffi::GenerationGate>,
-        Delivery<'_>,
-    ) -> Vec<String>
-           + Send
-           + 'static {
+    ) -> impl FnOnce(Instant, Arc<AtomicBool>, Delivery<'_>) -> Vec<String> + Send + 'static {
         let model = self.v2.clone();
         let max_candidates = self.max_candidates;
         let rules = self.style_rules.clone();
@@ -671,7 +714,7 @@ impl Session {
         let limit = cfg.prediction_limit;
         #[cfg(test)]
         let fake = self.test_convert;
-        move |deadline, cancel, gate, delivery| {
+        move |deadline, cancel, delivery| {
             let (prefix, priors) = prefix;
             let len = reading.chars().count();
             if !(1..=256).contains(&len) {
@@ -692,10 +735,13 @@ impl Session {
             let Ok(mut engine) = model.model.lock() else {
                 return Vec::new();
             };
-            if Instant::now() >= deadline || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            if Instant::now() >= deadline || cancel.load(std::sync::atomic::Ordering::Acquire) {
                 return Vec::new();
             }
             model.clear_if_pending(&mut engine);
+            if engine.is_disabled() {
+                return Vec::new();
+            }
             let Ok(engine) = engine.get() else {
                 log(LogEvent::RequestFailed {
                     op: Op::LiveConvert,
@@ -703,7 +749,7 @@ impl Session {
                 });
                 return Vec::new();
             };
-            engine.with_inference_limits(deadline, Arc::clone(&cancel), gate, |v2| {
+            engine.with_inference_limits(deadline, Arc::clone(&cancel), |v2| {
                 let req = full_request(reading.clone(), raw, context, false, max_candidates);
                 let personal = v2.lexical_predictor().personal();
                 let Ok(result) = v2.convert(&req) else {
@@ -809,7 +855,7 @@ impl Session {
         }
     }
 
-    /// Context-aware Kaeru v2 neural English prefix completion (`\u{ee0a}`, ~10–15 ms).
+    /// Context-aware Kaeru v2 neural English prefix completion (CharLM Mode 1).
     pub fn predict_v2_english_neural(
         &mut self,
         left_context: &str,
@@ -831,19 +877,27 @@ impl Session {
             .ok()?
             .predict_english_neural(left_context, prefix, &user_words, 80)
     }
-    pub fn with_v2_engine(
-        mut self,
-        v2: kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>,
-    ) -> Self {
-        self.engine.model_name = if v2.has_rescorer() {
-            "kaeru_v2_two_stage".into()
-        } else {
-            "kaeru_v2_cursor_beam".into()
-        };
+    pub fn with_v2_engine(mut self, v2: kaeru_engine::ConversionEngine) -> Self {
+        self.engine.model_name = "kaeru_v2_20m".into();
         self.v2 = Some(Neural {
             clear_pending: Arc::default(),
             lexical: v2.lexical_predictor(),
             model: Arc::new(Mutex::new(Model::Loaded(Box::new(v2)))),
+        });
+        self
+    }
+
+    pub fn with_v2_resident(mut self, resident: Model) -> Self {
+        self.engine.model_name = if resident.is_disabled() {
+            "none".into()
+        } else {
+            "kaeru_v2_20m".into()
+        };
+        let lexical = Arc::clone(resident.lexical());
+        self.v2 = Some(Neural {
+            clear_pending: Arc::default(),
+            lexical,
+            model: Arc::new(Mutex::new(resident)),
         });
         self
     }
@@ -885,6 +939,8 @@ impl Session {
                 .collect();
             v2.lexical.personal_mut().replace_user_entries(&pairs);
             let mut model = v2.lock();
+            let neural_enabled = cfg.ai_rerank_enabled && cfg.active_model != "none";
+            model.set_disabled(!neural_enabled);
             let config = model.config_mut();
             config.conversion_profile = cfg.conversion_profile.clone();
             config.rewriters = cfg.rewriters.clone();
@@ -1322,7 +1378,7 @@ impl Session {
                             if sc_seen.insert(styled_sel.clone()) {
                                 sc_list.push(SegmentCandidate {
                                     text: styled_sel.clone(),
-                                    source: "cursor_beam".into(),
+                                    source: "neural_beam".into(),
                                     cost: None,
                                 });
                             }

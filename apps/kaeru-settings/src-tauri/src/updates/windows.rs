@@ -19,8 +19,6 @@ use std::{
 #[derive(serde::Deserialize)]
 struct Assets {
     #[serde(default)]
-    model: Option<PathBuf>,
-    #[serde(default)]
     model_dir: Option<PathBuf>,
     lexicon: PathBuf,
 }
@@ -28,22 +26,43 @@ struct Assets {
 #[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, PartialEq, Eq)]
 enum ProbeMode {
-    Legacy { model: PathBuf, lexicon: PathBuf },
     PureRustV2 { model_dir: PathBuf, lexicon: PathBuf },
     LexicalBridge,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn executable_names(version: &str) -> &'static [&'static str] {
-    if version == kaeru_ime::VERSION {
-        &["worker.exe"]
-    } else {
-        &["kaeru-updater.exe", "worker.exe"]
-    }
+fn executable_names(_version: &str) -> &'static [&'static str] {
+    &["kaeru-updater.exe"]
 }
 
 fn is_v2_target(version: &str) -> bool {
     semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(0, 4, 0))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const UPDATER_HOME: &str = r"C:\Program Files\KaeruIME Updater";
+
+/// Builds the manual recovery instruction for an interrupted Windows update.
+/// Reads `installed` from `pending\plan` so an interrupted v0.3.6 -> v0.4.0 update names the
+/// installed version's `worker.exe`, whereas v0.4.0+ names `kaeru-updater.exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn recovery_instruction(plan_bytes: Option<&[u8]>) -> String {
+    let installed = plan_bytes
+        .and_then(|raw| serde_json::from_slice::<Value>(raw).ok())
+        .and_then(|v| v.get("installed")?.as_str().map(str::to_owned))
+        .filter(|s| semver::Version::parse(s).is_ok());
+    if let Some(ver) = installed {
+        let exe = if is_v2_target(&ver) {
+            "kaeru-updater.exe"
+        } else {
+            "worker.exe"
+        };
+        format!(
+            r#"Windows 版の更新を確認できません。"{UPDATER_HOME}\{ver}\{exe}" --kaeru-windows-recover を実行してください。"#
+        )
+    } else {
+        "Windows 版の更新を確認できません。インストール元の版にある kaeru-updater.exe（0.4.0 未満からの更新時は worker.exe）で --kaeru-windows-recover を実行してください。".into()
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -57,12 +76,12 @@ fn has_klex_magic(path: &Path) -> bool {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn has_orphan_ggml(root: &Path) -> bool {
+fn has_legacy_native_dlls(root: &Path) -> bool {
     fs::read_dir(root).is_ok_and(|entries| {
         entries.flatten().any(|e| {
             e.file_name().to_str().is_some_and(|n| {
                 let lower = n.to_ascii_lowercase();
-                lower.starts_with("ggml") && lower.ends_with(".dll")
+                (lower == "llama.dll" || lower.starts_with("ggml")) && lower.ends_with(".dll")
             })
         })
     })
@@ -70,14 +89,8 @@ fn has_orphan_ggml(root: &Path) -> bool {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn select_probe_mode(root: &Path, selected: &Assets, version: &str) -> Option<ProbeMode> {
-    if root.join("llama.dll").symlink_metadata().is_ok() {
-        return Some(ProbeMode::Legacy {
-            model: selected.model.clone()?,
-            lexicon: selected.lexicon.clone(),
-        });
-    }
     if !is_v2_target(version)
-        || has_orphan_ggml(root)
+        || has_legacy_native_dlls(root)
         || !has_klex_magic(&selected.lexicon.join("vocab_trie.klex"))
     {
         return None;
@@ -374,22 +387,35 @@ mod tests {
     }
 
     #[test]
-    fn target_updater_accepts_kaeru_updater_exe_while_current_version_requires_worker_exe() {
-        assert_eq!(executable_names(kaeru_ime::VERSION), &["worker.exe"]);
-        assert_eq!(
-            executable_names("0.4.0"),
-            &["kaeru-updater.exe", "worker.exe"]
-        );
+    fn updater_uses_kaeru_updater_exe_exclusively() {
+        assert_eq!(executable_names(kaeru_ime::VERSION), &["kaeru-updater.exe"]);
+        assert_eq!(executable_names("0.4.1"), &["kaeru-updater.exe"]);
     }
 
     #[test]
-    fn probe_mode_bridges_legacy_pure_rust_v2_and_lexical_fallback() {
+    fn recovery_instruction_uses_worker_exe_for_pre_v040_and_kaeru_updater_for_v040_plus() {
+        let v036 = recovery_instruction(Some(br#"{"installed":"0.3.6","target":"0.4.0"}"#));
+        assert!(v036.contains(r"0.3.6\worker.exe"), "got: {v036}");
+        assert!(v036.contains("--kaeru-windows-recover"), "got: {v036}");
+
+        let v040 = recovery_instruction(Some(br#"{"installed":"0.4.0","target":"0.4.1"}"#));
+        assert!(v040.contains(r"0.4.0\kaeru-updater.exe"), "got: {v040}");
+        assert!(v040.contains("--kaeru-windows-recover"), "got: {v040}");
+
+        let missing = recovery_instruction(None);
+        assert!(missing.contains("kaeru-updater.exe") && missing.contains("worker.exe"));
+
+        let corrupt = recovery_instruction(Some(b"not-json"));
+        assert!(corrupt.contains("kaeru-updater.exe") && corrupt.contains("worker.exe"));
+    }
+
+    #[test]
+    fn probe_mode_selects_pure_rust_v2_or_lexical_fallback_and_rejects_legacy_dlls() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let lex = root.join("lexicon");
         fs::create_dir(&lex).unwrap();
         let mut assets = Assets {
-            model: None,
             model_dir: None,
             lexicon: lex.clone(),
         };
@@ -398,14 +424,24 @@ mod tests {
         fs::write(lex.join("vocab_trie.klex"), "BADMAGIC").unwrap();
         assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
 
-        // Valid KRUVOC01 lexicon: legacy < 0.4.0 without llama.dll fails closed.
+        // Valid KRUVOC01 lexicon: pre-v0.4.0 versions fail closed.
         fs::write(lex.join("vocab_trie.klex"), b"KRUVOC01payload").unwrap();
-        assert_eq!(select_probe_mode(root, &assets, "0.3.7"), None);
+        assert_eq!(select_probe_mode(root, &assets, "0.3.9"), None);
 
-        // Orphan ggml*.dll without llama.dll fails closed even on 0.4.0 (Setup parity).
-        fs::write(root.join("ggml-cpu.dll"), "ggml").unwrap();
-        assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
-        fs::remove_file(root.join("ggml-cpu.dll")).unwrap();
+        // Legacy native DLLs fail closed even on 0.4.0 (Setup parity).
+        for forbidden in ["llama.dll", "ggml-cpu.dll"] {
+            fs::write(root.join(forbidden), "dll").unwrap();
+            assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
+            fs::remove_file(root.join(forbidden)).unwrap();
+        }
+
+        // Dangling llama.dll symlink (unix test) also fails closed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing.dll", root.join("llama.dll")).unwrap();
+            assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
+            fs::remove_file(root.join("llama.dll")).unwrap();
+        }
 
         // Partial kaeru-v2-20m (only explorer.k3) falls back to lexical bridge.
         let v2 = root.join("models/kaeru-v2-20m");
@@ -423,27 +459,6 @@ mod tests {
             select_probe_mode(root, &assets, "0.4.0"),
             Some(ProbeMode::PureRustV2 {
                 model_dir: v2,
-                lexicon: lex.clone(),
-            })
-        );
-
-        // Dangling llama.dll symlink (unix test) does not fall through to Pure Rust v2.
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("missing.dll", root.join("llama.dll")).unwrap();
-            assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
-            fs::remove_file(root.join("llama.dll")).unwrap();
-        }
-
-        // Legacy build with llama.dll requires model path.
-        fs::write(root.join("llama.dll"), "dll").unwrap();
-        assert_eq!(select_probe_mode(root, &assets, "0.3.6"), None);
-        let gguf = root.join("models/kaeru-large-Q5_K_M.gguf");
-        assets.model = Some(gguf.clone());
-        assert_eq!(
-            select_probe_mode(root, &assets, "0.3.6"),
-            Some(ProbeMode::Legacy {
-                model: gguf,
                 lexicon: lex,
             })
         );

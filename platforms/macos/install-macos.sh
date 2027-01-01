@@ -27,7 +27,7 @@ IM_DIR="$HOME/Library/Input Methods"
 APP_DST="$IM_DIR/KaeruIME.app"
 APP_SUPPORT="$HOME/Library/Application Support/kaeru-ime"
 LEX_DST="$APP_SUPPORT/lexicon"
-MODEL_DST="$APP_SUPPORT/models/kaeru-large-Q5_K_M.gguf"
+MODEL_DST_DIR="$APP_SUPPORT/models/kaeru-v2-20m"
 
 if [[ -d "$HERE/KaeruIME.app" ]]; then
   IS_RELEASE=1
@@ -45,7 +45,7 @@ else
   fi
   DL_SCRIPT="$ROOT/scripts/release/download-model.sh"
   REPO_LEX_SRC="$ROOT/.experiments/v2-assets/lexicon"
-  REPO_MODEL_SRC="$ROOT/models/kaeru-large-Q5_K_M.gguf"
+  REPO_MODEL_SRC="$ROOT/models/kaeru-v2-20m"
 fi
 
 fail() {
@@ -203,18 +203,23 @@ if [[ -d "$SETTINGS_STAGE/new.app" ]]; then mv "$SETTINGS_STAGE/new.app" "$SETTI
 check_pair "$APP_DST" "$SETTINGS_DST"
 [[ "$VERSION" == "$target" ]] || fail "Installed $VERSION, expected $target"
 if [[ "$upgrade" == 1 ]]; then
+  if [[ -f "$DL_SCRIPT" ]]; then
+    mkdir -p "$APP_SUPPORT"
+    cp -f "$DL_SCRIPT" "$APP_SUPPORT/download-model.sh"
+    chmod +x "$APP_SUPPORT/download-model.sh"
+  fi
   mv "$IME_STAGE/receipt" "$RECEIPT"
   echo "[OK] Installed $target. Log out and back in to load the new version with your existing input sources."
   exit 0
 fi
 
-mkdir -p "$LEX_DST" "$(dirname "$MODEL_DST")"
+mkdir -p "$LEX_DST" "$(dirname "$MODEL_DST_DIR")"
 if [[ -f "$DL_SCRIPT" ]]; then
   cp -f "$DL_SCRIPT" "$APP_SUPPORT/download-model.sh"
   chmod +x "$APP_SUPPORT/download-model.sh"
 fi
 
-echo "[3/4] Setting up lexicon & Micro-GraphRAG assets in $LEX_DST..."
+echo "[3/4] Setting up lexicon assets in $LEX_DST..."
 if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
   FOUND_LEX=""
   for cand in "$LEXICON_ARCHIVE" "$HERE/kaeru-lexicon.tar.gz" "$(dirname "$HERE")/kaeru-lexicon.tar.gz" "$HERE/kaeru-lexicon-v2.tar.gz" "$(dirname "$HERE")/kaeru-lexicon-v2.tar.gz"; do
@@ -246,12 +251,13 @@ if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
   fi
 fi
 
-echo "[4/4] Checking neural model (kaeru-large, CC-BY-SA 4.0)..."
-if [[ ! -f "$MODEL_DST" ]]; then
-  if [[ -n "$REPO_MODEL_SRC" && -f "$REPO_MODEL_SRC" ]]; then
-    cp -f "$REPO_MODEL_SRC" "$MODEL_DST"
+echo "[4/4] Checking Pure Rust v2 neural model pack (kaeru-v2-20m)..."
+if [[ ! -f "$MODEL_DST_DIR/explorer.k3" || ! -f "$MODEL_DST_DIR/charlm.kclm" ]]; then
+  if [[ -n "$REPO_MODEL_SRC" && -f "$REPO_MODEL_SRC/explorer.k3" && -f "$REPO_MODEL_SRC/charlm.kclm" ]]; then
+    mkdir -p "$MODEL_DST_DIR"
+    cp -f "$REPO_MODEL_SRC"/* "$MODEL_DST_DIR/"
   elif [[ "$SKIP_MODEL_DOWNLOAD" == "0" && -x "$APP_SUPPORT/download-model.sh" ]]; then
-    "$APP_SUPPORT/download-model.sh" large "$MODEL_DST"
+    "$APP_SUPPORT/download-model.sh" "$MODEL_DST_DIR"
   fi
 fi
 

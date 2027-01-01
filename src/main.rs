@@ -21,10 +21,10 @@ fn emit_json<T: serde::Serialize>(value: &T) -> Result<(), String> {
 fn help() {
     let version = kaeru_ime::VERSION;
     println!(
-        "kaeru-ime {version} • Local-first Japanese/Bilingual AI IME (Pure Rust FSM core)\n\n\
-  kaeru-ime ibus       --model MODEL.gguf --lexicon-dir DIR --llama-dylib LIB\n\
-  kaeru-ime tsf-server --model MODEL.gguf --lexicon-dir DIR --llama-dylib LIB\n\
-  kaeru-ime ibus-stdio [--model ... | --demo-rules] [--user-config]\n\
+        "kaeru-ime {version} • Local-first Japanese/Bilingual AI IME (Pure Rust v2 core)\n\n\
+  kaeru-ime ibus       [--model-dir DIR] --lexicon-dir DIR\n\
+  kaeru-ime tsf-server [--model-dir DIR] --lexicon-dir DIR\n\
+  kaeru-ime ibus-stdio [--model-dir DIR --lexicon-dir DIR | --demo-rules] [--user-config]\n\
   kaeru-ime ibus-xml   [--exec COMMAND]\n\
   kaeru-ime convert    [--demo-rules] < request.json\n\
   kaeru-ime jsonl      [--dictionary file.tsv] < requests.jsonl\n\
@@ -35,30 +35,10 @@ All inference runs 100% locally. No network telemetry."
 
 const ENGINE_VALUES: &[&str] = &[
     "--dictionary",
-    "--llama-dylib",
-    "--model",
+    "--model-dir",
     "--lexicon-dir",
-    "--rescore-model",
-    "--beam-width",
-    "--rescore-alpha",
-    "--rescore-skip-margin",
-    "--self-rescore-alpha",
-    "--prompt-format",
-    "--threads",
-    "--gpu-layers",
+    "--mode",
     "--budget-ms",
-    // Backward-compatible legacy flag aliases
-    "--v2-llama-dylib",
-    "--v2-model",
-    "--v2-lexicon-dir",
-    "--v2-rescore-model",
-    "--v2-beam-width",
-    "--v2-rescore-alpha",
-    "--v2-rescore-skip-margin",
-    "--v2-self-rescore-alpha",
-    "--v2-prompt-format",
-    "--v2-threads",
-    "--v2-gpu-layers",
 ];
 
 const ENGINE_FLAGS: &[&str] = &["--demo-rules"];
@@ -135,10 +115,6 @@ fn val<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-fn val_opt<'a>(args: &'a [String], primary: &str, legacy: &str) -> Option<&'a str> {
-    val(args, primary).or_else(|| val(args, legacy))
-}
-
 // Keep detailed CLI errors separate from the resident cause code.
 struct LaunchError(Cause, String);
 
@@ -168,39 +144,65 @@ fn skipped(step: Step) {
 }
 
 // The engine returns strings. Probe the failed asset without copying its path or message.
-fn asset_failure(step: Step, path: &Path, detail: &str) -> Cause {
+fn asset_failure(step: Step, path: &Path, _detail: &str) -> Cause {
+    match step {
+        Step::Model => {
+            // `--model-dir` points to a directory containing `explorer.k3` (`KRUPH3SL`) and
+            // `charlm.kclm` (`KRCLM001`). Probe both files without leaking paths.
+            if let Err(e) = path.metadata() {
+                return Cause::from_io(&e);
+            }
+            for (name, expected_magic) in [
+                (
+                    kaeru_engine::neural::EXPLORER_FILENAME,
+                    kaeru_engine::neural::EXPLORER_MAGIC,
+                ),
+                (
+                    kaeru_engine::neural::CHARLM_FILENAME,
+                    kaeru_engine::neural::CHARLM_MAGIC,
+                ),
+            ] {
+                let file_path = path.join(name);
+                match file_path.metadata() {
+                    Err(e) => return Cause::from_io(&e),
+                    Ok(m) if m.is_dir() => return Cause::IsADirectory,
+                    Ok(m) if !m.is_file() => return Cause::InvalidInput,
+                    _ => {}
+                }
+                let mut file = match std::fs::File::open(&file_path) {
+                    Ok(f) => f,
+                    Err(e) => return Cause::from_io(&e),
+                };
+                let mut magic = [0u8; 8];
+                match file.read_exact(&mut magic) {
+                    Ok(()) if &magic == expected_magic => {}
+                    Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                        return Cause::from_io(&e);
+                    }
+                    _ => return Cause::NotAModelFile,
+                }
+            }
+            return Cause::ModelRejected;
+        }
+        Step::NeuralLexicons => return Cause::LexiconCorrupt,
+        _ => {}
+    }
     match path.metadata() {
         Err(e) => return Cause::from_io(&e),
         Ok(m) if m.is_dir() => return Cause::IsADirectory,
         Ok(m) if !m.is_file() => return Cause::InvalidInput,
         _ => {}
     }
-    let mut file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) => return Cause::from_io(&e),
-    };
+    if let Err(e) = std::fs::File::open(path) {
+        return Cause::from_io(&e);
+    }
     match step {
         Step::Dictionary => Cause::InvalidDictionary,
-        Step::Graph => Cause::InvalidGraph,
         Step::English => Cause::InvalidEnglish,
-        Step::LlamaLibrary if detail.starts_with("incompatible libllama") => {
-            Cause::IncompatibleLibrary
-        }
-        Step::LlamaLibrary => Cause::LibraryRefused,
-        Step::Model | Step::Rescorer => match detail {
-            "llama_init_from_model failed" => Cause::ModelContextFailed,
-            "llama_batch_ext_init failed" => Cause::ModelBatchFailed,
-            _ => {
-                let mut magic = [0; 4];
-                match file.read_exact(&mut magic) {
-                    Ok(()) if &magic == b"GGUF" => Cause::ModelRejected,
-                    Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => Cause::from_io(&e),
-                    _ => Cause::NotAModelFile,
-                }
-            }
-        },
         Step::KanjiLexicon | Step::VocabLexicon => Cause::LexiconCorrupt,
-        Step::Options | Step::Ibus => unreachable!("not a startup asset"),
+        Step::Model | Step::NeuralLexicons | Step::Options | Step::Ibus => {
+            unreachable!("handled above or not a startup asset")
+        }
     }
 }
 
@@ -223,7 +225,7 @@ fn load_asset<T>(
         }
         Err(detail) => {
             let cause = asset_failure(step, path, &detail);
-            if matches!(step, Step::Graph | Step::English) && matches!(cause, Cause::FileMissing) {
+            if matches!(step, Step::English) && matches!(cause, Cause::FileMissing) {
                 skipped(step);
             } else {
                 log(LogEvent::StartupFailed {
@@ -237,90 +239,35 @@ fn load_asset<T>(
     }
 }
 
-// llama.cpp synchronizes CPU workers on every decode step. An oversubscribed
-// pool can consume the whole conversion budget waiting at those barriers.
-fn inference_threads(requested: i32, available: Option<usize>) -> i32 {
-    let limit = match available {
-        Some(3) => 2, // leave one CPU for input on small three-core machines
-        Some(n) => i32::try_from(n).unwrap_or(i32::MAX),
-        None => requested,
-    };
-    requested.min(limit).max(1)
-}
-
 fn make_neural_engine(
     args: &[String],
-) -> Result<Option<kaeru_engine::ConversionEngine<kaeru_engine::VocabTrie>>, LaunchError> {
-    let Some(model_path) = val_opt(args, "--model", "--v2-model") else {
+    initial_disabled: bool,
+) -> Result<Option<kaeru_engine::decoder::ResidentEngine>, LaunchError> {
+    let model_dir_arg = val(args, "--model-dir").map(Path::new);
+    let lex_dir_arg = val(args, "--lexicon-dir").map(Path::new);
+    if model_dir_arg.is_none() && lex_dir_arg.is_none() {
         for step in [
             Step::KanjiLexicon,
             Step::VocabLexicon,
-            Step::LlamaLibrary,
+            Step::NeuralLexicons,
             Step::Model,
-            Step::Graph,
             Step::English,
-            Step::Rescorer,
         ] {
             skipped(step);
         }
         return Ok(None);
+    }
+    let Some(lex_dir) = lex_dir_arg else {
+        return Err(LaunchError(
+            Cause::InvalidInput,
+            "--lexicon-dir is required when --model-dir is specified".into(),
+        ));
     };
-    let default_dylib = if cfg!(windows) {
-        if Path::new(".experiments/llama-build-v2/bin/Release/llama.dll").is_file() {
-            ".experiments/llama-build-v2/bin/Release/llama.dll"
-        } else {
-            ".experiments/llama-build-v2/bin/llama.dll"
-        }
-    } else if cfg!(target_os = "macos") {
-        ".experiments/llama-build-v2/bin/libllama.dylib"
-    } else {
-        ".experiments/llama-build-v2/bin/libllama.so"
+    let mode = match val(args, "--mode").unwrap_or("beam") {
+        "beam" | "neural-beam" | "neural_beam" => kaeru_engine::DecoderMode::NeuralBeam,
+        "fast" | "neural-fast" | "neural_fast" => kaeru_engine::DecoderMode::NeuralFast,
+        other => return Err(format!("invalid --mode: {other}").into()),
     };
-    let dylib =
-        Path::new(val_opt(args, "--llama-dylib", "--v2-llama-dylib").unwrap_or(default_dylib));
-    let lex_dir = Path::new(
-        val_opt(args, "--lexicon-dir", "--v2-lexicon-dir")
-            .unwrap_or(".experiments/v2-assets/lexicon"),
-    );
-    let beam_width = val_opt(args, "--beam-width", "--v2-beam-width")
-        .unwrap_or("1")
-        .parse::<usize>()
-        .map_err(|_| "invalid --beam-width")?;
-    let threads = val_opt(args, "--threads", "--v2-threads")
-        .unwrap_or("4")
-        .parse::<i32>()
-        .map_err(|_| "invalid --threads")?;
-    let available = std::thread::available_parallelism().ok().map(|n| n.get());
-    let threads = inference_threads(threads, available);
-    let gpu_layers = val_opt(args, "--gpu-layers", "--v2-gpu-layers")
-        .unwrap_or("0")
-        .parse::<i32>()
-        .map_err(|_| "invalid --gpu-layers")?;
-    let rescore_alpha = val_opt(args, "--rescore-alpha", "--v2-rescore-alpha")
-        .unwrap_or("0.25")
-        .parse::<f32>()
-        .map_err(|_| "invalid --rescore-alpha")?;
-    let prompt_format =
-        match val_opt(args, "--prompt-format", "--v2-prompt-format").unwrap_or("zenz") {
-            "zenz" => kaeru_engine::PromptFormat::ZenzV3,
-            "kaeru-core" | "kaeru_core_v1" => kaeru_engine::PromptFormat::KaeruCoreV1,
-            "kaeru-core-v2" | "kaeru_core_v2" => kaeru_engine::PromptFormat::KaeruCoreV2,
-            "kaeru-core-v3" | "kaeru_core_v3" => kaeru_engine::PromptFormat::KaeruCoreV3,
-            other => return Err(format!("invalid --prompt-format: {other}").into()),
-        };
-    let default_skip_margin = if prompt_format == kaeru_engine::PromptFormat::KaeruCoreV3 {
-        "5.0"
-    } else {
-        "3.5"
-    };
-    let rescore_skip_margin = val_opt(args, "--rescore-skip-margin", "--v2-rescore-skip-margin")
-        .unwrap_or(default_skip_margin)
-        .parse::<f32>()
-        .map_err(|_| "invalid --rescore-skip-margin")?;
-    let explicit_self_alpha = val_opt(args, "--self-rescore-alpha", "--v2-self-rescore-alpha")
-        .map(|s| s.parse::<f32>().map_err(|_| "invalid --self-rescore-alpha"))
-        .transpose()?;
-    let gpt2_compat = prompt_format == kaeru_engine::PromptFormat::ZenzV3;
 
     let kanji_path = lex_dir.join("kanji_readings.klex");
     let kanji = load_asset(Step::KanjiLexicon, &kanji_path, || {
@@ -330,86 +277,65 @@ fn make_neural_engine(
     let vocab = load_asset(Step::VocabLexicon, &vocab_path, || {
         kaeru_engine::VocabTrie::open(&vocab_path)
     })?;
-    let api = load_asset(Step::LlamaLibrary, dylib, || {
-        kaeru_engine::llama_ffi::LlamaApi::load(dylib)
+    let english = load_asset(Step::English, &lex_dir.join("english_freq.tsv"), || {
+        kaeru_engine::EnglishAssist::load_from_dir(lex_dir)
+    })
+    .ok();
+    let engine_cfg = kaeru_engine::EngineConfig {
+        mode,
+        ..kaeru_engine::EngineConfig::default()
+    };
+
+    let Some(model_dir) = model_dir_arg else {
+        skipped(Step::NeuralLexicons);
+        skipped(Step::Model);
+        let tankanji = std::sync::Arc::new(kaeru_engine::TankanjiIndex::from_kanji_table(&kanji));
+        let lexical = kaeru_engine::LexicalPredictor::new(kanji, vocab, english)
+            .with_personal(kaeru_engine::PersonalIndex::new(1000));
+        return Ok(Some(kaeru_engine::decoder::ResidentEngine::new_disabled(
+            None,
+            None,
+            tankanji,
+            std::sync::Arc::new(lexical),
+            engine_cfg,
+        )));
+    };
+
+    let lexicons = std::sync::Arc::new(load_asset(Step::NeuralLexicons, model_dir, || {
+        kaeru_engine::NeuralLexicons::open(lex_dir, Some(model_dir))
+    })?);
+    let assets = kaeru_engine::NeuralAssets::from_dir(model_dir);
+    if initial_disabled {
+        skipped(Step::Model);
+        let tankanji = std::sync::Arc::new(kaeru_engine::TankanjiIndex::from_kanji_table(&kanji));
+        let lexical = kaeru_engine::LexicalPredictor::new(kanji, vocab, english)
+            .with_personal(kaeru_engine::PersonalIndex::new(1000));
+        return Ok(Some(kaeru_engine::decoder::ResidentEngine::new_disabled(
+            Some(assets),
+            Some(lexicons),
+            tankanji,
+            std::sync::Arc::new(lexical),
+            engine_cfg,
+        )));
+    }
+    let neural = load_asset(Step::Model, model_dir, || {
+        kaeru_engine::NeuralEngine::open(&assets)
     })?;
-    let model_path = Path::new(model_path);
-    let llama = load_asset(Step::Model, model_path, || {
-        kaeru_engine::LlamaRuntime::from_api(
-            api,
-            model_path,
-            kaeru_engine::LlamaConfig {
-                n_ctx: 512,
-                n_batch: 192,
-                n_seq_max: (beam_width * 2 + 2).max(10) as u32,
-                n_threads: threads,
-                n_gpu_layers: gpu_layers,
-                gpt2_pretokenizer_compat: gpt2_compat,
-            },
-        )
-    })?;
-    let self_rescore_alpha = explicit_self_alpha.unwrap_or_else(|| {
-        if prompt_format == kaeru_engine::PromptFormat::KaeruCoreV3 {
-            0.85
-        } else if llama.is_kaeru_v2() {
-            0.35
-        } else {
-            0.0
-        }
-    });
     let mut engine = kaeru_engine::ConversionEngine::new(
-        llama,
+        neural,
+        assets,
+        lexicons,
         kanji,
         vocab,
         kaeru_engine::PersonalIndex::new(1000),
-        kaeru_engine::EngineConfig {
-            mode: kaeru_engine::DecoderMode::ReadingCursorBeam,
-            prompt_format,
-            beam_width,
-            rescore_alpha,
-            rescore_skip_margin,
-            self_rescore_alpha,
-            ..kaeru_engine::EngineConfig::default()
-        },
+        engine_cfg,
     );
-    if matches!(
-        prompt_format,
-        kaeru_engine::PromptFormat::ZenzV3 | kaeru_engine::PromptFormat::KaeruCoreV3
-    ) {
-        let gpath = lex_dir.join("knowledge.kgraph");
-        if let Ok(g) = load_asset(Step::Graph, &gpath, || {
-            if !gpath.is_file() {
-                return Err("graph path is not a regular file".into());
-            }
-            kaeru_engine::KnowledgeGraph::open(&gpath)
-        }) {
-            engine = engine.with_graph(g);
-        }
-    } else {
-        skipped(Step::Graph);
-    }
-    if let Ok(eng) = load_asset(Step::English, &lex_dir.join("english_freq.tsv"), || {
-        kaeru_engine::EnglishAssist::load_from_dir(lex_dir)
-    }) {
+    if let Some(eng) = english {
         engine = engine.with_english(eng);
     }
-    if let Some(rm) = val_opt(args, "--rescore-model", "--v2-rescore-model") {
-        let rm_cfg = kaeru_engine::LlamaConfig {
-            n_ctx: 256,
-            n_batch: 128,
-            n_seq_max: 5,
-            n_threads: threads,
-            n_gpu_layers: gpu_layers,
-            gpt2_pretokenizer_compat: false,
-        };
-        let rescorer = load_asset(Step::Rescorer, Path::new(rm), || {
-            kaeru_engine::LlamaRuntime::load(dylib, Path::new(rm), rm_cfg)
-        })?;
-        engine = engine.with_rescorer(rescorer);
-    } else {
-        skipped(Step::Rescorer);
-    }
-    Ok(Some(engine))
+    Ok(Some(kaeru_engine::decoder::ResidentEngine::Loaded(
+        Box::new(engine),
+    )))
 }
 
 fn make_engine(args: &[String], resident: bool) -> Result<Engine, LaunchError> {
@@ -498,10 +424,14 @@ fn bench() -> Result<(), String> {
 
 fn run_ime(args: &[String], mode: Option<Mode>) -> Result<Option<(std::path::PathBuf, bool)>, LaunchError> {
     let config = mode.map(UserConfigHandle::for_resident);
+    let initial_disabled = config.as_ref().is_some_and(|handle| {
+        let cfg = handle.get();
+        cfg.active_model == "none" || !cfg.ai_rerank_enabled
+    });
     validate_engine_options(args, 1, &[], &["--user-config"])?;
     let mut session = kaeru_ime::interaction::Session::new(make_engine(args, mode.is_some())?);
-    if let Some(engine) = make_neural_engine(args)? {
-        session = session.with_v2_engine(engine);
+    if let Some(resident) = make_neural_engine(args, initial_disabled)? {
+        session = session.with_v2_resident(resident);
     }
     let bridge = match config {
         Some(config) => IbusBridge::new_with_user_config(session, config),
@@ -628,8 +558,8 @@ fn run() -> Result<(), String> {
             validate_engine_options(&args, 1, &[], &["--user-config"])?;
             let mut session =
                 kaeru_ime::interaction::Session::new(make_engine(&args, false).map_err(|e| e.1)?);
-            if let Some(engine) = make_neural_engine(&args).map_err(|e| e.1)? {
-                session = session.with_v2_engine(engine);
+            if let Some(resident) = make_neural_engine(&args, false).map_err(|e| e.1)? {
+                session = session.with_v2_resident(resident);
             }
             let stdin = std::io::stdin();
             let mut input = stdin.lock();
@@ -678,25 +608,8 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
-    // Bound the first OpenMP barrier before we have a CPU scheduling sample.
-    // Set this before starting threads or loading the inference backend.
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("GOMP_SPINCOUNT").is_none() && std::env::var_os("OMP_WAIT_POLICY").is_none()
-    {
-        std::env::set_var("GOMP_SPINCOUNT", "1024");
-    }
     if let Err(error) = run() {
         eprintln!("Error: {error}");
         std::process::exit(1);
     }
-}
-
-#[test]
-fn inference_thread_limit_respects_small_hosts_and_user_settings() {
-    for (cpus, workers) in [(1, 1), (2, 2), (3, 2), (4, 4), (8, 4)] {
-        assert_eq!(inference_threads(4, Some(cpus)), workers);
-    }
-    assert_eq!(inference_threads(1, Some(3)), 1);
-    assert_eq!(inference_threads(4, None), 4);
-    assert_eq!(inference_threads(0, Some(8)), 1);
 }

@@ -35,10 +35,8 @@ Pass on all three platforms → Verify release files → Sign and verify → Pub
   It reports intent, elapsed and budget milliseconds, deadline and inference failures,
   successful decode calls, neural candidate presence, top source and completion status.
   It records total and maximum elapsed milliseconds in backend decode calls (including
-  failed calls) and the smallest CPU team requested for CPU-only decoding. These
-  times exclude model lock waits, the typing gate and work outside the backend.
-  The first prompt also reports its token count and the number reused from KV.
-  Later rescoring calls do not contribute to those two counts.
+  failed calls). These times exclude model lock waits, the typing gate and work outside
+  the Pure Rust v2 backend.
   Outside the conversion pipeline, inference errors and expired deadlines (including
   prediction and continuation decoding) emit an additional failure record. These
   records contain no typed text. Ordinary sessions keep the failure counters for
@@ -51,7 +49,7 @@ Pass on all three platforms → Verify release files → Sign and verify → Pub
 
 - Release requires the Cargo package version and the reference dictionary URL. The
   [baseline](../../scripts/release/quality-baseline.json) pins SHA-256 for that
-  archive, the Kaeru Large model and the [100 cases](../../scripts/release/quality-cases.md).
+  archive, the Pure Rust v2 model pack (`kaeru-v2-20m`) and the [100 cases](../../scripts/release/quality-cases.md).
 - Keep app versions, installer defaults and IBus output aligned with Cargo.
   A source version bump does not publish a release. If the latest deb tag
   cannot be resolved, stop and ask for a published tag or a retry.
@@ -95,7 +93,7 @@ Run `python3 -m unittest discover -s tests -p 'test_release*.py'` for the policy
 For a built macOS application with its library and dictionary, run
 
 ```sh
-KAERU_MODEL=/path/to/kaeru-large-Q5_K_M.gguf python3 scripts/release_quality.py \
+KAERU_MODEL_DIR=/path/to/kaeru-v2-20m python3 scripts/release_quality.py \
   --report quality-macos.json -- dist/KaeruIME.app/Contents/MacOS/kaeru-macos-engine.sh
 ```
 

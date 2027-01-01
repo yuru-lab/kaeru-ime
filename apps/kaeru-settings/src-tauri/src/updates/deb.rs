@@ -17,7 +17,8 @@ use std::{
 const HELPER: &str = "/usr/lib/kaeru-ime/kaeru-deb-update";
 const RECOVER: &str = "/var/lib/kaeru-ime/pending/recover";
 const STATE: &str = "/var/lib/kaeru-ime";
-const MODEL: &str = "/usr/share/kaeru-ime/models/kaeru-large-Q5_K_M.gguf";
+const MODELS_DIR: &str = "/usr/share/kaeru-ime/models";
+const LEXICON_VOCAB: &str = "/usr/share/kaeru-ime/lexicon/vocab_trie.klex";
 const INVALID: &str = "deb 版の更新情報が一致しません。公式パッケージを確認してください。";
 const REPAIR: &str = "deb 版の復旧が必要です。管理者が dpkg の状態と更新記録を確認してください。";
 
@@ -67,7 +68,7 @@ pub(super) fn identify() -> Option<(Channel, String)> {
             "/usr/bin/pkexec",
             "/usr/bin/timeout",
             "/usr/bin/python3",
-            MODEL,
+            LEXICON_VOCAB,
         ]
         .iter()
         .any(|p| !Path::new(p).is_file())
@@ -206,7 +207,7 @@ fn probe(version: &str) -> Result<(), String> {
         Path::new("/usr/lib/kaeru-ime"),
         Path::new("/usr/lib/kaeru-ime/lib"),
         Path::new("/usr/share/kaeru-ime/lexicon"),
-        Path::new(MODEL),
+        Path::new(MODELS_DIR),
         version,
     )
 }
@@ -484,16 +485,7 @@ fn evidence(dir: &Path) -> Result<ring::digest::Digest, String> {
 }
 
 fn allowed_v2_removal(path: &Path) -> bool {
-    if path == Path::new("/usr/share/kaeru-ime/lexicon/knowledge.kgraph")
-        || path.starts_with("/usr/share/doc/kaeru-ime/")
-    {
-        return true;
-    }
-    path.parent() == Some(Path::new("/usr/lib/kaeru-ime/lib"))
-        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-            (n.starts_with("libllama") || n.starts_with("libggml"))
-                && (n.ends_with(".so") || n.contains(".so."))
-        })
+    path.starts_with("/usr/share/doc/kaeru-ime/")
 }
 
 fn allowed_v2_addition(path: &Path) -> bool {
@@ -1115,48 +1107,44 @@ mod tests {
     }
 
     #[test]
-    fn deb_path_transition_allows_v2_llama_removal_and_rejects_out_of_scope_changes() {
+    fn deb_path_transition_allows_managed_updates_and_rejects_out_of_scope_changes() {
         let base: std::collections::BTreeSet<PathBuf> = [
             HELPER,
             "/usr/share/ibus/component/kaeru-ime.xml",
             "/usr/lib/kaeru-ime/kaeru-ime",
-            "/usr/lib/kaeru-ime/lib/libllama.so",
-            "/usr/lib/kaeru-ime/lib/libggml.so.0",
             "/usr/share/kaeru-ime/lexicon/vocab_trie.klex",
-            "/usr/share/kaeru-ime/lexicon/knowledge.kgraph",
+            "/usr/share/doc/kaeru-ime/OLD_NOTICE.txt",
         ]
         .into_iter()
         .map(PathBuf::from)
         .collect();
 
         // Identical path set passes on any version.
-        validate_path_transition(&base, &base, "0.3.6").unwrap();
+        validate_path_transition(&base, &base, "0.4.0").unwrap();
 
-        // v0.4.0 dropping llama/ggml/knowledge.kgraph and adding a managed file passes.
-        let mut v2 = base.clone();
-        v2.remove(Path::new("/usr/lib/kaeru-ime/lib/libllama.so"));
-        v2.remove(Path::new("/usr/lib/kaeru-ime/lib/libggml.so.0"));
-        v2.remove(Path::new("/usr/share/kaeru-ime/lexicon/knowledge.kgraph"));
-        v2.insert(PathBuf::from("/usr/share/kaeru-ime/lexicon/words.klex"));
-        validate_path_transition(&base, &v2, "0.4.0").unwrap();
+        // v0.4.x removing an obsolete doc file and adding a managed asset passes.
+        let mut next = base.clone();
+        next.remove(Path::new("/usr/share/doc/kaeru-ime/OLD_NOTICE.txt"));
+        next.insert(PathBuf::from("/usr/share/kaeru-ime/lexicon/words.klex"));
+        validate_path_transition(&base, &next, "0.4.1").unwrap();
 
-        // Legacy < 0.4.0 dropping libllama is rejected.
-        assert!(validate_path_transition(&base, &v2, "0.3.7").is_err());
+        // Pre-v0.4.0 versions are rejected for path transitions.
+        assert!(validate_path_transition(&base, &next, "0.3.9").is_err());
 
-        // Dropping an unrelated core binary is rejected even on 0.4.0.
-        let mut missing_bin = v2.clone();
+        // Dropping an unrelated core binary is rejected even on 0.4.x.
+        let mut missing_bin = next.clone();
         missing_bin.remove(Path::new("/usr/lib/kaeru-ime/kaeru-ime"));
-        assert!(validate_path_transition(&base, &missing_bin, "0.4.0").is_err());
+        assert!(validate_path_transition(&base, &missing_bin, "0.4.1").is_err());
 
         // Dropping HELPER is rejected.
-        let mut missing_helper = v2.clone();
+        let mut missing_helper = next.clone();
         missing_helper.remove(Path::new(HELPER));
-        assert!(validate_path_transition(&base, &missing_helper, "0.4.0").is_err());
+        assert!(validate_path_transition(&base, &missing_helper, "0.4.1").is_err());
 
         // Adding outside Kaeru's managed FHS subtrees is rejected.
-        let mut outside = v2.clone();
+        let mut outside = next.clone();
         outside.insert(PathBuf::from("/usr/bin/unexpected"));
-        assert!(validate_path_transition(&base, &outside, "0.4.0").is_err());
+        assert!(validate_path_transition(&base, &outside, "0.4.1").is_err());
     }
 
     #[test]

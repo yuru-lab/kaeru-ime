@@ -6,10 +6,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${1:-$ROOT/dist}"
 APP_DIR="$OUT_DIR/KaeruIME.app"
 SETTINGS_APP="$OUT_DIR/Kaeru Settings.app"
-LLAMA_DIR="${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}"
-[[ -f "$LLAMA_DIR/libllama.dylib" ]] || LLAMA_DIR="$ROOT/.experiments/llama-build/bin"
-[[ -f "$LLAMA_DIR/libllama.dylib" ]] || LLAMA_DIR="$HOME/Library/Application Support/kaeru-ime/lib"
-[[ -f "$LLAMA_DIR/libllama.dylib" ]] || LLAMA_DIR="$HOME/Library/Input Methods/KaeruIME.app/Contents/Frameworks"
 LEX_DIR="${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}"
 [[ -f "$LEX_DIR/vocab_trie.klex" ]] || LEX_DIR="$HOME/Library/Application Support/kaeru-ime/lexicon"
 # Oldest macOS every shipped binary must launch on. Must match the cask's
@@ -68,27 +64,17 @@ swiftc -O \
 # 2. Bundle Rust core binary, launcher, Info.plist, data tables, and licenses
 cp -f "$ROOT/target/release/kaeru-ime" "$APP_DIR/Contents/MacOS/kaeru-ime"
 cp -f "$ROOT/platforms/macos/kaeru-macos-engine.sh" "$APP_DIR/Contents/MacOS/kaeru-macos-engine.sh"
-chmod +x "$APP_DIR/Contents/MacOS/KaeruIME" "$APP_DIR/Contents/MacOS/kaeru-ime" "$APP_DIR/Contents/MacOS/kaeru-macos-engine.sh"
+cp -f "$ROOT/scripts/release/download-model.sh" "$APP_DIR/Contents/Resources/download-model.sh"
+chmod +x "$APP_DIR/Contents/MacOS/KaeruIME" "$APP_DIR/Contents/MacOS/kaeru-ime" "$APP_DIR/Contents/MacOS/kaeru-macos-engine.sh" "$APP_DIR/Contents/Resources/download-model.sh"
 
 cp -f "$ROOT/platforms/macos/KaeruIME/Info.plist" "$APP_DIR/Contents/Info.plist"
-
-if [[ -f "$LLAMA_DIR/libllama.dylib" ]]; then
-  cp -a "$LLAMA_DIR"/libllama*.dylib "$LLAMA_DIR"/libggml*.dylib "$APP_DIR/Contents/Frameworks/" 2>/dev/null || true
-  # Make bundled dylibs 100% self-contained via @loader_path so KaeruIME.app works on any Mac without build paths
-  if command -v install_name_tool >/dev/null 2>&1; then
-    for dylib in "$APP_DIR/Contents/Frameworks/"*.dylib; do
-      [[ -L "$dylib" ]] && continue
-      install_name_tool -add_rpath "@loader_path" "$dylib" >/dev/null 2>&1 || true
-    done
-  fi
-fi
 
 for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
   [[ -f "$ROOT/data/$f" ]] && cp -f "$ROOT/data/$f" "$APP_DIR/Contents/Resources/data/"
 done
 if [[ -f "$LEX_DIR/vocab_trie.klex" ]]; then
   mkdir -p "$APP_DIR/Contents/Resources/lexicon"
-  for f in vocab_trie.klex kanji_readings.klex knowledge.kgraph english_freq.tsv english_bigram.tsv english_extra_freq.tsv english_extra_bigram.tsv english_typos.tsv; do
+  for f in vocab_trie.klex kanji_readings.klex english_freq.tsv english_bigram.tsv english_extra_freq.tsv english_extra_bigram.tsv english_typos.tsv; do
     [[ -f "$LEX_DIR/$f" ]] && cp -f "$LEX_DIR/$f" "$APP_DIR/Contents/Resources/lexicon/"
   done
 fi
@@ -240,7 +226,7 @@ if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.6</string>
+    <string>0.4.0</string>
     <key>CFBundleVersion</key>
     <string>17</string>
     <key>CFBundleIconFile</key>
@@ -266,9 +252,6 @@ fi
 if [[ "$CHECK_RC" -eq 1 ]]; then
   cat >&2 <<EOF
 [macos] Stopped before signing KaeruIME.app: this bundle would install but never start on macOS $MACOS_MIN.
-  - libllama*/libggml* listed (copied from $LLAMA_DIR): rebuild llama.cpp with
-      cmake ... -DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOS_MIN
-    and rerun with KAERU_LLAMA_DIR=<that build>/bin.
   - kaeru-ime / kaeru-settings listed: the build in target/release is stale; run
       cargo clean --release -p kaeru-ime -p kaeru-settings
       MACOSX_DEPLOYMENT_TARGET=$MACOS_MIN cargo build --release --workspace

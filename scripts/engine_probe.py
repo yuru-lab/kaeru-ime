@@ -64,7 +64,7 @@ class Probe:
                     line = self.lines.get(timeout=max(0, end - time.monotonic()))
             except queue.Empty:
                 raise RuntimeError(f"{step}: no JSON reply within {self.timeout}s. Check engine latency and the model path.") from None
-            require(line is not None, f"{step}: engine closed stdout. Check libllama, model and lexicon compatibility.")
+            require(line is not None, f"{step}: engine closed stdout. Check Pure Rust v2 model and lexicon compatibility.")
             try:
                 reply = json.loads(line)
             except json.JSONDecodeError:

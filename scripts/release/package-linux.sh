@@ -1,29 +1,26 @@
 #!/usr/bin/env bash
 # Package Linux x64 release archive (`dist/kaeru-ime-linux-x64.tar.gz`).
-# Bundles ONLY permissive-licensed binaries, data/*.tsv, libllama.so (MIT), and scripts.
+# Bundles ONLY permissive-licensed Pure Rust binaries, data/*.tsv, lexicon, and scripts.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LLAMA_DIR="${1:-${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}}"
-[[ -f "$LLAMA_DIR/libllama.so" ]] || LLAMA_DIR="$ROOT/.experiments/llama-build/bin"
-LEX_DIR="${2:-${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}}"
+LEX_DIR="${1:-${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}}"
 OUT_DIR="$ROOT/dist"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 PACK_DIR="$STAGE/kaeru-ime-linux-x64"
-mkdir -p "$PACK_DIR/bin" "$PACK_DIR/lib" "$PACK_DIR/data" "$PACK_DIR/licenses" "$OUT_DIR"
+mkdir -p "$PACK_DIR/bin" "$PACK_DIR/data" "$PACK_DIR/licenses" "$OUT_DIR"
 
 cp -f "$ROOT/target/release/kaeru-ime" "$PACK_DIR/bin/kaeru-ime"
 if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
   cp -f "$ROOT/target/release/kaeru-settings" "$PACK_DIR/bin/kaeru-settings"
 fi
-cp -a "$LLAMA_DIR"/libllama.so* "$LLAMA_DIR"/libggml*.so* "$PACK_DIR/lib/"
 cp -f "$ROOT/data/symbols.tsv" "$ROOT/data/itaiji_variants.tsv" "$ROOT/data/extra_dict.tsv" "$PACK_DIR/data/"
 
 if [[ -f "$LEX_DIR/vocab_trie.klex" ]]; then
   mkdir -p "$PACK_DIR/lexicon"
-  for f in vocab_trie.klex kanji_readings.klex knowledge.kgraph english_freq.tsv english_bigram.tsv english_extra_freq.tsv english_extra_bigram.tsv english_typos.tsv; do
+  for f in vocab_trie.klex kanji_readings.klex english_freq.tsv english_bigram.tsv english_extra_freq.tsv english_extra_bigram.tsv english_typos.tsv; do
     [[ -f "$LEX_DIR/$f" ]] && cp -f "$LEX_DIR/$f" "$PACK_DIR/lexicon/"
   done
 fi

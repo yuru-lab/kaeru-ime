@@ -7,7 +7,7 @@
 //!   with AVX2/AVX-VNNI (x86_64) and NEON/dotprod (aarch64) SIMD, Batch Prefix-Trie sharing,
 //!   and stateless Phase 20a Bayesian correction memory.
 //! - Zero `llama.cpp` / C++ FFI dependencies; single-threaded deterministic execution with
-//!   cooperative `InferenceGate` cancellation and 60s idle weight unload (`ResidentNeuralEngine`).
+//!   cooperative `InferenceGate` cancellation and 60s idle weight unload (`ResidentEngine`).
 pub mod charlm;
 mod explorer;
 mod forms;
@@ -15,11 +15,7 @@ mod graph;
 mod network;
 mod weights;
 
-use crate::{
-    decoder::LexicalPredictor,
-    lexicon::{LexiconProvider, VocabTrie},
-    tankanji::TankanjiIndex,
-};
+use crate::{lexicon::VocabTrie, tankanji::TankanjiIndex};
 use charlm::{decode_lattice_beam, BeamConfig, CharLm};
 use explorer::{Explorer, DEFAULT_EXPLORER_DEPTH};
 use graph::Extras;
@@ -70,6 +66,19 @@ impl InferenceGate {
         Self { cancel, deadline }
     }
 
+    /// Returns a gate that preserves this gate's cancel flag while tightening the deadline to
+    /// the earlier of the existing deadline and `deadline`.
+    pub fn with_tighter_deadline(&self, deadline: Instant) -> Self {
+        let tighter = match self.deadline {
+            Some(existing) => existing.min(deadline),
+            None => deadline,
+        };
+        Self {
+            cancel: self.cancel.clone(),
+            deadline: Some(tighter),
+        }
+    }
+
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancel
@@ -100,8 +109,7 @@ impl InferenceGate {
     }
 }
 
-/// Backend-agnostic evidence returned by CharLM Mode 1 comparison for typo-repair clean guards
-/// (replaces `llama_ffi::DraftConfidence` in `CandidatePool`).
+/// Backend-agnostic evidence returned by CharLM Mode 1 comparison for typo-repair clean guards.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RepairEvidence {
     /// Positive naturalness gain `log P(repair | ctx) - log P(exact | ctx)` in nats.
@@ -415,353 +423,26 @@ pub enum ResidentState {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NeuralLoadError {
-    Disabled,
-    Failed(String),
-}
-
-impl std::fmt::Display for NeuralLoadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Disabled => write!(f, "neural engine disabled"),
-            Self::Failed(cause) => write!(f, "neural engine failed: {cause}"),
-        }
-    }
-}
-
-/// Resident lifecycle wrapper owning the Pure Rust v2 weights while sharing `Arc<LexicalPredictor>`
-/// and `Arc<NeuralLexicons>` across 60s idle unloads, failures, and live `none` toggles.
-pub enum ResidentNeuralEngine<L: LexiconProvider> {
-    Disabled {
-        assets: Option<NeuralAssets>,
-        lexicons: Arc<NeuralLexicons>,
-        lexical: Arc<LexicalPredictor<L>>,
-        tankanji: Arc<TankanjiIndex>,
-    },
-    Dormant {
-        assets: NeuralAssets,
-        lexicons: Arc<NeuralLexicons>,
-        lexical: Arc<LexicalPredictor<L>>,
-        tankanji: Arc<TankanjiIndex>,
-    },
-    Loaded {
-        engine: Box<NeuralEngine>,
-        assets: NeuralAssets,
-        lexicons: Arc<NeuralLexicons>,
-        lexical: Arc<LexicalPredictor<L>>,
-        tankanji: Arc<TankanjiIndex>,
-    },
-    Failed {
-        assets: NeuralAssets,
-        lexicons: Arc<NeuralLexicons>,
-        lexical: Arc<LexicalPredictor<L>>,
-        tankanji: Arc<TankanjiIndex>,
-        cause: String,
-    },
-}
-
-impl<L: LexiconProvider> ResidentNeuralEngine<L> {
-    pub fn new_dormant(
-        assets: NeuralAssets,
-        lexicons: Arc<NeuralLexicons>,
-        lexical: Arc<LexicalPredictor<L>>,
-        tankanji: Arc<TankanjiIndex>,
-    ) -> Self {
-        Self::Dormant {
-            assets,
-            lexicons,
-            lexical,
-            tankanji,
-        }
-    }
-
-    pub fn new_disabled(
-        assets: Option<NeuralAssets>,
-        lexicons: Arc<NeuralLexicons>,
-        lexical: Arc<LexicalPredictor<L>>,
-        tankanji: Arc<TankanjiIndex>,
-    ) -> Self {
-        Self::Disabled {
-            assets,
-            lexicons,
-            lexical,
-            tankanji,
-        }
-    }
-
-    pub fn state(&self) -> ResidentState {
-        match self {
-            Self::Disabled { .. } => ResidentState::Disabled,
-            Self::Dormant { .. } => ResidentState::Dormant,
-            Self::Loaded { .. } => ResidentState::Loaded,
-            Self::Failed { .. } => ResidentState::Failed,
-        }
-    }
-
-    pub fn lexical(&self) -> &Arc<LexicalPredictor<L>> {
-        match self {
-            Self::Disabled { lexical, .. }
-            | Self::Dormant { lexical, .. }
-            | Self::Loaded { lexical, .. }
-            | Self::Failed { lexical, .. } => lexical,
-        }
-    }
-
-    pub fn lexicons(&self) -> &Arc<NeuralLexicons> {
-        match self {
-            Self::Disabled { lexicons, .. }
-            | Self::Dormant { lexicons, .. }
-            | Self::Loaded { lexicons, .. }
-            | Self::Failed { lexicons, .. } => lexicons,
-        }
-    }
-
-    pub fn tankanji(&self) -> &Arc<TankanjiIndex> {
-        match self {
-            Self::Disabled { tankanji, .. }
-            | Self::Dormant { tankanji, .. }
-            | Self::Loaded { tankanji, .. }
-            | Self::Failed { tankanji, .. } => tankanji,
-        }
-    }
-
-    /// Load weights on demand (`Dormant -> Loaded`). On error transitions to `Failed(cause)`
-    /// and suppresses per-keystroke retries until `reload_assets` or `set_disabled(false)`.
-    pub fn get(&mut self) -> Result<&NeuralEngine, NeuralLoadError> {
-        self.get_with(NeuralEngine::open)
-    }
-
-    fn get_with(
-        &mut self,
-        loader: impl FnOnce(&NeuralAssets) -> Result<NeuralEngine, String>,
-    ) -> Result<&NeuralEngine, NeuralLoadError> {
-        match self {
-            Self::Disabled { .. } => return Err(NeuralLoadError::Disabled),
-            Self::Failed { cause, .. } => return Err(NeuralLoadError::Failed(cause.clone())),
-            Self::Loaded { .. } => {}
-            Self::Dormant {
-                assets,
-                lexicons,
-                lexical,
-                tankanji,
-            } => match loader(assets) {
-                Ok(engine) => {
-                    *self = Self::Loaded {
-                        engine: Box::new(engine),
-                        assets: assets.clone(),
-                        lexicons: Arc::clone(lexicons),
-                        lexical: Arc::clone(lexical),
-                        tankanji: Arc::clone(tankanji),
-                    };
-                }
-                Err(cause) => {
-                    *self = Self::Failed {
-                        assets: assets.clone(),
-                        lexicons: Arc::clone(lexicons),
-                        lexical: Arc::clone(lexical),
-                        tankanji: Arc::clone(tankanji),
-                        cause: cause.clone(),
-                    };
-                    return Err(NeuralLoadError::Failed(cause));
-                }
-            },
-        }
-        let Self::Loaded { engine, .. } = self else {
-            unreachable!()
-        };
-        Ok(engine)
-    }
-
-    /// Release neural weights (~22 MiB) on 60s idle timeout while preserving all shared mmap lexicons.
-    pub fn unload(&mut self) {
-        if let Self::Loaded {
-            assets,
-            lexicons,
-            lexical,
-            tankanji,
-            ..
-        } = self
-        {
-            *self = Self::Dormant {
-                assets: assets.clone(),
-                lexicons: Arc::clone(lexicons),
-                lexical: Arc::clone(lexical),
-                tankanji: Arc::clone(tankanji),
-            };
-        }
-    }
-
-    /// Live config toggle (`active_model == "none"` / `ai_rerank_enabled == false`) without restart.
-    pub fn set_disabled(&mut self, disabled: bool) {
-        if disabled {
-            let (assets, lexicons, lexical, tankanji) = match self {
-                Self::Disabled { .. } => return,
-                Self::Dormant {
-                    assets,
-                    lexicons,
-                    lexical,
-                    tankanji,
-                }
-                | Self::Loaded {
-                    assets,
-                    lexicons,
-                    lexical,
-                    tankanji,
-                    ..
-                }
-                | Self::Failed {
-                    assets,
-                    lexicons,
-                    lexical,
-                    tankanji,
-                    ..
-                } => (
-                    Some(assets.clone()),
-                    Arc::clone(lexicons),
-                    Arc::clone(lexical),
-                    Arc::clone(tankanji),
-                ),
-            };
-            *self = Self::Disabled {
-                assets,
-                lexicons,
-                lexical,
-                tankanji,
-            };
-        } else {
-            match self {
-                Self::Disabled {
-                    assets: Some(assets),
-                    lexicons,
-                    lexical,
-                    tankanji,
-                }
-                | Self::Failed {
-                    assets,
-                    lexicons,
-                    lexical,
-                    tankanji,
-                    ..
-                } => {
-                    *self = Self::Dormant {
-                        assets: assets.clone(),
-                        lexicons: Arc::clone(lexicons),
-                        lexical: Arc::clone(lexical),
-                        tankanji: Arc::clone(tankanji),
-                    };
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Handle `ConfigReload(enabled=true, assetChanged=true)`: drop old weights / clear `Failed`
-    /// and enter `Dormant` so the next request loads the updated assets.
-    pub fn reload_assets(&mut self, new_assets: NeuralAssets) {
-        let lexicons = Arc::clone(self.lexicons());
-        let lexical = Arc::clone(self.lexical());
-        let tankanji = Arc::clone(self.tankanji());
-        *self = Self::Dormant {
-            assets: new_assets,
-            lexicons,
-            lexical,
-            tankanji,
-        };
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lexicon::{KanjiReadingsTable, LatticeEdge, LexiconEntry, PrefixEntry};
     use std::time::Duration;
-
-    struct DummyLexicon;
-    impl LexiconProvider for DummyLexicon {
-        fn exact_lookup(&self, _reading: &str, _limit: usize) -> Vec<LexiconEntry> {
-            Vec::new()
-        }
-        fn prefix_lookup(&self, _reading: &str, _limit: usize) -> Vec<PrefixEntry> {
-            Vec::new()
-        }
-        fn lattice_edges(&self, _reading: &str) -> Vec<LatticeEdge> {
-            Vec::new()
-        }
-    }
-
-    fn make_lexical() -> Arc<LexicalPredictor<DummyLexicon>> {
-        let mut hdr = b"KRUKLX01".to_vec();
-        hdr.resize(24, 0);
-        let kanji = KanjiReadingsTable::from_bytes(hdr).unwrap();
-        Arc::new(LexicalPredictor::new(kanji, DummyLexicon, None, None))
-    }
 
     #[test]
     fn inference_gate_aborts_on_cancel_and_expired_deadline() {
         let flag = Arc::new(AtomicBool::new(false));
         let gate = InferenceGate::from_cancel(Arc::clone(&flag));
         assert!(gate.check().is_ok());
+
+        let tighter = gate.with_tighter_deadline(Instant::now() - Duration::from_millis(1));
+        assert_eq!(tighter.check(), Err(NeuralError::DeadlineExceeded));
+
         flag.store(true, Ordering::Release);
         assert_eq!(gate.check(), Err(NeuralError::Cancelled));
+        assert_eq!(tighter.check(), Err(NeuralError::Cancelled));
 
         let expired = InferenceGate::with_deadline(Instant::now() - Duration::from_millis(1));
         assert_eq!(expired.check(), Err(NeuralError::DeadlineExceeded));
-    }
-
-    #[test]
-    fn resident_neural_engine_enforces_disabled_failed_non_retry_and_reload() {
-        let lexical = make_lexical();
-        let lexicons = Arc::new(NeuralLexicons::empty());
-        let tankanji = Arc::new(TankanjiIndex::default());
-        let bad_assets = NeuralAssets::from_dir(Path::new("/nonexistent/kaeru-v2-20m"));
-
-        let mut resident = ResidentNeuralEngine::new_dormant(
-            bad_assets.clone(),
-            Arc::clone(&lexicons),
-            Arc::clone(&lexical),
-            Arc::clone(&tankanji),
-        );
-        assert_eq!(resident.state(), ResidentState::Dormant);
-
-        // First failed load transitions to Failed; subsequent calls must NOT retry disk I/O.
-        let mut attempts = 0usize;
-        let err1 = resident.get_with(|_| {
-            attempts += 1;
-            Err("missing explorer.k3".into())
-        });
-        assert!(matches!(err1, Err(NeuralLoadError::Failed(_))));
-        assert_eq!(resident.state(), ResidentState::Failed);
-        assert_eq!(attempts, 1);
-
-        let err2 = resident.get_with(|_| {
-            attempts += 1;
-            Err("should never be called while Failed".into())
-        });
-        assert!(matches!(err2, Err(NeuralLoadError::Failed(_))));
-        assert_eq!(attempts, 1, "Failed state must not retry on every keystroke");
-
-        // ConfigReload(enabled=true) via set_disabled(false) also clears Failed -> Dormant.
-        resident.set_disabled(false);
-        assert_eq!(resident.state(), ResidentState::Dormant);
-        assert!(Arc::ptr_eq(resident.lexical(), &lexical));
-        assert!(Arc::ptr_eq(resident.lexicons(), &lexicons));
-
-        // Transition back to Failed then verify reload_assets also clears Failed -> Dormant.
-        let _ = resident.get_with(|_| Err("missing explorer.k3".into()));
-        assert_eq!(resident.state(), ResidentState::Failed);
-        resident.reload_assets(bad_assets.clone());
-        assert_eq!(resident.state(), ResidentState::Dormant);
-        assert!(Arc::ptr_eq(resident.lexical(), &lexical));
-        assert!(Arc::ptr_eq(resident.lexicons(), &lexicons));
-
-        // Live disable transitions to Disabled and blocks loading until re-enabled.
-        resident.set_disabled(true);
-        assert_eq!(resident.state(), ResidentState::Disabled);
-        assert!(matches!(resident.get(), Err(NeuralLoadError::Disabled)));
-
-        resident.set_disabled(false);
-        assert_eq!(resident.state(), ResidentState::Dormant);
     }
 
     #[test]

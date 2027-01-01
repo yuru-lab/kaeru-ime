@@ -791,23 +791,26 @@ impl IbusBridge {
     }
 
     fn apply_pending_retro_fix(&mut self, context_id: &str) -> Option<IbusAction> {
-        let ctx = self.contexts.get_mut(context_id)?;
-        let PendingRetroFix::Review {
-            previous,
-            right_context,
-        } = ctx.pending_retro_fix.take()?
-        else {
-            return None;
+        let (previous, right_context, combined_old) = {
+            let ctx = self.contexts.get_mut(context_id)?;
+            let PendingRetroFix::Review {
+                previous,
+                right_context,
+            } = ctx.pending_retro_fix.take()?
+            else {
+                return None;
+            };
+            let combined_old = format!("{}{right_context}", previous.committed);
+            if ctx.privacy != PrivacyMode::Normal
+                || ctx.block_host_text
+                || !self.config.get().ai_rerank_enabled
+                || previous.at.elapsed() > std::time::Duration::from_secs(30)
+                || !ctx.left_context.ends_with(&combined_old)
+            {
+                return None;
+            }
+            (previous, right_context, combined_old)
         };
-        let combined_old = format!("{}{right_context}", previous.committed);
-        if ctx.privacy != PrivacyMode::Normal
-            || ctx.block_host_text
-            || !self.config.get().ai_rerank_enabled
-            || previous.at.elapsed() > std::time::Duration::from_secs(30)
-            || !ctx.left_context.ends_with(&combined_old)
-        {
-            return None;
-        }
         // A completion with a longer reading is not a homophone.
         let alternatives: Vec<_> = previous
             .alternatives
@@ -822,6 +825,7 @@ impl IbusBridge {
         if alternatives.is_empty() {
             return None;
         }
+        self.cancel_prediction();
         let fix = self.session.check_retroactive_fix_v2(
             &previous.before_context,
             &previous.reading,
@@ -831,14 +835,18 @@ impl IbusBridge {
         )?;
         let replacement = format!("{}{right_context}", fix.new_surface);
         // A native client can decline a guarded replacement. Require a readback tied to its delivery ID.
-        ctx.clear_transient();
+        if let Some(ctx) = self.contexts.get_mut(context_id) {
+            ctx.clear_transient();
+        }
         self.session.clear_context();
         if self.session.engine.learning_enabled() {
-            ctx.pending_retro_fix = Some(PendingRetroFix::AwaitingDelivery {
-                reading: fix.reading,
-                surface: fix.new_surface,
-                at: Instant::now(),
-            });
+            if let Some(ctx) = self.contexts.get_mut(context_id) {
+                ctx.pending_retro_fix = Some(PendingRetroFix::AwaitingDelivery {
+                    reading: fix.reading,
+                    surface: fix.new_surface,
+                    at: Instant::now(),
+                });
+            }
         }
         let mut act = self.empty_action(context_id, true, Some(replacement));
         act.delete_surrounding_chars = combined_old.chars().count();
@@ -2146,11 +2154,13 @@ impl IbusBridge {
                         && !word.is_empty()
                         && suppressed.as_deref() != Some(word.as_str())
                     {
+                        let user_dict = cfg.user_dictionary.clone();
+                        self.cancel_prediction();
                         if let Some(nn_word) = self.session.predict_v2_english_neural(
                             &left_context,
                             &word,
                             private,
-                            &cfg.user_dictionary,
+                            &user_dict,
                         ) {
                             if nn_word.len() > word.len() {
                                 let suffix = nn_word[word.len()..].to_string();
@@ -2185,6 +2195,7 @@ impl IbusBridge {
                         && cfg.inline_prediction_enabled
                         && cfg.zero_query_prediction_enabled
                     {
+                        self.cancel_prediction();
                         let nn_preds =
                             self.session
                                 .zero_query_neural_predictions(&left_context, private, 3);
@@ -2404,6 +2415,15 @@ impl IbusBridge {
                 .session
                 .can_learn_choice(&text)
                 .then_some(conv.buf.kana_prefix());
+            // Record explicit non-top-1 non-repair selections into the bounded in-memory
+            // correction ring (never when private or repair) for Bayesian transfer in Pure Rust v2.
+            if conv.selected > 0
+                && self.contexts[context_id].privacy == PrivacyMode::Normal
+            {
+                if let Some(r) = reading {
+                    self.session.record_explicit_correction(r, &text);
+                }
+            }
             self.record_accepted_commit(
                 context_id,
                 &text,
@@ -3670,6 +3690,7 @@ impl IbusBridge {
         if reading.trim().is_empty() {
             return Ok(self.empty_action(context_id, false, None));
         }
+        self.cancel_prediction();
         self.invalidate(context_id, Event::Clear);
         let (combined_context, private, comp_id) = {
             let ctx = self.contexts.get_mut(context_id).unwrap();

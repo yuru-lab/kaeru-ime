@@ -17,7 +17,7 @@ use crate::{
 };
 use ndarray::{s, Array1, Axis};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     io::BufReader,
     path::Path,
@@ -273,8 +273,13 @@ impl Explorer {
                         gate.check()?;
                     }
                     let mut cs = e.surface.chars();
-                    let is_bare_stem = (e.end_char - e.start_char) >= 2
-                        && matches!((cs.next(), cs.next()), (Some(c0), None) if multi_prefix.contains(&(e.start_char, e.end_char, c0)));
+                    let is_single_char = matches!((cs.next(), cs.next()), (Some(_), None));
+                    let is_bare_stem = is_single_char && {
+                        let c0 = e.surface.chars().next().unwrap();
+                        e.cost >= 15_500
+                            || ((e.end_char - e.start_char) >= 2
+                                && multi_prefix.contains(&(e.start_char, e.end_char, c0)))
+                    };
                     if !is_bare_stem {
                         reserve.push(Node {
                             start: e.start_char,
@@ -414,6 +419,12 @@ impl Explorer {
             .iter()
             .map(|e| (e.start, e.end, e.surface.as_str()))
             .collect();
+        let mut attested_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        for e in base {
+            if e.end.saturating_sub(e.start) >= 2 && e.wcost < 9_000 {
+                *attested_counts.entry((e.start, e.end)).or_insert(0) += 1;
+            }
+        }
         let char_offsets: Vec<usize> = r.char_indices().map(|(b, _)| b).chain([r.len()]).collect();
         let n = char_offsets.len() - 1;
         for (i, (byte, ch)) in r.char_indices().enumerate() {
@@ -435,14 +446,32 @@ impl Explorer {
                 if sub.chars().any(char::is_whitespace) {
                     continue;
                 }
+                // If `base` (`vocab_trie` + `words.klex`) already has multiple attested dictionary
+                // words for this multi-kana span (e.g. `はし` -> 橋/箸/端, `かな` -> かな/仮名),
+                // do not flood the phrase lattice with bare kun-yomi verb/bound stems (`はし` -> 走,
+                // `かな` -> 金) from `TankanjiIndex`. Standalone single-kanji variety is still
+                // provided in full by `CandidateLayer::RankedTankanji`.
+                if attested_counts.get(&(i, i + width)).copied().unwrap_or(0) >= 2 {
+                    continue;
+                }
                 let raw = tankanji.lookup_ranked(sub);
                 if raw.is_empty() {
                     continue;
                 }
+                // Gate secondary lattice injection to primary single-kanji on/kun readings so
+                // high-rank compound-split artifacts in `kanji_readings.klex` (e.g. `しりょう -> 料`,
+                // `もだい -> 台`, `かよ -> 代`) never pollute phrase beam decoding.
+                let max_prio: u8 = match width {
+                    1 => 1,
+                    2 => 3,
+                    3 => 1,
+                    _ => 0,
+                };
                 // Rank single-kanji candidates by Explorer's frequency-ordered 8,192 vocab ID
                 // (primary reading priority first, then corpus frequency), avoiding codepoint bias.
                 let mut ordered: Vec<(u8, usize, char)> = raw
                     .iter()
+                    .filter(|&&(prio, _)| prio <= max_prio)
                     .map(|&(prio, kch)| {
                         (
                             prio.min(1),
