@@ -612,7 +612,6 @@ impl CharLm {
         self.vocab.get(&c).copied()
     }
 
-    /// Score candidates with Mode 1 and return `(total_logp, min_char_logp)` per candidate.
     fn eval_candidate_trie_gated(
         &self,
         left_context: &str,
@@ -640,6 +639,7 @@ impl CharLm {
         Ok((sess, paths))
     }
 
+    /// Score candidates with Mode 1 and return `(total_logp, min_char_logp)` per candidate.
     pub fn score_candidates_with_min_char_gated(
         &self,
         left_context: &str,
