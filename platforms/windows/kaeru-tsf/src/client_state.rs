@@ -385,6 +385,10 @@ impl IbusAction {
 
 #[cfg(any(windows, test))]
 impl LookupView {
+    pub(crate) fn accepts_pointer(&self, painted_at: Option<i32>, event_at: i32) -> bool {
+        self.visible && painted_at.is_some_and(|tick| event_at.wrapping_sub(tick) > 0)
+    }
+
     pub(crate) fn accepts_click(
         &self,
         row: usize,
@@ -393,10 +397,48 @@ impl LookupView {
     ) -> bool {
         let size = (self.page_size as usize).clamp(1, 8);
         let start = self.cursor_pos as usize / size * size;
-        self.visible
-            && painted_at.is_some_and(|tick| clicked_at.wrapping_sub(tick) > 0)
+        self.accepts_pointer(painted_at, clicked_at)
             && row < size
             && start + row < self.candidates.len()
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) enum FocusEvent {
+    Profile(bool),
+    Thread(bool),
+}
+
+/// Separate from edit generations so losing foreground cannot discard a queued commit.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UiFocus {
+    profile: bool,
+    thread: bool,
+    serial: u64,
+}
+
+#[cfg(any(windows, test))]
+impl UiFocus {
+    pub fn active(self) -> bool {
+        self.profile && self.thread
+    }
+
+    pub fn accepts(self, snapshot: Self) -> bool {
+        self.active() && self == snapshot
+    }
+
+    pub fn update(&mut self, event: FocusEvent) -> bool {
+        let was_active = self.active();
+        match event {
+            FocusEvent::Profile(active) => self.profile = active,
+            FocusEvent::Thread(focused) => self.thread = focused,
+        }
+        let lost = was_active && !self.active();
+        if lost {
+            self.serial = self.serial.wrapping_add(1);
+        }
+        lost
     }
 }
 
@@ -430,7 +472,15 @@ impl EditGeneration {
 pub(crate) struct PendingEdit {
     pub action: IbusAction,
     pub generation: EditGeneration,
+    pub poll_focus: Option<UiFocus>,
     pub only_if_composing: bool,
+}
+
+#[cfg(any(windows, test))]
+impl PendingEdit {
+    pub fn can_render(&self, focus: UiFocus) -> bool {
+        self.poll_focus.is_none_or(|queued| focus.accepts(queued))
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -442,6 +492,17 @@ pub(crate) struct EditQueue {
 
 #[cfg(any(windows, test))]
 impl EditQueue {
+    /// A dismissible prediction must never supersede typed input awaiting the write lock.
+    pub fn begin_render(&self, generation: &mut EditGeneration, poll: Option<&IbusAction>) -> bool {
+        if self.owner.is_some()
+            && poll.is_some_and(|a| a.commit_text.is_none() && a.delete_surrounding_chars == 0)
+        {
+            return false;
+        }
+        generation.next_render();
+        true
+    }
+
     pub fn has_commit(&self) -> bool {
         self.writes.iter().any(|e| e.action.commit_text.is_some())
     }

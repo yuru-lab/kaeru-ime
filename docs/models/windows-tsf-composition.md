@@ -15,7 +15,8 @@ This seam is owned by `platforms/windows/kaeru-tsf/src/client_state.rs` (pure st
 | Last rendered preedit text (for local commit fallback) | `platforms/windows/kaeru-tsf/src/text_service.rs`, `InnerState.last_preedit` | `KaeruEditSession::DoEditSession`, `ClearGhostEditSession::DoEditSession`, `OnCompositionTerminated`, `OnSetFocus`, `Deactivate` | `OnKeyDown` (local recovery), `KaeruEditSession` (diff check) | No |
 | Cached input mode (`Idle` / `ZeroQuery` / `Composing` / `Converting`) | `platforms/windows/kaeru-tsf/src/text_service.rs`, `InnerState.mode_kind` | `apply_action_with_context`, `dispatch_pipe_cmd` (via `reconcile_poll_action`), `OnKeyDown` unhandled branch (via `reconcile_poll_action`), `OnTestKeyDown` (`ZeroQueryDismiss`), `OnEndEdit`, `OnCompositionTerminated`, `OnSetFocus`, `Deactivate` | `OnTestKeyDown`, `OnKeyDown` (idle check & commit timeout) | **DUPLICATE** of server `ContextState.mode` (`src/ibus/controller.rs`); can temporarily disagree after a timed-out IPC, server restart, or multi-window focus switch. Reconciled by `reconcile_poll_action` and overridden by `has_active_composition` on `Enter`/`Escape`. |
 | Cached direct ASCII mode flag | `platforms/windows/kaeru-tsf/src/text_service.rs`, `InnerState.direct_mode` | `apply_action_with_context`, `dispatch_pipe_cmd` (only when `handled` or no active composition), `OnKeyDown` unhandled branch | `OnTestKeyDown`, `OnKeyDown`, `OnSetFocus`, `KaeruLangBarButton` | **DUPLICATE** of server `ContextState.direct_mode`; reconciled on every handled action. |
-| Latest direct English reply | `InnerState.english_reply` | `OnTestKeyDown` replaces the receiver on each native key. Focus, context, mode and key changes discard it. | `poll_english_reply` on the popup timer | No |
+| Foreground eligibility and serial | `UiFocus` | Activation, Kaeru profile notifications, thread focus notifications and deactivation | Key, popup, poll and keyboard open/close paths | TSF owns the profile and focus. The serial invalidates old UI work even when both return. |
+| Latest direct English reply | `CandidateUi.english_reply` | `OnTestKeyDown` replaces the receiver on each native key. Focus, context, mode and key changes discard it. | `poll_english_reply` on the popup timer | No |
 | Japanese preedit poll | `CandidatePopup` holds the current Win32 timer registration and Rust `poll_id` | `update_poll_timer` and `cancel_poll` | `take_poll` matches the registration before sending the original ID | The Rust [preedit FSM](japanese-preedit.md) owns the deadline |
 | Pending edit identity | `InnerState.generation` | Context change and each new render | `KaeruEditSession::DoEditSession` | A queued edit captures both counters |
 | In-flight internal edit guard depth & timestamp | `platforms/windows/kaeru-tsf/src/text_service.rs`, `InnerState.internal_edit_depth`, `last_internal_edit_at` | `InternalEditGuard` (held across both `RequestEditSession` and inside `DoEditSession`) | `ITfTextEditSink::OnEndEdit` | No |
@@ -48,6 +49,27 @@ Events:
   FocusChange                          // ITfThreadMgrEventSink::OnSetFocus
   Deactivate                           // ITfTextInputProcessor::Deactivate
 ```
+
+### Profile and UI thread focus
+
+Windows selects the keyboard profile. Kaeru observes the selection and thread focus independently of the document. These transitions apply across all composition states. A document change, scope restriction or termination still follows the composition table below.
+
+```mermaid
+stateDiagram-v2
+  [*] --> Suspended
+  Suspended --> Foreground: Kaeru active and thread focused
+  Foreground --> Suspended: Either lost or service stopped
+  Suspended --> Suspended: Only one condition holds
+```
+
+| From | Event | Effect |
+|---|---|---|
+| Inactive service | Activate | Subscribe to document, profile, thread and key events. Start with Kaeru active and the result of `IsThreadFocus`. On failure unwind subscriptions. |
+| Either | Kaeru profile or thread focus notification | Update only the reported condition. Losing foreground retires the UI serial, cancels the timer, drops the pending English reply and hides the popup. Keep the same document, composition, queued input and commits. Retire deferred poll renders. |
+| Either | Other profile, language-only or duplicate notification | No change. |
+| Suspended | Key, timer, click, paging, language-bar mode request or open/close write | Pass keys through and skip UI work. An already queued edit still checks its document, scope and authorization. |
+| Foreground | UI request or late result | Require the same foreground serial and eligible context. Clicks and wheel events must postdate the visible page’s first paint. Resume with fresh input, without replaying a dismissed popup or timer. |
+| Either | Deactivate | Retire foreground before removing all subscriptions. The ordinary teardown below applies. |
 
 ## Diagram
 
@@ -103,7 +125,7 @@ stateDiagram-v2
 | `ActiveComposition` | `EndEdit` (TSF) | — | `ActiveComposition` | ignored (`mode_kind` is not `ZeroQuery`, and `InternalEditGuard` covers internal edits) | — |
 | `ActiveComposition` | `CompositionTerminated` / `FocusChange` (TSF) | — | `Idle` | clear `composition`, `edits`, `last_preedit`, `mode_kind=Idle`, hide popup, kill poll timer, send `reset` / `focus_*` (arming `pending_reset=true` if disconnected or `focus_in` cannot clear server `Composing`) | Prevents stale server `Composing` across reconnects |
 | `ActiveComposition` | `Deactivate` (TSF) | — | `Deactivated` | clear state (`composition`, `edits`, `pending_reset`), kill timer, disconnect pipe | — |
-| `AsyncCommitPending` | Another write | Same context | `AsyncCommitPending` | Append the commit or replace a pending preedit. Use the existing lock request | Prevents a synchronous write overtaking a deferred one |
+| `AsyncCommitPending` | Another write | Same context | `AsyncCommitPending` | Append a commit or replace a pending preedit on input. While a write lock is outstanding, a poll without a commit or deletion can refresh the popup and timer without an inline edit. Keep the queued input and its generation. | Prevents a synchronous write overtaking a deferred one |
 | `AsyncCommitPending` | `AsyncEditRan` (TSF) | — | Latest surviving edit | `KaeruEditSession::DoEditSession` acquires `InternalEditGuard`, takes `composition`, consumes the first edit, sets committed text, clears attrs, moves caret to end, calls `EndComposition` | `InternalEditGuard` suppresses self-triggered `OnEndEdit` |
 | `AsyncCommitPending` | `TestKey(Enter/Escape)` (TSF) | `!ctrl && !alt && !super_or_meta` | `AsyncCommitPending` | `composition.is_some()` is still true -> returns `TRUE` | Prevents newline leak before async edit runs |
 | `AsyncCommitPending` | `KeyDown(Enter/Escape)` (TSF) | `!ctrl && !alt && !super_or_meta` | `AsyncCommitPending` | local recovery queues session with `only_if_composing=true`; when it runs after the first async commit took `composition`, `only_if_composing=true` skips insertion at the selection so text is never duplicated (while a rapid subsequent `Idle` literal commit sees a pending commit and keeps `only_if_composing=false` so it still inserts after the commit) | Eliminates double-commit race without blocking rapid `Idle` literals |
@@ -113,28 +135,31 @@ stateDiagram-v2
 
 ## Invariants
 
-1. **No leaked newline on active composition**: Whenever `composition.is_some() && !pure_ghost_composition`, pressing bare `Enter` or `Shift+Enter` (`!ctrl && !alt && !super_or_meta`) ALWAYS returns `TRUE` from `OnTestKeyDown` and `TRUE` from `OnKeyDown`, and schedules/executes a composition-ending commit edit session.
+1. **No leaked newline on active composition**: While in the foreground, whenever `composition.is_some() && !pure_ghost_composition`, pressing bare `Enter` or `Shift+Enter` (`!ctrl && !alt && !super_or_meta`) ALWAYS returns `TRUE` from `OnTestKeyDown` and `TRUE` from `OnKeyDown`, and schedules/executes a composition-ending commit edit session.
 2. **No silent edit drop on `TF_E_SYNCHRONOUS`**: Every read-write `RequestEditSession(..., TF_ES_SYNC | TF_ES_READWRITE)` inspects both outer `Result` and inner `HRESULT` (`needs_async_edit_session`) and retries with `TF_ES_ASYNCDONTCARE | TF_ES_READWRITE` whenever either fails.
 3. **No `mode_kind` downgrade on unhandled poll**: A `!action.handled` response NEVER transitions `mode_kind` to `Idle` or `ZeroQuery` while `composition.is_some() && !pure_ghost_composition`.
 4. **Strict action wire framing**: Non-action server JSON envelopes (`{"type":"error",...}`, `{"type":"surrounding_ok"}`, `{"type":"shutdown"}`, or objects lacking boolean `"handled"`) are NEVER deserialized as `IbusAction`.
 5. **No duplicate commit on queued async sessions (server or local)**: Both locally synthesized commit sessions and server commit sessions scheduled against an active non-ghost composition (`commit_requires_existing_composition`) set `only_if_composing = true` and only commit into an existing `ITfComposition` (skipping insertion at the selection if `OnCompositionTerminated`, `OnSetFocus`, `Deactivate`, or an earlier commit already cleared `composition`), while `edits` ensures rapid subsequent `Idle` literal commits still insert cleanly.
 6. **Async edit self-suppression**: `InternalEditGuard` is held inside both `KaeruEditSession::DoEditSession` and `ClearGhostEditSession::DoEditSession`, so deferred async commits/ghost clears never cause `OnEndEdit` to mistake Kaeru's own `SetSelection` for a user caret move.
 7. **No stale server `Composing` after disconnected recovery/termination**: Whenever a fire-and-forget `reset` cannot be queued on a connected pipe (timeout, disconnect, cooldown, or full queue), `pending_reset` is armed (`next_pending_reset_after_notify`) and flushed synchronously at the start of `OnKeyDown` before surrounding-text sync or key dispatch, clearing only when `tsf-server` returns a valid response (`next_pending_reset_after_flush`).
+8. A suspended service cannot show candidates, start a poll or write the keyboard open/close compartment.
 
-Context push, pop and focus changes invalidate queued renders and cancel popup callbacks. Dispatch checks context identity and input eligibility before sending a popup request and before applying the reply. Polls and candidate clicks never open a new pipe connection.
+Context push, pop and document focus changes invalidate queued renders and cancel popup callbacks. Dispatch checks context identity and input eligibility before sending a popup request and before applying the reply. Polls and candidate clicks never open a new pipe connection.
 
 ## Alive at each edge
 
 | Transition | Still running | Owner | Ended by | If it finishes late |
 |---|---|---|---|---|
 | `KeyDown` -> `PipeClient::send_request_with_timeout` | Background `kaeru-tsf-ipc` worker reading/writing Named Pipe (`OVERLAPPED`) | `PipeClient` (holds `DllObjectGuard`) | Server reply before `timeout_ms`, or `CancelIoEx` + `disconnect()` on timeout | UI thread already returned `None` after `timeout_ms + 25ms`, ran local recovery, and armed `pending_reset = true` (since worker disconnected on timeout); worker closes stale pipe handle so late server bytes are never read, and the next `OnKeyDown` flushes `reset` synchronously after reconnect |
+| Foreground lost | An English prediction can still finish on the pipe worker | The worker owns the sender | Completion or disconnect | The receiver is gone. Ignore results from an earlier foreground serial. |
 | `update_poll_timer` | One Win32 timer registration for the action | `CandidatePopup` | Key, replacement, focus change, termination, deactivation or timer delivery | Ignore stale registration numbers. Report a failed registration via `timer_failed` with the original `poll_id`. A pending response re-arms the timer without repainting. |
-| `SyncEditDeferred` -> `RequestEditSession(TF_ES_ASYNCDONTCARE)` | Queued COM edit | TSF context | `DoEditSession` | Reject obsolete preedit renders. A queued commit survives a newer render for the same eligible context. A context change invalidates both, even on return to the original context. |
+| `SyncEditDeferred` -> `RequestEditSession(TF_ES_ASYNCDONTCARE)` | Queued COM edit | TSF context | `DoEditSession` | Reject obsolete preedit renders. A queued commit survives a newer render for the same eligible context. A queued poll render requires its original foreground serial. A context change invalidates both, even on return to the original context. |
 
 ## Guards
 
 | Bad state | Prevented by | Level (1–5) |
 |---|---|---|
+| A late popup or open/close update after a profile switch or Alt+Tab | `UiFocus` checks both conditions and the current serial. TSF may deliver either notification first. | 3 |
 | `Ok(TF_E_SYNCHRONOUS)` drops commit edit session | `needs_async_edit_session` checks `matches!(res, Ok(hr) if hr >= 0)` in `platforms/windows/kaeru-tsf/src/client_state.rs`, wired into `request_readwrite_edit_session`; unit + mutation tested | 4 (cannot enforce TSF COM return semantics at level 1 without mocking COM) |
 | `OnTestKeyDown` passes `Enter`/`Escape` through while composition is open | `decide_test_key_down` prioritizes `has_active_composition` over `mode_kind` and `can_attempt_io`; exhaustive mode × key × modifier × `can_io` transition-table tests | 3 + 4 |
 | `OnKeyDown` leaks `Enter` newline on IPC timeout/disconnect/desync | `resolve_key_down_outcome` returns `KeyDownOutcome::ApplyLocalRecovery` with `commit_text: Some(last_preedit)` and `consumed = true`; transition-table + mutation tests | 3 + 4 |
@@ -147,6 +172,8 @@ Context push, pop and focus changes invalidate queued renders and cancel popup c
 
 - Exact timing and frequency of `TF_E_SYNCHRONOUS` locks across specific Windows 11 host applications (WinUI 3 Notepad, Chromium/Edge, Electron/VS Code, Microsoft Word, RichEdit) and live visual verification of pressing `Enter` mid-live-conversion on Windows 11 cannot be executed on this Linux development host. Settled by running the built `kaeru_tsf.dll` + `kaeru-ime.exe tsf-server` on Windows 11 with Live Conversion enabled in Notepad, Chrome, and VS Code.
 
+Windows 11 event ordering is unverified. Switch to another IME with Japanese candidates open and with English predictions pending. Also Alt+Tab away during composition. Check that the popup stays hidden, polling stops, and the other profile’s open/close value stays unchanged. Return in both orders, confirm new input works, and verify a deferred commit in the same document appears once.
+
 Manual regression check on Windows Chrome: accept two consecutive predictions with Tab, check both appear once and the caret follows them. Switch to A and type `abc XYZ 123`, use Backspace, then accept a visible English completion with Tab. Check that ordinary typing also works when suggestions are disabled.
 
 ## Why this shape
@@ -155,10 +182,11 @@ Two Chrome crashes during chained Tab completion reached Windows text input from
 
 | # | Ground | Kind | Ref | Overturned if |
 |---|---|---|---|---|
-| G1 | In `windows` 0.58, `ITfContext::RequestEditSession` returns `WinResult<HRESULT>` (`phrSession`), so a host refusing a synchronous lock returns `Ok(TF_E_SYNCHRONOUS)` (`0x80040208`) rather than `Err`; checking only `.is_err()` silently skips the `TF_ES_ASYNCDONTCARE` fallback and leaves the composition uncommitted. | platform limit | [platforms/windows/kaeru-tsf/src/client_state.rs#L115-L142](https://github.com/yuru-lab/kaeru-ime/blob/43d9f7349c8399c5dd484e19937f04759ab05746/platforms/windows/kaeru-tsf/src/client_state.rs#L115-L142) | `windows` crate changes `RequestEditSession` to map failing `phrSession` HRESULTs into `Err`. |
-| G2 | An explicit conversion can outlast the short poll timeout. Enter uses the longer commit timeout and local recovery. A new pipe connection gets a separate context namespace and disconnect drops the old contexts. | platform limit | [connection lifetime](https://github.com/yuru-lab/kaeru-ime/blob/43d9f7349c8399c5dd484e19937f04759ab05746/src/tsf_server.rs#L193-L265), [scope](https://github.com/yuru-lab/kaeru-ime/blob/43d9f7349c8399c5dd484e19937f04759ab05746/src/ibus/mod.rs#L10-L39), [client recovery](https://github.com/yuru-lab/kaeru-ime/blob/43d9f7349c8399c5dd484e19937f04759ab05746/platforms/windows/kaeru-tsf/src/client_state.rs#L288-L342) | An explicit conversion can no longer block the client. |
-| G3 | `handle_stdio_command_json` and `tsf_server.rs` emit non-action JSON envelopes (`{"type":"surrounding_ok"}`, `{"type":"error",...}`, `{"type":"shutdown"}`), which `serde_json::from_str::<IbusAction>` silently accepts as `IbusAction::default()` (`handled: false, mode: Idle`) because all `IbusAction` fields have `#[serde(default)]`. | rule | [src/ibus/stdio.rs#L209-L216](https://github.com/yuru-lab/kaeru-ime/blob/43d9f7349c8399c5dd484e19937f04759ab05746/src/ibus/stdio.rs#L209-L216), [src/tsf_server.rs#L230-L247](https://github.com/yuru-lab/kaeru-ime/blob/43d9f7349c8399c5dd484e19937f04759ab05746/src/tsf_server.rs#L230-L247) | The wire protocol wraps every server response in a single tagged enum on both server and all clients. |
-| G4 | Extracting pure TSF client policy into an OS-agnostic `client_state` module lets Linux CI and local development run unit, transition-table, and mutation tests against the exact decision logic compiled into `kaeru_tsf.dll` without requiring a Windows host. | requirement | [platforms/windows/kaeru-tsf/src/lib.rs#L1-L18](https://github.com/yuru-lab/kaeru-ime/blob/383190a5890a816108b735637934873953355921/platforms/windows/kaeru-tsf/src/lib.rs#L1-L18) | All CI and development runs execute natively on Windows with automated TSF host harnesses. |
+| G1 | In `windows` 0.58, `ITfContext::RequestEditSession` returns `WinResult<HRESULT>` (`phrSession`), so a host refusing a synchronous lock returns `Ok(TF_E_SYNCHRONOUS)` (`0x80040208`) rather than `Err`; checking only `.is_err()` silently skips the `TF_ES_ASYNCDONTCARE` fallback and leaves the composition uncommitted. | platform limit | [platforms/windows/kaeru-tsf/src/client_state.rs#L121-L129](https://github.com/yuru-lab/kaeru-ime/blob/00871bd2aa880e9acc33d2a365b2e37c05f866f4/platforms/windows/kaeru-tsf/src/client_state.rs#L121-L129) | `windows` crate changes `RequestEditSession` to map failing `phrSession` HRESULTs into `Err`. |
+| G2 | An explicit conversion can outlast the short poll timeout. Enter uses the longer commit timeout and local recovery. A new pipe connection gets a separate context namespace and disconnect drops the old contexts. | platform limit | [connection lifetime](https://github.com/yuru-lab/kaeru-ime/blob/00871bd2aa880e9acc33d2a365b2e37c05f866f4/src/tsf_server.rs#L233-L297), [scope](https://github.com/yuru-lab/kaeru-ime/blob/00871bd2aa880e9acc33d2a365b2e37c05f866f4/src/ibus/mod.rs#L10-L39), [client recovery](https://github.com/yuru-lab/kaeru-ime/blob/00871bd2aa880e9acc33d2a365b2e37c05f866f4/platforms/windows/kaeru-tsf/src/client_state.rs#L275-L342) | An explicit conversion can no longer block the client. |
+| G3 | `handle_stdio_command_json` and `tsf_server.rs` emit non-action JSON envelopes (`{"type":"surrounding_ok"}`, `{"type":"error",...}`, `{"type":"shutdown"}`), which `serde_json::from_str::<IbusAction>` silently accepts as `IbusAction::default()` (`handled: false, mode: Idle`) because all `IbusAction` fields have `#[serde(default)]`. | rule | [src/ibus/stdio.rs#L236-L241](https://github.com/yuru-lab/kaeru-ime/blob/00871bd2aa880e9acc33d2a365b2e37c05f866f4/src/ibus/stdio.rs#L236-L241), [src/tsf_server.rs#L274-L284](https://github.com/yuru-lab/kaeru-ime/blob/00871bd2aa880e9acc33d2a365b2e37c05f866f4/src/tsf_server.rs#L274-L284) | The wire protocol wraps every server response in a single tagged enum on both server and all clients. |
+| G4 | Extracting pure TSF client policy into an OS-agnostic `client_state` module lets Linux CI and local development run unit, transition-table, and mutation tests against the exact decision logic compiled into `kaeru_tsf.dll` without requiring a Windows host. | requirement | [platforms/windows/kaeru-tsf/src/lib.rs#L1-L18](https://github.com/yuru-lab/kaeru-ime/blob/00871bd2aa880e9acc33d2a365b2e37c05f866f4/platforms/windows/kaeru-tsf/src/lib.rs#L1-L18) | All CI and development runs execute natively on Windows with automated TSF host harnesses. |
+| G5 | TSF separately reports activation of a specific profile and UI focus of a thread. | platform limit | [OnActivated](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfactivelanguageprofilenotifysink-onactivated), [ITfThreadFocusSink](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nn-msctf-itfthreadfocussink), [IsThreadFocus](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfthreadmgr-isthreadfocus) | TSF provides a single lifecycle event covering both conditions. |
 
 **Ruled out**
 - Blocking indefinitely on the Named Pipe inside `OnKeyDown` until `tsf-server` responds: ruled out by `docs/architecture/overview.md` G1 (a stalled server must never freeze Windows host apps).

@@ -678,6 +678,7 @@ fn commit_requires_existing_composition_prevents_async_server_duplicate_without_
     let mut edit = |text| PendingEdit {
         action: sample_action(true, InputModeKind::Idle, text),
         generation: generation.next_render(),
+        poll_focus: None,
         only_if_composing: false,
     };
     let a = edit(Some("甲"));
@@ -732,12 +733,71 @@ fn poll_and_lookup_ids_survive_wire_decode_without_truncation() {
 }
 
 #[test]
+fn foreground_requires_both_signals_and_rejects_stale_polls() {
+    use FocusEvent::{Profile, Thread};
+
+    let signals: [fn(bool) -> FocusEvent; 2] = [Profile, Thread];
+    for [first, second] in [signals, [signals[1], signals[0]]] {
+        let mut focus = UiFocus::default();
+        assert!(!focus.active());
+        assert!(!focus.update(first(true)));
+        assert!(!focus.active(), "only one signal was restored");
+        assert!(!focus.update(second(true)));
+        let shown = focus;
+        let mut edit = PendingEdit {
+            action: IbusAction::default(),
+            generation: EditGeneration::default(),
+            poll_focus: Some(shown),
+            only_if_composing: false,
+        };
+        assert!(edit.can_render(focus));
+        assert!(
+            !focus.update(first(true)),
+            "duplicate gain dismissed the UI"
+        );
+        assert!(focus.accepts(shown));
+        assert!(focus.update(first(false)), "first loss must retire the UI");
+        assert!(!focus.active());
+        assert!(!focus.update(second(false)), "UI already retired");
+        assert!(!focus.update(first(true)));
+        assert!(!focus.active(), "the other signal is still absent");
+        assert!(!focus.update(second(true)));
+        assert!(focus.active(), "new UI work should resume");
+        assert!(
+            !edit.can_render(focus),
+            "earlier poll survived a focus round trip"
+        );
+        edit.poll_focus = None;
+        assert!(
+            edit.can_render(focus),
+            "user input was retired with a prediction"
+        );
+    }
+}
+
+#[test]
 fn stale_timer_does_not_take_the_current_poll() {
     let mut timer = Some((23, Some(4_294_967_297)));
     assert_eq!(take_poll(&mut timer, 22), None);
     assert_eq!(take_poll(&mut timer, 23), Some(Some(4_294_967_297)));
     assert_eq!(take_poll(&mut timer, 23), None);
     assert_eq!(take_poll(&mut Some((24, None)), 24), Some(None));
+}
+
+#[test]
+fn wheel_requires_a_visible_page_painted_before_the_event() {
+    let mut page = LookupView::default();
+    assert!(!page.accepts_pointer(Some(20), 21), "hidden popup paged");
+    page.visible = true;
+    assert!(!page.accepts_pointer(None, 21), "unpainted popup paged");
+    assert!(
+        !page.accepts_pointer(Some(22), 21),
+        "stale wheel paged a new popup"
+    );
+    assert!(
+        page.accepts_pointer(Some(22), 23),
+        "fresh wheel was ignored"
+    );
 }
 
 #[test]
@@ -767,6 +827,58 @@ fn popup_click_requires_a_painted_page_and_a_real_row() {
         "first row on the last page"
     );
     assert!(page.accepts_click(0, Some(i32::MAX), i32::MIN), "tick wrap");
+}
+
+#[test]
+fn typed_preedit_survives_a_poll_then_focus_loss_before_the_write_lock() {
+    let mut focus = UiFocus::default();
+    focus.update(FocusEvent::Profile(true));
+    focus.update(FocusEvent::Thread(true));
+    let mut queue = EditQueue::default();
+    let mut generation = EditGeneration::default();
+    assert!(queue.begin_render(&mut generation, None));
+    let owner = generation;
+    let mut action = sample_action(true, InputModeKind::Idle, None);
+    action.preedit.visible = true;
+    action.preedit.text = "か".into();
+    assert!(queue.enqueue(PendingEdit {
+        action: action.clone(),
+        generation: owner,
+        poll_focus: None,
+        only_if_composing: false,
+    }));
+    let commit = sample_action(true, InputModeKind::Idle, Some("確定"));
+    let mut probe = generation;
+    assert!(
+        queue.begin_render(&mut probe, Some(&commit)),
+        "poll commit was blocked"
+    );
+    action.preedit.text = "蚊".into();
+    if queue.begin_render(&mut generation, Some(&action)) {
+        queue.enqueue(PendingEdit {
+            action,
+            generation,
+            poll_focus: Some(focus),
+            only_if_composing: false,
+        });
+    }
+    focus.update(FocusEvent::Thread(false));
+    focus.update(FocusEvent::Thread(true));
+    let write = queue.take(owner).expect("poll removed the queued input");
+    assert_eq!(
+        write.action.preedit.text, "か",
+        "poll replaced the typed reading"
+    );
+    assert!(
+        write.generation.allows(generation, true, false),
+        "poll invalidated the input generation"
+    );
+    assert!(write.can_render(focus), "focus loss retired user input");
+    assert!(queue.take(owner).is_none(), "stale poll remained queued");
+    assert!(
+        queue.begin_render(&mut generation, Some(&write.action)),
+        "fresh poll blocked after drain"
+    );
 }
 
 #[test]
