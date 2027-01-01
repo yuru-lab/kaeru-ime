@@ -201,3 +201,32 @@ impl TankanjiIndex {
             .unwrap_or(&[])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extend_variants_tsv_is_non_transitive_across_rules_and_direct_entries() {
+        let mut idx = TankanjiIndex::default();
+        idx.by_reading_ranked
+            .insert("たか".to_string(), vec![(0, '高')]);
+
+        // In one TSV pass:
+        // - `高 -> 髙` propagates `たか` from pre-existing `高` to `髙`
+        // - `髙 -> 䯨` must NOT transitively copy `たか` from newly added `髙` to `䯨`
+        // - `@レア -> 稀` + `稀 -> 希` must NOT transitively copy `れあ` to `希`
+        idx.extend_variants_tsv("高\t髙\n髙\t䯨\n@れあ\t稀\n稀\t希\n");
+
+        let taka_chars: Vec<char> = idx.lookup_ranked("たか").iter().map(|&(_, c)| c).collect();
+        assert!(taka_chars.contains(&'高'));
+        assert!(taka_chars.contains(&'髙'));
+        assert!(
+            !taka_chars.contains(&'䯨'),
+            "variant propagation must be non-transitive within one TSV pass: {taka_chars:?}"
+        );
+
+        let rea_chars: Vec<char> = idx.lookup_ranked("れあ").iter().map(|&(_, c)| c).collect();
+        assert_eq!(rea_chars, vec!['稀']);
+    }
+}

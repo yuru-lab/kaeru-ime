@@ -1,6 +1,7 @@
 #if canImport(UIKit)
 import KaeruEngineKit
 import UIKit
+import os
 
 /// Prototype iOS Keyboard Extension (`com.apple.keyboard-service`) backed by `KaeruEngineKit`.
 ///
@@ -8,12 +9,14 @@ import UIKit
 /// - **Zero network / 100% offline**: `RequestsOpenAccess = false`; never transmits keystrokes.
 /// - **Strict Jetsam memory hygiene (`<= 48 MiB` hard limit)**:
 ///   - Opens `KaeruEngine` with `lowMemory: true` (`KAERU_STATE_DORMANT`, 1T, read-only mmap lexicons).
-///   - Immediately calls `engine.handleMemoryWarning()` on `didReceiveMemoryWarning()`,
-///     `viewWillDisappear(_:)`, and after 60 seconds of inactivity to release neural weights.
+///   - On `didReceiveMemoryWarning()`, `viewWillDisappear(_:)`, and 60s idle: cancels synchronously
+///     on the main thread, bumps the shared generation lock so queued worker tasks skip themselves,
+///     and dispatches `engine.handleMemoryWarning()` onto the serial worker queue so the UI thread
+///     never blocks on the engine lock and stale tasks cannot reload weights.
 /// - **Non-blocking UI thread**: every keystroke cancels in-flight inference synchronously via
-///   `engine.cancel()` (< 1 ms abort) and dispatches conversion onto a serial background queue.
-/// - **Secure field isolation**: detects `textDocumentProxy.isSecureTextEntry == true` and
-///   switches conversion/commit to `isPrivate: true` automatically.
+///   `engine.cancel()` (< 1 ms abort) and checks generation on `workerQueue` before calling FFI.
+/// - **Secure field isolation**: when `textDocumentProxy.isSecureTextEntry == true`, keystrokes
+///   bypass `rawRomajiBuffer`, `preeditLabel`, conversion/prediction, and `engine.commit` completely.
 public final class KeyboardViewController: UIInputViewController {
     private static let idleUnloadSeconds: TimeInterval = 60.0
 
@@ -21,11 +24,11 @@ public final class KeyboardViewController: UIInputViewController {
         label: "dev.yurulab.kaeru.keyboard.engine",
         qos: .userInitiated
     )
+    private let generationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
     private var engine: KaeruEngine?
     private var rawRomajiBuffer: String = ""
     private var currentCandidates: [KaeruCandidate] = []
-    private var requestGeneration: UInt64 = 0
     private var idleTimer: Timer?
 
     private let preeditLabel = UILabel()
@@ -50,19 +53,18 @@ public final class KeyboardViewController: UIInputViewController {
         super.viewWillDisappear(animated)
         idleTimer?.invalidate()
         idleTimer = nil
-        engine?.cancel()
-        engine?.handleMemoryWarning()
+        clearComposition()
+        scheduleUnload()
     }
 
     public override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
-        engine?.cancel()
-        engine?.handleMemoryWarning()
+        scheduleUnload()
     }
 
     public override func textWillChange(_ textInput: UITextInput?) {
         super.textWillChange(textInput)
-        engine?.cancel()
+        clearComposition()
     }
 
     public override func viewWillLayoutSubviews() {
@@ -70,7 +72,40 @@ public final class KeyboardViewController: UIInputViewController {
         nextKeyboardButton.isHidden = !needsInputModeSwitchKey
     }
 
-    // MARK: - Engine Lifecycle
+    // MARK: - Generation & Engine Lifecycle
+
+    @discardableResult
+    private func bumpGeneration() -> UInt64 {
+        generationLock.withLock { gen in
+            gen &+= 1
+            return gen
+        }
+    }
+
+    private func currentGeneration() -> UInt64 {
+        generationLock.withLock { $0 }
+    }
+
+    private func clearComposition() {
+        _ = bumpGeneration()
+        engine?.cancel()
+        rawRomajiBuffer.removeAll()
+        currentCandidates.removeAll()
+        preeditLabel.text = ""
+        renderCandidates([])
+    }
+
+    /// Non-blocking unload path safe to call on `@MainActor`:
+    /// cancels in-flight FFI work, invalidates all queued worker tasks, and runs `handleMemoryWarning()`
+    /// on `workerQueue` so UI never blocks and queued work cannot reload weights after unload.
+    private func scheduleUnload() {
+        _ = bumpGeneration()
+        guard let engine = engine else { return }
+        engine.cancel()
+        workerQueue.async {
+            engine.handleMemoryWarning()
+        }
+    }
 
     private func loadBundledEngine() {
         let bundle = Bundle(for: KeyboardViewController.self)
@@ -96,7 +131,7 @@ public final class KeyboardViewController: UIInputViewController {
             withTimeInterval: Self.idleUnloadSeconds,
             repeats: false
         ) { [weak self] _ in
-            self?.engine?.handleMemoryWarning()
+            self?.scheduleUnload()
         }
     }
 
@@ -114,6 +149,19 @@ public final class KeyboardViewController: UIInputViewController {
 
     private func handleKeyTap(_ key: String) {
         resetIdleUnloadTimer()
+        // Never buffer, display in cleartext, or send secure-field keystrokes to the engine.
+        if isPrivateInput {
+            if !rawRomajiBuffer.isEmpty || !currentCandidates.isEmpty {
+                clearComposition()
+            }
+            if key == "⌫" {
+                textDocumentProxy.deleteBackward()
+            } else {
+                textDocumentProxy.insertText(key)
+            }
+            return
+        }
+
         if key == "⌫" {
             if !rawRomajiBuffer.isEmpty {
                 rawRomajiBuffer.removeLast()
@@ -129,6 +177,11 @@ public final class KeyboardViewController: UIInputViewController {
 
     @objc private func handleConvertTap() {
         resetIdleUnloadTimer()
+        if isPrivateInput {
+            clearComposition()
+            textDocumentProxy.insertText(" ")
+            return
+        }
         guard !rawRomajiBuffer.isEmpty else {
             textDocumentProxy.insertText(" ")
             return
@@ -138,6 +191,11 @@ public final class KeyboardViewController: UIInputViewController {
 
     @objc private func handleReturnTap() {
         resetIdleUnloadTimer()
+        if isPrivateInput {
+            clearComposition()
+            textDocumentProxy.insertText("\n")
+            return
+        }
         if let top = currentCandidates.first, !rawRomajiBuffer.isEmpty {
             commitCandidate(top.text)
         } else if !rawRomajiBuffer.isEmpty {
@@ -152,10 +210,7 @@ public final class KeyboardViewController: UIInputViewController {
         let reading = KaeruEngine.romajiToKana(rawRomajiBuffer, flushTrailingN: true)
         let priv = isPrivateInput
         textDocumentProxy.insertText(surface)
-        rawRomajiBuffer.removeAll()
-        currentCandidates.removeAll()
-        preeditLabel.text = ""
-        renderCandidates([])
+        clearComposition()
 
         if let engine = engine, !reading.isEmpty, !priv {
             workerQueue.async {
@@ -165,12 +220,15 @@ public final class KeyboardViewController: UIInputViewController {
     }
 
     private func refreshComposition(explicitConvert: Bool) {
+        guard !isPrivateInput else {
+            clearComposition()
+            return
+        }
         let reading = KaeruEngine.romajiToKana(rawRomajiBuffer, flushTrailingN: explicitConvert)
         preeditLabel.text = reading
 
         engine?.cancel()
-        requestGeneration &+= 1
-        let gen = requestGeneration
+        let gen = bumpGeneration()
 
         guard !reading.isEmpty else {
             currentCandidates.removeAll()
@@ -181,16 +239,16 @@ public final class KeyboardViewController: UIInputViewController {
 
         let leftCtx = leftContextSnapshot
         let rawAscii = rawRomajiBuffer
-        let priv = isPrivateInput
 
         workerQueue.async { [weak self] in
+            guard let self = self, self.currentGeneration() == gen else { return }
             let response: KaeruEngineResponse?
             if explicitConvert {
                 let req = KaeruConvertRequest(
                     reading: reading,
                     leftContext: leftCtx,
                     rawAscii: rawAscii,
-                    isPrivate: priv,
+                    isPrivate: false,
                     maxCandidates: 8,
                     budgetMs: 250,
                     allowTypos: true
@@ -200,7 +258,7 @@ public final class KeyboardViewController: UIInputViewController {
                 let req = KaeruPredictRequest(
                     prefixReading: reading,
                     leftContext: leftCtx,
-                    isPrivate: priv,
+                    isPrivate: false,
                     limit: 6,
                     budgetMs: 120
                 )
@@ -208,8 +266,9 @@ public final class KeyboardViewController: UIInputViewController {
             }
 
             guard let resp = response, resp.ok, !resp.cancelled else { return }
+            guard self.currentGeneration() == gen else { return }
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.requestGeneration == gen else { return }
+                guard let self = self, self.currentGeneration() == gen else { return }
                 self.currentCandidates = resp.candidates
                 self.renderCandidates(resp.candidates)
             }

@@ -129,8 +129,6 @@ public enum KaeruEngineError: Error, LocalizedError, Equatable {
 /// and a serial background inference queue (`convert(_:)`, `predict(_:)`).
 public final class KaeruEngine: @unchecked Sendable {
     private let handle: OpaquePointer
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
 
     public init(
         lexiconDir: URL,
@@ -229,7 +227,7 @@ public final class KaeruEngine: @unchecked Sendable {
     ) throws -> KaeruEngineResponse {
         let reqData: Data
         do {
-            reqData = try encoder.encode(request)
+            reqData = try JSONEncoder().encode(request)
         } catch {
             throw KaeruEngineError.encodingFailed(error.localizedDescription)
         }
@@ -248,7 +246,7 @@ public final class KaeruEngine: @unchecked Sendable {
             throw KaeruEngineError.decodingFailed("non-UTF8 response string")
         }
         do {
-            return try decoder.decode(KaeruEngineResponse.self, from: respData)
+            return try JSONDecoder().decode(KaeruEngineResponse.self, from: respData)
         } catch {
             throw KaeruEngineError.decodingFailed(error.localizedDescription)
         }

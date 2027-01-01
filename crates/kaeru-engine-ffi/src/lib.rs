@@ -45,6 +45,7 @@ struct CancelSlot {
 
 struct EngineState {
     resident: ResidentEngine,
+    low_memory: bool,
     commit_counts: HashMap<(String, String), u32>,
 }
 
@@ -310,6 +311,7 @@ fn open_inner(
         cached_state: AtomicU8::new(initial_state),
         engine: Mutex::new(EngineState {
             resident,
+            low_memory,
             commit_counts: HashMap::new(),
         }),
     })
@@ -387,7 +389,10 @@ pub unsafe extern "C" fn kaeru_engine_convert_json(
         let entry_gen = handle.current_cancel_gen();
         let mut guard = match handle.engine.lock() {
             Ok(g) => g,
-            Err(_) => return error_response("engine mutex poisoned; recreate handle"),
+            Err(_) => {
+                handle.sync_state(ResidentState::Failed);
+                return error_response("engine mutex poisoned; recreate handle");
+            }
         };
         let Some(cancel_flag) = handle.arm_cancel_flag(entry_gen) else {
             return cancelled_response(t0.elapsed().as_micros() as u64);
@@ -454,7 +459,12 @@ pub unsafe extern "C" fn kaeru_engine_convert_json(
 
     match res {
         Ok(ptr) => ptr,
-        Err(_) => error_response("internal panic in kaeru_engine_convert_json"),
+        Err(_) => {
+            if !handle.is_null() {
+                (&*handle).sync_state(ResidentState::Failed);
+            }
+            error_response("internal panic in kaeru_engine_convert_json")
+        }
     }
 }
 
@@ -495,7 +505,10 @@ pub unsafe extern "C" fn kaeru_engine_predict_json(
         let entry_gen = handle.current_cancel_gen();
         let mut guard = match handle.engine.lock() {
             Ok(g) => g,
-            Err(_) => return error_response("engine mutex poisoned; recreate handle"),
+            Err(_) => {
+                handle.sync_state(ResidentState::Failed);
+                return error_response("engine mutex poisoned; recreate handle");
+            }
         };
         let Some(cancel_flag) = handle.arm_cancel_flag(entry_gen) else {
             return cancelled_response(t0.elapsed().as_micros() as u64);
@@ -561,7 +574,12 @@ pub unsafe extern "C" fn kaeru_engine_predict_json(
 
     match res {
         Ok(ptr) => ptr,
-        Err(_) => error_response("internal panic in kaeru_engine_predict_json"),
+        Err(_) => {
+            if !handle.is_null() {
+                (&*handle).sync_state(ResidentState::Failed);
+            }
+            error_response("internal panic in kaeru_engine_predict_json")
+        }
     }
 }
 
@@ -618,13 +636,19 @@ pub unsafe extern "C" fn kaeru_engine_commit(
 
         let handle = &*handle;
         let Ok(mut guard) = handle.engine.lock() else {
+            handle.sync_state(ResidentState::Failed);
             return false;
         };
-        let key = (r_trim.to_string(), s_trim.to_string());
+        let norm_r = kaeru_engine::typo::normalize_hiragana(r_trim);
+        if norm_r.is_empty() {
+            return false;
+        }
+        let key = (norm_r.clone(), s_trim.to_string());
         if guard.commit_counts.len() >= MAX_IN_MEMORY_COMMITS
             && !guard.commit_counts.contains_key(&key)
         {
             guard.commit_counts.clear();
+            guard.resident.lexical().personal_mut().clear_history();
         }
         let count = {
             let c = guard.commit_counts.entry(key).or_insert(0);
@@ -639,7 +663,7 @@ pub unsafe extern "C" fn kaeru_engine_commit(
             .resident
             .lexical()
             .personal_mut()
-            .apply_learned_word(r_trim, s_trim, count, now_unix);
+            .apply_learned_word(&norm_r, s_trim, count, now_unix);
         true
     }));
     res.unwrap_or(false)
@@ -670,9 +694,18 @@ pub unsafe extern "C" fn kaeru_engine_unload(handle: *mut KaeruEngineHandle) {
         }
         let handle = &*handle;
         handle.signal_cancel();
-        if let Ok(mut guard) = handle.engine.lock() {
-            guard.resident.unload();
-            handle.sync_state(guard.resident.state());
+        match handle.engine.lock() {
+            Ok(mut guard) => {
+                guard.resident.unload();
+                handle.sync_state(guard.resident.state());
+            }
+            Err(poisoned) => {
+                // Recover poisoned lock solely to release neural weights back to the OS,
+                // while keeping cached_state pinned to FAILED.
+                let mut guard = poisoned.into_inner();
+                guard.resident.unload();
+                handle.sync_state(ResidentState::Failed);
+            }
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
@@ -730,7 +763,12 @@ pub unsafe extern "C" fn kaeru_engine_set_cpu_threads(
         }
         let handle = &*handle;
         if let Ok(mut guard) = handle.engine.lock() {
-            guard.resident.set_cpu_threads(cpu_threads as usize);
+            let effective_threads = if guard.low_memory && cpu_threads == 0 {
+                1
+            } else {
+                cpu_threads as usize
+            };
+            guard.resident.set_cpu_threads(effective_threads);
         }
     }));
 }
@@ -963,6 +1001,137 @@ mod tests {
                 .any(|c| c["text"] == "蛙変換"));
 
             kaeru_engine_destroy(handle);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_while_queued_on_engine_lock_returns_cancelled_true() {
+        let dir = unique_tmp_dir("cancel_queued");
+        write_minimal_lexicons(&dir);
+        let dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+
+        unsafe {
+            let mut err: *mut c_char = ptr::null_mut();
+            let handle = kaeru_engine_open(dir_c.as_ptr(), ptr::null(), 0, true, &mut err);
+            assert!(!handle.is_null());
+
+            // Hold engine mutex on main thread while a worker thread enters convert_json;
+            // invoking kaeru_engine_cancel before releasing the lock MUST cause the queued
+            // request to observe the generation bump and return cancelled=true.
+            let guard = (&*handle).engine.lock().unwrap();
+            let handle_addr = handle as usize;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let req = CString::new(r#"{"reading":"きょう","max_candidates":4}"#).unwrap();
+                tx.send(()).unwrap();
+                take_c_string(kaeru_engine_convert_json(
+                    handle_addr as *mut KaeruEngineHandle,
+                    req.as_ptr(),
+                ))
+            });
+            rx.recv().unwrap();
+            // Give the worker thread a brief window to snapshot entry_gen and block on engine.lock().
+            std::thread::sleep(Duration::from_millis(15));
+            kaeru_engine_cancel(handle);
+            drop(guard);
+
+            let resp_raw = worker.join().unwrap();
+            let resp: serde_json::Value = serde_json::from_str(&resp_raw).unwrap();
+            assert_eq!(resp["ok"], true);
+            assert_eq!(
+                resp["cancelled"], true,
+                "expected cancelled=true when cancelled before lock acquisition, got {resp_raw}"
+            );
+
+            // Next request after cancellation succeeds normally.
+            let req = CString::new(r#"{"reading":"きょう","max_candidates":8}"#).unwrap();
+            let next_raw = take_c_string(kaeru_engine_convert_json(handle, req.as_ptr()));
+            let next_v: serde_json::Value = serde_json::from_str(&next_raw).unwrap();
+            assert_eq!(next_v["ok"], true);
+            assert_eq!(next_v["cancelled"], false);
+            assert!(next_v["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["text"] == "今日"));
+
+            kaeru_engine_destroy(handle);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lifecycle_invalid_model_dir_low_memory_threads_and_commit_normalization() {
+        let dir = unique_tmp_dir("lifecycle");
+        write_minimal_lexicons(&dir);
+        let dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+
+        unsafe {
+            // Invalid model_dir fails cleanly via out_error
+            let bad_model = CString::new(dir.join("missing_model").to_string_lossy().as_ref()).unwrap();
+            let mut err: *mut c_char = ptr::null_mut();
+            let fail_h = kaeru_engine_open(dir_c.as_ptr(), bad_model.as_ptr(), 0, true, &mut err);
+            assert!(fail_h.is_null());
+            let err_msg = take_c_string(err);
+            assert!(
+                err_msg.contains("explorer.k3"),
+                "expected actionable explorer.k3 error, got: {err_msg}"
+            );
+
+            // Valid headers with truncated body: low_memory=true starts DORMANT; unload/disable transitions work
+            let stub_model_dir = dir.join("stub_model");
+            std::fs::create_dir_all(&stub_model_dir).unwrap();
+            std::fs::write(stub_model_dir.join("explorer.k3"), b"KRUPH3SL").unwrap();
+            std::fs::write(stub_model_dir.join("charlm.kclm"), b"KRCLM001").unwrap();
+            let stub_c = CString::new(stub_model_dir.to_string_lossy().as_ref()).unwrap();
+
+            let mut err2: *mut c_char = ptr::null_mut();
+            let h = kaeru_engine_open(dir_c.as_ptr(), stub_c.as_ptr(), 0, true, &mut err2);
+            assert!(!h.is_null(), "dormant open with valid magic should succeed");
+            assert_eq!(kaeru_engine_state(h), KAERU_STATE_DORMANT);
+
+            // low_memory=true keeps cpu_threads=0 resolved to 1 even after set_cpu_threads(0)
+            kaeru_engine_set_cpu_threads(h, 4);
+            assert_eq!((&*h).engine.lock().unwrap().resident.config().cpu_threads, 4);
+            kaeru_engine_set_cpu_threads(h, 0);
+            assert_eq!((&*h).engine.lock().unwrap().resident.config().cpu_threads, 1);
+
+            // Disable -> DISABLED; re-enable -> DORMANT; unload on DORMANT stays DORMANT
+            kaeru_engine_set_disabled(h, true);
+            assert_eq!(kaeru_engine_state(h), KAERU_STATE_DISABLED);
+            kaeru_engine_set_disabled(h, false);
+            assert_eq!(kaeru_engine_state(h), KAERU_STATE_DORMANT);
+            kaeru_engine_unload(h);
+            assert_eq!(kaeru_engine_state(h), KAERU_STATE_DORMANT);
+
+            // Converting against truncated stub weights transitions DORMANT -> FAILED and falls back lexically
+            let req = CString::new(r#"{"reading":"きょう","max_candidates":8}"#).unwrap();
+            let resp_raw = take_c_string(kaeru_engine_convert_json(h, req.as_ptr()));
+            let resp_v: serde_json::Value = serde_json::from_str(&resp_raw).unwrap();
+            assert_eq!(resp_v["ok"], true);
+            assert_eq!(kaeru_engine_state(h), KAERU_STATE_FAILED);
+            assert!(resp_v["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["text"] == "今日"));
+
+            // Commit normalizes katakana/hiragana into the same counter bucket
+            let r_hira = CString::new("かえる").unwrap();
+            let r_kata = CString::new("カエル").unwrap();
+            let surf = CString::new("蛙").unwrap();
+            assert!(kaeru_engine_commit(h, r_hira.as_ptr(), surf.as_ptr(), false));
+            assert!(kaeru_engine_commit(h, r_kata.as_ptr(), surf.as_ptr(), false));
+            {
+                let g = (&*h).engine.lock().unwrap();
+                assert_eq!(
+                    g.commit_counts.get(&("かえる".to_string(), "蛙".to_string())),
+                    Some(&2)
+                );
+            }
+
+            kaeru_engine_destroy(h);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

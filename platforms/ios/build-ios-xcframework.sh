@@ -39,21 +39,21 @@ for t in "${TARGETS[@]}"; do
     XC_ARGS+=(-library "$LIB_PATH" -headers "$HEADER_DIR")
 done
 
-rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 XCFRAMEWORK="$OUT_DIR/KaeruEngineFFI.xcframework"
+SWIFT_OUT="$OUT_DIR/ios-sim-verify"
+rm -rf "$XCFRAMEWORK" "$SWIFT_OUT"
 echo "==> Packaging $XCFRAMEWORK"
 xcodebuild -create-xcframework "${XC_ARGS[@]}" -output "$XCFRAMEWORK"
 
 # Verify Swift compilation of KaeruEngineKit + KeyboardViewController against iPhoneSimulator SDK
 if echo "${TARGETS[*]}" | grep -q "aarch64-apple-ios-sim"; then
     SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-    SWIFT_OUT="$OUT_DIR/ios-sim-verify"
     mkdir -p "$SWIFT_OUT"
 
-    echo "==> Verifying KaeruEngineKit Swift module for arm64-apple-ios17.0-simulator"
+    echo "==> Verifying KaeruEngineKit Swift module for arm64-apple-ios16.0-simulator"
     xcrun --sdk iphonesimulator swiftc \
-        -target arm64-apple-ios17.0-simulator \
+        -target arm64-apple-ios16.0-simulator \
         -sdk "$SDK_PATH" \
         -I "$HEADER_DIR" \
         -module-name KaeruEngineKit \
@@ -63,7 +63,7 @@ if echo "${TARGETS[*]}" | grep -q "aarch64-apple-ios-sim"; then
 
     echo "==> Verifying KeyboardViewController.swift against UIKit + KaeruEngineKit (iphonesimulator)"
     xcrun --sdk iphonesimulator swiftc \
-        -target arm64-apple-ios17.0-simulator \
+        -target arm64-apple-ios16.0-simulator \
         -sdk "$SDK_PATH" \
         -I "$HEADER_DIR" \
         -I "$SWIFT_OUT" \

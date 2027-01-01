@@ -432,4 +432,89 @@ mod tests {
         huge.extend(h_huge);
         assert!(Weights::read(&huge[..]).is_err());
     }
+
+    #[test]
+    fn explorer_embedding_q8_and_on_demand_projections_match_fp32_precomputed() {
+        let rows = 16usize;
+        let cols = 96usize;
+        let d_bi = 32usize;
+        let scales: Vec<f32> = (0..rows).map(|r| 0.015 * (r as f32 + 1.0)).collect();
+        let data: Vec<i8> = (0..rows * cols)
+            .map(|i| ((i % 251) as i32 - 125) as i8)
+            .collect();
+        let fp32_flat: Vec<f32> = (0..rows)
+            .flat_map(|r| {
+                let s = scales[r];
+                data[r * cols..(r + 1) * cols]
+                    .iter()
+                    .map(move |&q| (q as f32) * s)
+            })
+            .collect();
+        let emb_mat = Matrix::from_shape_vec((rows, cols), fp32_flat).unwrap();
+        let emb_f32 = ExplorerEmbedding::F32(emb_mat.clone());
+        let emb_q8 = ExplorerEmbedding::Q8 {
+            rows,
+            cols,
+            scales,
+            data,
+        };
+
+        // 1. gather / add_row_into / write_row / dot_row parity
+        let ids = [0, 5, 15, 2];
+        assert_eq!(emb_q8.gather(&ids), emb_f32.gather(&ids));
+
+        let mut acc_q8 = vec![0.0_f32; cols];
+        let mut acc_f32 = vec![0.0_f32; cols];
+        for &id in &ids {
+            emb_q8.add_row_into(id, &mut acc_q8);
+            emb_f32.add_row_into(id, &mut acc_f32);
+        }
+        assert_eq!(acc_q8, acc_f32);
+
+        let mut row_q8 = vec![0.0_f32; cols];
+        let mut row_f32 = vec![0.0_f32; cols];
+        emb_q8.write_row(7, &mut row_q8);
+        emb_f32.write_row(7, &mut row_f32);
+        assert_eq!(row_q8, row_f32);
+
+        // 2. On-demand spelling_proj (`(q @ W_s) · E[id]`) vs precomputed `(E @ W_s^T)[id] · q`
+        let w_spell = Matrix::from_shape_fn((32, cols), |(r, c)| ((r * 13 + c * 7) % 19) as f32 * 0.05 - 0.45);
+        let q = Array1::from_shape_fn(32, |k| (k as f32 - 16.0) * 0.1);
+        let precomputed_spell = emb_mat.dot(&w_spell.t());
+        let q_emb = q.dot(&w_spell);
+        for id in [1, 4, 12] {
+            let expected = q.dot(&precomputed_spell.row(id));
+            let got = emb_q8.dot_row(id, q_emb.as_slice().unwrap());
+            assert!(
+                (got - expected).abs() < 1e-4,
+                "spelling projection mismatch for id={id}: got={got}, expected={expected}"
+            );
+        }
+
+        // 3. On-demand bigram_proj (`(W_L E[prev]) · (W_R E[next])`) vs precomputed `left_b[prev] · right_b[next]`
+        let w_left = Matrix::from_shape_fn((d_bi, cols), |(r, c)| ((r * 11 + c * 3) % 17) as f32 * 0.04 - 0.3);
+        let w_right = Matrix::from_shape_fn((d_bi, cols), |(r, c)| ((r * 5 + c * 9) % 23) as f32 * 0.03 - 0.3);
+        let pre_l = emb_mat.dot(&w_left.t());
+        let pre_r = emb_mat.dot(&w_right.t());
+        let (prev, next) = (3, 11);
+        let expected_bi = pre_l.row(prev).dot(&pre_r.row(next));
+        let mut ep = vec![0.0_f32; cols];
+        let mut en = vec![0.0_f32; cols];
+        emb_q8.write_row(prev, &mut ep);
+        emb_q8.write_row(next, &mut en);
+        let wl_sl = w_left.as_slice().unwrap();
+        let wr_sl = w_right.as_slice().unwrap();
+        let mut got_bi = 0.0_f32;
+        for k in 0..d_bi {
+            let lr = &wl_sl[k * cols..(k + 1) * cols];
+            let rr = &wr_sl[k * cols..(k + 1) * cols];
+            let la: f32 = lr.iter().zip(&ep).map(|(&a, &b)| a * b).sum();
+            let ra: f32 = rr.iter().zip(&en).map(|(&a, &b)| a * b).sum();
+            got_bi += la * ra;
+        }
+        assert!(
+            (got_bi - expected_bi).abs() <= 1e-5 * expected_bi.abs().max(1.0),
+            "bigram projection mismatch: got={got_bi}, expected={expected_bi}"
+        );
+    }
 }

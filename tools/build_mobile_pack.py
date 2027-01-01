@@ -26,6 +26,7 @@ import json
 import shutil
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -221,27 +222,30 @@ def build_mobile_pack(
             "Reduce model/kanji_readings size or raise --max-total-mib."
         )
 
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for src, dst_name in [
-        (kanji_src, "kanji_readings.klex"),
-        (explorer_src, "explorer.k3"),
-        (charlm_src, "charlm.kclm"),
-    ]:
-        shutil.copy2(src, out_dir / dst_name)
-
     full_vocab = read_vocab_trie_klex(vocab_src)
     full_readings = len(full_vocab)
     full_entries = sum(len(v) for v in full_vocab.values())
-    vocab_dst = out_dir / "vocab_trie.klex"
 
-    # Try progressively tighter cost cutoffs until vocab_trie.klex fits inside vocab_budget.
-    schedules = [
+    # Try progressively tighter cost cutoffs (never loosening caller-provided initial overrides)
+    # in a staging directory so failed builds never leave partial/over-budget files in `out_dir`.
+    raw_schedules = [
         (initial_max_cost, initial_verb_max_cost, initial_proper_max_cost, max_per_reading, 12, 10),
         (10500, 20000, 4200, max_per_reading, 12, 10),
-        (9500, 16000, 3800, min(max_per_reading, 8), 10, 10),
-        (8200, 13000, 3200, min(max_per_reading, 6), 10, 9),
-        (6800, 10500, 2600, min(max_per_reading, 6), 8, 8),
-        (5400, 9000, 2000, min(max_per_reading, 6), 8, 8),
+        (9500, 16000, 3800, 8, 10, 10),
+        (8200, 13000, 3200, 6, 10, 9),
+        (6800, 10500, 2600, 6, 8, 8),
+        (5400, 9000, 2000, 6, 8, 8),
+    ]
+    schedules = [
+        (
+            min(initial_max_cost, mc),
+            min(initial_verb_max_cost, vmc),
+            min(initial_proper_max_cost, pmc),
+            min(max_per_reading, mpr),
+            smpr,
+            rlen,
+        )
+        for mc, vmc, pmc, mpr, smpr, rlen in raw_schedules
     ]
 
     chosen_params = None
@@ -249,37 +253,51 @@ def build_mobile_pack(
     pruned_readings = 0
     pruned_entries = 0
 
-    for mc, vmc, pmc, mpr, smpr, rlen in schedules:
-        pruned = prune_vocab_entries(
-            full_vocab,
-            max_cost=mc,
-            verb_max_cost=vmc,
-            proper_noun_max_cost=pmc,
-            max_per_reading=mpr,
-            short_reading_max_per_reading=smpr,
-            max_reading_len=rlen,
-        )
-        stats = write_vocab_trie_klex(vocab_dst, pruned)
-        v_bytes = vocab_dst.stat().st_size
-        chosen_params = {
-            "max_cost": mc,
-            "verb_max_cost": vmc,
-            "proper_noun_max_cost": pmc,
-            "max_per_reading": mpr,
-            "short_reading_max_per_reading": smpr,
-            "max_reading_len": rlen,
-        }
-        trie_stats = stats
-        pruned_readings = len(pruned)
-        pruned_entries = sum(len(v) for v in pruned.values())
-        if v_bytes <= vocab_budget:
-            break
-    else:
-        v_bytes = vocab_dst.stat().st_size
-        raise ValueError(
-            f"pruned vocab_trie.klex ({v_bytes} bytes) still exceeds remaining mobile budget "
-            f"({vocab_budget} bytes; total={(fixed_bytes + v_bytes) / (1024 * 1024):.2f} MiB > {max_total_mib:.2f} MiB)"
-        )
+    with tempfile.TemporaryDirectory(prefix="kaeru-mobile-pack-stage-") as stage_raw:
+        stage_dir = Path(stage_raw)
+        vocab_stage = stage_dir / "vocab_trie.klex"
+
+        for mc, vmc, pmc, mpr, smpr, rlen in schedules:
+            pruned = prune_vocab_entries(
+                full_vocab,
+                max_cost=mc,
+                verb_max_cost=vmc,
+                proper_noun_max_cost=pmc,
+                max_per_reading=mpr,
+                short_reading_max_per_reading=smpr,
+                max_reading_len=rlen,
+            )
+            stats = write_vocab_trie_klex(vocab_stage, pruned)
+            v_bytes = vocab_stage.stat().st_size
+            chosen_params = {
+                "max_cost": mc,
+                "verb_max_cost": vmc,
+                "proper_noun_max_cost": pmc,
+                "max_per_reading": mpr,
+                "short_reading_max_per_reading": smpr,
+                "max_reading_len": rlen,
+            }
+            trie_stats = stats
+            pruned_readings = len(pruned)
+            pruned_entries = sum(len(v) for v in pruned.values())
+            if v_bytes <= vocab_budget:
+                break
+        else:
+            v_bytes = vocab_stage.stat().st_size
+            raise ValueError(
+                f"pruned vocab_trie.klex ({v_bytes} bytes) still exceeds remaining mobile budget "
+                f"({vocab_budget} bytes; total={(fixed_bytes + v_bytes) / (1024 * 1024):.2f} MiB > {max_total_mib:.2f} MiB)"
+            )
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for src, dst_name in [
+            (kanji_src, "kanji_readings.klex"),
+            (explorer_src, "explorer.k3"),
+            (charlm_src, "charlm.kclm"),
+        ]:
+            shutil.copy2(src, out_dir / dst_name)
+        vocab_dst = out_dir / "vocab_trie.klex"
+        shutil.copy2(vocab_stage, vocab_dst)
 
     files_info = {}
     total_bytes = 0

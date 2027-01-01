@@ -4540,4 +4540,82 @@ mod tests {
             Err(NeuralError::Cancelled)
         );
     }
+
+    #[test]
+    fn q8_and_q8_group32_embedding_gather_matches_fp32_and_read_q8_rejects_bad_input() {
+        let vocab_size = 8usize;
+        let d_emb = 64usize; // 2 groups of 32
+
+        // 1. Symmetric Q8 per-row embedding gather vs explicit FP32 reference
+        let q8_scales: Vec<f32> = (0..vocab_size).map(|r| 0.01 * (r as f32 + 1.0)).collect();
+        let q8_data: Vec<i8> = (0..vocab_size * d_emb)
+            .map(|i| ((i % 253) as i32 - 126) as i8)
+            .collect();
+        let q8_table = EmbeddingTable::from_raw(
+            RawTensor::Q8 {
+                shape: vec![vocab_size, d_emb],
+                scales: q8_scales.clone(),
+                data: q8_data.clone(),
+            },
+            vocab_size,
+            d_emb,
+        )
+        .unwrap();
+        assert!(q8_table.lookup.is_none(), "Q8 embedding must not allocate FP32 lookup");
+        let ids = [0, 3, 7, 999]; // 999 must clamp to UNK_ID (1)
+        let got_q8 = q8_table.gather(&ids);
+        for (row_i, &raw_id) in ids.iter().enumerate() {
+            let clamped = if raw_id < vocab_size { raw_id } else { UNK_ID };
+            let s = q8_scales[clamped];
+            for c in 0..d_emb {
+                let expected = (q8_data[clamped * d_emb + c] as f32) * s;
+                assert_eq!(got_q8[[row_i, c]], expected, "Q8 gather mismatch at ({row_i}, {c})");
+            }
+        }
+
+        // 2. Q8Group32 per-32-element-group embedding gather vs explicit FP32 reference
+        let groups = d_emb / 32;
+        let g32_scales: Vec<f32> = (0..vocab_size * groups)
+            .map(|idx| 0.005 * (idx as f32 + 1.0))
+            .collect();
+        let g32_table = EmbeddingTable::from_raw(
+            RawTensor::Q8Group32 {
+                shape: vec![vocab_size, d_emb],
+                scales: g32_scales.clone(),
+                data: q8_data.clone(),
+            },
+            vocab_size,
+            d_emb,
+        )
+        .unwrap();
+        assert!(
+            g32_table.lookup.is_none(),
+            "Q8Group32 embedding must not allocate FP32 lookup"
+        );
+        let got_g32 = g32_table.gather(&ids);
+        for (row_i, &raw_id) in ids.iter().enumerate() {
+            let clamped = if raw_id < vocab_size { raw_id } else { UNK_ID };
+            for g in 0..groups {
+                let s = g32_scales[clamped * groups + g];
+                for k in 0..32 {
+                    let c = g * 32 + k;
+                    let expected = (q8_data[clamped * d_emb + c] as f32) * s;
+                    assert_eq!(
+                        got_g32[[row_i, c]],
+                        expected,
+                        "Q8Group32 gather mismatch at ({row_i}, {c})"
+                    );
+                }
+            }
+        }
+
+        // 3. read_exact_chunked_q8 rejects truncated streams and i8::MIN (-128 / 0x80)
+        let truncated: &[u8] = &[1, 2, 3];
+        assert!(read_exact_chunked_q8(&mut &truncated[..], 10, 64, "trunc").is_err());
+        let bad_min: &[u8] = &[1, 0x80, 2];
+        assert!(read_exact_chunked_q8(&mut &bad_min[..], 3, 64, "min").is_err());
+        let valid: &[u8] = &[0x01, 0xFF, 0x7F, 0x81];
+        let parsed = read_exact_chunked_q8(&mut &valid[..], 4, 64, "valid").unwrap();
+        assert_eq!(parsed, vec![1i8, -1i8, 127i8, -127i8]);
+    }
 }
