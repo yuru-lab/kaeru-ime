@@ -26,6 +26,8 @@ const MAX_VOCAB_SIZE: usize = 65536;
 const MAX_MODEL_DIM: usize = 16384;
 const LM_HEAD_CHUNK_ROWS: usize = 16;
 
+type TrieCandidatePaths = Vec<Vec<(usize, usize)>>;
+
 fn read_exact_chunked(r: &mut impl Read, total: usize, label: &str) -> Result<Vec<u8>, String> {
     const CHUNK: usize = 64 * 1024;
     let mut out = Vec::with_capacity(total.min(CHUNK));
@@ -610,17 +612,13 @@ impl CharLm {
         self.vocab.get(&c).copied()
     }
 
-    /// Score candidates with Mode 1 and return `(total_logp, min_char_logp)` per candidate.
-    pub fn score_candidates_with_min_char_gated(
+    fn eval_candidate_trie_gated(
         &self,
         left_context: &str,
         candidates: &[&str],
         gate: &InferenceGate,
-    ) -> Result<Vec<(f64, f32)>, NeuralError> {
+    ) -> Result<(CharLmSession<'_>, TrieCandidatePaths), NeuralError> {
         gate.check()?;
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut sess = self.new_session_gated(left_context, gate)?;
         let mut paths: Vec<Vec<(usize, usize)>> = Vec::with_capacity(candidates.len());
         let mut parents: Vec<usize> = Vec::new();
@@ -638,6 +636,21 @@ impl CharLm {
         if !parents.is_empty() {
             sess.ensure_log_probs_gated(&parents, gate)?;
         }
+        Ok((sess, paths))
+    }
+
+    /// Score candidates with Mode 1 and return `(total_logp, min_char_logp)` per candidate.
+    pub fn score_candidates_with_min_char_gated(
+        &self,
+        left_context: &str,
+        candidates: &[&str],
+        gate: &InferenceGate,
+    ) -> Result<Vec<(f64, f32)>, NeuralError> {
+        gate.check()?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (sess, paths) = self.eval_candidate_trie_gated(left_context, candidates, gate)?;
         let mut out = Vec::with_capacity(candidates.len());
         let base_steps = paths.first();
         for (ci, steps) in paths.iter().enumerate() {
@@ -677,6 +690,44 @@ impl CharLm {
                 ));
             }
             out.push((sum, min_lp));
+        }
+        Ok(out)
+    }
+
+    /// Scores each candidate's internal continuation naturalness (mean log-prob per character).
+    /// When `left_context` is empty and a candidate has >= 2 chars, excludes the cold-start
+    /// `BOS -> char[0]` transition so short 3–4 char words (`新幹線`, `図書館`, `携帯電話`)
+    /// are judged on internal coherence rather than first-character entropy.
+    pub fn score_candidates_mean_continuation_gated(
+        &self,
+        left_context: &str,
+        candidates: &[&str],
+        gate: &InferenceGate,
+    ) -> Result<Vec<f32>, NeuralError> {
+        gate.check()?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (sess, paths) = self.eval_candidate_trie_gated(left_context, candidates, gate)?;
+        let mut out = Vec::with_capacity(candidates.len());
+        for steps in &paths {
+            if steps.is_empty() {
+                out.push(f32::NEG_INFINITY);
+                continue;
+            }
+            let skip = usize::from(left_context.is_empty() && steps.len() > 1);
+            let mut sum = 0.0_f64;
+            for &(p, tok) in &steps[skip..] {
+                sum += sess.log_prob(p, tok);
+            }
+            let denom = (steps.len() - skip).max(1) as f64;
+            let mean = (sum / denom) as f32;
+            if !mean.is_finite() {
+                return Err(NeuralError::Model(
+                    "CharLM produced a non-finite continuation score".into(),
+                ));
+            }
+            out.push(mean);
         }
         Ok(out)
     }
@@ -4162,5 +4213,57 @@ mod tests {
         .unwrap();
         assert_eq!(nan_cands.len(), 1);
         assert_eq!(nan_cands[0].text, "い");
+    }
+
+    #[test]
+    fn score_candidates_mean_continuation_gated_handles_empty_bos_skip_context_and_cancel() {
+        let lm = tiny_charlm();
+        let none = InferenceGate::none();
+
+        // Empty candidate slice returns empty vec
+        assert!(lm
+            .score_candidates_mean_continuation_gated("", &[], &none)
+            .unwrap()
+            .is_empty());
+
+        // Empty string returns NEG_INFINITY; 1-char & multi-char return finite log-probs <= 0
+        let scores = lm
+            .score_candidates_mean_continuation_gated("", &["", "あ", "あい"], &none)
+            .unwrap();
+        assert_eq!(scores.len(), 3);
+        assert_eq!(scores[0], f32::NEG_INFINITY);
+        assert!(scores[1].is_finite() && scores[1] <= 0.0);
+        assert!(scores[2].is_finite() && scores[2] <= 0.0);
+
+        // Verify BOS-first-char skip on empty left_context: for "あい" (2 chars),
+        // mean continuation equals exact log P(い | あ), NOT (log P(あ|BOS) + log P(い|あ)) / 2.
+        let full = lm.score_candidates_gated("", &["あ", "あい"], false, &none).unwrap();
+        let expected_cond = (full[1] - full[0]) as f32;
+        assert!(
+            (scores[2] - expected_cond).abs() < 1e-4,
+            "empty-context continuation should skip BOS char 0: got {}, expected {expected_cond}",
+            scores[2]
+        );
+
+        // With non-empty left_context, all candidate chars (including char 0) are averaged.
+        let ctx_scores = lm
+            .score_candidates_mean_continuation_gated("あ", &["あい"], &none)
+            .unwrap();
+        let ctx_full = lm.score_candidates_gated("あ", &["あい"], false, &none).unwrap();
+        let expected_ctx_mean = (ctx_full[0] / 2.0) as f32;
+        assert!(
+            (ctx_scores[0] - expected_ctx_mean).abs() < 1e-4,
+            "non-empty context should average all chars: got {}, expected {expected_ctx_mean}",
+            ctx_scores[0]
+        );
+
+        // Cancelled gate aborts cleanly
+        let cancelled = InferenceGate::from_cancel(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        assert_eq!(
+            lm.score_candidates_mean_continuation_gated("", &["あい"], &cancelled),
+            Err(NeuralError::Cancelled)
+        );
     }
 }

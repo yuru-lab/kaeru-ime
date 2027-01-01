@@ -1,6 +1,6 @@
 use kaeru_engine::lexicon::{LatticeEdge, LexiconEntry, PrefixEntry};
 use kaeru_engine::typo::{
-    expand_qwerty_soft_variants, expand_typo_variants, qwerty_kana_distance, qwerty_key_distance,
+    expand_typo_variants, qwerty_kana_distance, qwerty_key_distance,
     EditKind,
 };
 use kaeru_engine::{LexiconProvider, VocabTrie};
@@ -131,21 +131,21 @@ fn qwerty_soft_typing_rescues_adjacent_key_slips_with_zero_false_positives() {
         ],
     };
 
-    let r1 = expand_qwerty_soft_variants("てんこがいい", &lex);
+    let r1 = expand_typo_variants("てんこがいい", &lex);
     assert!(r1.iter().any(|(r, k, _)| r == "てんきがいい" && *k == EditKind::AdjacentKey));
 
-    let r2 = expand_qwerty_soft_variants("がっこい", &lex);
+    let r2 = expand_typo_variants("がっこい", &lex);
     assert!(r2.iter().any(|(r, k, _)| r == "がっこう" && *k == EditKind::AdjacentKey));
 
-    let r3 = expand_qwerty_soft_variants("てすろ", &lex);
+    let r3 = expand_typo_variants("てすろ", &lex);
     assert!(r3.iter().any(|(r, k, _)| r == "てすと" && *k == EditKind::AdjacentKey));
 
-    let r4 = expand_qwerty_soft_variants("べんきょい", &lex);
+    let r4 = expand_typo_variants("べんきょい", &lex);
     assert!(r4.iter().any(|(r, k, _)| r == "べんきょう" && *k == EditKind::AdjacentKey));
 
-    assert!(expand_qwerty_soft_variants("かっこう", &lex).is_empty());
-    assert!(expand_qwerty_soft_variants("きもの", &lex).is_empty());
-    assert!(expand_qwerty_soft_variants("きようなひとだ", &lex).is_empty());
+    assert!(expand_typo_variants("かっこう", &lex).is_empty());
+    assert!(expand_typo_variants("きもの", &lex).is_empty());
+    assert!(expand_typo_variants("きようなひとだ", &lex).is_empty());
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn qwerty_soft_typing_real_sudachi_vocab_probe() {
     ];
     let mut hits = 0;
     for (bad, good) in positive {
-        let v = expand_qwerty_soft_variants(bad, &vocab);
+        let v = expand_typo_variants(bad, &vocab);
         if v.iter().any(|(r, _, _)| r == good) {
             hits += 1;
         }
@@ -190,7 +190,7 @@ fn qwerty_soft_typing_real_sudachi_vocab_probe() {
         "かきをごかくにんください",
     ];
     for valid in negative {
-        let v = expand_qwerty_soft_variants(valid, &vocab);
+        let v = expand_typo_variants(valid, &vocab);
         assert!(v.is_empty(), "false positive on valid reading {valid}: {v:?}");
     }
 }

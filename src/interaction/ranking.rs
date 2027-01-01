@@ -11,6 +11,7 @@ pub(crate) struct Popup<'a> {
     pub reading: &'a str,
     pub confidence: f32,
     pub protected: usize,
+    pub incomplete_prefix: bool,
 }
 
 impl<'a> Popup<'a> {
@@ -21,6 +22,7 @@ impl<'a> Popup<'a> {
             reading,
             confidence: 0.,
             protected: 0,
+            incomplete_prefix: false,
         }
     }
 
@@ -98,13 +100,29 @@ impl<'a> Popup<'a> {
             let suffix = text
                 .strip_prefix(anchor)
                 .map_or(0, |tail| tail.chars().count());
-            let coverage = len / (len + suffix as f32);
-            // A strong score against unrelated spellings is weak evidence of
-            // intent. Require a matching stem before replacing the typed word.
-            let extends = suffix > 0 && !known && !self.converted.contains(text);
+            // Charge for untyped suffix even when `text` converts `anchor` to kanji (`しんかんせ` ->
+            // `新幹線` or `新幹線運行管理システム`) instead of sharing a literal surface prefix.
+            let untyped = if suffix > 0 {
+                suffix
+            } else {
+                let shared = anchor
+                    .chars()
+                    .zip(text.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                text.chars().count().saturating_sub(shared).max(1)
+            };
+            let coverage = len / (len + untyped as f32);
+            // Require either a literal prefix extension (`suffix > 0`) OR an explicit
+            // lexicon-verified incomplete mid-word prefix (`self.incomplete_prefix`).
+            // Never let `phonetic` alone or low-margin homophones get hijacked by unrelated words.
+            let extends = !known
+                && !self.converted.contains(text)
+                && (suffix > 0 || self.incomplete_prefix);
             let prior = 0.67 / (1. + 0.22 * i as f32) + 0.08 * lexical.clamp(-2., 2.);
+            let corroborated = extends && model > 0.;
             // Both prompts use the same left context. Avoid counting it twice.
-            let context = if extends && phonetic && model == 0. {
+            let context = if extends && suffix > 0 && phonetic && model == 0. {
                 margin
             } else {
                 margin.clamp(-0.15, 0.)
@@ -112,11 +130,23 @@ impl<'a> Popup<'a> {
             rows.push((
                 text.as_str(),
                 Evidence {
-                    prior: if model > 0. { prior.max(0.55) } else { prior },
+                    prior: if corroborated {
+                        prior.max(0.68)
+                    } else if model > 0. {
+                        prior.max(0.55)
+                    } else {
+                        prior
+                    },
                     model,
                     context,
-                    cost: (if phonetic && model > 0. { 0.8 } else { 0.15 }) * (1. - coverage),
-                    corroborated: extends && model > 0.,
+                    cost: (if corroborated {
+                        0.30
+                    } else if phonetic && model > 0. {
+                        0.8
+                    } else {
+                        0.15
+                    }) * (1. - coverage),
+                    corroborated,
                     ..Evidence::default()
                 },
             ));
@@ -143,7 +173,12 @@ impl<'a> Popup<'a> {
                 },
             ));
         }
-        rank(rows.iter().copied(), self.confidence)
+        let effective_confidence = if self.incomplete_prefix {
+            0.0
+        } else {
+            self.confidence
+        };
+        rank(rows.iter().copied(), effective_confidence)
             .into_iter()
             .take(limit)
             .map(|i| rows[i].0.to_owned())
@@ -191,5 +226,62 @@ mod tests {
         assert_eq!(first(-6., -1.), ["ありがたい"]);
         assert_eq!(first(-1., -1.), ["ありが"]);
         assert_eq!(first(f32::NAN, -1.), ["ありが"]);
+    }
+
+    #[test]
+    fn corroborated_kanji_prefix_completion_leads_incomplete_prefix_only() {
+        let comp = Completion {
+            text: "新幹線".into(),
+            mean_log_prob: -0.3,
+        };
+        let mut incomplete = Popup::new(vec!["しんかんせ".into()], "しんかんせ");
+        incomplete.confidence = 0.8;
+        incomplete.incomplete_prefix = true;
+        assert_eq!(
+            incomplete.rank(
+                vec!["新幹線".into()],
+                &[-1.5],
+                &[],
+                std::slice::from_ref(&comp),
+                2
+            ),
+            ["新幹線", "しんかんせ"]
+        );
+
+        // Complete words (`して`, `ます`, `でも`) and low-confidence homophones (`構成`) MUST NEVER
+        // be hijacked by unrelated completions when `incomplete_prefix == false`.
+        for (anchor, reading, intruder, conf) in [
+            ("して", "して", "シティー", 0.5),
+            ("ます", "ます", "マスカレード", 0.5),
+            ("でも", "でも", "デモンストレーション", 0.5),
+            ("構成", "こうせい", "厚生労働省", 0.1),
+        ] {
+            let mut complete = Popup::new(vec![anchor.into()], reading);
+            complete.confidence = conf;
+            complete.incomplete_prefix = false;
+            let extra = Completion {
+                text: intruder.into(),
+                mean_log_prob: -0.2,
+            };
+            assert_eq!(
+                complete.rank(vec![intruder.into()], &[1.0], &[], &[extra], 2)[0],
+                anchor,
+                "complete word `{anchor}` must not be displaced by unrelated `{intruder}`"
+            );
+        }
+
+        // Without CharLM corroboration, even an incomplete prefix keeps the anchor at Rank #1
+        let mut uncorroborated = Popup::new(vec!["しんかんせ".into()], "しんかんせ");
+        uncorroborated.incomplete_prefix = true;
+        assert_eq!(
+            uncorroborated.rank(
+                vec!["新幹線".into()],
+                &[-1.5],
+                &[],
+                &[],
+                2,
+            ),
+            ["しんかんせ", "新幹線"]
+        );
     }
 }

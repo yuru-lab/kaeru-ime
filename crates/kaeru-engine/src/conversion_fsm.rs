@@ -325,15 +325,11 @@ impl ConversionPipelineFsm {
             _ => return Ok(PipelineStage::FinalizePool),
         };
 
-        let mut running_ctx = if req.private {
-            String::new()
-        } else {
-            req.left_context.clone()
-        };
+        let mut running_ctx = crate::decoder::effective_mixed_left_context(req.private, &req.left_context);
         // Store per-segment candidate choices so we can compose primary + alternates linearly
         let mut per_seg_choices: Vec<(bool, Vec<String>)> = Vec::with_capacity(segments.len());
 
-        for (i, seg) in segments.iter().enumerate() {
+        for seg in &segments {
             match seg {
                 MixedSegment::Ascii {
                     raw_span,
@@ -350,14 +346,8 @@ impl ConversionPipelineFsm {
                     per_seg_choices.push((true, forms));
                 }
                 MixedSegment::Japanese { kana, .. } => {
-                    let after_ascii =
-                        i > 0 && matches!(segments[i - 1], MixedSegment::Ascii { .. });
-                    let (jp_cands, blk) = engine.decode_pure_japanese_segment(
-                        &running_ctx,
-                        kana,
-                        req,
-                        after_ascii,
-                    )?;
+                    let (jp_cands, blk) =
+                        engine.decode_pure_japanese_segment(&running_ctx, kana, req)?;
                     ctx.blocked += blk;
                     let best = jp_cands
                         .first()

@@ -497,4 +497,80 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
             "`か` must surface Joyo kanji `{must}` inside Top-64, got {c_ka:?}"
         );
     }
+
+    // 13. Slice A2 mixed & typo regressions (including private-mode intra-utterance context)
+    let c_pdf = conv_raw(
+        &mut eng,
+        &kaeru_engine::romaji::roman_to_kana("pdfwohiraku", true),
+        "pdfwohiraku",
+    );
+    assert_eq!(
+        c_pdf[0], "PDFを開く",
+        "`pdfwohiraku` must convert to `PDFを開く`, got {c_pdf:?}"
+    );
+    let c_py_priv: Vec<String> = eng
+        .convert(&ConvertRequest {
+            reading: kaeru_engine::romaji::roman_to_kana("pythondekaku", true),
+            left_context: "ラーメンを食べるための".into(),
+            raw_ascii: "pythondekaku".into(),
+            private: true,
+            max_candidates: 8,
+            budget_ms: 5000,
+            allow_typos: true,
+        })
+        .expect("convert ok")
+        .candidates
+        .into_iter()
+        .map(|c| c.text)
+        .collect();
+    assert!(
+        c_py_priv.iter().take(2).any(|x| x == "Pythonで書く"),
+        "`pythondekaku` (private) must offer `Pythonで書く` in Top-2 (not `で各`), got {c_py_priv:?}"
+    );
+    // Non-empty external left_context must remain isolated when `private: true` on mixed routes
+    let c_hashi_priv = eng
+        .convert(&ConvertRequest {
+            reading: kaeru_engine::romaji::roman_to_kana("rustnohashi", true),
+            left_context: "ラーメンを食べるための".into(),
+            raw_ascii: "rustnohashi".into(),
+            private: true,
+            max_candidates: 6,
+            budget_ms: 5000,
+            allow_typos: true,
+        })
+        .expect("convert ok")
+        .candidates;
+    let c_hashi_empty = eng
+        .convert(&ConvertRequest {
+            reading: kaeru_engine::romaji::roman_to_kana("rustnohashi", true),
+            left_context: String::new(),
+            raw_ascii: "rustnohashi".into(),
+            private: true,
+            max_candidates: 6,
+            budget_ms: 5000,
+            allow_typos: true,
+        })
+        .expect("convert ok")
+        .candidates;
+    assert_eq!(
+        c_hashi_priv[0].text, c_hashi_empty[0].text,
+        "private mixed conversion must ignore external left_context"
+    );
+    for (raw, expected) in [
+        ("fuinnkigaii", "雰囲気がいい"),
+        ("kouchikushiteimau", "構築しています"),
+        ("kaigiwohajimamesu", "会議を始めます"),
+        ("dennshaninoriokuremashia", "電車に乗り遅れました"),
+    ] {
+        let c = conv_raw(&mut eng, &kaeru_engine::romaji::roman_to_kana(raw, true), raw);
+        assert_eq!(
+            c[0], expected,
+            "typo `{raw}` must promote `{expected}` to Rank #1, got {c:?}"
+        );
+    }
+    let c_shimau = conv(&mut eng, "", "たべてしまう");
+    assert_eq!(
+        c_shimau[0], "食べてしまう",
+        "grammatical `たべてしまう` must NOT be over-corrected, got {c_shimau:?}"
+    );
 }
