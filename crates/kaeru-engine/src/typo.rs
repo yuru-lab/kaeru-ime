@@ -738,10 +738,10 @@ pub fn expand_typo_variants(
             {
                 continue;
             }
-            // Adjacent transposition (`piv_end - piv_start == 2`) can heal a verb-stem + aux
-            // boundary (`はじまめす` -> `はじめ|ます`), where the unlocked >=3-char word (`はじめ`)
-            // ends at `piv_start + 1` while the second swapped char joins the following morpheme.
-            let min_end = if piv_end - piv_start == 2 {
+            // Adjacent transposition (`kind == CommonSlip && piv_end - piv_start == 2`) can heal a
+            // verb-stem + aux boundary (`はじまめす` -> `はじめ|ます`), where the unlocked >=3-char
+            // word (`はじめ`) ends at `piv_start + 1` while the second swapped char joins the next morpheme.
+            let min_end = if kind == EditKind::CommonSlip && piv_end - piv_start == 2 {
                 (piv_start + 1).max(s + 3)
             } else {
                 piv_end.max(s + 3)

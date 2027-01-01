@@ -844,11 +844,14 @@ impl Session {
                         }
                     }
                 }
+                let incomplete_prefix =
+                    v2.is_incomplete_prefix(&reading, converted.first().map(String::as_str));
                 Popup {
                     converted,
                     reading: &reading,
                     confidence,
                     protected,
+                    incomplete_prefix,
                 }
                 .rank(prefix, &priors, &rescored, &extra, limit)
             })

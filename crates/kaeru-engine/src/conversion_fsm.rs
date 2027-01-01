@@ -325,11 +325,7 @@ impl ConversionPipelineFsm {
             _ => return Ok(PipelineStage::FinalizePool),
         };
 
-        let mut running_ctx = if req.private {
-            String::new()
-        } else {
-            req.left_context.clone()
-        };
+        let mut running_ctx = crate::decoder::effective_mixed_left_context(req.private, &req.left_context);
         // Store per-segment candidate choices so we can compose primary + alternates linearly
         let mut per_seg_choices: Vec<(bool, Vec<String>)> = Vec::with_capacity(segments.len());
 

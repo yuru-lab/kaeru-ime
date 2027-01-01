@@ -4217,4 +4217,56 @@ mod tests {
         assert_eq!(nan_cands.len(), 1);
         assert_eq!(nan_cands[0].text, "い");
     }
+
+    #[test]
+    fn score_candidates_mean_continuation_gated_handles_empty_bos_skip_context_and_cancel() {
+        let lm = tiny_charlm();
+        let none = InferenceGate::none();
+
+        // Empty candidate slice returns empty vec
+        assert!(lm
+            .score_candidates_mean_continuation_gated("", &[], &none)
+            .unwrap()
+            .is_empty());
+
+        // Empty string returns NEG_INFINITY; 1-char & multi-char return finite log-probs <= 0
+        let scores = lm
+            .score_candidates_mean_continuation_gated("", &["", "あ", "あい"], &none)
+            .unwrap();
+        assert_eq!(scores.len(), 3);
+        assert_eq!(scores[0], f32::NEG_INFINITY);
+        assert!(scores[1].is_finite() && scores[1] <= 0.0);
+        assert!(scores[2].is_finite() && scores[2] <= 0.0);
+
+        // Verify BOS-first-char skip on empty left_context: for "あい" (2 chars),
+        // mean continuation equals exact log P(い | あ), NOT (log P(あ|BOS) + log P(い|あ)) / 2.
+        let full = lm.score_candidates_gated("", &["あ", "あい"], false, &none).unwrap();
+        let expected_cond = (full[1] - full[0]) as f32;
+        assert!(
+            (scores[2] - expected_cond).abs() < 1e-4,
+            "empty-context continuation should skip BOS char 0: got {}, expected {expected_cond}",
+            scores[2]
+        );
+
+        // With non-empty left_context, all candidate chars (including char 0) are averaged.
+        let ctx_scores = lm
+            .score_candidates_mean_continuation_gated("あ", &["あい"], &none)
+            .unwrap();
+        let ctx_full = lm.score_candidates_gated("あ", &["あい"], false, &none).unwrap();
+        let expected_ctx_mean = (ctx_full[0] / 2.0) as f32;
+        assert!(
+            (ctx_scores[0] - expected_ctx_mean).abs() < 1e-4,
+            "non-empty context should average all chars: got {}, expected {expected_ctx_mean}",
+            ctx_scores[0]
+        );
+
+        // Cancelled gate aborts cleanly
+        let cancelled = InferenceGate::from_cancel(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        ));
+        assert_eq!(
+            lm.score_candidates_mean_continuation_gated("", &["あい"], &cancelled),
+            Err(NeuralError::Cancelled)
+        );
+    }
 }

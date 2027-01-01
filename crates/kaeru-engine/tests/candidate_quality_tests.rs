@@ -496,7 +496,7 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
     let c_py_priv: Vec<String> = eng
         .convert(&ConvertRequest {
             reading: kaeru_engine::romaji::roman_to_kana("pythondekaku", true),
-            left_context: String::new(),
+            left_context: "ラーメンを食べるための".into(),
             raw_ascii: "pythondekaku".into(),
             private: true,
             max_candidates: 8,
@@ -511,6 +511,35 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
     assert!(
         c_py_priv.iter().take(2).any(|x| x == "Pythonで書く"),
         "`pythondekaku` (private) must offer `Pythonで書く` in Top-2 (not `で各`), got {c_py_priv:?}"
+    );
+    // Non-empty external left_context must remain isolated when `private: true` on mixed routes
+    let c_hashi_priv = eng
+        .convert(&ConvertRequest {
+            reading: kaeru_engine::romaji::roman_to_kana("rustnohashi", true),
+            left_context: "ラーメンを食べるための".into(),
+            raw_ascii: "rustnohashi".into(),
+            private: true,
+            max_candidates: 6,
+            budget_ms: 5000,
+            allow_typos: true,
+        })
+        .expect("convert ok")
+        .candidates;
+    let c_hashi_empty = eng
+        .convert(&ConvertRequest {
+            reading: kaeru_engine::romaji::roman_to_kana("rustnohashi", true),
+            left_context: String::new(),
+            raw_ascii: "rustnohashi".into(),
+            private: true,
+            max_candidates: 6,
+            budget_ms: 5000,
+            allow_typos: true,
+        })
+        .expect("convert ok")
+        .candidates;
+    assert_eq!(
+        c_hashi_priv[0].text, c_hashi_empty[0].text,
+        "private mixed conversion must ignore external left_context"
     );
     for (raw, expected) in [
         ("fuinnkigaii", "雰囲気がいい"),

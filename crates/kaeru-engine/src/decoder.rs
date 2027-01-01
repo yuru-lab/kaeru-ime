@@ -701,6 +701,42 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
     }
 
     /// Collect and rank by prior, including local context and history, without model scoring.
+    /// Returns true when `(reading, top)` is an unattested incomplete mid-word prefix (>= 3 chars,
+    /// no common exact lexicon match, and backed by a common strictly-longer prefix word whose
+    /// surface either matches a pure-kana fallback or shares >= 2 leading chars with `top`).
+    pub fn is_incomplete_prefix(&self, reading: &str, top: Option<&str>) -> bool {
+        let Some(top) = top.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let norm = normalize_hiragana(reading);
+        if norm.chars().count() < 3 {
+            return false;
+        }
+        if self
+            .lexicon
+            .exact_lookup(&norm, 6)
+            .iter()
+            .any(|e| e.cost < 9500)
+        {
+            return false;
+        }
+        let is_phonetic = top == norm || top == to_katakana(&norm);
+        self.lexicon
+            .prefix_lookup(&norm, 6)
+            .iter()
+            .any(|e| {
+                e.reading.len() > norm.len()
+                    && e.cost < 6500
+                    && (is_phonetic
+                        || top
+                            .chars()
+                            .zip(e.surface.chars())
+                            .take_while(|(a, b)| a == b)
+                            .count()
+                            >= 2)
+            })
+    }
+
     pub fn predict(&self, req: &PredictRequest) -> PredictResult {
         let start = Instant::now();
         let (words, _) = self.collect(req);
@@ -1433,24 +1469,7 @@ impl ConversionEngine {
             });
         }
         if let Some(p) = pool {
-            let top_is_unattested_prefix = items.first().is_some_and(|top| {
-                let exact_hit = self
-                    .lexical
-                    .lexicon
-                    .exact_lookup(norm, 6)
-                    .iter()
-                    .any(|e| e.surface == top.text && e.cost < 8500);
-                !exact_hit
-                    && self
-                        .lexical
-                        .lexicon
-                        .prefix_lookup(norm, 4)
-                        .iter()
-                        .any(|e| e.reading.len() > norm.len() && e.cost < 6500)
-            });
-            if top_is_unattested_prefix {
-                p.set_confidence(0.0);
-            } else if items.len() >= 2 && norm_chars > 0 {
+            if items.len() >= 2 && norm_chars > 0 {
                 let gap = ((items[0].score - items[1].score) / norm_chars as f32).clamp(0.0, 1.0);
                 if gap.is_finite() {
                     p.set_confidence(gap);
@@ -2243,6 +2262,14 @@ impl ConversionEngine {
         })
     }
 
+    /// Returns true when `(reading, top)` looks like an incomplete mid-word prefix fragment
+    /// (e.g. `しんかんせ`/`しんかんせ`, `としょか`/`図書カ`, `けいたいでん`/`携帯電`, `こんに`/`こんに`)
+    /// rather than a complete word (`して`, `ます`, `かって`, `構成`) or multi-morpheme phrase (`今日は`).
+    /// Used exclusively for settled prediction popup ranking so Space conversion confidence is unaffected.
+    pub fn is_incomplete_prefix(&self, reading: &str, top: Option<&str>) -> bool {
+        self.lexical.is_incomplete_prefix(reading, top)
+    }
+
     /// Non-generative popup prediction: collects lexical completions & continuation phrases
     /// and scores them in ONE CharLM Mode 1 Prefix-Trie pass (0% hallucination).
     pub fn predict_popup(
@@ -2499,20 +2526,17 @@ impl ConversionEngine {
         else {
             return Vec::new();
         };
+        let isolated_left = effective_mixed_left_context(private, left_context);
         let req = ConvertRequest {
             reading: raw.to_string(),
-            left_context: left_context.to_string(),
+            left_context: isolated_left.clone(),
             raw_ascii: raw.to_string(),
             private,
             max_candidates: 4,
             budget_ms: 140,
             allow_typos: false,
         };
-        let mut running_ctx = if private {
-            String::new()
-        } else {
-            left_context.to_string()
-        };
+        let mut running_ctx = isolated_left;
         let mut per_seg: Vec<(bool, Vec<String>)> = Vec::with_capacity(segments.len());
         let mut failed = false;
         for (i, seg) in segments.iter().enumerate() {
@@ -2632,6 +2656,18 @@ const COMMON_ZERO_QUERY_PHRASES: &[&str] = &[
     "確認します",
     "承知しました",
 ];
+
+/// Returns external `left_context` for mixed-segment conversion only when `private` is false,
+/// ensuring callers never carry external editor context into `running_ctx` or `ConvertRequest`
+/// during private-mode conversion.
+#[inline]
+pub(crate) fn effective_mixed_left_context(private: bool, left_context: &str) -> String {
+    if private {
+        String::new()
+    } else {
+        left_context.to_string()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2814,5 +2850,88 @@ mod tests {
         assert!(initially_disabled.get().is_err());
         initially_disabled.set_disabled(false);
         assert_eq!(initially_disabled.state(), ResidentState::Dormant);
+    }
+
+    #[test]
+    fn effective_mixed_left_context_isolates_external_context_when_private() {
+        assert_eq!(
+            effective_mixed_left_context(true, "ラーメンを食べるための"),
+            ""
+        );
+        assert_eq!(
+            effective_mixed_left_context(false, "ラーメンを食べるための"),
+            "ラーメンを食べるための"
+        );
+    }
+
+    #[test]
+    fn is_incomplete_prefix_guards_short_words_exact_words_and_unrelated_phrases() {
+        use crate::lexicon::{LatticeEdge, LexiconEntry, PrefixEntry};
+        struct PrefixLex;
+        impl LexiconProvider for PrefixLex {
+            fn exact_lookup(&self, reading: &str, _limit: usize) -> Vec<LexiconEntry> {
+                match reading {
+                    "して" | "ます" | "でも" | "かって" | "こうせい" => vec![LexiconEntry {
+                        surface: reading.into(),
+                        cost: 3000,
+                        pos_cat: 1,
+                        flags: 0,
+                    }],
+                    _ => Vec::new(),
+                }
+            }
+            fn prefix_lookup(&self, prefix: &str, _limit: usize) -> Vec<PrefixEntry> {
+                match prefix {
+                    "しんかんせ" => vec![PrefixEntry {
+                        reading: "しんかんせん".into(),
+                        surface: "新幹線".into(),
+                        cost: 2800,
+                        pos_cat: 1,
+                    }],
+                    "としょか" => vec![PrefixEntry {
+                        reading: "としょかん".into(),
+                        surface: "図書館".into(),
+                        cost: 2800,
+                        pos_cat: 1,
+                    }],
+                    "きょうは" => vec![PrefixEntry {
+                        reading: "きょうはく".into(),
+                        surface: "脅迫".into(),
+                        cost: 4200,
+                        pos_cat: 1,
+                    }],
+                    "して" => vec![PrefixEntry {
+                        reading: "してぃー".into(),
+                        surface: "シティー".into(),
+                        cost: 3200,
+                        pos_cat: 1,
+                    }],
+                    "かって" => vec![PrefixEntry {
+                        reading: "かってぃんぐ".into(),
+                        surface: "カッティング".into(),
+                        cost: 3500,
+                        pos_cat: 1,
+                    }],
+                    _ => Vec::new(),
+                }
+            }
+            fn lattice_edges(&self, _reading: &str) -> Vec<LatticeEdge> {
+                Vec::new()
+            }
+        }
+        let mut kanji = b"KRUKLX01".to_vec();
+        kanji.resize(24, 0);
+        let pred = LexicalPredictor::new(
+            KanjiReadingsTable::from_bytes(kanji).unwrap(),
+            PrefixLex,
+            None,
+        );
+        // Incomplete mid-word prefixes -> true
+        assert!(pred.is_incomplete_prefix("しんかんせ", Some("しんかんせ")));
+        assert!(pred.is_incomplete_prefix("としょか", Some("図書カ")));
+        // Complete/short words and unrelated multi-morpheme phrases -> false
+        assert!(!pred.is_incomplete_prefix("して", Some("して")));
+        assert!(!pred.is_incomplete_prefix("かって", Some("かって")));
+        assert!(!pred.is_incomplete_prefix("きょうは", Some("今日は")));
     }
 }
