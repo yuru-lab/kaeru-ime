@@ -222,11 +222,13 @@ and [Windows](windows-update.md) workers have separate admission and recovery
 rules. Each distribution needs native acceptance evidence before release.
 
 Managed Linux archive updates require x86-64 Linux, a matching registered IBus
-component, Python 3, GNU timeout, a graphical session, the bundled lexicon
-and the local large Q5_K_M model used by the release check. Other models
-can still be used for normal input. Without these prerequisites or unique
-release assets, use the official page. The isolated installer option
-`--no-system-ibus` deliberately omits system registration.
+component, Python 3, GNU timeout, a graphical session, and the bundled lexicon
+(`vocab_trie.klex`). When the Pure Rust v2 model pack (`models/kaeru-v2-20m`)
+is installed, the probe verifies neural conversion; before it is downloaded
+(e.g., on a `v0.3.6 -> v0.4.0` upgrade), the probe verifies isolated lexical
+conversion. Without these prerequisites or unique release assets, use the
+official page. The isolated installer option `--no-system-ibus` deliberately
+omits system registration.
 
 The stable launcher checks the gate before reading configuration. The runner
 accepts only recovery. Installation records bind the leases and update lock to
@@ -235,11 +237,9 @@ before Applying can release that gate without obtaining a lease from a busy
 view. During Applying, reserve room for both probes, release the target share
 before switching, and keep rollback workspace until the decision. The isolated
 Settings probe uses a synthetic profile and signals readiness only after
-rendering. A separate engine probe loads the packaged library, lexicon and
-local model and verifies a known conversion. For a `0.4.0+` Pure Rust v2 target
-archive without `lib/libllama.so` (and with no orphan `lib/libggml*.so*`), the
-probe verifies the `KRUVOC01` header on `vocab_trie.klex` (without validating
-full lexicon contents) and runs neural verification when
+rendering. A separate engine probe verifies that no legacy C++ inference
+shared libraries are packaged, checks the `KRUVOC01` header on `vocab_trie.klex`
+(without validating full lexicon contents), and runs neural verification when
 `models/kaeru-v2-20m/{explorer.k3,charlm.kclm}` is already present, or an
 isolated `--lexical-only` conversion probe (`--demo-rules`, `nihongo` → `日本語`)
 before the new model is downloaded. A running IBus daemon re-enters
@@ -263,8 +263,8 @@ must be avoided during repair.
   after a workspace build. It uses a private IBus session and demo engine.
 - For the optional desktop check set `KAERU_TEST_TREE` to an unpacked initial
   release tree, `KAERU_TEST_NEXT_BIN` to a directory holding the newer pair
-  of executables, and `KAERU_TEST_MODEL` to the large Q5_K_M file. Use absolute
-  paths and two builds with the same test public key. Run
+  of executables, and `KAERU_NEURAL_MODEL_DIR` to the unpacked `kaeru-v2-20m`
+  model directory. Use absolute paths and two builds with the same test public key. Run
   `dbus-run-session -- xvfb-run -a cargo test -p kaeru-settings --lib signed_desktop_switch -- --ignored`.
   It signs test archives with a transient test key and exercises the switch,
   native Settings rendering and neural conversion in disposable storage.

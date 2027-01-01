@@ -136,7 +136,6 @@ fn current(root: &Path) -> Result<Installed, String> {
     for dep in [
         "/usr/bin/python3",
         "/usr/bin/timeout",
-        "models/kaeru-large-Q5_K_M.gguf",
         "current/lexicon/vocab_trie.klex",
     ] {
         if !root.join(dep).is_file() {
@@ -705,7 +704,7 @@ fn probe(root: &Path, state: &Installed) -> Result<(), String> {
         &tree.join("bin"),
         &tree.join("lib"),
         &tree.join("lexicon"),
-        &root.join("models/kaeru-large-Q5_K_M.gguf"),
+        &root.join("models"),
         &state.version,
     )
 }
@@ -722,11 +721,12 @@ fn has_klex_magic(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && &magic == b"KRUVOC01"
 }
 
-fn has_orphan_ggml(lib: &Path) -> bool {
+fn has_legacy_native_libs(lib: &Path) -> bool {
     fs::read_dir(lib).is_ok_and(|entries| {
         entries.flatten().any(|e| {
             e.file_name().to_str().is_some_and(|n| {
-                n.starts_with("libggml") && (n.ends_with(".so") || n.contains(".so."))
+                (n.starts_with("libllama") || n.starts_with("libggml"))
+                    && (n.ends_with(".so") || n.contains(".so."))
             })
         })
     })
@@ -736,36 +736,19 @@ pub(super) fn probe_args(
     ime: &Path,
     lib: &Path,
     lexicon: &Path,
-    model: &Path,
+    models_dir: &Path,
     version: &str,
 ) -> Result<Vec<std::ffi::OsString>, String> {
     const FAILED: &str = "新しい版の起動と変換を確認できませんでした。";
     let mut args: Vec<std::ffi::OsString> = vec!["-E".into(), "-s".into(), "smoke.py".into()];
-    let libllama = lib.join("libllama.so");
-    if libllama.symlink_metadata().is_ok() {
-        args.extend([
-            "--".into(),
-            ime.as_os_str().to_os_string(),
-            "ibus-stdio".into(),
-            "--llama-dylib".into(),
-            libllama.into_os_string(),
-            "--model".into(),
-            model.as_os_str().to_os_string(),
-            "--lexicon-dir".into(),
-            lexicon.as_os_str().to_os_string(),
-        ]);
-        return Ok(args);
-    }
     if !is_v2_target(version)
-        || has_orphan_ggml(lib)
+        || has_legacy_native_libs(lib)
         || !has_klex_magic(&lexicon.join("vocab_trie.klex"))
     {
         return Err(FAILED.into());
     }
-    let v2_dir = model.parent().map(|d| d.join("kaeru-v2-20m"));
-    if let Some(v2_dir) = v2_dir
-        .filter(|d| d.join("explorer.k3").is_file() && d.join("charlm.kclm").is_file())
-    {
+    let v2_dir = models_dir.join("kaeru-v2-20m");
+    if v2_dir.join("explorer.k3").is_file() && v2_dir.join("charlm.kclm").is_file() {
         args.extend([
             "--".into(),
             ime.as_os_str().to_os_string(),
@@ -792,7 +775,7 @@ pub(super) fn probe_tree(
     bin: &Path,
     lib: &Path,
     lexicon: &Path,
-    model: &Path,
+    models_dir: &Path,
     version: &str,
 ) -> Result<(), String> {
     const FAILED: &str = "新しい版の起動と変換を確認できませんでした。";
@@ -809,9 +792,6 @@ pub(super) fn probe_tree(
             .env("XDG_CONFIG_HOME", profile)
             .env("XDG_CACHE_HOME", profile)
             .env("XDG_STATE_HOME", profile);
-        if lib.is_dir() {
-            cmd.env("LD_LIBRARY_PATH", lib);
-        }
         cmd
     };
     let ime = profile.join("kaeru-ime");
@@ -840,7 +820,7 @@ pub(super) fn probe_tree(
         include_str!("../../../../../scripts/smoke-engine.py"),
     )
     .map_err(disk)?;
-    let args = probe_args(&ime, lib, lexicon, model, version)?;
+    let args = probe_args(&ime, lib, lexicon, models_dir, version)?;
     let result = isolated(Path::new("/usr/bin/python3"))
         .args(args)
         .stdout(Stdio::null())

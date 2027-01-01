@@ -6,9 +6,9 @@ Kaeru IME の常駐プロセス内で、2 段構成の Pure Rust 変換エンジ
 
 | 事実 | 所有者（パス・フィールド） | 書き込み元 | 読み取り元 | 重複あり? |
 |---|---|---|---|---|
-| エンジン状態・読込済み重み・再読込パス・失敗原因 | `crates/kaeru-engine/src/neural/mod.rs` `ResidentNeuralEngine<L>`（Slice 3 で `crates/kaeru-engine/src/decoder.rs` `ResidentEngine<L>` へ統合；`Loaded` / `Dormant` / `Failed` / `Disabled`） | `ResidentNeuralEngine::{get, unload, set_disabled, reload_assets}` | バックグラウンドワーカー・メイン入力スレッド（`Session`） | なし |
+| エンジン状態・読込済み重み・再読込パス・失敗原因 | `crates/kaeru-engine/src/decoder.rs` `ResidentEngine<L>`（`Loaded` / `Dormant` / `Failed` / `Disabled`） | `ResidentEngine::{get, unload, set_disabled, reload_assets}` | バックグラウンドワーカー・メイン入力スレッド（`Session`） | なし |
 | 共有 read-only mmap 辞書・単漢字・英語・個人履歴（常時保持） | `crates/kaeru-engine/src/decoder.rs` `Arc<LexicalPredictor<L>>` ＋ `crates/kaeru-engine/src/neural/mod.rs` `Arc<NeuralLexicons>`（`VocabTrie`, `words.klex`, `bilingual_spare.klex`, `reserve.klex`, `TankanjiIndex`, `EnglishAssist`, `PersonalIndex`） | 起動時 / 確定時 / 設定再読込時 | 入力スレッド・ワーカー・`Explorer`（`Arc` 借用） | なし |
-| 進行中リクエストのキャンセル・締切ゲート | `crates/kaeru-engine/src/neural/mod.rs` `InferenceGate { cancel: Arc<AtomicBool>, deadline: Option<Instant> }`（`src/ibus/prediction.rs` がワーカージョブ単位で保持） | メイン入力スレッド（新規打鍵・明示 Space・取消・フォーカス喪失・設定変更・終了時） | `Explorer` ラティス評価ループ・`CharLm::decode_lattice_beam` 各ステップ | なし |
+| 進行中リクエストのキャンセル・締切ゲート | `crates/kaeru-engine/src/neural/mod.rs` `InferenceGate { cancel: Arc<AtomicBool>, deadline: Option<Instant> }`（`src/ibus/prediction.rs` がワーカージョブ単位で保持） | メイン入力スレッド（新規打鍵・明示 Space・取消・フォーカス喪失・設定変更・終了時） | `Explorer` ラティス評価ループ・`CharLm` `decode_pinch_point` 各区間 | なし |
 | 最新リクエスト世代（遅延結果破棄用） | `src/ibus/prediction.rs` ワーカーキュー世代 / `Session` リビジョン（`AtomicU64`） | メイン入力スレッド | ワーカー完了時の採用判定 | なし |
 | 60 秒アイドル検知タイマー | `src/ibus/prediction.rs` ワーカーの `rx.recv_timeout(Duration::from_secs(60))` → `Session::idle_task()` | ワーカー受信ループ | `Session::idle_task()` → `ResidentEngine::unload()` | なし |
 | 確定後文脈校正の保留対象 | `src/ibus/controller.rs` `pending_retro_fix` | 確定受理時 / 30 秒期限切れ / 次編集時 | `Alt+Z` / `Ctrl+Shift+R` 押下時 | なし |
@@ -136,7 +136,7 @@ stateDiagram-v2
 | 古い打鍵の推論結果が最新プリエディットを上書き | リビジョン（`AtomicU64`）による世代照合 | 4（型・世代強制） |
 | バックグラウンド推論がメインスレッドの `Space`/`FocusOut` をブロック | `Mutex` 獲得前の `InferenceGate.cancel` 通知＋`Explorer`/`CharLm` 内の協調キャンセル・締切チェック | 4（構造的協調中断） |
 | 破損・欠損モデルで IME デーモンがクラッシュまたは毎打鍵再読込 | `KRUPH3SL` / `KRCLM001` マジック・次元・有限値検証＋`ResidentEngine::Failed(cause)` 非リトライ状態 | 4（起動時＋状態機械ガード） |
-| `active_model == "none"` なのに次打鍵で再読込される | 明示的 `ResidentEngine::Disabled` 状態＋3 OS ランチャーでの `--model-dir` 省略 | 4（状態機械ガード） |
+| `active_model == "none"` なのに次打鍵で再読込される | 明示的 `ResidentEngine::Disabled` 状態（3 OS ランチャーはモデル配置時に `--model-dir` を常時渡し、`kaeru-ime` 側が設定に応じて重みを読まずに `Disabled` 初期化することで、設定画面からの再起動なしライブ切替も両立） | 4（状態機械ガード） |
 | Private 入力欄からの履歴漏洩・意図しない学習 | `lexicalOnly` 入口ガード＋明示 `Space` 時の空文脈・空訂正強制＋確定時ガード | 4（二重境界ガード） |
 | 辞書ヒープ展開による RAM 肥大（Linux 266 MiB / Windows 379 MiB） | Unix `mmap` + Windows `CreateFileMappingW`/`MapViewOfFile` の read-only `.klex` 統一＋`Arc<LexicalPredictor>` 共有 | 5（データ表現による構造排除） |
 
@@ -149,7 +149,7 @@ stateDiagram-v2
 
 | # | 根拠 | 種別 | 参照 | 覆る条件 |
 |---|---|---|---|---|
-| G1 | Pure Rust v2（`explorer.k3` + `charlm.kclm`）は完全 1 スレッドで `p50 = 11.39 ms`・専用ヒープ `44.2 MiB`・起動 `44.1 ms` で動作し、C++ `llama.cpp` 共有ライブラリの ABI 不整合・クラッシュ（issue #21）とマルチスレッド競合（`parallelism.rs`）を丸ごと不要にできる。 | 実測 | [docs/plans/kaeru-v2-pure-rust-integration.md](../plans/kaeru-v2-pure-rust-integration.md) | Pure Rust 実装が 3 OS のいずれかで品質・遅延ゲートを満たせない場合 |
+| G1 | Pure Rust v2（`explorer.k3` + `charlm.kclm`）は完全 1 スレッドで `p50 = 11.39 ms`・専用ヒープ `58.0 MiB`（`RssAnon`）・起動 `66.3 ms` で動作し、外部 C++ 推論共有ライブラリの ABI 不整合・クラッシュ（issue #21）とマルチスレッド競合を丸ごと不要にできる。 | 実測 | [crates/kaeru-engine/src/neural/mod.rs](../../crates/kaeru-engine/src/neural/mod.rs) | Pure Rust 実装が 3 OS のいずれかで品質・遅延ゲートを満たせない場合 |
 | G2 | 既存の `Session` / `Predictions` はすでに `ResidentEngine`（`Loaded` / `Dormant`、60 秒 `recv_timeout` 解放）と `Arc<LexicalPredictor>`（常駐辞書・個人履歴）の境界を持っているため、`Failed` / `Disabled` 状態と協調キャンセルを追加して内側を差し替えるだけで 3 OS フロントエンドを無改変で維持できる。 | 設計原則 | [docs/architecture/overview.md](../architecture/overview.md), [crates/kaeru-engine/src/decoder.rs](../../crates/kaeru-engine/src/decoder.rs#L179-L225), [src/ibus/prediction.rs](../../src/ibus/prediction.rs#L536) | OS 固有フロントエンド側のプロトコル変更が必要になった場合 |
-| G3 | `CharLm` はリクエスト単位で完全にステートレス（KV 持ち越しなし）かつ `BeamConfig::corrections` による非破壊ベイズ較正（`nagamochi_bench` `control 12/12`）で動くため、Private 入力やマルチウィンドウ切替でコンテキスト汚染が原理的に起きない。 | 規則・実測 | [crates/kaeru-engine/src/neural/charlm.rs](../../crates/kaeru-engine/src/neural/charlm.rs), [docs/models/input-privacy.md](input-privacy.md) | セッション横断の状態ベクトルをモデル内部に持つ方式へ移行する場合 |
-| G4 | 全大型辞書（`vocab_trie.klex`, `words.klex`, `bilingual_spare.klex`, `reserve.klex`）を `KRUVOC01` read-only マッピングに統一し、Unix `mmap` に加えて Windows でも `CreateFileMappingW` + `MapViewOfFile` を Slice 1 で必須実装することで、3 OS すべてで専用ヒープ増大（Windows での ~379 MiB 展開を含む）と起動遅延を構造的に防げる。 | 実測・コード検証 | [docs/plans/kaeru-v2-pure-rust-integration.md](../plans/kaeru-v2-pure-rust-integration.md), [crates/kaeru-engine/src/lexicon.rs](../../crates/kaeru-engine/src/lexicon.rs#L124-L240) | Windows で read-only マッピングがファイルロック等の運用障害を起こす場合 |
+| G3 | `CharLm` はリクエスト単位で完全にステートレス（KV 持ち越しなし）かつ `PinchConfig::corrections` による非破壊ベイズ較正（`nagamochi_bench` `control 12/12`）で動くため、Private 入力やマルチウィンドウ切替でコンテキスト汚染が原理的に起きない。 | 規則・実測 | [crates/kaeru-engine/src/neural/charlm.rs](../../crates/kaeru-engine/src/neural/charlm.rs), [docs/models/input-privacy.md](input-privacy.md) | セッション横断の状態ベクトルをモデル内部に持つ方式へ移行する場合 |
+| G4 | 全大型辞書（`vocab_trie.klex`, `words.klex`, `bilingual_spare.klex`, `reserve.klex`）を `KRUVOC01` read-only マッピングに統一し、Unix `mmap` に加えて Windows でも `CreateFileMappingW` + `MapViewOfFile` を実装することで、3 OS すべてで専用ヒープ増大（Windows での ~379 MiB 展開を含む）と起動遅延を構造的に防げる。 | 実測・コード検証 | [crates/kaeru-engine/src/lexicon.rs](../../crates/kaeru-engine/src/lexicon.rs) | Windows で read-only マッピングがファイルロック等の運用障害を起こす場合 |

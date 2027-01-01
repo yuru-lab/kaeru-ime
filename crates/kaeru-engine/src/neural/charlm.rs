@@ -17,8 +17,6 @@ pub const SEP_Y_ID: usize = 3;
 pub const MAX_LEFT_CONTEXT: usize = 32;
 pub const MAX_READING_CTX: usize = 24;
 pub const MAX_READING_LEN: usize = 128;
-pub const MAX_REV_RIGHT_CTX: usize = 24;
-pub const MAX_REV_LEFT_TAIL: usize = 8;
 const RMS_EPS: f32 = 1e-6;
 const ROPE_THETA: f32 = 10000.0;
 const MAX_TENSOR_ELEMENTS: usize = 64 * 1024 * 1024;
@@ -607,6 +605,82 @@ impl CharLm {
         self.vocab.get(&c).copied().unwrap_or(UNK_ID)
     }
 
+    #[inline]
+    pub fn vocab_id(&self, c: char) -> Option<usize> {
+        self.vocab.get(&c).copied()
+    }
+
+    /// Score candidates with Mode 1 and return `(total_logp, min_char_logp)` per candidate.
+    pub fn score_candidates_with_min_char_gated(
+        &self,
+        left_context: &str,
+        candidates: &[&str],
+        gate: &InferenceGate,
+    ) -> Result<Vec<(f64, f32)>, NeuralError> {
+        gate.check()?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sess = self.new_session_gated(left_context, gate)?;
+        let mut paths: Vec<Vec<(usize, usize)>> = Vec::with_capacity(candidates.len());
+        let mut parents: Vec<usize> = Vec::new();
+        for cand in candidates {
+            let mut cur = sess.root_node();
+            let mut steps = Vec::new();
+            for ch in cand.chars() {
+                let tok = self.id(ch);
+                parents.push(cur);
+                steps.push((cur, tok));
+                cur = sess.ensure_child(cur, tok);
+            }
+            paths.push(steps);
+        }
+        if !parents.is_empty() {
+            sess.ensure_log_probs_gated(&parents, gate)?;
+        }
+        let mut out = Vec::with_capacity(candidates.len());
+        let base_steps = paths.first();
+        for (ci, steps) in paths.iter().enumerate() {
+            let lcp = if ci > 0 {
+                base_steps.map_or(0, |base| {
+                    base.iter()
+                        .zip(steps.iter())
+                        .take_while(|(a, b)| a.1 == b.1)
+                        .count()
+                })
+            } else {
+                0
+            };
+            let skip_bos_first = left_context.is_empty() && steps.len() > 1;
+            let eval_start = if ci > 0 && lcp < steps.len() {
+                lcp.max(usize::from(skip_bos_first))
+            } else {
+                usize::from(skip_bos_first)
+            };
+            let mut sum = 0.0_f64;
+            let mut min_lp: Option<f32> = None;
+            for (idx, &(p, tok)) in steps.iter().enumerate() {
+                let lp = sess.log_prob(p, tok);
+                sum += lp;
+                if idx >= eval_start {
+                    let lp32 = lp as f32;
+                    min_lp = Some(match min_lp {
+                        Some(cur) => cur.min(lp32),
+                        None => lp32,
+                    });
+                }
+            }
+            let min_lp = min_lp.unwrap_or(0.0);
+            if !sum.is_finite() || !min_lp.is_finite() {
+                return Err(NeuralError::Model(
+                    "CharLM produced a non-finite candidate score".into(),
+                ));
+            }
+            out.push((sum, min_lp));
+        }
+        Ok(out)
+    }
+
     pub fn encode(&self, text: &str) -> Vec<usize> {
         text.chars().map(|c| self.id(c)).collect()
     }
@@ -669,65 +743,6 @@ impl CharLm {
         let prefix = self.build_reading_prefix_ids(left_context, reading);
         let cand_ids: Vec<Vec<usize>> = candidates.iter().map(|s| self.encode(s)).collect();
         self.score_candidate_ids_with_prefix_gated(&prefix, &cand_ids, skip_lcp, gate)
-    }
-
-    /// Score candidates right-to-left under Tri-Mode Mode 3:
-    /// `[BOS, SEP_R, SEP_R, rev(right_context[:24])] + rev(cand) + rev(left_context[-8:])`.
-    pub fn score_candidates_reverse(
-        &self,
-        left_context: &str,
-        right_context: &str,
-        candidates: &[&str],
-        skip_lcp: bool,
-    ) -> Vec<f64> {
-        self.score_candidates_reverse_gated(
-            left_context,
-            right_context,
-            candidates,
-            skip_lcp,
-            &InferenceGate::none(),
-        )
-        .expect("ungated scoring cannot cancel")
-    }
-
-    pub fn score_candidates_reverse_gated(
-        &self,
-        left_context: &str,
-        right_context: &str,
-        candidates: &[&str],
-        skip_lcp: bool,
-        gate: &InferenceGate,
-    ) -> Result<Vec<f64>, NeuralError> {
-        let mut prefix = Vec::with_capacity(2 + MAX_REV_RIGHT_CTX);
-        prefix.push(SEP_R_ID);
-        prefix.push(SEP_R_ID);
-        let mut rc_ids: Vec<usize> = right_context
-            .chars()
-            .take(MAX_REV_RIGHT_CTX)
-            .map(|c| self.id(c))
-            .collect();
-        rc_ids.reverse();
-        prefix.extend_from_slice(&rc_ids);
-
-        let tail_ids: Vec<usize> = left_context
-            .chars()
-            .rev()
-            .take(MAX_REV_LEFT_TAIL)
-            .map(|c| self.id(c))
-            .collect();
-        let rev_cands: Vec<Vec<usize>> = candidates
-            .iter()
-            .map(|s| {
-                if s.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut ids: Vec<usize> = s.chars().rev().map(|c| self.id(c)).collect();
-                    ids.extend_from_slice(&tail_ids);
-                    ids
-                }
-            })
-            .collect();
-        self.score_candidate_ids_with_prefix_gated(&prefix, &rev_cands, skip_lcp, gate)
     }
 
     /// Score `log P(right_context[:24] | left_context + candidate)` for each candidate in ONE
@@ -1133,21 +1148,6 @@ impl CharLm {
             .collect();
         ctx_ids.reverse();
         self.new_session_prefix_ids_gated(&ctx_ids, gate)
-    }
-
-    pub fn new_reading_session(&self, left_context: &str, reading: &str) -> CharLmSession<'_> {
-        self.new_reading_session_gated(left_context, reading, &InferenceGate::none())
-            .expect("ungated session cannot cancel")
-    }
-
-    pub fn new_reading_session_gated(
-        &self,
-        left_context: &str,
-        reading: &str,
-        gate: &InferenceGate,
-    ) -> Result<CharLmSession<'_>, NeuralError> {
-        let prefix = self.build_reading_prefix_ids(left_context, reading);
-        self.new_session_prefix_ids_gated(&prefix, gate)
     }
 
     pub fn new_session_ids(&self, left_context_ids: &[usize]) -> CharLmSession<'_> {
@@ -2453,57 +2453,7 @@ unsafe fn q8_group32_matmul_neon_dotprod(
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct BeamConfig {
-    pub beam_width: usize,
-    pub max_regret: f64,
-    pub max_edges_per_pos: usize,
-    pub w_lm: f64,
-    pub w_path: f64,
-    pub beta_len: f64,
-    pub w_future: f64,
-    pub top_k: usize,
-    pub use_reading_prefix: bool,
-    pub w_read: f64,
-    pub w_rev: f64,
-    pub right_context: String,
-    pub w_right: f64,
-    pub tau_skip: f64,
-    pub tau_dual: f64,
-    /// Stateless per-request user corrections `(reading, surface)` (Phase 20a).
-    pub corrections: Vec<(String, String)>,
-    /// Per-pass log-prior boost (in nats, scaled by `w_lm + w_read`) for a contextual subspan correction.
-    pub corr_ctx_bonus: f64,
-    /// Per-pass log-prior boost (in nats, scaled by `w_lm + w_read`) for a full-reading repeat correction.
-    pub corr_exact_bonus: f64,
-}
-
-impl Default for BeamConfig {
-    fn default() -> Self {
-        Self {
-            beam_width: 8,
-            max_regret: 8.0,
-            max_edges_per_pos: 24,
-            w_lm: 1.0,
-            w_path: 1.0,
-            beta_len: 0.0,
-            w_future: 1.0,
-            top_k: 5,
-            use_reading_prefix: false,
-            w_read: 0.0,
-            w_rev: 0.0,
-            right_context: String::new(),
-            w_right: 1.0,
-            tau_skip: f64::INFINITY,
-            tau_dual: f64::INFINITY,
-            corrections: Vec::new(),
-            corr_ctx_bonus: 1.8,
-            corr_exact_bonus: 8.0,
-        }
-    }
-}
-
-/// Incremental KV-cache Prefix-Trie session for lattice beam decoding.
+/// Incremental KV-cache Prefix-Trie session for Pinch-Point Local-CharLM decoding.
 pub struct CharLmSession<'a> {
     lm: &'a CharLm,
     ctx_end: usize,
@@ -2809,6 +2759,7 @@ fn collect_correction_matches(
     n_limit: usize,
     edges: &[Node],
     corrections: &[(String, String)],
+    allow_exact_full: bool,
 ) -> Vec<CorrTarget> {
     if corrections.is_empty() || n_limit == 0 {
         return Vec::new();
@@ -2822,7 +2773,7 @@ fn collect_correction_matches(
         if start >= end || end > n || surface.is_empty() {
             return;
         }
-        let is_exact_full = start == 0 && end == n;
+        let is_exact_full = allow_exact_full && start == 0 && end == n;
         let key = (start, end, surface.clone());
         if let Some(&idx) = seen.get(&key) {
             if is_exact_full {
@@ -2902,9 +2853,132 @@ fn collect_correction_matches(
     targets
 }
 
-/// Forward-backward regret pruning + incremental KV-cache CharLM beam decoding over a pruned lattice.
+/// Reading length thresholds selecting `PinchConfig` search presets.
+const PINCH_SHORT_READING_MAX_CHARS: usize = 5;
+const PINCH_MEDIUM_CLAUSE_MAX_CHARS: usize = 20;
+/// Bilingual katakana->ASCII loanword edges (3+ kana, e.g. `れでぃす -> Redis`) carry higher
+/// Explorer regret and lower Mode-1 char log-prob than katakana; protect them from early pruning.
+const BILINGUAL_LOANWORD_MIN_KANA: usize = 3;
+const BILINGUAL_LOANWORD_MAX_REGRET: f64 = 8.5;
+const BILINGUAL_LOANWORD_MARGIN_SLOTS: usize = 2;
+/// Upper bound on final-position candidate pool retained prior to Mode 2 / right-context rerank.
+const PINCH_FINAL_POOL_MAX: usize = 24;
+
+/// Configuration for Pinch-Point Local-CharLM decoding (adaptive beam that collapses to 1 on
+/// certain spans and evaluates CharLM only on ambiguous pinch spans + immediate right context).
+#[derive(Clone, Debug)]
+pub struct PinchConfig {
+    pub max_regret: f64,
+    pub max_edges_per_pos: usize,
+    pub max_beam: usize,
+    pub beam_margin: f64,
+    pub top_k: usize,
+    pub w_path: f64,
+    pub w_lm: f64,
+    pub w_read: f64,
+    pub w_right: f64,
+    pub tau_dual: f64,
+    pub right_context: String,
+    /// Stateless per-request user corrections `(reading, surface)` (Phase 20a).
+    pub corrections: Vec<(String, String)>,
+    /// Per-pass log-prior boost (in nats) for a contextual subspan correction.
+    pub corr_ctx_bonus: f64,
+    /// Per-pass log-prior boost (in nats) for a full-reading repeat correction.
+    pub corr_exact_bonus: f64,
+    /// Whether a full-span correction match (`0..n`) may receive `corr_exact_bonus`
+    /// (`false` when decoding a split sub-clause of a longer multi-clause sentence).
+    pub allow_exact_full: bool,
+}
+
+impl Default for PinchConfig {
+    fn default() -> Self {
+        Self {
+            max_regret: 5.5,
+            max_edges_per_pos: 16,
+            max_beam: 4,
+            beam_margin: 4.0,
+            top_k: 8,
+            w_path: 0.35,
+            w_lm: 1.0,
+            w_read: 0.5,
+            w_right: 1.5,
+            tau_dual: 2.0,
+            right_context: String::new(),
+            corrections: Vec::new(),
+            corr_ctx_bonus: 1.8,
+            corr_exact_bonus: 8.0,
+            allow_exact_full: true,
+        }
+    }
+}
+
+impl PinchConfig {
+    /// Build a production `PinchConfig` tuned to the reading length and active disambiguation cues:
+    /// - Short (`<= 5` chars) or right-context/correction requests: wide beam + unconditional Mode 2
+    ///   for rich homophone/fullwidth dropdown diversity.
+    /// - Medium clause (`6..=20` chars): balanced beam and margin for sub-100ms everyday sentences.
+    /// - Long sentence (`> 20` chars): tight adaptive beam that collapses to 1 on certain spans.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_reading(
+        reading_len: usize,
+        top_k: usize,
+        w_path: f64,
+        w_lm: f64,
+        w_read: f64,
+        w_right: f64,
+        right_context: &str,
+        corrections: &[(String, String)],
+        allow_exact_full: bool,
+    ) -> Self {
+        let rich_short = reading_len <= PINCH_SHORT_READING_MAX_CHARS
+            || !right_context.is_empty()
+            || !corrections.is_empty();
+        let medium_clause = !rich_short && reading_len <= PINCH_MEDIUM_CLAUSE_MAX_CHARS;
+        let (max_regret, max_edges_per_pos, max_beam, beam_margin, tau_dual) = if rich_short {
+            (8.0, 24, 10, f64::INFINITY, f64::INFINITY)
+        } else if medium_clause {
+            (6.5, 18, 6, 6.5, 3.0)
+        } else {
+            (5.5, 16, 4, 4.0, 2.0)
+        };
+        Self {
+            max_regret,
+            max_edges_per_pos,
+            max_beam,
+            beam_margin,
+            top_k,
+            w_path,
+            w_lm,
+            w_read,
+            w_right,
+            tau_dual,
+            right_context: right_context.to_owned(),
+            corrections: corrections.to_vec(),
+            allow_exact_full,
+            ..Self::default()
+        }
+    }
+}
+
+/// Pinch-Point Local-CharLM decoder:
+/// 1. Forward-backward Viterbi regret pruning (`O(|E|)`), with Phase 20a stateless Bayesian
+///    correction calibration (`cfg.corrections`).
+/// 2. Exact lattice pinch-point decomposition (`crossing[k] == 0`, automatically separating all
+///    punctuation and unambiguous word boundaries without cutting across surviving edges).
+/// 3. Single incremental `CharLmSession` walking spans left-to-right:
+///    - Case 1: Certain single-edge spans when `states.len() == 1` queue tokens lazily with ZERO
+///      `lm_head` calls.
+///    - Case 2: Single-word spans (`a -> b` only, including right-context words when
+///      `states.len() > 1`) evaluate surviving edges in one batched Trie pass, deferring each
+///      candidate's final token (`pending_tok`) until after pruning and collapsing back to 1 when
+///      margin > `beam_margin`.
+///    - Case 3: Multi-word overlapping spans (`a..b` with internal edges) run a step-by-step
+///      CharLM mini-beam across `pos = a..b` inside the same `CharLmSession` with `pending_tok`
+///      deferral.
+/// 4. Optional Mode 2 (`w_read`) on close contenders (`score[0] - score[1] < tau_dual`, or
+///    whenever corrections/right context are active), plus optional right-context suffix scoring.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn decode_lattice_beam(
+pub(crate) fn decode_pinch_point(
     n: usize,
     edges: &[Node],
     scores: &[f32],
@@ -2912,9 +2986,11 @@ pub(crate) fn decode_lattice_beam(
     reading: &str,
     left_context: &str,
     lm: &CharLm,
-    cfg: &BeamConfig,
+    cfg: &PinchConfig,
     gate: &InferenceGate,
 ) -> Result<(Vec<NeuralCandidate>, usize, usize), NeuralError> {
+    use std::collections::HashSet;
+
     gate.check()?;
     if edges.len() != scores.len() {
         return Err(NeuralError::InvalidInput(format!(
@@ -2929,20 +3005,30 @@ pub(crate) fn decode_lattice_beam(
 
     let tr = |prev_pos: usize, next_pos: usize| -> f64 {
         transitions.map_or_else(
-            || -(transition_cost(if prev_pos == 10 { 255 } else { prev_pos as u8 }, next_pos as u8) as f64) / 2000.0,
+            || {
+                -(transition_cost(
+                    if prev_pos == 10 { 255 } else { prev_pos as u8 },
+                    next_pos as u8,
+                ) as f64)
+                    / 2000.0
+            },
             |m| m[[prev_pos, next_pos]] as f64,
         )
     };
 
-    // Group edges by start position for forward-backward Viterbi.
     let mut by_start: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (idx, e) in edges.iter().enumerate() {
-        if e.start < n && e.end <= n && e.start < e.end && !e.surface.is_empty() {
+        if e.start < n
+            && e.end <= n
+            && e.start < e.end
+            && !e.surface.is_empty()
+            && scores[idx].is_finite()
+        {
             by_start[e.start].push(idx);
         }
     }
 
-    // Forward Viterbi: fwd[pos][p] = best score covering 0..pos ending in POS p (10 = BOS).
+    // 1. Forward-backward Viterbi.
     let mut fwd = vec![[f64::NEG_INFINITY; 11]; n + 1];
     fwd[0][10] = 0.0;
     for pos in 0..n {
@@ -2967,7 +3053,6 @@ pub(crate) fn decode_lattice_beam(
             }
         }
     }
-
     let best_total = fwd[n][..10]
         .iter()
         .copied()
@@ -2976,7 +3061,6 @@ pub(crate) fn decode_lattice_beam(
         return Ok((Vec::new(), 0, 0));
     }
 
-    // Backward Viterbi: bwd[pos][p] = best score covering pos..n starting after POS p.
     let mut bwd = vec![[f64::NEG_INFINITY; 11]; n + 1];
     bwd[n] = [0.0; 11];
     for pos in (0..n).rev() {
@@ -2997,14 +3081,9 @@ pub(crate) fn decode_lattice_beam(
         }
     }
 
-    // Collect stateless user correction targets (Phase 20a) matched against reading/lattice.
-    // Dual-mode Bayesian prior calibration:
-    //   Mode 1 standalone deficit: Δ1 = max(0, log P_fwd(base) - log P_fwd(corr))
-    //   Mode 2 standalone deficit: Δ2 = max(0, log P_read(base | r) - log P_read(corr | r))
-    // Compensating α=0.85 of each standalone prior deficit (always < 1.0) neutralizes rare-name
-    // and unusual-reading prior bias so CharLM's contextual likelihood governs transfer vs control.
-    let corr_targets = collect_correction_matches(reading, n, edges, &cfg.corrections);
-    // Maps (start, end, surface) -> (mode1_bonus_units, mode2_bonus_units)
+    // Collect stateless user correction targets (Phase 20a) with dual-mode Bayesian calibration.
+    let corr_targets =
+        collect_correction_matches(reading, n, edges, &cfg.corrections, cfg.allow_exact_full);
     let mut corr_map: HashMap<(usize, usize, String), (f64, f64)> = HashMap::new();
     if !corr_targets.is_empty() {
         let rd_chars: Vec<char> = to_hiragana(reading).chars().collect();
@@ -3040,7 +3119,7 @@ pub(crate) fn decode_lattice_beam(
             let refs: Vec<&str> = uniq_surfaces.iter().map(String::as_str).collect();
             lm.score_candidates_gated("", &refs, false, gate)?
         };
-        let use_m2 = cfg.w_read > 0.0 && !cfg.use_reading_prefix;
+        let use_m2 = cfg.w_read > 0.0;
         let mut m2_cache: HashMap<(String, String, String), f64> = HashMap::new();
         for ((t, base_s), (bi, ci)) in corr_targets.iter().zip(&base_surfaces).zip(pair_indices) {
             gate.check()?;
@@ -3082,20 +3161,20 @@ pub(crate) fn decode_lattice_beam(
         }
     }
 
-    // Filter outgoing edges at each start position by exact forward-backward regret.
-    struct ActiveEdge {
+    #[derive(Clone)]
+    struct SurvEdge {
+        start: usize,
         end: usize,
         pos_cat: usize,
         score: f64,
         wcost: i64,
         surface: String,
-        toks: Vec<usize>,
         regret: f64,
         corr_b1: f64,
         corr_b2: f64,
     }
-    let mut active_by_start: Vec<Vec<ActiveEdge>> = (0..n).map(|_| Vec::new()).collect();
-    let mut min_alt_regret = f64::INFINITY;
+
+    let mut surv_by_start: Vec<Vec<SurvEdge>> = vec![Vec::new(); n];
     for pos in 0..n {
         let mut list = Vec::new();
         let mut forced = Vec::new();
@@ -3119,33 +3198,40 @@ pub(crate) fn decode_lattice_beam(
                 continue;
             }
             let regret = (best_total - (best_in + (scores[eid] as f64) + tail)).max(0.0);
-            if regret > 1e-6 && regret < min_alt_regret {
-                min_alt_regret = regret;
-            }
             let (corr_b1, corr_b2) = corr_map
                 .get(&(pos, e.end, e.surface.clone()))
                 .copied()
                 .unwrap_or((0.0, 0.0));
+            let edge_max_regret = if (e.end - pos) >= BILINGUAL_LOANWORD_MIN_KANA
+                && e.surface
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic())
+            {
+                cfg.max_regret.max(BILINGUAL_LOANWORD_MAX_REGRET)
+            } else {
+                cfg.max_regret
+            };
             if corr_b1 > 0.0 || corr_b2 > 0.0 {
-                forced.push(ActiveEdge {
+                forced.push(SurvEdge {
+                    start: pos,
                     end: e.end,
                     pos_cat: q,
                     score: scores[eid] as f64,
                     wcost: e.wcost,
                     surface: e.surface.clone(),
-                    toks: lm.encode(&e.surface),
                     regret,
                     corr_b1,
                     corr_b2,
                 });
-            } else if regret <= cfg.max_regret {
-                list.push(ActiveEdge {
+            } else if regret <= edge_max_regret {
+                list.push(SurvEdge {
+                    start: pos,
                     end: e.end,
                     pos_cat: q,
                     score: scores[eid] as f64,
                     wcost: e.wcost,
                     surface: e.surface.clone(),
-                    toks: lm.encode(&e.surface),
                     regret,
                     corr_b1: 0.0,
                     corr_b2: 0.0,
@@ -3155,15 +3241,15 @@ pub(crate) fn decode_lattice_beam(
         list.sort_by(|a, b| a.regret.total_cmp(&b.regret));
         list.truncate(cfg.max_edges_per_pos);
         list.extend(forced);
-        active_by_start[pos] = list;
+        surv_by_start[pos] = list;
     }
 
-    // Inject OOV or pruned correction edges with neutral lattice regret so CharLM judges semantics.
+    // Inject OOV or pruned correction edges with neutral lattice score so CharLM judges semantics.
     for t in &corr_targets {
-        let already = active_by_start[t.start]
+        if surv_by_start[t.start]
             .iter()
-            .any(|e| e.end == t.end && e.surface == t.surface);
-        if already {
+            .any(|e| e.end == t.end && e.surface == t.surface)
+        {
             continue;
         }
         let mut best_q = t.pos_cat.unwrap_or(1).min(9);
@@ -3199,64 +3285,52 @@ pub(crate) fn decode_lattice_beam(
             .get(&(t.start, t.end, t.surface.clone()))
             .copied()
             .unwrap_or((0.0, 0.0));
-        active_by_start[t.start].push(ActiveEdge {
+        surv_by_start[t.start].push(SurvEdge {
+            start: t.start,
             end: t.end,
             pos_cat: best_q,
             score: neutral_score,
-            wcost: 0,
+            wcost: 4000,
             surface: t.surface.clone(),
-            toks: lm.encode(&t.surface),
             regret: 0.0,
             corr_b1,
             corr_b2,
         });
     }
 
-    // Fast skip gate: if every competing path in the lattice has regret >= tau_skip
-    // (and no right-context disambiguation or correction is requested), return Viterbi best path.
-    if cfg.tau_skip.is_finite()
-        && cfg.right_context.is_empty()
-        && corr_targets.is_empty()
-        && min_alt_regret >= cfg.tau_skip
-    {
-        let mut pos = 0usize;
-        let mut prev_pos = 10usize;
-        let mut text = String::new();
-        let mut word_cost = 0i64;
-        let mut ok = true;
-        while pos < n {
-            let best_e = active_by_start[pos]
-                .iter()
-                .filter(|e| e.regret <= 1e-6)
-                .max_by(|a, b| {
-                    let sa = tr(prev_pos, a.pos_cat) + a.score + bwd[a.end][a.pos_cat];
-                    let sb = tr(prev_pos, b.pos_cat) + b.score + bwd[b.end][b.pos_cat];
-                    sa.total_cmp(&sb)
-                });
-            let Some(e) = best_e else {
-                ok = false;
-                break;
-            };
-            text.push_str(&e.surface);
-            word_cost += e.wcost;
-            prev_pos = e.pos_cat;
-            pos = e.end;
-        }
-        if ok && !text.is_empty() {
-            return Ok((
-                vec![NeuralCandidate {
-                    text,
-                    score: cfg.w_path * best_total,
-                    word_cost,
-                }],
-                0,
-                0,
-            ));
+    // 2. Compute exact pinch points where NO surviving edge strictly crosses boundary `k`.
+    let mut diff = vec![0i32; n + 1];
+    for list in &surv_by_start {
+        for e in list {
+            if e.end - e.start >= 2 {
+                diff[e.start + 1] += 1;
+                diff[e.end] -= 1;
+            }
         }
     }
+    let mut pinches = Vec::with_capacity(n + 1);
+    let mut cross = 0i32;
+    for (k, &d) in diff.iter().enumerate() {
+        cross += d;
+        if cross == 0 {
+            pinches.push(k);
+        }
+    }
+    if pinches.first().copied() != Some(0) {
+        pinches.insert(0, 0);
+    }
+    if pinches.last().copied() != Some(n) {
+        pinches.push(n);
+    }
 
+    // 3. Walk pinch spans left-to-right with adaptive beam, pending_tok deferral, and lazy certain spans.
+    //    - Case 1: Certain single-edge span when beam is collapsed to 1 -> ZERO CharLM / lm_head work.
+    //    - Case 2: Single-word span (`a -> b` only) -> one batched CharLM pass over surviving edges.
+    //    - Case 3: Multi-word overlapping span (`a..b` with internal edges) -> step-by-step CharLM
+    //      mini-beam across `pos = a..b` inside the same session so Explorer-only scores never drop
+    //      semantically stronger multi-word paths before CharLM sees them.
     #[derive(Clone)]
-    struct BeamState {
+    struct PState {
         node: usize,
         pending_tok: Option<usize>,
         pos_cat: usize,
@@ -3264,182 +3338,302 @@ pub(crate) fn decode_lattice_beam(
         lm_score: f64,
         corr_b1: f64,
         corr_b2: f64,
-        char_len: usize,
         word_cost: i64,
         text: String,
     }
 
-    let mut session = if cfg.use_reading_prefix {
-        lm.new_reading_session_gated(left_context, reading, gate)?
-    } else {
-        lm.new_session_gated(left_context, gate)?
+    let rank_at = |st: &PState, pos: usize| -> f64 {
+        let fut = if bwd[pos][st.pos_cat].is_finite() {
+            bwd[pos][st.pos_cat]
+        } else {
+            0.0
+        };
+        cfg.w_path * (st.path_score + fut) + cfg.w_lm * (st.lm_score + st.corr_b1)
     };
-    let mut beams: Vec<Vec<BeamState>> = vec![Vec::new(); n + 1];
-    beams[0].push(BeamState {
-        node: session.root_node(),
+
+    let final_cap = cfg
+        .top_k
+        .max(
+            cfg.top_k
+                .saturating_mul(2)
+                .max(cfg.max_beam)
+                .min(PINCH_FINAL_POOL_MAX),
+        );
+
+    let prune_states = |mut cands: Vec<PState>, pos: usize| -> Vec<PState> {
+        let cap = if pos == n { final_cap } else { cfg.max_beam };
+        cands.sort_by(|x, y| rank_at(y, pos).total_cmp(&rank_at(x, pos)));
+        let best_sc = cands
+            .first()
+            .map(|st| rank_at(st, pos))
+            .unwrap_or(f64::NEG_INFINITY);
+        let mut seen = HashSet::new();
+        let mut kept = Vec::with_capacity(cap.min(cands.len()));
+        let mut ascii_extra = 0usize;
+        for st in cands {
+            if !seen.insert(st.text.clone()) {
+                continue;
+            }
+            let sc = rank_at(&st, pos);
+            if !kept.is_empty() && (best_sc - sc) > cfg.beam_margin {
+                let has_ascii = st.text.bytes().any(|b| b.is_ascii_alphabetic());
+                if has_ascii && ascii_extra < BILINGUAL_LOANWORD_MARGIN_SLOTS {
+                    ascii_extra += 1;
+                } else {
+                    continue;
+                }
+            }
+            kept.push(st);
+            if kept.len() >= cap {
+                break;
+            }
+        }
+        kept
+    };
+
+    struct StepRecord {
+        state_idx: usize,
+        edge_idx: usize,
+        pairs: Vec<(usize, usize)>,
+        parent_node: usize,
+        last_tok: Option<usize>,
+    }
+
+    // Shared batched CharLM edge expansion for Case 2 (single-word span) and Case 3 (multi-word step).
+    let expand_pinch_edges = |sess: &mut CharLmSession<'_>,
+                              beam: &mut [PState],
+                              step_edges: &[&SurvEdge],
+                              gate: &InferenceGate|
+     -> Result<Vec<(usize, PState)>, NeuralError> {
+        for st in beam.iter_mut() {
+            if let Some(tok) = st.pending_tok.take() {
+                st.node = sess.ensure_child(st.node, tok);
+            }
+        }
+        let edge_toks: Vec<Vec<usize>> =
+            step_edges.iter().map(|e| lm.encode(&e.surface)).collect();
+
+        let mut need_lp: Vec<usize> = Vec::new();
+        let mut step_records: Vec<StepRecord> =
+            Vec::with_capacity(beam.len() * step_edges.len());
+        for (si, st) in beam.iter().enumerate() {
+            for (ei, toks) in edge_toks.iter().enumerate() {
+                let mut cur = st.node;
+                let mut pairs = Vec::with_capacity(toks.len());
+                let last_idx = toks.len().saturating_sub(1);
+                let mut last_tok = None;
+                for (ti, &tok) in toks.iter().enumerate() {
+                    pairs.push((cur, tok));
+                    need_lp.push(cur);
+                    if ti < last_idx {
+                        cur = sess.ensure_child(cur, tok);
+                    } else {
+                        last_tok = Some(tok);
+                    }
+                }
+                step_records.push(StepRecord {
+                    state_idx: si,
+                    edge_idx: ei,
+                    pairs,
+                    parent_node: cur,
+                    last_tok,
+                });
+            }
+        }
+        sess.ensure_log_probs_gated(&need_lp, gate)?;
+
+        let mut expanded = Vec::with_capacity(step_records.len());
+        for rec in step_records {
+            let st = &beam[rec.state_idx];
+            let e = step_edges[rec.edge_idx];
+            let mut lm_add = 0.0_f64;
+            for (parent, tok) in rec.pairs {
+                lm_add += sess.log_prob(parent, tok);
+            }
+            let mut text = String::with_capacity(st.text.len() + e.surface.len());
+            text.push_str(&st.text);
+            text.push_str(&e.surface);
+            expanded.push((
+                e.end,
+                PState {
+                    node: rec.parent_node,
+                    pending_tok: rec.last_tok,
+                    pos_cat: e.pos_cat,
+                    path_score: st.path_score + tr(st.pos_cat, e.pos_cat) + e.score,
+                    lm_score: st.lm_score + lm_add,
+                    corr_b1: st.corr_b1 + e.corr_b1,
+                    corr_b2: st.corr_b2 + e.corr_b2,
+                    word_cost: st.word_cost + e.wcost,
+                    text,
+                },
+            ));
+        }
+        Ok(expanded)
+    };
+
+    let mut session: Option<CharLmSession<'_>> = None;
+    let mut deferred_prefix: Vec<usize> = Vec::new();
+    let mut states = vec![PState {
+        node: 0,
         pending_tok: None,
         pos_cat: 10,
         path_score: 0.0,
         lm_score: 0.0,
         corr_b1: 0.0,
         corr_b2: 0.0,
-        char_len: 0,
         word_cost: 0,
         text: String::new(),
-    });
+    }];
 
-    for pos in 0..n {
+    for win in pinches.windows(2) {
         gate.check()?;
-        if beams[pos].is_empty() || active_by_start[pos].is_empty() {
+        let (a, b) = (win[0], win[1]);
+        if a >= b {
             continue;
         }
-        // Deduplicate by surface text (keep highest rank score) and prune to beam_width.
-        let mut states = std::mem::take(&mut beams[pos]);
-        let rank_of = |st: &BeamState| -> f64 {
-            let fut = if bwd[pos][st.pos_cat].is_finite() {
-                bwd[pos][st.pos_cat]
+        let is_single_certain_edge =
+            surv_by_start[a].len() == 1 && surv_by_start[a][0].end == b;
+
+        // Case 1: Certain single-edge span AND beam is collapsed to 1 -> ZERO CharLM / lm_head work!
+        if states.len() == 1 && is_single_certain_edge {
+            let e = &surv_by_start[a][0];
+            let toks = lm.encode(&e.surface);
+            let st = &mut states[0];
+            st.text.push_str(&e.surface);
+            st.path_score += tr(st.pos_cat, e.pos_cat) + e.score;
+            st.corr_b1 += e.corr_b1;
+            st.corr_b2 += e.corr_b2;
+            st.word_cost += e.wcost;
+            st.pos_cat = e.pos_cat;
+            if let Some(sess) = session.as_mut() {
+                if let Some(prev_tok) = st.pending_tok.take() {
+                    st.node = sess.ensure_child(st.node, prev_tok);
+                }
+                if let Some((&last, init)) = toks.split_last() {
+                    for &tok in init {
+                        st.node = sess.ensure_child(st.node, tok);
+                    }
+                    st.pending_tok = Some(last);
+                }
             } else {
-                -1e9
-            };
-            cfg.w_path * (st.path_score + cfg.w_future * fut)
-                + cfg.w_lm * (st.lm_score + st.corr_b1)
-                + cfg.beta_len * (st.char_len as f64)
-        };
-        states.sort_by(|a, b| rank_of(b).total_cmp(&rank_of(a)));
-        let mut seen = HashMap::<String, usize>::new();
-        let mut pruned = Vec::with_capacity(cfg.beam_width);
-        for st in states {
-            if seen.contains_key(&st.text) {
-                continue;
+                deferred_prefix.extend_from_slice(&toks);
             }
-            seen.insert(st.text.clone(), pruned.len());
-            pruned.push(st);
-            if pruned.len() >= cfg.beam_width {
+            continue;
+        }
+
+        if session.is_none() {
+            let mut sess = lm.new_session_gated(left_context, gate)?;
+            let mut cur = sess.root_node();
+            for &tok in &deferred_prefix {
+                cur = sess.ensure_child(cur, tok);
+            }
+            deferred_prefix.clear();
+            for st in &mut states {
+                st.node = cur;
+                st.pending_tok = None;
+            }
+            session = Some(sess);
+        }
+        let sess = session.as_mut().unwrap();
+
+        let has_internal_edges = ((a + 1)..b).any(|p| !surv_by_start[p].is_empty());
+
+        if !has_internal_edges {
+            // Case 2: Single-word span (`a -> b` only): one batched CharLM evaluation.
+            let span_edges: Vec<&SurvEdge> = surv_by_start[a]
+                .iter()
+                .filter(|e| e.end == b)
+                .collect();
+            let next_states: Vec<PState> = expand_pinch_edges(sess, &mut states, &span_edges, gate)?
+                .into_iter()
+                .map(|(_, st)| st)
+                .collect();
+            states = prune_states(next_states, b);
+            if states.is_empty() {
+                break;
+            }
+        } else {
+            // Case 3: Multi-word overlapping span (`a..b`): step-by-step CharLM mini-beam.
+            let span_len = b - a;
+            let mut can_reach_b = vec![false; span_len + 1];
+            can_reach_b[span_len] = true;
+            for rel in (0..span_len).rev() {
+                let pos = a + rel;
+                if surv_by_start[pos]
+                    .iter()
+                    .any(|e| e.end <= b && can_reach_b[e.end - a])
+                {
+                    can_reach_b[rel] = true;
+                }
+            }
+
+            let mut span_beams: Vec<Vec<PState>> = vec![Vec::new(); span_len + 1];
+            span_beams[0] = std::mem::take(&mut states);
+
+            for rel in 0..span_len {
+                gate.check()?;
+                let pos = a + rel;
+                if span_beams[rel].is_empty() || surv_by_start[pos].is_empty() {
+                    continue;
+                }
+                let mut cur_beam = if rel == 0 {
+                    std::mem::take(&mut span_beams[rel])
+                } else {
+                    prune_states(std::mem::take(&mut span_beams[rel]), pos)
+                };
+                if cur_beam.is_empty() {
+                    continue;
+                }
+                let pos_edges: Vec<&SurvEdge> = surv_by_start[pos]
+                    .iter()
+                    .filter(|e| e.end <= b && can_reach_b[e.end - a])
+                    .collect();
+                if pos_edges.is_empty() {
+                    continue;
+                }
+                for (end_pos, next_st) in expand_pinch_edges(sess, &mut cur_beam, &pos_edges, gate)? {
+                    span_beams[end_pos - a].push(next_st);
+                }
+            }
+
+            states = prune_states(std::mem::take(&mut span_beams[span_len]), b);
+            if states.is_empty() {
                 break;
             }
         }
-
-        // Materialize pending_tok ONLY for surviving beam states!
-        for st in &mut pruned {
-            if let Some(tok) = st.pending_tok.take() {
-                st.node = session.ensure_child(st.node, tok);
-            }
-        }
-
-        // Prepare all internal prefix nodes for multi-char edges and collect parent nodes needing log_probs.
-        let outgoing = &active_by_start[pos];
-        let mut need_lp: Vec<usize> = Vec::with_capacity(pruned.len() * 4);
-        let mut edge_parents: Vec<Vec<Vec<usize>>> = Vec::with_capacity(pruned.len());
-        for st in &pruned {
-            let mut per_edge = Vec::with_capacity(outgoing.len());
-            for e in outgoing {
-                let mut cur = st.node;
-                let mut ps = Vec::with_capacity(e.toks.len());
-                let last_idx = e.toks.len() - 1;
-                for (t, &tok) in e.toks.iter().enumerate() {
-                    ps.push(cur);
-                    need_lp.push(cur);
-                    if t < last_idx {
-                        cur = session.ensure_child(cur, tok);
-                    }
-                }
-                per_edge.push(ps);
-            }
-            edge_parents.push(per_edge);
-        }
-
-        // ONE batched Transformer flush + ONE batched lm_head call for the entire reading position!
-        session.ensure_log_probs_gated(&need_lp, gate)?;
-
-        // Expand all (state, edge) pairs with O(1) log_prob lookups.
-        for (si, st) in pruned.iter().enumerate() {
-            for (ei, e) in outgoing.iter().enumerate() {
-                let ps = &edge_parents[si][ei];
-                let mut lm_add = 0.0_f64;
-                for (&p, &tok) in ps.iter().zip(e.toks.iter()) {
-                    lm_add += session.log_prob(p, tok);
-                }
-                let mut next_text = String::with_capacity(st.text.len() + e.surface.len());
-                next_text.push_str(&st.text);
-                next_text.push_str(&e.surface);
-                beams[e.end].push(BeamState {
-                    node: *ps.last().unwrap(),
-                    pending_tok: Some(*e.toks.last().unwrap()),
-                    pos_cat: e.pos_cat,
-                    path_score: st.path_score + tr(st.pos_cat, e.pos_cat) + e.score,
-                    lm_score: st.lm_score + lm_add,
-                    corr_b1: st.corr_b1 + e.corr_b1,
-                    corr_b2: st.corr_b2 + e.corr_b2,
-                    char_len: st.char_len + e.toks.len(),
-                    word_cost: st.word_cost + e.wcost,
-                    text: next_text,
-                });
-            }
-        }
     }
 
-    // Finalize at pos = n.
-    let mut final_states = std::mem::take(&mut beams[n]);
-    let final_score = |st: &BeamState| -> f64 {
-        cfg.w_path * st.path_score
-            + cfg.w_lm * (st.lm_score + st.corr_b1)
-            + cfg.beta_len * (st.char_len as f64)
-    };
-    final_states.sort_by(|a, b| final_score(b).total_cmp(&final_score(a)));
-    let mut seen = HashMap::<String, ()>::new();
-    let needs_rerank = (cfg.w_read > 0.0 && !cfg.use_reading_prefix)
-        || cfg.w_rev > 0.0
-        || (!cfg.right_context.is_empty() && cfg.w_right > 0.0);
-    let pool_cap = if needs_rerank {
-        cfg.top_k
-            .max(cfg.top_k.saturating_mul(2).max(cfg.beam_width).min(24))
-    } else {
-        cfg.top_k
-    };
-    let alloc_cap = pool_cap.min(final_states.len());
-    let mut out = Vec::with_capacity(alloc_cap);
-    let mut out_corr_b2 = Vec::with_capacity(alloc_cap);
-    for st in final_states {
-        if seen.insert(st.text.clone(), ()).is_some() {
-            continue;
-        }
+    // 4. Finalize & optional Mode 2 rerank on close contenders, corrections, or right context.
+    let final_score =
+        |st: &PState| -> f64 { cfg.w_path * st.path_score + cfg.w_lm * (st.lm_score + st.corr_b1) };
+    states.sort_by(|x, y| final_score(y).total_cmp(&final_score(x)));
+    let mut out: Vec<NeuralCandidate> = Vec::with_capacity(states.len());
+    let mut out_corr_b2: Vec<f64> = Vec::with_capacity(states.len());
+    for st in states {
         out.push(NeuralCandidate {
-            text: st.text.clone(),
             score: final_score(&st),
             word_cost: st.word_cost,
+            text: st.text,
         });
         out_corr_b2.push(st.corr_b2);
-        if out.len() >= pool_cap {
-            break;
-        }
     }
+
     let run_second_pass = out.len() > 1
         && ((out[0].score - out[1].score) < cfg.tau_dual
-            || !cfg.right_context.is_empty()
-            || !corr_targets.is_empty());
+            || !corr_targets.is_empty()
+            || !cfg.right_context.is_empty());
     let mut reranked = false;
-    if run_second_pass && cfg.w_read > 0.0 && !cfg.use_reading_prefix {
+    if run_second_pass && cfg.w_read > 0.0 {
         gate.check()?;
         let cand_strs: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
         let r_scores =
             lm.score_candidates_with_reading_gated(left_context, reading, &cand_strs, true, gate)?;
-        for ((c, r_sc), b2) in out.iter_mut().zip(r_scores).zip(out_corr_b2.iter().copied()) {
+        for ((c, r_sc), b2) in out
+            .iter_mut()
+            .zip(r_scores)
+            .zip(out_corr_b2.iter().copied())
+        {
             c.score += cfg.w_read * (r_sc + b2);
-        }
-        reranked = true;
-    }
-    if run_second_pass && cfg.w_rev > 0.0 {
-        gate.check()?;
-        let cand_strs: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
-        let rev_scores = lm.score_candidates_reverse_gated(
-            left_context,
-            &cfg.right_context,
-            &cand_strs,
-            true,
-            gate,
-        )?;
-        for (c, rev_sc) in out.iter_mut().zip(rev_scores) {
-            c.score += cfg.w_rev * rev_sc;
         }
         reranked = true;
     }
@@ -3455,14 +3649,17 @@ pub(crate) fn decode_lattice_beam(
     }
     if !out.iter().all(|c| c.score.is_finite()) {
         return Err(NeuralError::Model(
-            "CharLM beam decoder produced a non-finite candidate score".into(),
+            "Pinch-Point CharLM decoder produced a non-finite candidate score".into(),
         ));
     }
     if reranked {
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
     }
     out.truncate(cfg.top_k);
-    Ok((out, session.nodes_evaluated(), session.lm_head_rows()))
+    let (nodes_eval, lm_rows) = session
+        .as_ref()
+        .map_or((0, 0), |s| (s.nodes_evaluated(), s.lm_head_rows()));
+    Ok((out, nodes_eval, lm_rows))
 }
 
 #[cfg(test)]
@@ -3667,7 +3864,7 @@ mod tests {
             );
         }
 
-        // Verify decode_lattice_beam produces exact scores matching path + w_lm * batch_lm.
+        // Verify decode_pinch_point produces exact scores matching path + w_lm * batch_lm.
         let edges = vec![
             Node { start: 0, end: 2, surface: "風邪".into(), wcost: 0, pos_cat: 1 },
             Node { start: 0, end: 2, surface: "風".into(), wcost: 0, pos_cat: 1 },
@@ -3675,14 +3872,16 @@ mod tests {
             Node { start: 2, end: 3, surface: "直".into(), wcost: 0, pos_cat: 3 },
         ];
         let scores = vec![1.0_f32, 1.5, 0.5, 0.8];
-        let cfg = BeamConfig {
-            beam_width: 8,
+        let cfg = PinchConfig {
+            max_beam: 8,
+            beam_margin: 100.0,
             max_regret: 10.0,
             w_lm: 1.0,
             w_path: 1.0,
-            ..BeamConfig::default()
+            w_read: 0.0,
+            ..PinchConfig::default()
         };
-        let (res, _, _) = decode_lattice_beam(
+        let (res, _, _) = decode_pinch_point(
             3,
             &edges,
             &scores,
@@ -3695,6 +3894,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res.len(), 4);
+        assert_eq!(to_katakana("かぜなお10%"), "カゼナオ10%");
         let tr_bos_n = -(transition_cost(255, 1) as f64) / 2000.0;
         let tr_n_v = -(transition_cost(1, 3) as f64) / 2000.0;
         for c in &res {
@@ -3708,44 +3908,7 @@ mod tests {
             let lm_score = lm.score_candidates(ctx, &[c.text.as_str()], false)[0];
             assert!(
                 (c.score - (p_score + lm_score)).abs() < 1e-4,
-                "beam score mismatch for {}: got {}, expected {}",
-                c.text,
-                c.score,
-                p_score + lm_score
-            );
-        }
-
-        // Verify reading-conditioned session & beam match score_candidates_with_reading exactly.
-        let cfg_r = BeamConfig {
-            use_reading_prefix: true,
-            ..cfg.clone()
-        };
-        let (res_r, _, _) = decode_lattice_beam(
-            3,
-            &edges,
-            &scores,
-            None,
-            "かぜなお",
-            ctx,
-            &lm,
-            &cfg_r,
-            &InferenceGate::none(),
-        )
-        .unwrap();
-        assert_eq!(res_r.len(), 4);
-        assert_eq!(to_katakana("かぜなお10%"), "カゼナオ10%");
-        for c in &res_r {
-            let p_score = match c.text.as_str() {
-                "風邪治" => 1.0 + 0.5 + tr_bos_n + tr_n_v,
-                "風直" => 1.5 + 0.8 + tr_bos_n + tr_n_v,
-                "風邪直" => 1.0 + 0.8 + tr_bos_n + tr_n_v,
-                "風治" => 1.5 + 0.5 + tr_bos_n + tr_n_v,
-                other => panic!("unexpected candidate {other}"),
-            };
-            let lm_score = lm.score_candidates_with_reading(ctx, "かぜなお", &[c.text.as_str()], false)[0];
-            assert!(
-                (c.score - (p_score + lm_score)).abs() < 1e-4,
-                "reading beam mismatch for {}: got {}, expected {}",
+                "pinch score mismatch for {}: got {}, expected {}",
                 c.text,
                 c.score,
                 p_score + lm_score
@@ -3767,81 +3930,12 @@ mod tests {
             );
         }
 
-        // Verify Mode 3 reverse scoring matches explicit [SEP_R, SEP_R, rev(right)] + rev(cand) + rev(left_tail)
-        // and that skip_lcp=true preserves exact pairwise differences on shared suffixes.
-        let rev_full = lm.score_candidates_reverse(ctx, right, &cands, false);
-        let rev_fast = lm.score_candidates_reverse(ctx, right, &cands, true);
-        let mut expected_prefix = vec![SEP_R_ID, SEP_R_ID];
-        let mut rc_ids = lm.encode(right);
-        rc_ids.reverse();
-        expected_prefix.extend_from_slice(&rc_ids);
-        let mut ltail = lm.encode(ctx);
-        ltail.reverse();
-        ltail.truncate(MAX_REV_LEFT_TAIL);
-        for (ci, &cand) in cands.iter().enumerate() {
-            let mut rev_seq = lm.encode(cand);
-            rev_seq.reverse();
-            rev_seq.extend_from_slice(&ltail);
-            let exp = lm.score_candidate_ids_with_prefix(&expected_prefix, &[rev_seq], false)[0];
-            assert!(
-                (rev_full[ci] - exp).abs() < 1e-4,
-                "reverse score mismatch for {cand}: got {}, expected {exp}",
-                rev_full[ci]
-            );
-            if ci > 0 {
-                assert!(
-                    ((rev_full[ci] - rev_full[0]) - (rev_fast[ci] - rev_fast[0])).abs() < 1e-4,
-                    "reverse skip_lcp relative diff mismatch for {cand}"
-                );
-            }
-        }
-
-        // Verify w_rev integrates cleanly in decode_lattice_beam.
-        let cfg_rev = BeamConfig {
-            w_rev: 0.5,
-            right_context: right.into(),
-            w_right: 0.0,
-            ..cfg
+        // Verify certain-only lattice skips CharLM completely (0 nodes evaluated, 0 lm_head rows).
+        let cfg_skip = PinchConfig {
+            max_regret: 0.1,
+            ..PinchConfig::default()
         };
-        let (res_rev, _, _) = decode_lattice_beam(
-            3,
-            &edges,
-            &scores,
-            None,
-            "かぜなお",
-            ctx,
-            &lm,
-            &cfg_rev,
-            &InferenceGate::none(),
-        )
-        .unwrap();
-        assert_eq!(res_rev.len(), 4);
-        let cand_strs_rev: Vec<&str> = res_rev.iter().map(|c| c.text.as_str()).collect();
-        let rev_check = lm.score_candidates_reverse(ctx, right, &cand_strs_rev, true);
-        for (c, rev_sc) in res_rev.iter().zip(rev_check) {
-            let p_score = match c.text.as_str() {
-                "風邪治" => 1.0 + 0.5 + tr_bos_n + tr_n_v,
-                "風直" => 1.5 + 0.8 + tr_bos_n + tr_n_v,
-                "風邪直" => 1.0 + 0.8 + tr_bos_n + tr_n_v,
-                "風治" => 1.5 + 0.5 + tr_bos_n + tr_n_v,
-                other => panic!("unexpected candidate {other}"),
-            };
-            let lm_score = lm.score_candidates(ctx, &[c.text.as_str()], false)[0];
-            assert!(
-                (c.score - (p_score + lm_score + 0.5 * rev_sc)).abs() < 1e-4,
-                "tri-mode beam mismatch for {}: got {}, expected {}",
-                c.text,
-                c.score,
-                p_score + lm_score + 0.5 * rev_sc
-            );
-        }
-
-        // Verify tau_skip triggers when all competing edges exceed tau_skip (0 LM nodes evaluated).
-        let cfg_skip = BeamConfig {
-            tau_skip: 0.1,
-            ..BeamConfig::default()
-        };
-        let (skip_res, skip_nodes, skip_rows) = decode_lattice_beam(
+        let (skip_res, skip_nodes, skip_rows) = decode_pinch_point(
             3,
             &edges,
             &scores,
@@ -3859,7 +3953,7 @@ mod tests {
 
         // Cooperative cancellation aborts immediately before evaluating LM layers.
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let cancelled = decode_lattice_beam(
+        let cancelled = decode_pinch_point(
             3,
             &edges,
             &scores,
@@ -3867,7 +3961,7 @@ mod tests {
             "かぜなお",
             ctx,
             &lm,
-            &BeamConfig::default(),
+            &PinchConfig::default(),
             &InferenceGate::from_cancel(cancel),
         );
         assert_eq!(cancelled.unwrap_err(), NeuralError::Cancelled);
@@ -3893,21 +3987,36 @@ mod tests {
             Node { start: 3, end: 6, surface: "読んだ".into(), wcost: 0, pos_cat: 3 },
         ];
         // Exact full repeat + katakana normalization.
-        let m_exact = collect_correction_matches("カナエ", 3, &[], &[("カナエ".into(), "佳苗".into())]);
+        let m_exact =
+            collect_correction_matches("カナエ", 3, &[], &[("カナエ".into(), "佳苗".into())], true);
         assert_eq!(m_exact.len(), 1);
         assert_eq!((m_exact[0].start, m_exact[0].end, m_exact[0].surface.as_str(), m_exact[0].is_exact_full), (0, 3, "佳苗", true));
 
         // Contextual subspan match.
-        let m_sub = collect_correction_matches("かなえさん", 5, &[], &[("カナエ".into(), "佳苗".into())]);
+        let m_sub = collect_correction_matches(
+            "かなえさん",
+            5,
+            &[],
+            &[("カナエ".into(), "佳苗".into())],
+            true,
+        );
         assert_eq!(m_sub.len(), 1);
         assert_eq!((m_sub[0].start, m_sub[0].end, m_sub[0].surface.as_str(), m_sub[0].is_exact_full), (0, 3, "佳苗", false));
 
         // Leading whitespace with smaller lattice n_limit must never emit out-of-bounds spans.
-        let m_clamped = collect_correction_matches(" かなえ", 3, &[], &[("かなえ".into(), "佳苗".into())]);
+        let m_clamped =
+            collect_correction_matches(" かなえ", 3, &[], &[("かなえ".into(), "佳苗".into())], true);
         assert!(m_clamped.iter().all(|t| t.end <= 3));
 
+        // Sub-clause mode (`allow_exact_full = false`) must never promote a clause-equal match to exact-full.
+        let m_sub =
+            collect_correction_matches("かなえ", 3, &[], &[("かなえ".into(), "佳苗".into())], false);
+        assert_eq!(m_sub.len(), 1);
+        assert!(!m_sub[0].is_exact_full);
+
         // General okurigana stem transfer: ヨム->詠む transfers to existing inflected edge 読んだ -> 詠んだ.
-        let m_stem = collect_correction_matches("うたをよんだ", 6, &edges, &[("ヨム".into(), "詠む".into())]);
+        let m_stem =
+            collect_correction_matches("うたをよんだ", 6, &edges, &[("ヨム".into(), "詠む".into())], true);
         assert!(
             m_stem.iter().any(|t| t.start == 3 && t.end == 6 && t.surface == "詠んだ" && !t.is_exact_full),
             "expected stem transfer 詠んだ in {:?}",
@@ -3982,7 +4091,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_lattice_beam_handles_top_k_above_24_without_panicking() {
+    fn decode_pinch_point_handles_top_k_above_24_without_panicking() {
         let lm = tiny_charlm();
         let edges = vec![
             Node {
@@ -4000,12 +4109,12 @@ mod tests {
                 pos_cat: 1,
             },
         ];
-        let cfg = BeamConfig {
+        let cfg = PinchConfig {
             top_k: 30,
             w_read: 0.5,
-            ..BeamConfig::default()
+            ..PinchConfig::default()
         };
-        let (cands, _, _) = decode_lattice_beam(
+        let (cands, _, _) = decode_pinch_point(
             1,
             &edges,
             &[1.0, 0.9],
@@ -4018,5 +4127,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cands.len(), 2);
+
+        // Disconnected surviving lattice (`max_edges_per_pos == 0`) must return empty, not a bogus `""`.
+        let empty_cfg = PinchConfig {
+            max_edges_per_pos: 0,
+            ..PinchConfig::default()
+        };
+        let (empty_cands, _, _) = decode_pinch_point(
+            1,
+            &edges,
+            &[1.0, 0.9],
+            None,
+            "あ",
+            "",
+            &lm,
+            &empty_cfg,
+            &InferenceGate::none(),
+        )
+        .unwrap();
+        assert!(empty_cands.is_empty());
+
+        // Non-finite edge scores (`NaN` / `-inf`) are skipped cleanly while finite edges still decode.
+        let (nan_cands, _, _) = decode_pinch_point(
+            1,
+            &edges,
+            &[f32::NAN, 0.9],
+            None,
+            "あ",
+            "",
+            &lm,
+            &PinchConfig::default(),
+            &InferenceGate::none(),
+        )
+        .unwrap();
+        assert_eq!(nan_cands.len(), 1);
+        assert_eq!(nan_cands[0].text, "い");
     }
 }

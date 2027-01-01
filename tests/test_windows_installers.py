@@ -28,7 +28,7 @@ class WindowsInstallers(unittest.TestCase):
 
     def test_pending_update_blocks_server_before_config_and_watch_relaunch(self):
         launcher = (WIN / "scripts/start-kaeru-server.ps1").read_text(encoding="utf-8-sig")
-        self.assertLess(launcher.index("if (-not $ProbeAssets"), launcher.index("$CfgFile"))
+        self.assertLess(launcher.index("if (-not $ProbeAssets"), launcher.index("Find-V2ModelDir"))
         watch = launcher.split("if ($Watch) {", 1)[1].split("\n}", 1)[0]
         self.assertIn("while (-not (Test-UpdatePending))", watch)
         self.assertTrue(watch.rstrip().endswith("return"), "watchdog must not fall through to Start-Process")
@@ -68,10 +68,17 @@ class WindowsInstallers(unittest.TestCase):
     def test_worker_is_machine_owned_and_preflight_rejects_competing_installers(self):
         identity = (WIN / "scripts/install-identity.ps1").read_text(encoding="utf-8")
         self.assertIn(r"C:\Program Files\KaeruIME Updater", identity)
-        self.assertIn("worker.exe", identity)
+        self.assertIn("kaeru-updater.exe", identity)
+        self.assertNotIn("worker.exe", identity)
         self.assertIn("UpdateId", identity)
         self.assertIn("$RequireRecord -ne", identity)
-        self.assertIn("InitializeUninstall", (WIN / "installer/kaeru-ime.iss").read_text(encoding="utf-8"))
+        setup = (WIN / "installer/kaeru-ime.iss").read_text(encoding="utf-8")
+        self.assertIn("InitializeUninstall", setup)
+        self.assertIn("[InstallDelete]", setup)
+        self.assertIn(r'Name: "{app}\llama.dll"', setup)
+        self.assertIn(r'Name: "{app}\ggml*.dll"', setup)
+        archive = (WIN / "scripts/install-tsf.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("Remove-Item -Force", archive)
         uninstall = (WIN / "scripts/uninstall-tsf.ps1").read_text(encoding="utf-8-sig")
         self.assertLess(uninstall.index("pending"), uninstall.index("Stop-Process"))
 

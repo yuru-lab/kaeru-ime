@@ -1,20 +1,16 @@
-//! `kaeru-engine`: OS-agnostic Pure-Rust Japanese/Bilingual conversion & prediction engine.
+//! `kaeru-engine`: OS-agnostic 100% Pure-Rust Japanese/Bilingual conversion & prediction engine.
 //!
-//! Zero hard dependencies on IBus, Tauri, or Mozc. Dynamically loads `llama.cpp`
-//! (`libllama.so` / `libllama.dylib` / `llama.dll`, MIT) and mmap-friendly Apache-2.0
-//! SudachiDict binary lexicons (`KRUKLX01` / `KRUVOC01`).
+//! Zero external C++ / `llama.cpp` runtime dependencies. Combines read-only mmap Apache-2.0 /
+//! BSD-3-Clause binary lexicons (`KRUKLX01` / `KRUVOC01`) with the Pure Rust v2 neural stack
+//! (`explorer.k3` INT8 BiGRU + `charlm.kclm` 10-layer Dual-Mode Transformer).
 pub mod candidate_pool;
-mod completion;
 pub mod conversion_fsm;
 pub mod decoder;
 pub mod english;
-pub mod graph;
 pub mod input_fsm;
 pub mod lattice;
 pub mod lexicon;
-pub mod llama_ffi;
 pub mod neural;
-mod parallelism;
 pub mod personal;
 pub mod ranking;
 pub mod reading_cursor;
@@ -30,11 +26,10 @@ pub mod typo;
 pub use candidate_pool::{CandidateLayer, CandidatePool, NUM_CANDIDATE_LAYERS};
 pub use conversion_fsm::{ConversionPipelineFsm, ConversionTrace, PipelineStage};
 pub use decoder::{
-    CandidateItem, ConversionEngine, ConvertRequest, ConvertResult, DecoderMode, EngineConfig,
-    LexicalPredictor, PredictRequest, PredictResult, PromptFormat, RetroactiveFix,
+    CandidateItem, Completion, ConversionEngine, ConvertRequest, ConvertResult, DecoderMode,
+    EngineConfig, LexicalPredictor, PredictRequest, PredictResult, ResidentEngine, RetroactiveFix,
 };
 pub use english::EnglishAssist;
-pub use graph::{GraphHint, KnowledgeGraph};
 pub use input_fsm::{
     apply_kana_transform, apply_word_case, compose_sticky_live_preview, is_auto_ascii_trigger,
     is_url_or_path_token, to_fullwidth_ascii, to_halfwidth_katakana, ImeKey, ImeModifiers,
@@ -43,7 +38,11 @@ pub use input_fsm::{
 pub use lexicon::{
     KanjiReadingsTable, LatticeEdge, LexiconEntry, LexiconProvider, PrefixEntry, VocabTrie,
 };
-pub use llama_ffi::{LlamaConfig, LlamaRuntime};
+pub use neural::{
+    DecodeMode, InferenceGate, NeuralAssets, NeuralCandidate, NeuralEngine, NeuralError,
+    NeuralLexicons, NeuralResult, ResidentState, CHARLM_FILENAME, CHARLM_MAGIC, EXPLORER_FILENAME,
+    EXPLORER_MAGIC,
+};
 pub use personal::{
     can_trigger_zero_query, frecency_score, should_break_chain, BigramRecord, PersonalIndex,
 };

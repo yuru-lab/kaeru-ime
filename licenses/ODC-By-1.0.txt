@@ -1,6 +1,6 @@
 Open Data Commons Attribution License (ODC-By) v1.0
 Source: https://opendatacommons.org/licenses/by/1-0/
-Used for: knowledge.kgraph derived from HuggingFaceFW/fineweb-2 (jpn_Jpan)
+Used for: Kaeru v2 training corpus attribution (HuggingFaceFW/fineweb-2 jpn_Jpan)
 ========================================================================
 Contents
 Legal tools for Open Data

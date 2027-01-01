@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_ENTRY_CHARS: usize = 64;
+const MAX_EXPLICIT_CORRECTIONS: usize = 16;
 const FRECENCY_HALF_LIFE_SECS: f32 = 1_209_600.0; // 14 days
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +223,9 @@ pub struct PersonalIndex {
     /// technical/creative terms from the ongoing session, kept compact & bounded).
     session_terms: Vec<SessionTerm>,
     session_seq: u64,
+    /// Bounded ring of recent explicit non-top-1 user corrections `(reading, surface)`
+    /// projected into Pure Rust v2 `PinchConfig::corrections` (Phase 20a Bayesian memory).
+    explicit_corrections: Vec<(String, String)>,
 }
 
 impl PersonalIndex {
@@ -254,7 +258,45 @@ impl PersonalIndex {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.bigrams.clear();
+        self.explicit_corrections.clear();
         self.clear_session_context();
+    }
+
+    /// Records a user's explicit non-top-1 candidate choice `(reading, surface)` in a bounded
+    /// MRU ring for stateless Bayesian correction memory. Excludes secrets, registered words
+    /// (already guaranteed via `PersonalExact`), and overly long spans.
+    pub fn record_explicit_correction(&mut self, reading: &str, surface: &str) {
+        let r = normalize_hiragana(reading);
+        let s = surface.trim();
+        if r.is_empty()
+            || s.is_empty()
+            || r.chars().count() > 24
+            || s.chars().count() > 24
+            || is_secret_like_string(&r)
+            || is_secret_like_string(s)
+        {
+            return;
+        }
+        if self
+            .user_dict
+            .get(&r)
+            .is_some_and(|list| list.iter().any(|u| u == s))
+        {
+            return;
+        }
+        // Keep the latest explicit choice per reading at the front of the ring.
+        self.explicit_corrections.retain(|(er, _)| er != &r);
+        self.explicit_corrections.insert(0, (r, s.to_string()));
+        self.explicit_corrections.truncate(MAX_EXPLICIT_CORRECTIONS);
+    }
+
+    /// Returns up to `limit` recent explicit non-top-1 user corrections `(reading, surface)`.
+    pub fn explicit_corrections(&self, limit: usize) -> Vec<(String, String)> {
+        self.explicit_corrections
+            .iter()
+            .take(limit.min(MAX_EXPLICIT_CORRECTIONS))
+            .cloned()
+            .collect()
     }
 
     pub fn clear_session_context(&mut self) {

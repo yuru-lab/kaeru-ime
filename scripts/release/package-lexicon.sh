@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Package OS-independent permissive lexicon & Micro-GraphRAG assets for GitHub Releases:
+# Package OS-independent permissive lexicon assets for GitHub Releases:
 #   - dist/kaeru-lexicon.tar.gz
 #   - dist/kaeru-lexicon.zip
 #
-# All bundled assets are 100% permissive (Apache-2.0 / BSD-3-Clause / ODC-By 1.0 / MIT)
+# All bundled assets are 100% permissive (Apache-2.0 / BSD-3-Clause / MIT)
 # with full upstream LICENSE / LEGAL notices included.
 set -euo pipefail
 
@@ -16,7 +16,6 @@ trap 'rm -rf "$STAGE"' EXIT
 REQUIRED=(
   "vocab_trie.klex"
   "kanji_readings.klex"
-  "knowledge.kgraph"
   "english_freq.tsv"
   "english_bigram.tsv"
 )
@@ -41,15 +40,14 @@ done
 cp -f "$ROOT/LICENSE" "$PACK_DIR/LICENSE"
 cp -f "$ROOT/licenses/Apache-2.0.txt" "$PACK_DIR/licenses/"
 cp -f "$ROOT/licenses/SudachiDict-LEGAL.txt" "$PACK_DIR/licenses/"
-cp -f "$ROOT/licenses/ODC-By-1.0.txt" "$PACK_DIR/licenses/"
 cp -f "$ROOT/licenses/SymSpell-LICENSE.txt" "$PACK_DIR/licenses/"
 
 cat > "$PACK_DIR/NOTICE.txt" <<'EOF'
-Kaeru IME Lexicon & Micro-GraphRAG Asset Pack
-=============================================
+Kaeru IME Lexicon Asset Pack
+============================
 
-This archive contains ONLY permissive-licensed binary lexicons and graph indexes.
-Neural model weights (Kaeru Large / Medium / Small, CC-BY-SA 4.0) are NOT bundled here
+This archive contains ONLY permissive-licensed binary lexicons.
+Neural model weights (Kaeru v2 / kaeru-v2-20m) are NOT bundled here
 and are downloaded separately via download-model.sh / download-model.ps1.
 
 Included Assets & Upstream Licenses:
@@ -62,13 +60,7 @@ Included Assets & Upstream Licenses:
      NEologd / Hatena Keyword / Japan Post / Station / Personal Name attributions).
    - See: licenses/Apache-2.0.txt and licenses/SudachiDict-LEGAL.txt
 
-2. knowledge.kgraph
-   - Co-occurrence Micro-GraphRAG index (KRUGPH01) built offline by
-     tools/build_knowledge_graph.py from FineWeb-2 jpn_Jpan (ODC-By 1.0,
-     HuggingFaceFW/fineweb-2) analyzed with SudachiPy (Apache-2.0).
-   - See: licenses/ODC-By-1.0.txt, licenses/Apache-2.0.txt, licenses/SudachiDict-LEGAL.txt
-
-3. english_freq.tsv, english_bigram.tsv (and optional english_extra_*.tsv, english_typos.tsv)
+2. english_freq.tsv, english_bigram.tsv (and optional english_extra_*.tsv, english_typos.tsv)
    - Compiled from wolfgarbe/SymSpell (MIT License, Copyright (c) 2018 Wolf Garbe).
    - See: licenses/SymSpell-LICENSE.txt
 EOF

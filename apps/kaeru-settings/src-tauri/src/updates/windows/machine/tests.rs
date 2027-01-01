@@ -15,8 +15,8 @@ fn fixture(stage: &Path, channel: Channel, bad: Option<&str>) -> Plan {
         channel,
         id: "machine".into(),
         token: "test".into(),
-        installed: "0.3.0".into(),
-        target: "0.3.1".into(),
+        installed: "0.4.0".into(),
+        target: "0.4.1".into(),
     };
     for (name, version) in [("prior", &plan.installed), ("target", &plan.target)] {
         let dir = stage.join(name);
@@ -29,12 +29,7 @@ fn fixture(stage: &Path, channel: Channel, bad: Option<&str>) -> Plan {
             continue;
         }
         let mut zip = ZipWriter::new(File::create_new(path).unwrap());
-        for file in installer::REQUIRED
-            .iter()
-            .copied()
-            .chain(["llama.dll", "ggml.dll"])
-            .chain(bad)
-        {
+        for file in installer::REQUIRED.iter().copied().chain(bad) {
             zip.start_file(
                 format!("kaeru-ime-windows-x64/{file}"),
                 SimpleFileOptions::default(),
@@ -261,7 +256,7 @@ fn late_settings_failure_reinstalls_prior_files_and_restarts_once() {
                     let mut log = fs::OpenOptions::new().create(true).append(true).open(root.join("starts")).unwrap();
                     writeln!(log, "{} {}", exe.file_name().unwrap().to_str().unwrap(), env::args().skip(1).collect::<Vec<_>>().join(" ")).unwrap();
                 }
-                Some("--kaeru-probe") if version == "0.3.1" => println!("invalid"),
+                Some("--kaeru-probe") if version == "0.4.1" => println!("invalid"),
                 Some("--kaeru-probe" | "--kaeru-version") => println!("{}", version),
                 _ => panic!("Unexpected probe"),
             }
@@ -332,7 +327,7 @@ fn late_settings_failure_reinstalls_prior_files_and_restarts_once() {
     assert!(outcome.unwrap_err().contains("以前の版"));
     assert_eq!(
         fs::read_to_string(root.join("starts")).unwrap(),
-        "kaeru-ime.exe \nkaeru-settings.exe --kaeru-native-restored 0.3.0\n"
+        "kaeru-ime.exe \nkaeru-settings.exe --kaeru-native-restored 0.4.0\n"
     );
     assert_eq!(
         fs::read_to_string(root.join("personal")).unwrap(),
@@ -383,7 +378,7 @@ fn recovery_rejects_substituted_index_plan_or_terminal_record() {
 }
 
 #[test]
-fn windows_zip_accepts_pure_rust_v2_and_rejects_unpaired_llama_dlls() {
+fn windows_zip_accepts_pure_rust_v2_and_rejects_legacy_native_dlls() {
     let make_zip = |dir: &Path, version: &str, extras: &[&str]| {
         let zip_path = dir.join("pkg.zip");
         let mut zip = ZipWriter::new(File::create_new(&zip_path).unwrap());
@@ -400,9 +395,8 @@ fn windows_zip_accepts_pure_rust_v2_and_rejects_unpaired_llama_dlls() {
     };
     for (version, extras, ok) in [
         ("0.4.0", &[][..], true),
-        ("0.3.7", &[][..], false),
-        ("0.4.0", &["llama.dll", "ggml.dll"][..], true),
-        ("0.3.7", &["llama.dll", "ggml.dll"][..], true),
+        ("0.3.9", &[][..], false),
+        ("0.4.0", &["llama.dll", "ggml.dll"][..], false),
         ("0.4.0", &["llama.dll"][..], false),
         ("0.4.0", &["ggml.dll"][..], false),
     ] {

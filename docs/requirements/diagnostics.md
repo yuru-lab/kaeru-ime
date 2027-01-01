@@ -88,5 +88,5 @@ and the tail of the log. Neither ever holds what the person typed
 **Ruled out**
 - The OS log facilities (journald, unified log, Event Log) as the store: G2 (each needs its
   own tool to read, and none is one paste).
-- A self-test inside the settings process (loading `libllama` there): it would not see the
+- A self-test inside the settings process (running the engine in-process there): it would not see the
   launcher, the config the launcher reads, or a binary the OS refuses (G1, G5).

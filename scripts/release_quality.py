@@ -153,6 +153,20 @@ def evaluate(report, baseline):
     return errors
 
 
+def hash_model_dir(model_dir: Path) -> str:
+    """Deterministic SHA-256 over the Pure Rust v2 model directory assets."""
+    digest = hashlib.sha256()
+    for name in ("explorer.k3", "charlm.kclm", "words.klex", "bilingual_spare.klex", "reserve.klex"):
+        path = model_dir / name
+        require(path.is_file(), f"Missing Pure Rust v2 model file {path}. Check --model-dir.")
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -171,10 +185,10 @@ def main():
         require(report["cases_sha256"] == baseline["cases_sha256"],
                 "Case set changed. Re-evaluate the reference before comparing scores.")
         command = args.command[1:]
-        model = command[command.index("--model") + 1] if "--model" in command else os.environ["KAERU_MODEL"]
-        report["model_sha256"] = hashlib.sha256(Path(model).read_bytes()).hexdigest()
+        model_dir = Path(command[command.index("--model-dir") + 1] if "--model-dir" in command else os.environ["KAERU_MODEL_DIR"])
+        report["model_sha256"] = hash_model_dir(model_dir)
         require(report["model_sha256"] == baseline["model_sha256"],
-                f"Unexpected model hash {report['model_sha256']}. Check the installed Kaeru Large model.")
+                f"Unexpected model hash {report['model_sha256']}. Check the installed Kaeru v2 model pack.")
         run_suite(command, load_cases(path), report)
         report["errors"] = evaluate(report, baseline["platforms"][sys.platform])
     except Exception as exc:

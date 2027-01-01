@@ -35,10 +35,9 @@ lengths and durations. What the log records and why is in
   line is checked against the log's line grammar before it is copied, and a line that does
   not match (a hand-edited or corrupt file) is dropped and counted.
 - **The self-test converts a fixed reading** built into `kaeru-ime`, loads no user config
-  beyond what the launcher reads for model and threads, and loads no history; its stderr
-  therefore holds no typed text, and it prints the error text of a failed step there (a
-  refused `libllama` names itself only in the `dlopen` message). The settings app removes
-  `KAERU_TRACE` from its environment.
+  beyond what the launcher reads for model selection, and loads no history; its stderr
+  therefore holds no typed text, and it prints the error text of a failed step there. The
+  settings app removes `KAERU_TRACE` from its environment.
 - **No home path or user name in the diagnostic text.** The self-test's stderr can carry
   paths (`C:\Users\<name>\…`, `/home/<name>/…`). Before copying, the home directory is
   replaced by `~` and the user name by `<user>`, case-insensitively, with `\`, `/` and

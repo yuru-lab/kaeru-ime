@@ -12,7 +12,7 @@ $InstallDir = "C:\ProgramData\KaeruIME"
 $DataHome = Join-Path $env:LOCALAPPDATA "KaeruIME"
 $LexDst = Join-Path $DataHome "lexicon"
 $ModelDir = Join-Path $DataHome "models"
-$ModelDst = Join-Path $ModelDir "kaeru-large-Q5_K_M.gguf"
+$ModelDstDir = Join-Path $ModelDir "kaeru-v2-20m"
 
 # Detect packaged Release ZIP layout vs source repository layout
 $IsReleasePack = Test-Path (Join-Path $Here "kaeru_tsf.dll")
@@ -67,17 +67,10 @@ foreach ($exe in @("kaeru-ime.exe", "kaeru-settings.exe")) {
     Copy-Item -Force (Join-Path $BinDir $exe) $InstallDir
 }
 
-# Copy llama.dll + ggml*.dll
-$LlamaSearchDirs = @($BinDir)
-if (-not $IsReleasePack) {
-    $LlamaSearchDirs += (Join-Path $RepoRoot ".experiments\llama-build-v2\bin\Release")
-}
-foreach ($ldir in $LlamaSearchDirs) {
-    if (Test-Path (Join-Path $ldir "llama.dll")) {
-        Copy-Item -Force (Join-Path $ldir "llama.dll") $InstallDir
-        Copy-Item -Force (Join-Path $ldir "ggml*.dll") $InstallDir
-        break
-    }
+# Remove legacy native inference DLLs left over from pre-v0.4.0 upgrades so Pure Rust v2 stays clean
+foreach ($legacy in @("llama.dll", "ggml*.dll")) {
+    Get-ChildItem -LiteralPath $InstallDir -Filter $legacy -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
 # Copy BSD-3-Clause runtime TSV tables & licenses & helper scripts
@@ -112,7 +105,7 @@ if ($UpdateOnly) {
     return
 }
 
-Write-Host "[3/6] Setting up lexicon & Micro-GraphRAG assets in $LexDst..."
+Write-Host "[3/6] Setting up lexicon assets in $LexDst..."
 New-Item -ItemType Directory -Force -Path $LexDst, $ModelDir | Out-Null
 if (-not (Test-Path (Join-Path $LexDst "vocab_trie.klex"))) {
     # Locate bundled lexicon directory or kaeru-lexicon.zip beside installer
@@ -147,13 +140,14 @@ if (-not (Test-Path (Join-Path $LexDst "vocab_trie.klex"))) {
     }
 }
 
-Write-Host "[4/6] Checking neural conversion model (kaeru-large, CC-BY-SA 4.0)..."
-if (-not (Test-Path $ModelDst)) {
-    $RepoModel = if (-not $IsReleasePack) { Join-Path $RepoRoot "models\kaeru-large-Q5_K_M.gguf" } else { "" }
-    if ($RepoModel -and (Test-Path $RepoModel)) {
-        Copy-Item -Force $RepoModel $ModelDst
+Write-Host "[4/6] Checking Pure Rust v2 neural model pack (kaeru-v2-20m)..."
+if (-not ((Test-Path (Join-Path $ModelDstDir "explorer.k3")) -and (Test-Path (Join-Path $ModelDstDir "charlm.kclm")))) {
+    $RepoModelDir = if (-not $IsReleasePack) { Join-Path $RepoRoot "models\kaeru-v2-20m" } else { "" }
+    if ($RepoModelDir -and (Test-Path (Join-Path $RepoModelDir "explorer.k3")) -and (Test-Path (Join-Path $RepoModelDir "charlm.kclm"))) {
+        New-Item -ItemType Directory -Force -Path $ModelDstDir | Out-Null
+        Copy-Item -Force (Join-Path $RepoModelDir "*") $ModelDstDir
     } elseif (-not $SkipModelDownload -and (Test-Path (Join-Path $InstallDir "download-model.ps1"))) {
-        & (Join-Path $InstallDir "download-model.ps1") -Tier large -Dest $ModelDst
+        & (Join-Path $InstallDir "download-model.ps1") -DestDir $ModelDstDir
     }
 }
 
@@ -192,7 +186,7 @@ if ($IsReleasePack) {
 }
 
 Write-Host "[6/6] Starting Kaeru IME resident engine..."
-if ((Test-Path (Join-Path $LexDst "vocab_trie.klex")) -and (Test-Path $ModelDst)) {
+if (Test-Path (Join-Path $LexDst "vocab_trie.klex")) {
     & (Join-Path $InstallDir "start-kaeru-server.ps1")
 }
 

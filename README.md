@@ -3,7 +3,7 @@
   <h1>Kaeru IME</h1>
   <p>日本語 | <a href="README.en.md">English</a></p>
   <p><strong>オフラインで使える、AI 搭載の日本語入力ソフト</strong></p>
-  <p><a href="#インストール">インストール</a> · <a href="#使い方">使い方</a> · <a href="https://huggingface.co/Yurup/kaeru-models">Hugging Face</a></p>
+  <p><a href="#インストール">インストール</a> · <a href="#使い方">使い方</a> · <a href="https://huggingface.co/Yurup/kaeru-models-v2">Hugging Face</a></p>
 </div>
 
 <p align="center">
@@ -16,7 +16,7 @@
 
 ## インストール
 
-お使いの OS に合う方法を **1つ** 選びます。辞書と標準モデル **Kaeru Large** は自動でインストールされます。
+お使いの OS に合う方法を **1つ** 選びます。辞書と標準モデル **Kaeru v2**（重み約 20 MB／モデルパック ダウンロード約 98 MiB・展開後約 288 MiB）は自動でインストールされます。`v0.3.x` からのアップデート直後は標準辞書モードで起動し、設定アプリの「入力と変換 → モデルをダウンロード」から 1 クリックで導入できます。
 
 | OS | 対応環境 | インストール後の切り替え |
 | --- | --- | --- |
@@ -104,17 +104,11 @@ sudo apt install ./kaeru-ime.deb
 
 ## AI モデル
 
-| モデル | ファイルサイズ | 選び方 |
-| --- | ---: | --- |
-| **Kaeru Large**（標準） | 67.3 MiB | 長文や日英混在の文章で精度を重視 |
-| **Kaeru Medium** | 39.3 MiB | 変換精度と速度のバランスを重視 |
-| **Kaeru Small** | 21.2 MiB | 変換の速さと省メモリを重視 |
+| モデル | 重みサイズ | 配布パック（展開後） | 特徴 |
+| --- | ---: | ---: | --- |
+| **Kaeru v2（`kaeru-v2-20m`）** | 19.9 MiB | 約 98.1 MiB（約 288 MiB） | Pure Rust 推論（Explorer 1.5 MiB + Dual-Mode CharLM 18.4 MiB + 読取専用補助辞書）。外部 C++ ランタイム不要で長文・文脈変換・日英混在を高精度かつ省メモリで実行 |
 
-**モデルの切り替え**
-
-1. [Hugging Face][models] から追加モデル（CC BY-SA 4.0）をダウンロードします。
-2. 設定の「入力と変換 → 優先するモデル」でモデルを選びます。
-3. 変換エンジンを再起動します。
+AI 変換のオン／オフは設定の「入力と変換 → AIで変換候補を並べ替える」から再起動なしで切り替えられます。モデルパックが未導入の場合は、設定アプリの「モデルをダウンロード」または `./kaeru.sh model`（Windows は `.\kaeru.ps1 model`）で [Hugging Face][models] から取得できます。
 
 [ベンチマーク](docs/BENCHMARKS.md) · [開発資料](docs/README.md) · [ライセンス（BSD-3-Clause）](LICENSE) · [第三者ライセンス](THIRD_PARTY_NOTICES.md)
 
@@ -122,4 +116,4 @@ sudo apt install ./kaeru-ime.deb
 [mac]: https://github.com/yuru-lab/kaeru-ime/releases/latest/download/kaeru-ime-macos-arm64.tar.gz
 [win]: https://github.com/yuru-lab/kaeru-ime/releases/latest/download/kaeru-ime-windows-x64.zip
 [linux]: https://github.com/yuru-lab/kaeru-ime/releases/latest/download/kaeru-ime-linux-x64.tar.gz
-[models]: https://huggingface.co/Yurup/kaeru-models
+[models]: https://huggingface.co/Yurup/kaeru-models-v2

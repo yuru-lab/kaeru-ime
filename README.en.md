@@ -3,7 +3,7 @@
   <h1>Kaeru IME</h1>
   <p><a href="README.md">日本語</a> | English</p>
   <p><strong>AI-powered Japanese input that works offline</strong></p>
-  <p><a href="#installation">Installation</a> · <a href="#try-it">Try it</a> · <a href="https://huggingface.co/Yurup/kaeru-models">Hugging Face</a></p>
+  <p><a href="#installation">Installation</a> · <a href="#try-it">Try it</a> · <a href="https://huggingface.co/Yurup/kaeru-models-v2">Hugging Face</a></p>
 </div>
 
 <p align="center">
@@ -16,7 +16,7 @@
 
 ## Installation
 
-Choose **one** method for your OS. The installer sets up the dictionary and **Kaeru Large**.
+Choose **one** method for your OS. The installer sets up the dictionary and **Kaeru v2** (~20 MB weights; ~98 MiB compressed / ~288 MiB unpacked pack including read-only lexicons). Upgrading from `v0.3.x` starts cleanly in lexical mode and offers a one-click **モデルをダウンロード** button in Kaeru Settings.
 
 | OS | System | Switch input |
 | --- | --- | --- |
@@ -102,19 +102,13 @@ By default, Kaeru Settings checks GitHub once on launch for a stable release. Un
 
 When a new version is available, select **アップデート**. For recovery, the first upgrade can send the installed version to GitHub and download up to two versions.
 
-## AI models
+## AI model
 
-| Model | File size | Best for |
-| --- | ---: | --- |
-| **Kaeru Large** (default) | 67.3 MiB | Accuracy in long sentences and mixed Japanese and English text |
-| **Kaeru Medium** | 39.3 MiB | A balance of accuracy and speed |
-| **Kaeru Small** | 21.2 MiB | Fast conversion and low memory use |
+| Model | Weight size | Pack download (unpacked) | Highlights |
+| --- | ---: | ---: | --- |
+| **Kaeru v2 (`kaeru-v2-20m`)** | 19.9 MiB | ~98.1 MiB (~288 MiB) | Pure Rust inference (Explorer 1.5 MiB + Dual-Mode CharLM 18.4 MiB + read-only auxiliary lexicons) with zero C++ runtime dependencies, fast startup, and low memory usage |
 
-**Switch models**
-
-1. Download an additional model from [Hugging Face][models] (CC BY-SA 4.0).
-2. In Kaeru Settings, select the model under **入力と変換 → 優先するモデル**.
-3. Restart the conversion engine.
+You can toggle AI conversion on or off live under **入力と変換 → AIで変換候補を並べ替える** without restarting the engine. If the model pack is missing, download it from Kaeru Settings or run `./kaeru.sh model` (`.\kaeru.ps1 model` on Windows) to fetch it from [Hugging Face][models].
 
 [Benchmarks](docs/BENCHMARKS.md) · [Developer docs](docs/README.md) · [License (BSD-3-Clause)](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
@@ -122,4 +116,4 @@ When a new version is available, select **アップデート**. For recovery, th
 [mac]: https://github.com/yuru-lab/kaeru-ime/releases/latest/download/kaeru-ime-macos-arm64.tar.gz
 [win]: https://github.com/yuru-lab/kaeru-ime/releases/latest/download/kaeru-ime-windows-x64.zip
 [linux]: https://github.com/yuru-lab/kaeru-ime/releases/latest/download/kaeru-ime-linux-x64.tar.gz
-[models]: https://huggingface.co/Yurup/kaeru-models
+[models]: https://huggingface.co/Yurup/kaeru-models-v2

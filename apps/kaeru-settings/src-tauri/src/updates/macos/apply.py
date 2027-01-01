@@ -153,19 +153,13 @@ def probe_command(ime, home, version):
     engine = ime / "Contents/MacOS/kaeru-ime"
     lexicon = ime / "Contents/Resources/lexicon"
     frameworks = ime / "Contents/Frameworks"
-    libllama = frameworks / "libllama.dylib"
     models = home / "Library/Application Support/kaeru-ime/models"
-    if libllama.is_symlink() or libllama.exists():
-        return [
-            engine, "ibus-stdio", "--llama-dylib", libllama,
-            "--model", models / "kaeru-large-Q5_K_M.gguf",
-            "--lexicon-dir", lexicon,
-        ], False
     require(is_v2_version(version),
-            "Missing libllama.dylib in legacy update bundle.")
+            "Unsupported pre-v0.4.0 update bundle.")
     require(not (frameworks.is_dir() and any(
-        p.name.startswith("libggml") and p.name.endswith(".dylib") for p in frameworks.iterdir()
-    )), "Found libggml without libllama.dylib in update bundle.")
+        (p.name.startswith("libllama") or p.name.startswith("libggml")) and p.name.endswith(".dylib")
+        for p in frameworks.iterdir()
+    )), "Found legacy native inference dylib in Pure Rust v2 update bundle.")
     require(has_klex_magic(lexicon / "vocab_trie.klex"),
             "Missing or invalid packaged lexicon in Pure Rust update bundle.")
     v2_dir = models / "kaeru-v2-20m"

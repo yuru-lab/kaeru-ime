@@ -1,6 +1,20 @@
-# Kaeru IME Benchmarks (`kaeru-large` / `kaeru-medium` / `kaeru-small`)
+# Kaeru IME Benchmarks
 
-Kaeru uses the Qwen3 architecture with a 14,336-token Japanese and English ByteLevel BPE vocabulary (including all 6,355 JIS Level 1 and 2 kanji as individual tokens), no initial BOS token, and `U+EE00`–`U+EE0F` control tokens. [GGUF releases](https://huggingface.co/Yurup/kaeru-models) provide `F16` (unquantized), `Q8_0`, `Q5_K_M`, and `Q4_K_M`.
+## Current: v0.4.0 Pure Rust v2 (`kaeru-v2-20m`)
+
+Starting with **v0.4.0**, Kaeru IME uses the 100% Pure Rust v2 engine (`explorer.k3` 1.47 MiB + `charlm.kclm` 18.39 MiB + read-only `.klex` lexicons, zero `llama.cpp`/GGUF dependencies). Measured on Linux x86_64 (Intel Core i5-12600, single-threaded SIMD):
+
+- **Release Quality Gate (100 cases, `scripts/release_quality.py`)**: Total **86.2** (+9.0 pt vs v0.3.6 `77.2`) — `daily=100.0`, `business=100.0`, `homophone=100.0`, `long=87.0`, `typo=41.0`, `tech=100.0`, `mixed=68.0`, `prediction=66.0`; `key_p95_ms=0.05 ms`, `short_p95_ms=180.8 ms`.
+- **AJIMEE v1 (200 cases, `neural_engine_tests --ignored --release`)**: Pinch-Point Beam **172/200 (86.00%, p50=60.6 ms)**, Fast **167/200 (83.50%, p50=40.0 ms)**, mid-flight cancel **0.12 ms**, cold open **49.6 ms**, reload **23.0 ms**.
+- **Startup & Memory (`kaeru-ime` release)**: cold startup **66.3 ms**, hot `RssAnon` **58.0 MiB**.
+
+---
+
+## Historical: v0.3 GGUF / `llama.cpp` Archive (`kaeru-large` / `kaeru-medium` / `kaeru-small`)
+
+> **Historical archive (v0.1–v0.3.6)**: The GGUF / `llama.cpp` sections below document the retired v0.3 Qwen3 backend kept for longitudinal comparison.
+
+Kaeru v0.3 used the Qwen3 architecture with a 14,336-token Japanese and English ByteLevel BPE vocabulary (including all 6,355 JIS Level 1 and 2 kanji as individual tokens), no initial BOS token, and `U+EE00`–`U+EE0F` control tokens. [GGUF releases](https://huggingface.co/Yurup/kaeru-models) provided `F16` (unquantized), `Q8_0`, `Q5_K_M`, and `Q4_K_M`.
 
 Each model is evaluated independently without an external reranker. Section 1 evaluates unquantized BF16 models on GPU without lexicon assistance. Section 2 evaluates GGUF models on an Intel Core i5-12600 (6 cores / 12 threads), except where publisher results are cited.
 

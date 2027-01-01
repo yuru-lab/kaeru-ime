@@ -1,77 +1,36 @@
 //! Automated Kanji-presence, homophone-coverage, and anti-garbage candidate quality regression tests.
 //!
-//! Automatically runs against the real unified flagship model (`zenz-v3.2-small`, SudachiDict `.klex`,
-//! and Micro-GraphRAG `.kgraph`) when local assets exist, catching regressions where Kanji candidates
-//! disappear, major homophones vanish, or typo expansion pollutes clean sentences.
+//! Runs against the Pure Rust v2 engine (`explorer.k3` + `charlm.kclm` + mmap `.klex` lexicons)
+//! when `KAERU_NEURAL_MODEL_DIR` and `KAERU_NEURAL_LEXICON_DIR` are set.
 use kaeru_engine::{
-    ConversionEngine, ConvertRequest, DecoderMode, EngineConfig, EnglishAssist,
-    KanjiReadingsTable, KnowledgeGraph, LlamaConfig, LlamaRuntime, PersonalIndex, PromptFormat,
-    VocabTrie,
+    ConversionEngine, ConvertRequest, EngineConfig, EnglishAssist, KanjiReadingsTable,
+    NeuralAssets, NeuralEngine, NeuralLexicons, PersonalIndex, VocabTrie,
 };
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 fn has_kanji(s: &str) -> bool {
     s.chars()
         .any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'))
 }
 
-fn load_flagship_engine() -> Option<ConversionEngine<VocabTrie>> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dylib_candidates: &[&str] = if cfg!(windows) {
-        &[
-            ".experiments/llama-build-v2/bin/Release/llama.dll",
-            ".experiments/llama-build-v2/bin/llama.dll",
-        ]
-    } else if cfg!(target_os = "macos") {
-        &[".experiments/llama-build-v2/bin/libllama.dylib"]
-    } else {
-        &[".experiments/llama-build-v2/bin/libllama.so"]
-    };
-    let dylib = dylib_candidates
-        .iter()
-        .map(|rel| root.join(rel))
-        .find(|p| p.is_file())?;
-    let model = root.join(".experiments/v2-assets/models/zenz-v3.2-small-gguf/ggml-model-Q5_K_M.gguf");
-    let lex_dir = root.join(".experiments/v2-assets/lexicon");
-    if !model.is_file()
-        || !lex_dir.join("kanji_readings.klex").is_file()
-        || !lex_dir.join("vocab_trie.klex").is_file()
-    {
-        return None;
-    }
+fn load_flagship_engine() -> Option<ConversionEngine> {
+    let model_dir = std::env::var_os("KAERU_NEURAL_MODEL_DIR").map(PathBuf::from)?;
+    let lex_dir = std::env::var_os("KAERU_NEURAL_LEXICON_DIR").map(PathBuf::from)?;
+    let assets = NeuralAssets::from_dir(&model_dir);
+    let neural = NeuralEngine::open(&assets).ok()?;
     let kanji = KanjiReadingsTable::open(&lex_dir.join("kanji_readings.klex")).ok()?;
     let vocab = VocabTrie::open(&lex_dir.join("vocab_trie.klex")).ok()?;
-    let llama = LlamaRuntime::load(
-        &dylib,
-        &model,
-        LlamaConfig {
-            n_ctx: 512,
-            n_batch: 192,
-            n_seq_max: 6,
-            n_threads: 4,
-            n_gpu_layers: 0,
-            gpt2_pretokenizer_compat: true,
-        },
-    )
-    .ok()?;
+    let lexicons = Arc::new(NeuralLexicons::open(&lex_dir, Some(&model_dir)).ok()?);
     let mut engine = ConversionEngine::new(
-        llama,
+        neural,
+        assets,
+        lexicons,
         kanji,
         vocab,
         PersonalIndex::new(200),
-        EngineConfig {
-            mode: DecoderMode::ReadingCursorBeam,
-            prompt_format: PromptFormat::ZenzV3,
-            beam_width: 1,
-            ..EngineConfig::default()
-        },
+        EngineConfig::default(),
     );
-    let gpath = lex_dir.join("knowledge.kgraph");
-    if gpath.is_file() {
-        if let Ok(g) = KnowledgeGraph::open(&gpath) {
-            engine = engine.with_graph(g);
-        }
-    }
     if let Ok(eng) = EnglishAssist::load_from_dir(&lex_dir) {
         engine = engine.with_english(eng);
     }
@@ -84,7 +43,7 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
         return;
     };
 
-    let conv = |e: &mut ConversionEngine<VocabTrie>, ctx: &str, reading: &str| -> Vec<String> {
+    let conv = |e: &mut ConversionEngine, ctx: &str, reading: &str| -> Vec<String> {
         e.convert(&ConvertRequest {
             reading: reading.to_string(),
             left_context: ctx.to_string(),
@@ -101,7 +60,7 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
         .collect()
     };
 
-    let conv_raw = |e: &mut ConversionEngine<VocabTrie>, reading: &str, raw: &str| -> Vec<String> {
+    let conv_raw = |e: &mut ConversionEngine, reading: &str, raw: &str| -> Vec<String> {
         e.convert(&ConvertRequest {
             reading: reading.to_string(),
             left_context: String::new(),
@@ -467,5 +426,60 @@ fn kanji_candidates_homophones_and_clean_typo_guard_regression() {
     assert!(
         c_phrase.iter().any(|x| x == "スペースを2回") && c_phrase.len() >= 6,
         "`すぺーすをにかい` must offer `スペースを2回` and rich candidates, got {c_phrase:?}"
+    );
+
+    // 11. High-cost bare 1-kanji verb stems and symbols must never hijack standalone word Rank #1-#2
+    let c_kaeru = conv(&mut eng, "", "かえる");
+    assert_ne!(
+        c_kaeru[0], "入",
+        "`かえる` must NOT be hijacked by high-cost bare kanji `入`, got {c_kaeru:?}"
+    );
+    assert!(
+        c_kaeru.iter().take(4).any(|x| x == "変える" || x == "帰る" || x == "返る"),
+        "`かえる` must offer everyday verbs in Top-4, got {c_kaeru:?}"
+    );
+    let c_utsu = conv(&mut eng, "", "うつ");
+    assert_ne!(
+        c_utsu[0], "映",
+        "`うつ` must NOT be hijacked by bare verb stem `映`, got {c_utsu:?}"
+    );
+    assert!(
+        c_utsu.iter().take(8).any(|x| x == "打つ") && c_utsu.iter().take(8).any(|x| x == "鬱"),
+        "`うつ` must offer both `打つ` and `鬱` in Top-8, got {c_utsu:?}"
+    );
+    let c_taishou = conv(&mut eng, "", "たいしょう");
+    assert!(
+        c_taishou.iter().take(3).all(|x| x != "㍽"),
+        "`たいしょう` must rank everyday homophones ahead of compatibility symbol `㍽`, got {c_taishou:?}"
+    );
+
+    // 12. Joyo 3+ kana single-kanji & 4-kana Itaiji variants must remain reachable in standalone lookup
+    let conv_wide = |e: &mut ConversionEngine, reading: &str| -> Vec<String> {
+        e.convert(&ConvertRequest {
+            reading: reading.to_string(),
+            left_context: String::new(),
+            raw_ascii: String::new(),
+            private: false,
+            max_candidates: 64,
+            budget_ms: 5000,
+            allow_typos: false,
+        })
+        .expect("convert ok")
+        .candidates
+        .into_iter()
+        .map(|c| c.text)
+        .collect()
+    };
+    let c_shou = conv_wide(&mut eng, "しょう");
+    for must in ["小", "正", "生", "勝"] {
+        assert!(
+            c_shou.iter().any(|x| x == must),
+            "`しょう` must retain Joyo single kanji `{must}`, got {c_shou:?}"
+        );
+    }
+    let c_watanabe = conv_wide(&mut eng, "わたなべ");
+    assert!(
+        c_watanabe.iter().any(|x| x == "邊"),
+        "`わたなべ` must retain 4-kana Itaiji variant `邊`, got {c_watanabe:?}"
     );
 }

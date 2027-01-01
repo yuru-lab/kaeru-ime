@@ -3,7 +3,7 @@ import Foundation
 // Live end-to-end verification of Swift `KaeruBridge` <-> Rust `kaeru-ime ibus-stdio` on macOS.
 // Usage:
 //   swiftc -O platforms/macos/KaeruIME/KaeruBridge.swift platforms/macos/test_macos_bridge.swift -o /tmp/test_macos_bridge
-//   KAERU_MODEL=models/kaeru-large-Q5_K_M.gguf /tmp/test_macos_bridge platforms/macos/kaeru-macos-engine.sh
+//   KAERU_MODEL_DIR=models/kaeru-v2-20m /tmp/test_macos_bridge platforms/macos/kaeru-macos-engine.sh
 
 @main
 struct TestMacOSBridge {

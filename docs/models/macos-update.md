@@ -7,8 +7,9 @@ files alone. The installed launcher prefers the packaged lexicon and library,
 keeping the Application Support copies intact. For a manual installation,
 quit Settings and finish input first. Log out and back in to load the new
 processes. Both update paths require a pinned publisher key, a
-signed release, Python 3, the packaged lexicon and framework, the local
-large Q5_K_M model and the matching lease file and installation receipt.
+signed release, Python 3, the packaged lexicon, and the matching lease file
+and installation receipt (plus `models/kaeru-v2-20m` for neural probe, or
+lexical bridge probe before `kaeru-v2-20m` is downloaded).
 An ineligible installation keeps the official release link.
 
 ## State and work
@@ -105,7 +106,7 @@ that channel. The channel cannot change during recovery.
 | Preparing | Both signed packages verified | Acquire installer lock. Compare installed files with the prior archive, check both versions, signatures and Keychain requirements and probe the old installation. Keep both signed inputs under the private recovery directory. |
 | Preparing | Any error | Leave the installed pair alone. Discard only this invocation's staging. |
 | Waiting | Pending record published | Exclude new Settings and IMK starts. Wait up to 20 seconds for the exclusive lease. On timeout remove pending and reopen IMK. |
-| Applying | Final package checks pass | Rename both bundles, keeping originals beside their destinations. Probe the installed target with isolated profiles (using `--llama-dylib` when `Contents/Frameworks/libllama.dylib` is present; for `0.4.0+` Pure Rust v2 targets with no `libllama.dylib` or `libggml*.dylib`, verifying the `KRUVOC01` header on `vocab_trie.klex` — without validating full lexicon contents — plus `--model-dir` when `models/kaeru-v2-20m/{explorer.k3,charlm.kclm}` exists or `--lexical-only` before the new model is downloaded). |
+| Applying | Final package checks pass | Rename both bundles, keeping originals beside their destinations. Probe the installed target with isolated profiles (requiring `0.4.0+` with no legacy native inference dylibs in `Contents/Frameworks`, verifying the `KRUVOC01` header on `vocab_trie.klex` — without validating full lexicon contents — plus `--model-dir` when `models/kaeru-v2-20m/{explorer.k3,charlm.kclm}` exists or `--lexical-only` before the new model is downloaded). |
 | Checking | Version, launch and neural (or pre-download lexical) checks pass | Publish the new receipt, then release the gate. Request launch of the input method. Wait for a fresh challenge response from the expected bundle version after IMK and engine startup (`0.4.0+` must still answer this handshake within 45 seconds before the new model is downloaded; Homebrew upgrades also require `kaeru-ime.rb.in` to keep the same template structure). On timeout keep the old Settings view blocked for repair. Otherwise relaunch Settings. |
 | Applying or Checking | Error before receipt publication | Restore both prior bundles. Recheck the original signed bytes and probe again. Release the gate and reopen IMK only on success. |
 | Restoring | Restoration or verification failed | Repair. Keep both staging directories, pending marker and recovery files. |

@@ -83,13 +83,12 @@ pub(super) fn unpack(source: &Path, dest: &Path, version: &str) -> io::Result<()
         }
         out.sync_all()?;
     }
-    let has_llama = names.contains("llama.dll");
-    let has_ggml = names
-        .iter()
-        .any(|n| n.starts_with("ggml") && n.ends_with(".dll") && !n.contains('/'));
+    let has_legacy_native = names.iter().any(|n| {
+        !n.contains('/') && (n == "llama.dll" || (n.starts_with("ggml") && n.ends_with(".dll")))
+    });
     if !REQUIRED.iter().all(|file| dest.join(file).is_file())
-        || has_llama != has_ggml
-        || (!has_llama && !super::is_v2_target(version))
+        || has_legacy_native
+        || !super::is_v2_target(version)
         || dest.join("version.txt").metadata()?.len() > 64
         || fs::read_to_string(dest.join("version.txt"))?.trim() != version
     {

@@ -494,27 +494,26 @@ fn selected_segment_repair_is_not_an_exact_learning_pair() {
 #[cfg(target_os = "linux")]
 #[test]
 fn prepared_space_does_not_wait_for_completion_model() {
-    use kaeru_engine::{KanjiReadingsTable, LlamaConfig, LlamaRuntime, PersonalIndex, VocabTrie};
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let model = root.join("models/kaeru-large-Q5_K_M.gguf");
-    let lib = root.join(".experiments/llama-build-v2/bin/libllama.so");
-    let lex = root.join(".experiments/v2-assets/lexicon");
-    if !model.is_file() || !lib.is_file() || !lex.is_dir() {
+    use kaeru_engine::{
+        ConversionEngine, KanjiReadingsTable, NeuralAssets, NeuralEngine, NeuralLexicons,
+        PersonalIndex, VocabTrie,
+    };
+    let (Some(model_dir), Some(lex)) = (
+        std::env::var_os("KAERU_NEURAL_MODEL_DIR").map(std::path::PathBuf::from),
+        std::env::var_os("KAERU_NEURAL_LEXICON_DIR").map(std::path::PathBuf::from),
+    ) else {
         eprintln!(
-            "skipped prepared conversion test: install Kaeru Large, libllama and the lexicon"
+            "skipped prepared conversion test: set KAERU_NEURAL_MODEL_DIR and KAERU_NEURAL_LEXICON_DIR"
         );
         return;
-    }
-    let engine = NeuralEngine::new(
-        LlamaRuntime::load(
-            &lib,
-            &model,
-            LlamaConfig {
-                gpt2_pretokenizer_compat: true,
-                ..Default::default()
-            },
-        )
-        .unwrap(),
+    };
+    let assets = NeuralAssets::from_dir(&model_dir);
+    let neural = NeuralEngine::open(&assets).unwrap();
+    let lexicons = Arc::new(NeuralLexicons::open(&lex, Some(&model_dir)).unwrap());
+    let engine = ConversionEngine::new(
+        neural,
+        assets,
+        lexicons,
         KanjiReadingsTable::open(&lex.join("kanji_readings.klex")).unwrap(),
         VocabTrie::open(&lex.join("vocab_trie.klex")).unwrap(),
         PersonalIndex::new(100),
@@ -534,9 +533,9 @@ fn prepared_space_does_not_wait_for_completion_model() {
         Arc::default(),
         Default::default(),
     )(
-        Instant::now() + Duration::from_secs(3),
+        Instant::now()
+            + Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 3 }),
         Arc::default(),
-        None,
         Delivery {
             repairs: &mut Vec::new(),
             full,
@@ -815,4 +814,272 @@ fn only_the_original_reading_can_select_a_registration() {
         }
         session.cancel();
     }
+}
+
+#[test]
+fn live_toggle_none_disables_resident_and_serves_lexical_fallback() {
+    use kaeru_engine::{
+        ConversionEngine, KanjiReadingsTable, NeuralAssets, NeuralEngine, NeuralLexicons,
+        PersonalIndex, ResidentState, VocabTrie,
+    };
+    let (Some(model_dir), Some(lex)) = (
+        std::env::var_os("KAERU_NEURAL_MODEL_DIR").map(std::path::PathBuf::from),
+        std::env::var_os("KAERU_NEURAL_LEXICON_DIR").map(std::path::PathBuf::from),
+    ) else {
+        eprintln!(
+            "skipped live toggle test: set KAERU_NEURAL_MODEL_DIR and KAERU_NEURAL_LEXICON_DIR"
+        );
+        return;
+    };
+    let assets = NeuralAssets::from_dir(&model_dir);
+    let neural = NeuralEngine::open(&assets).unwrap();
+    let lexicons = Arc::new(NeuralLexicons::open(&lex, Some(&model_dir)).unwrap());
+    let engine = ConversionEngine::new(
+        neural,
+        assets,
+        lexicons,
+        KanjiReadingsTable::open(&lex.join("kanji_readings.klex")).unwrap(),
+        VocabTrie::open(&lex.join("vocab_trie.klex")).unwrap(),
+        PersonalIndex::new(100),
+        Default::default(),
+    );
+    let mut session = Session::new(Engine::new(
+        crate::dictionary::Dictionary::demo(),
+        None,
+        Duration::from_secs(1),
+    ))
+    .with_v2_engine(engine);
+
+    // 1. Live disable via active_model = "none" drops neural weights immediately.
+    let mut cfg = crate::config::UserConfig {
+        active_model: "none".into(),
+        ..Default::default()
+    };
+    session.apply_user_config(&cfg);
+    assert_eq!(
+        session.v2.as_ref().unwrap().lock().state(),
+        ResidentState::Disabled
+    );
+
+    // 2. Conversion still succeeds via SudachiDict lexical fallback (no error!).
+    let snap = session
+        .submit_inner_options(
+            Request {
+                reading: "かんじ".into(),
+                context: String::new(),
+                kind: InputKind::Normal,
+                private: false,
+            },
+            "kanji",
+            false,
+            true,
+            None,
+        )
+        .expect("Disabled ResidentEngine must serve lexical fallback");
+    let cands = snap["candidates"].as_array().unwrap();
+    assert!(!cands.is_empty(), "lexical fallback returned no candidates");
+    assert!(
+        cands.iter().any(|c| c["text"] == "漢字"),
+        "lexical fallback missing 漢字: {cands:?}"
+    );
+    session.cancel();
+
+    // 3. Re-enabling returns to Dormant and loads on next conversion.
+    cfg.active_model = "kaeru_v2_20m".into();
+    cfg.ai_rerank_enabled = true;
+    session.apply_user_config(&cfg);
+    assert_eq!(
+        session.v2.as_ref().unwrap().lock().state(),
+        ResidentState::Dormant
+    );
+    let snap2 = session
+        .submit_inner_options(
+            Request {
+                reading: "かんじ".into(),
+                context: String::new(),
+                kind: InputKind::Normal,
+                private: false,
+            },
+            "kanji",
+            false,
+            true,
+            None,
+        )
+        .expect("re-enabled ResidentEngine must convert");
+    assert_eq!(
+        session.v2.as_ref().unwrap().lock().state(),
+        ResidentState::Loaded
+    );
+    assert!(snap2["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["text"] == "漢字"));
+    session.cancel();
+}
+
+#[test]
+fn explicit_correction_ring_records_and_isolates_private() {
+    use kaeru_engine::{
+        decoder::ResidentEngine, KanjiReadingsTable, LexicalPredictor, PersonalIndex,
+        TankanjiIndex, VocabTrie,
+    };
+    let Some(lex) = std::env::var_os("KAERU_NEURAL_LEXICON_DIR").map(std::path::PathBuf::from)
+    else {
+        eprintln!("skipped explicit correction test: set KAERU_NEURAL_LEXICON_DIR");
+        return;
+    };
+    let kanji = KanjiReadingsTable::open(&lex.join("kanji_readings.klex")).unwrap();
+    let vocab = VocabTrie::open(&lex.join("vocab_trie.klex")).unwrap();
+    let tankanji = Arc::new(TankanjiIndex::from_kanji_table(&kanji));
+    let lexical = Arc::new(
+        LexicalPredictor::new(kanji, vocab, None).with_personal(PersonalIndex::new(100)),
+    );
+    let resident = ResidentEngine::new_disabled(None, None, tankanji, lexical, Default::default());
+    let mut session = Session::new(Engine::new(
+        crate::dictionary::Dictionary::demo(),
+        None,
+        Duration::from_secs(1),
+    ))
+    .with_v2_resident(resident);
+
+    // When learning is disabled (e.g. Private mode), explicit corrections are not recorded.
+    session.record_explicit_correction("いがい", "遺骸");
+    assert!(session
+        .v2
+        .as_ref()
+        .unwrap()
+        .lexical
+        .personal()
+        .explicit_corrections(8)
+        .is_empty());
+
+    // When learning is enabled, explicit corrections are recorded into the bounded ring.
+    session.engine.set_learning(true);
+    session.record_explicit_correction("いがい", "遺骸");
+    let snap_ring = session
+        .v2
+        .as_ref()
+        .unwrap()
+        .lexical
+        .personal()
+        .explicit_corrections(8);
+    assert_eq!(snap_ring, vec![("いがい".to_string(), "遺骸".to_string())]);
+
+    // Staged delivery confirmation (macOS/Windows): unconfirmed, rejected, or revoked
+    // commits must NEVER leak explicit corrections into PersonalIndex.
+    let revoked_reject = crate::learning::Revocation::default();
+    session.stage_learning(revoked_reject);
+    session.learn(
+        &Request {
+            reading: "かなえ".into(),
+            context: String::new(),
+            kind: InputKind::Normal,
+            private: false,
+        },
+        "佳苗",
+        &[],
+    );
+    session.record_explicit_correction("かなえ", "佳苗");
+    assert!(
+        !session
+            .v2
+            .as_ref()
+            .unwrap()
+            .lexical
+            .personal()
+            .explicit_corrections(8)
+            .iter()
+            .any(|(r, _)| r == "かなえ"),
+        "staged explicit correction must not appear before finish_learning(true)"
+    );
+    session.finish_learning(false);
+    assert!(
+        !session
+            .v2
+            .as_ref()
+            .unwrap()
+            .lexical
+            .personal()
+            .explicit_corrections(8)
+            .iter()
+            .any(|(r, _)| r == "かなえ"),
+        "rejected delivery must discard staged explicit correction"
+    );
+
+    // Revoked delivery also discards staged explicit correction even if applied=true.
+    let revoked_flag = crate::learning::Revocation::default();
+    session.stage_learning(Arc::clone(&revoked_flag));
+    session.learn(
+        &Request {
+            reading: "かなえ".into(),
+            context: String::new(),
+            kind: InputKind::Normal,
+            private: false,
+        },
+        "佳苗",
+        &[],
+    );
+    session.record_explicit_correction("かなえ", "佳苗");
+    revoked_flag.store(true, std::sync::atomic::Ordering::Release);
+    session.finish_learning(true);
+    assert!(
+        !session
+            .v2
+            .as_ref()
+            .unwrap()
+            .lexical
+            .personal()
+            .explicit_corrections(8)
+            .iter()
+            .any(|(r, _)| r == "かなえ"),
+        "revoked delivery must discard staged explicit correction"
+    );
+
+    // Confirmed non-revoked delivery records the staged explicit correction.
+    let ok_flag = crate::learning::Revocation::default();
+    session.stage_learning(ok_flag);
+    session.learn(
+        &Request {
+            reading: "かなえ".into(),
+            context: String::new(),
+            kind: InputKind::Normal,
+            private: false,
+        },
+        "佳苗",
+        &[],
+    );
+    session.record_explicit_correction("かなえ", "佳苗");
+    session.finish_learning(true);
+    assert!(session
+        .v2
+        .as_ref()
+        .unwrap()
+        .lexical
+        .personal()
+        .explicit_corrections(8)
+        .iter()
+        .any(|(r, s)| r == "かなえ" && s == "佳苗"));
+
+    // Disabled resident with None assets + None lexicons still serves lexical fallback cleanly.
+    let res = session
+        .submit_inner_options(
+            Request {
+                reading: "とうきょう".into(),
+                context: String::new(),
+                kind: InputKind::Normal,
+                private: true,
+            },
+            "toukyou",
+            false,
+            true,
+            None,
+        )
+        .expect("Disabled resident with no neural assets must still convert lexically");
+    assert!(res["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["text"] == "東京"));
+    session.cancel();
 }

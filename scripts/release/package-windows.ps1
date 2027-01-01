@@ -1,16 +1,12 @@
 # Package Windows x64 release archive (`dist\kaeru-ime-windows-x64.zip`).
-# Bundles ONLY permissive-licensed binaries (`kaeru-ime.exe`, `kaeru_tsf.dll`, `kaeru-settings.exe`,
-# `llama.dll` + `ggml*.dll`), `data\*.tsv`, one-click Install/Uninstall BATs, setup scripts, and licenses.
+# Bundles ONLY permissive-licensed Pure Rust binaries (`kaeru-ime.exe`, `kaeru_tsf.dll`,
+# `kaeru-settings.exe`), `data\*.tsv`, one-click Install/Uninstall BATs, setup scripts, and licenses.
 param(
-    [string]$LlamaDir = "",
     [string]$LexDir = ""
 )
 $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-if ([string]::IsNullOrEmpty($LlamaDir)) {
-    $LlamaDir = if ($env:KAERU_LLAMA_DIR) { $env:KAERU_LLAMA_DIR } else { Join-Path $Root ".experiments\llama-build-v2\bin\Release" }
-}
 if ([string]::IsNullOrEmpty($LexDir)) {
     $LexDir = if ($env:KAERU_LEXICON_DIR) { $env:KAERU_LEXICON_DIR } else { Join-Path $Root ".experiments\v2-assets\lexicon" }
 }
@@ -24,8 +20,6 @@ New-Item -ItemType Directory -Force -Path $Stage, (Join-Path $Stage "data"), (Jo
 Copy-Item -Force (Join-Path $Root "target\release\kaeru-ime.exe") $Stage
 Copy-Item -Force (Join-Path $Root "platforms\windows\kaeru-tsf\target\release\kaeru_tsf.dll") $Stage
 Copy-Item -Force (Join-Path $Root "target\release\kaeru-settings.exe") $Stage
-Copy-Item -Force (Join-Path $LlamaDir "llama.dll") $Stage
-Copy-Item -Force (Join-Path $LlamaDir "ggml*.dll") $Stage
 
 Copy-Item -Force (Join-Path $Root "data\symbols.tsv") (Join-Path $Stage "data")
 Copy-Item -Force (Join-Path $Root "data\itaiji_variants.tsv") (Join-Path $Stage "data")
@@ -33,7 +27,7 @@ Copy-Item -Force (Join-Path $Root "data\extra_dict.tsv") (Join-Path $Stage "data
 
 if (Test-Path (Join-Path $LexDir "vocab_trie.klex")) {
     New-Item -ItemType Directory -Force -Path (Join-Path $Stage "lexicon") | Out-Null
-    foreach ($f in @("vocab_trie.klex", "kanji_readings.klex", "knowledge.kgraph", "english_freq.tsv", "english_bigram.tsv", "english_extra_freq.tsv", "english_extra_bigram.tsv", "english_typos.tsv")) {
+    foreach ($f in @("vocab_trie.klex", "kanji_readings.klex", "english_freq.tsv", "english_bigram.tsv", "english_extra_freq.tsv", "english_extra_bigram.tsv", "english_typos.tsv")) {
         $src = Join-Path $LexDir $f
         if (Test-Path $src) { Copy-Item -Force $src (Join-Path $Stage "lexicon") }
     }

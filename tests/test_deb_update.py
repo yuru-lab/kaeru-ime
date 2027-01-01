@@ -35,8 +35,8 @@ class DebUpdate(unittest.TestCase):
                      "platforms/linux", "apps/kaeru-settings/src-tauri/icons"):
             (self.base / name).parent.mkdir(parents=True, exist_ok=True)
             (self.base / name).symlink_to(REPO / name)
-        for name in ("vocab_trie.klex", "kanji_readings.klex", "knowledge.kgraph",
-                     "english_freq.tsv", "english_bigram.tsv", "libllama.so", "libggml.so"):
+        for name in ("vocab_trie.klex", "kanji_readings.klex",
+                     "english_freq.tsv", "english_bigram.tsv"):
             (self.base / name).write_text("fixture")
         self.builder = self.base / "scripts/release/build-linux-deb.sh"
         self.builder.symlink_to(REPO / "scripts/release/build-linux-deb.sh")
@@ -63,7 +63,7 @@ class DebUpdate(unittest.TestCase):
     def package(self, version):
         self.script("target/release/kaeru-ime", f'echo "IME {version}" >> "$LOG"\necho "{version} <layout>jp</layout>"')
         self.script("target/release/kaeru-settings", f'echo "{version}"')
-        self.command("bash", self.builder, version, self.base, self.base)
+        self.command("bash", self.builder, version, self.base)
         package = self.base / f"dist/kaeru-ime_{version}_amd64.deb"
         self.assertEqual(self.command("dpkg-deb", "-f", package, "Package", "Version", "Architecture"),
                          f"Package: kaeru-ime\nVersion: {version}\nArchitecture: amd64\n")
@@ -112,8 +112,9 @@ class DebUpdate(unittest.TestCase):
 
     def test_runtime_dependencies_for_conversion_and_update(self):
         dependencies = self.command("dpkg-deb", "-f", self.first, "Depends").strip().split(", ")
-        for package in ("libgomp1", "python3", "pkexec | policykit-1"):
-            self.assertIn(package, dependencies, "A clean desktop must support conversion, isolated probes and pkexec")
+        for package in ("python3", "pkexec | policykit-1"):
+            self.assertIn(package, dependencies, "A clean desktop must support isolated probes and pkexec")
+        self.assertNotIn("libgomp1", dependencies, "Pure Rust v2 no longer depends on OpenMP/libgomp1")
 
     def test_helper_is_a_fixed_package_owned_copy_without_setuid(self):
         self.install()
@@ -188,7 +189,9 @@ class DebUpdate(unittest.TestCase):
 
     def test_interrupted_configure_then_restore(self):
         state = self.install()
-        model = self.root / "usr/share/kaeru-ime/models/kaeru-large-Q5_K_M.gguf"
+        model_dir = self.root / "usr/share/kaeru-ime/models/kaeru-v2-20m"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        model = model_dir / "explorer.k3"
         model.write_bytes(b"model")
         marker = state / "leases.inode"
         marker.write_text("damaged")

@@ -69,7 +69,7 @@ pub(super) fn probe(version: &str) -> Result<(), String> {
         fs::remove_file(dir.join("output"))?;
         let romaji = match mode {
             ProbeMode::LexicalBridge => "nihongo",
-            ProbeMode::Legacy { .. } | ProbeMode::PureRustV2 { .. } => "kyouhaiitenki",
+            ProbeMode::PureRustV2 { .. } => "kyouhaiitenki",
         };
         let input = dir.join("input");
         let mut file = File::create_new(&input)?;
@@ -97,14 +97,6 @@ pub(super) fn probe(version: &str) -> Result<(), String> {
             .env("USERPROFILE", dir)
             .arg("ibus-stdio");
         match &mode {
-            ProbeMode::Legacy { model, lexicon } => {
-                cmd.arg("--llama-dylib")
-                    .arg(root.join("llama.dll"))
-                    .arg("--model")
-                    .arg(model)
-                    .arg("--lexicon-dir")
-                    .arg(lexicon);
-            }
             ProbeMode::PureRustV2 { model_dir, lexicon } => {
                 cmd.arg("--model-dir")
                     .arg(model_dir)
@@ -118,7 +110,7 @@ pub(super) fn probe(version: &str) -> Result<(), String> {
         let data = run(cmd.stdin(File::open(input)?), dir)?;
         Ok(match mode {
             ProbeMode::LexicalBridge => converted_lexical(&data),
-            ProbeMode::Legacy { .. } | ProbeMode::PureRustV2 { .. } => converted(&data),
+            ProbeMode::PureRustV2 { .. } => converted(&data),
         })
     };
     isolated()
@@ -204,16 +196,16 @@ fn readiness_requires_the_committed_conversion() {
 }
 
 #[test]
-fn launcher_finds_medium_without_large_in_an_isolated_profile() {
+fn launcher_finds_v2_model_dir_and_lexicon_in_an_isolated_profile() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    fs::create_dir(root.join("models")).unwrap();
+    fs::create_dir_all(root.join("models/kaeru-v2-20m")).unwrap();
     fs::create_dir(root.join("lexicon")).unwrap();
     for name in [
         "kaeru-ime.exe",
-        "llama.dll",
         "lexicon/vocab_trie.klex",
-        "models/kaeru-medium-Q5_K_M.gguf",
+        "models/kaeru-v2-20m/explorer.k3",
+        "models/kaeru-v2-20m/charlm.kclm",
     ] {
         File::create_new(root.join(name)).unwrap();
     }
@@ -234,10 +226,8 @@ fn launcher_finds_medium_without_large_in_an_isolated_profile() {
     let selected: Assets = serde_json::from_slice(&bytes).unwrap();
     // PowerShell expands the short Windows TEMP path when resolving the script directory.
     assert_eq!(
-        selected.model.as_ref().unwrap().canonicalize().unwrap(),
-        root.join("models/kaeru-medium-Q5_K_M.gguf")
-            .canonicalize()
-            .unwrap()
+        selected.model_dir.as_ref().unwrap().canonicalize().unwrap(),
+        root.join("models/kaeru-v2-20m").canonicalize().unwrap()
     );
     assert_eq!(
         selected.lexicon.canonicalize().unwrap(),

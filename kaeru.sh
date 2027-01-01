@@ -20,7 +20,7 @@ Commands:
   install [args...]       Build (if needed) and install KaeruIME.app into ~/Library/Input Methods/
   uninstall [--purge]     Remove KaeruIME.app from ~/Library/Input Methods/
   package                 Build release dist/kaeru-ime-macos-<arch>.tar.gz
-  model [tier] [dest]     Download neural model (large [default], medium, small, zenz)
+  model [dest_dir]        Download Kaeru v2 Pure Rust neural model pack (kaeru-v2-20m)
   test [--quality|--all]  Run workspace tests
   help                    Show this help message
 
@@ -41,12 +41,12 @@ Commands:
   install [args...]       Build (if needed) and install IBus + Settings (~/.local/share/kaeru-ime)
   uninstall               Remove local Kaeru IME IBus installation
   package                 Build release .deb and .tar.gz packages in dist/
-  model [tier] [dest]     Download neural model (large [default], medium, small, zenz)
-  test [--quality|--all]  Run workspace tests (--quality adds GGUF bench; --all runs full E2E)
+  model [dest_dir]        Download Kaeru v2 Pure Rust neural model pack (kaeru-v2-20m)
+  test [--quality|--all]  Run workspace tests (--quality adds real-model quality suite; --all runs full E2E)
   help                    Show this help message
 
 Key Locations:
-  Output Installer (.deb) : dist/kaeru-ime_0.3.6_amd64.deb
+  Output Installer (.deb) : dist/kaeru-ime_0.4.0_amd64.deb
   Output Tarball          : dist/kaeru-ime-linux-x64.tar.gz
   Install Scripts         : platforms/linux/install-ibus.sh
   Installed Runtime       : ~/.local/share/kaeru-ime/  (or /usr/share/kaeru-ime/ for .deb)
@@ -127,7 +127,7 @@ case "$cmd" in
       "$ROOT/scripts/release/build-linux-deb.sh"
       echo ""
       echo "[kaeru.sh] Packages created in dist/:"
-      ls -lh "$ROOT/dist/kaeru-ime_0.3.6_amd64.deb" "$ROOT/dist/kaeru-ime-linux-x64.tar.gz"
+      ls -lh "$ROOT/dist/kaeru-ime_0.4.0_amd64.deb" "$ROOT/dist/kaeru-ime-linux-x64.tar.gz"
     fi
     ;;
   model)

@@ -17,7 +17,7 @@ use crate::{
 };
 use ndarray::{s, Array1, Axis};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::File,
     io::BufReader,
     path::Path,
@@ -25,6 +25,14 @@ use std::{
 
 pub(super) const DEFAULT_LATIN_COST_BASE: i64 = 10_500;
 pub(super) const DEFAULT_EXPLORER_DEPTH: usize = 2;
+/// Dictionary cost below which a multi-kana span is considered to have well-attested everyday words.
+const ATTESTED_SPAN_WCOST_LIMIT: i64 = 9_000;
+/// Cost threshold above which bare 1-kanji stems on 2-kana spans (e.g. `うつ -> 映/移/写`,
+/// `はし -> 走`) are filtered from Explorer when everyday words exist on the same span.
+const BARE_SINGLE_KANJI_WCOST_2KANA: i64 = 15_500;
+/// Cost threshold above which bare 1-kanji archaic/stem entries on 3+-kana spans (e.g. `かえる -> 入`)
+/// are filtered when everyday words exist; removable once CharLM scores EOS directly.
+const BARE_SINGLE_KANJI_WCOST_3PLUS_KANA: i64 = 13_000;
 
 fn transduce_latin_and_separators(
     letters: &VocabTrie,
@@ -273,8 +281,13 @@ impl Explorer {
                         gate.check()?;
                     }
                     let mut cs = e.surface.chars();
-                    let is_bare_stem = (e.end_char - e.start_char) >= 2
-                        && matches!((cs.next(), cs.next()), (Some(c0), None) if multi_prefix.contains(&(e.start_char, e.end_char, c0)));
+                    let is_single_char = matches!((cs.next(), cs.next()), (Some(_), None));
+                    let is_bare_stem = is_single_char && {
+                        let c0 = e.surface.chars().next().unwrap();
+                        (e.cost as i64) >= BARE_SINGLE_KANJI_WCOST_2KANA
+                            || ((e.end_char - e.start_char) >= 2
+                                && multi_prefix.contains(&(e.start_char, e.end_char, c0)))
+                    };
                     if !is_bare_stem {
                         reserve.push(Node {
                             start: e.start_char,
@@ -363,6 +376,19 @@ impl Explorer {
                 .then_some((p.start, p.end, p0))
             })
             .collect();
+        let mut span_min_wcost: HashMap<(usize, usize), i64> = HashMap::new();
+        for p in &merged_e {
+            if p.end.saturating_sub(p.start) >= 2 {
+                span_min_wcost
+                    .entry((p.start, p.end))
+                    .and_modify(|cur| {
+                        if p.wcost < *cur {
+                            *cur = p.wcost;
+                        }
+                    })
+                    .or_insert(p.wcost);
+            }
+        }
         gate.check()?;
         let mut filtered_e = Vec::with_capacity(merged_e.len());
         let mut filtered_s = Vec::with_capacity(merged_s.len());
@@ -370,14 +396,28 @@ impl Explorer {
             if idx & 255 == 0 {
                 gate.check()?;
             }
-            let is_bare_okurigana_stem = (e.end - e.start) >= 2 && {
-                let mut cs = e.surface.chars();
-                matches!(
-                    (cs.next(), cs.next()),
-                    (Some(c0), None) if okurigana_stems.contains(&(e.start, e.end, c0))
-                )
+            let span_len = e.end - e.start;
+            let single_kanji_cutoff = if span_len >= 3 {
+                BARE_SINGLE_KANJI_WCOST_3PLUS_KANA
+            } else {
+                BARE_SINGLE_KANJI_WCOST_2KANA
             };
-            if !is_bare_okurigana_stem {
+            let is_bare_or_high_cost_single_kanji = span_len >= 2 && {
+                let mut cs = e.surface.chars();
+                match (cs.next(), cs.next()) {
+                    (Some(c0), None) if ('\u{4E00}'..='\u{9FFF}').contains(&c0) => {
+                        okurigana_stems.contains(&(e.start, e.end, c0))
+                            || (e.wcost >= single_kanji_cutoff
+                                && span_min_wcost
+                                    .get(&(e.start, e.end))
+                                    .copied()
+                                    .unwrap_or(i64::MAX)
+                                    < ATTESTED_SPAN_WCOST_LIMIT)
+                    }
+                    _ => false,
+                }
+            };
+            if !is_bare_or_high_cost_single_kanji {
                 filtered_e.push(e);
                 filtered_s.push(sc);
             }
@@ -414,6 +454,12 @@ impl Explorer {
             .iter()
             .map(|e| (e.start, e.end, e.surface.as_str()))
             .collect();
+        let mut attested_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        for e in base {
+            if e.end.saturating_sub(e.start) >= 2 && e.wcost < ATTESTED_SPAN_WCOST_LIMIT {
+                *attested_counts.entry((e.start, e.end)).or_insert(0) += 1;
+            }
+        }
         let char_offsets: Vec<usize> = r.char_indices().map(|(b, _)| b).chain([r.len()]).collect();
         let n = char_offsets.len() - 1;
         for (i, (byte, ch)) in r.char_indices().enumerate() {
@@ -435,14 +481,32 @@ impl Explorer {
                 if sub.chars().any(char::is_whitespace) {
                     continue;
                 }
+                // If `base` (`vocab_trie` + `words.klex`) already has multiple attested dictionary
+                // words for this multi-kana span (e.g. `はし` -> 橋/箸/端, `かな` -> かな/仮名),
+                // do not flood the phrase lattice with bare kun-yomi verb/bound stems (`はし` -> 走,
+                // `かな` -> 金) from `TankanjiIndex`. Standalone single-kanji variety is still
+                // provided in full by `CandidateLayer::RankedTankanji`.
+                if attested_counts.get(&(i, i + width)).copied().unwrap_or(0) >= 2 {
+                    continue;
+                }
                 let raw = tankanji.lookup_ranked(sub);
                 if raw.is_empty() {
                     continue;
                 }
+                // Gate secondary lattice injection to primary single-kanji on/kun readings so
+                // high-rank compound-split artifacts in `kanji_readings.klex` (e.g. `しりょう -> 料`,
+                // `もだい -> 台`, `かよ -> 代`) never pollute phrase beam decoding.
+                let max_prio: u8 = match width {
+                    1 => 1,
+                    2 => 3,
+                    3 => 1,
+                    _ => 0,
+                };
                 // Rank single-kanji candidates by Explorer's frequency-ordered 8,192 vocab ID
                 // (primary reading priority first, then corpus frequency), avoiding codepoint bias.
                 let mut ordered: Vec<(u8, usize, char)> = raw
                     .iter()
+                    .filter(|&&(prio, _)| prio <= max_prio)
                     .map(|&(prio, kch)| {
                         (
                             prio.min(1),

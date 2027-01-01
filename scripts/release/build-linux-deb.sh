@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Build standard Ubuntu/Debian `.deb` package (`dist/kaeru-ime_0.3.6_amd64.deb`).
-# Installable via double-click (Ubuntu App Center) or `sudo apt install ./kaeru-ime_0.3.6_amd64.deb`.
-# Bundles ONLY permissive-licensed binaries, lexicon, graph, and full upstream copyright/licenses.
+# Build standard Ubuntu/Debian `.deb` package (`dist/kaeru-ime_0.4.0_amd64.deb`).
+# Installable via double-click (Ubuntu App Center) or `sudo apt install ./kaeru-ime_0.4.0_amd64.deb`.
+# Bundles ONLY permissive-licensed Pure Rust binaries, lexicon, and full upstream copyright/licenses.
 set -euo pipefail
 
-VERSION="${1:-0.3.6}"
+VERSION="${1:-0.4.0}"
 ARCH="amd64"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-LLAMA_DIR="${2:-${KAERU_LLAMA_DIR:-$ROOT/.experiments/llama-build-v2/bin}}"
-[[ -f "$LLAMA_DIR/libllama.so" ]] || LLAMA_DIR="$ROOT/.experiments/llama-build/bin"
-LEX_DIR="${3:-${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}}"
+LEX_DIR="${2:-${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}}"
 
 umask 022
 OUT_DIR="$ROOT/dist"
@@ -21,7 +19,7 @@ PKG="$STAGE/$PKG_NAME"
 mkdir -p \
   "$PKG/DEBIAN" \
   "$PKG/usr/bin" \
-  "$PKG/usr/lib/kaeru-ime/lib" \
+  "$PKG/usr/lib/kaeru-ime" \
   "$PKG/usr/share/kaeru-ime/data" \
   "$PKG/usr/share/kaeru-ime/lexicon" \
   "$PKG/usr/share/kaeru-ime/models" \
@@ -31,7 +29,7 @@ mkdir -p \
   "$PKG/usr/share/doc/kaeru-ime/licenses" \
   "$OUT_DIR"
 
-# 1. Binaries & shared libraries
+# 1. Pure Rust binaries
 install -m 0755 "$ROOT/target/release/kaeru-ime" "$PKG/usr/lib/kaeru-ime/kaeru-ime"
 if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
   install -m 0755 "$ROOT/target/release/kaeru-settings" "$PKG/usr/lib/kaeru-ime/kaeru-settings"
@@ -40,17 +38,15 @@ if [[ -x "$ROOT/target/release/kaeru-settings" ]]; then
   ln -sf "../lib/kaeru-ime/kaeru-settings" "$PKG/usr/bin/kaeru-settings"
 fi
 ln -sf "../lib/kaeru-ime/kaeru-ime" "$PKG/usr/bin/kaeru-ime"
-cp -a "$LLAMA_DIR"/libllama.so* "$LLAMA_DIR"/libggml*.so* "$PKG/usr/lib/kaeru-ime/lib/"
-chmod -R go-w "$PKG/usr/lib/kaeru-ime/lib"
 
 install -m 0755 "$ROOT/platforms/linux/kaeru-ibus.sh" "$PKG/usr/lib/kaeru-ime/kaeru-ibus.sh"
 install -m 0755 "$ROOT/scripts/release/download-model.sh" "$PKG/usr/lib/kaeru-ime/download-model.sh"
 
-# 2. Data tables & permissive lexicon/graph
+# 2. Data tables & permissive lexicon
 for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
   install -m 0644 "$ROOT/data/$f" "$PKG/usr/share/kaeru-ime/data/$f"
 done
-for f in vocab_trie.klex kanji_readings.klex knowledge.kgraph english_freq.tsv english_bigram.tsv; do
+for f in vocab_trie.klex kanji_readings.klex english_freq.tsv english_bigram.tsv; do
   if [[ ! -f "$LEX_DIR/$f" ]]; then
     echo "Missing required lexicon asset: $LEX_DIR/$f" >&2
     exit 1
@@ -101,13 +97,12 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, ibus, curl, libgomp1, python3, pkexec | policykit-1, libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
+Depends: libc6, ibus, curl, python3, pkexec | policykit-1, libgtk-3-0, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
 Maintainer: Kaeru IME Contributors <noreply@github.com>
 Homepage: https://github.com/yuru-lab/kaeru-ime
-Description: Local-first Japanese/Bilingual AI IME (Pure Rust FSM + IBus)
+Description: Local-first Japanese/Bilingual AI IME (Pure Rust v2 + IBus)
  Mozc-free Japanese and bilingual IME powered by Pure Rust FSMs,
- zero-copy SudachiDict lexicons, Micro-GraphRAG context disambiguation,
- and local neural conversion via llama.cpp.
+ zero-copy SudachiDict lexicons, and the built-in Pure Rust v2 neural engine.
 EOF
 
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
@@ -141,11 +136,13 @@ if [ "$1" = "configure" ]; then
     [ -z "${2:-}" ] || exit 0
   fi
 
-  MODEL="/usr/share/kaeru-ime/models/kaeru-large-Q5_K_M.gguf"
-  if [ ! -f "$MODEL" ] && [ -x /usr/lib/kaeru-ime/download-model.sh ]; then
-    echo "Downloading default local AI model (kaeru-large, CC-BY-SA 4.0) from Hugging Face..."
-    /usr/lib/kaeru-ime/download-model.sh large "$MODEL" || \
-      echo "Note: Offline install detected; model will download on first use."
+  MODEL_DIR="/usr/share/kaeru-ime/models/kaeru-v2-20m"
+  if [ ! -f "$MODEL_DIR/explorer.k3" ] || [ ! -f "$MODEL_DIR/charlm.kclm" ]; then
+    if [ -x /usr/lib/kaeru-ime/download-model.sh ]; then
+      echo "Downloading Kaeru v2 neural model pack (kaeru-v2-20m) from Hugging Face..."
+      /usr/lib/kaeru-ime/download-model.sh "$MODEL_DIR" || \
+        echo "Note: Offline install detected; model can be downloaded later with /usr/lib/kaeru-ime/download-model.sh."
+    fi
   fi
   command -v ibus >/dev/null 2>&1 && ibus write-cache || true
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true

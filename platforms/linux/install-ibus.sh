@@ -21,13 +21,12 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 INSTALL_DIR="$DATA_HOME/kaeru-ime"
 LEX_DST="$INSTALL_DIR/lexicon"
-MODEL_DST="$INSTALL_DIR/models/kaeru-large-Q5_K_M.gguf"
+MODEL_DST_DIR="$INSTALL_DIR/models/kaeru-v2-20m"
 
 if [[ -x "$HERE/bin/kaeru-ime" ]]; then
   IS_RELEASE=1
   BIN_IME="$HERE/bin/kaeru-ime"
   BIN_SETTINGS="$HERE/bin/kaeru-settings"
-  LIB_DIR="$HERE/lib"
   DATA_SRC="$HERE/data"
   LIC_SRC="$HERE/licenses"
   ICON_SRC="$HERE/kaeru-settings.png"
@@ -39,14 +38,12 @@ else
   ROOT="$(cd "$HERE/../.." && pwd)"
   BIN_IME="$ROOT/target/release/kaeru-ime"
   BIN_SETTINGS="$ROOT/target/release/kaeru-settings"
-  LIB_DIR="$ROOT/.experiments/llama-build-v2/bin"
-  [[ -f "$LIB_DIR/libllama.so" ]] || LIB_DIR="$ROOT/.experiments/llama-build/bin"
   DATA_SRC="$ROOT/data"
   LIC_SRC="$ROOT/licenses"
   ICON_SRC="$ROOT/apps/kaeru-settings/src-tauri/icons/icon.png"
   DL_SCRIPT="$ROOT/scripts/release/download-model.sh"
   REPO_LEX_SRC="$ROOT/.experiments/v2-assets/lexicon"
-  REPO_MODEL_SRC="$ROOT/models/kaeru-large-Q5_K_M.gguf"
+  REPO_MODEL_SRC="$ROOT/models/kaeru-v2-20m"
 fi
 
 if [[ ! -x "$BIN_IME" ]]; then
@@ -72,7 +69,7 @@ if [[ "$IS_RELEASE" == 1 && -f "$HERE/archive-version" && ! -e "$INSTALL_DIR/bin
     exit 1
   }
   MANAGED=1
-  mkdir -p "$LEX_DST" "$(dirname "$MODEL_DST")"
+  mkdir -p "$LEX_DST" "$(dirname "$MODEL_DST_DIR")"
   chmod 700 "$INSTALL_DIR"
   (
     umask 077
@@ -88,7 +85,7 @@ if [[ "$IS_RELEASE" == 1 && -f "$HERE/archive-version" && ! -e "$INSTALL_DIR/bin
     done
     printf '{"id":"%s","version":"%s","generation":"%s","receipt":null}\n' "$ID" "$VERSION" "$ID" > "$UPDATE_DIR/state"
     ln -s ".update/releases/$ID/tree" "$INSTALL_DIR/current"
-    for entry in bin lib data licenses uninstall.sh download-model.sh; do
+    for entry in bin data licenses uninstall.sh download-model.sh; do
       ln -s "current/$entry" "$INSTALL_DIR/$entry"
     done
     cat > "$INSTALL_DIR/kaeru-ibus.sh" <<'LAUNCH'
@@ -105,15 +102,12 @@ LAUNCH
     sha256sum < "$INSTALL_DIR/kaeru-ibus.sh" | cut -d' ' -f1 > "$UPDATE_DIR/launcher.sha256"
   )
 else
-  mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/lib" "$INSTALL_DIR/data" "$INSTALL_DIR/licenses" "$LEX_DST" "$(dirname "$MODEL_DST")"
+  mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/data" "$INSTALL_DIR/licenses" "$LEX_DST" "$(dirname "$MODEL_DST_DIR")"
   cp -f "$BIN_IME" "$INSTALL_DIR/bin/kaeru-ime"
   chmod +x "$INSTALL_DIR/bin/kaeru-ime"
   if [[ -x "$BIN_SETTINGS" ]]; then
     cp -f "$BIN_SETTINGS" "$INSTALL_DIR/bin/kaeru-settings"
     chmod +x "$INSTALL_DIR/bin/kaeru-settings"
-  fi
-  if [[ -f "$LIB_DIR/libllama.so" ]]; then
-    cp -a "$LIB_DIR"/libllama.so* "$LIB_DIR"/libggml*.so* "$INSTALL_DIR/lib/"
   fi
   for f in symbols.tsv itaiji_variants.tsv extra_dict.tsv; do
     [[ -f "$DATA_SRC/$f" ]] && cp -f "$DATA_SRC/$f" "$INSTALL_DIR/data/"
@@ -128,7 +122,7 @@ else
   [[ -f "$INSTALL_DIR/download-model.sh" ]] && chmod +x "$INSTALL_DIR/download-model.sh"
 fi
 
-echo "[2/5] Setting up lexicon & Micro-GraphRAG assets in $LEX_DST..."
+echo "[2/5] Setting up lexicon assets in $LEX_DST..."
 if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
   FOUND_LEX=""
   for cand in "$LEXICON_ARCHIVE" "$HERE/kaeru-lexicon.tar.gz" "$(dirname "$HERE")/kaeru-lexicon.tar.gz" "$HERE/kaeru-lexicon-v2.tar.gz" "$(dirname "$HERE")/kaeru-lexicon-v2.tar.gz"; do
@@ -158,12 +152,14 @@ if [[ ! -f "$LEX_DST/vocab_trie.klex" ]]; then
   fi
 fi
 
-echo "[3/5] Checking neural model (kaeru-large, CC-BY-SA 4.0)..."
-if [[ ! -f "$MODEL_DST" ]]; then
-  if [[ -n "$REPO_MODEL_SRC" && -f "$REPO_MODEL_SRC" ]]; then
-    cp -f "$REPO_MODEL_SRC" "$MODEL_DST"
+echo "[3/5] Checking Pure Rust v2 neural model pack (kaeru-v2-20m)..."
+if [[ ! -f "$MODEL_DST_DIR/explorer.k3" || ! -f "$MODEL_DST_DIR/charlm.kclm" ]]; then
+  if [[ -n "$REPO_MODEL_SRC" && -f "$REPO_MODEL_SRC/explorer.k3" && -f "$REPO_MODEL_SRC/charlm.kclm" ]]; then
+    mkdir -p "$MODEL_DST_DIR"
+    cp -f "$REPO_MODEL_SRC"/* "$MODEL_DST_DIR/"
   elif [[ "$SKIP_MODEL_DOWNLOAD" == "0" && -x "$INSTALL_DIR/download-model.sh" ]]; then
-    "$INSTALL_DIR/download-model.sh" large "$MODEL_DST"
+    "$INSTALL_DIR/download-model.sh" "$MODEL_DST_DIR" || \
+      echo "WARNING: Model download failed or offline; Kaeru IME will start in lexical mode and you can download kaeru-v2-20m later from Kaeru Settings or by running $INSTALL_DIR/download-model.sh." >&2
   fi
 fi
 

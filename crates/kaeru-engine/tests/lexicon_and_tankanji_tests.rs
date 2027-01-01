@@ -78,3 +78,104 @@ fn tankanji_real_klex_propagates_shinjitai_readings_to_kyujitai_and_itaiji() {
     assert!(chars("さくら").contains(&'櫻'));
     assert!(chars("しょう").contains(&'魈'));
 }
+
+#[test]
+fn tankanji_covers_all_2136_joyo_kanji_and_official_readings() {
+    let joyo_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/joyo_kanji.tsv");
+    let raw = std::fs::read_to_string(&joyo_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", joyo_path.display()));
+    let mut entries: Vec<(char, Vec<String>)> = Vec::with_capacity(2136);
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut cols = trimmed.split('\t');
+        let kanji = cols
+            .next()
+            .and_then(|s| s.chars().next())
+            .expect("missing kanji column in joyo_kanji.tsv");
+        let standalone_rds: Vec<String> = cols
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        entries.push((kanji, standalone_rds));
+    }
+    assert_eq!(
+        entries.len(),
+        2136,
+        "data/joyo_kanji.tsv must list all 2,136 official Joyo Kanji"
+    );
+
+    // Always verify embedded Joyo supplements even when external .klex assets are absent (CI).
+    let mut empty_klex = Vec::new();
+    empty_klex.extend_from_slice(b"KRUKLX01");
+    empty_klex.extend_from_slice(&[0u8; 16]);
+    let base_idx = TankanjiIndex::from_kanji_table(
+        &KanjiReadingsTable::from_bytes(empty_klex).unwrap(),
+    );
+    for (rd, ch) in [
+        ("ぼう", '肪'),
+        ("ふん", '雰'),
+        ("しつ", '𠮟'),
+        ("らく", '落'),
+        ("はく", '迫'),
+        ("ふ", '富'),
+        ("もつ", '物'),
+        ("おのおの", '各'),
+    ] {
+        assert!(
+            base_idx.lookup_ranked(rd).iter().any(|&(_, c)| c == ch),
+            "embedded itaiji_variants.tsv must expose Joyo {ch} under `{rd}`"
+        );
+    }
+
+    // When real kanji_readings.klex is present, assert 100% (2,136/2,136) Joyo Kanji coverage
+    // and 100% of all official ON-yomi and bare-kanji KUN-yomi.
+    let kpath = std::env::var_os("KAERU_NEURAL_LEXICON_DIR")
+        .map(|d| std::path::PathBuf::from(d).join("kanji_readings.klex"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.experiments/v2-assets/lexicon/kanji_readings.klex");
+            p.is_file().then_some(p)
+        });
+    let Some(kpath) = kpath else {
+        return;
+    };
+    let table = KanjiReadingsTable::open(&kpath).unwrap();
+    let idx = TankanjiIndex::from_kanji_table(&table);
+
+    let mut missing_kanji = Vec::new();
+    let mut missing_pairs = Vec::new();
+    for (ch, standalone_rds) in &entries {
+        if table.single_readings(*ch).is_empty()
+            && !standalone_rds
+                .iter()
+                .any(|rd| idx.lookup_ranked(rd).iter().any(|&(_, c)| c == *ch))
+        {
+            missing_kanji.push(*ch);
+        }
+        for rd in standalone_rds {
+            if !idx.lookup_ranked(rd).iter().any(|&(_, c)| c == *ch) {
+                missing_pairs.push((*ch, rd.clone()));
+            }
+        }
+    }
+    assert!(
+        missing_kanji.is_empty(),
+        "Joyo Kanji completely unreachable in TankanjiIndex ({}): {:?}",
+        missing_kanji.len(),
+        missing_kanji
+    );
+    assert!(
+        missing_pairs.is_empty(),
+        "Official Joyo ON/bare-KUN readings missing from TankanjiIndex ({}): {:?}",
+        missing_pairs.len(),
+        missing_pairs
+    );
+}

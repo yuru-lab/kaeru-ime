@@ -11,6 +11,18 @@ use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 
+const V2_MODEL_PACK_URL: &str = "https://huggingface.co/Yurup/kaeru-models-v2/resolve/8807fcceccfba83110e106421c2127c7d380d7a9/kaeru-v2-20m/kaeru-v2-20m-pack.tar.gz";
+const V2_MODEL_PACK_SHA256: &str =
+    "aab5f981995f04399ad4e8b7a26ef225d6c5517ceac747ca8cce3293f243d1ce";
+const V2_MODEL_FILES: [&str; 5] = [
+    "explorer.k3",
+    "charlm.kclm",
+    "words.klex",
+    "bilingual_spare.klex",
+    "reserve.klex",
+];
+const MAX_V2_PACK_BYTES: u64 = 150 * 1024 * 1024;
+
 #[derive(Serialize)]
 struct InstalledAssetInfo {
     name: String,
@@ -29,6 +41,7 @@ struct AppState {
     stats: LocalStats,
     avg_response_ms: f64,
     avg_ai_ms: f64,
+    model_installed: bool,
     installed_assets: Vec<InstalledAssetInfo>,
 }
 
@@ -57,7 +70,39 @@ fn count_tsv_entries(path: &std::path::Path) -> usize {
         .unwrap_or(0)
 }
 
-fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
+fn user_v2_model_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|local| PathBuf::from(local).join("KaeruIME").join("models").join("kaeru-v2-20m"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library/Application Support/kaeru-ime/models/kaeru-v2-20m")
+        })
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            Some(PathBuf::from(xdg).join("kaeru-ime/models/kaeru-v2-20m"))
+        } else {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local/share/kaeru-ime/models/kaeru-v2-20m"))
+        }
+    }
+}
+
+fn is_complete_v2_model_dir(dir: &std::path::Path) -> bool {
+    V2_MODEL_FILES.iter().all(|name| {
+        dir.join(name)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
+}
+
+fn asset_search_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -99,7 +144,105 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
             roots.push(PathBuf::from(home).join(".local/share/kaeru-ime"));
         }
     }
+    roots
+}
 
+fn find_installed_v2_model_dir(roots: &[PathBuf]) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("KAERU_MODEL_DIR") {
+        let p = PathBuf::from(explicit);
+        if is_complete_v2_model_dir(&p) {
+            return Some(p);
+        }
+    }
+    roots
+        .iter()
+        .map(|r| r.join("models").join("kaeru-v2-20m"))
+        .find(|d| is_complete_v2_model_dir(d))
+}
+
+fn extract_verified_v2_pack(archive_path: &std::path::Path, dest_dir: &std::path::Path) -> Result<(), String> {
+    use std::collections::HashSet;
+    use std::io::Read;
+
+    let parent = dest_dir
+        .parent()
+        .ok_or("モデルの保存先ディレクトリを解決できません。")?;
+    fs::create_dir_all(parent).map_err(|e| format!("モデル保存先を作成できませんでした（{e}）。"))?;
+
+    let stage = tempfile::Builder::new()
+        .prefix(".kaeru-v2-extract-")
+        .tempdir_in(parent)
+        .map_err(|e| format!("一時展開ディレクトリを作成できませんでした（{e}）。"))?;
+
+    let file = fs::File::open(archive_path)
+        .map_err(|e| format!("ダウンロードしたアーカイブを開けませんでした（{e}）。"))?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(gz);
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for entry in tar
+        .entries()
+        .map_err(|e| format!("モデルアーカイブを展開できませんでした（{e}）。"))?
+    {
+        let mut entry =
+            entry.map_err(|e| format!("モデルアーカイブのエントリ読込に失敗しました（{e}）。"))?;
+        if !entry.header().entry_type().is_file() {
+            return Err("モデルアーカイブに不正なエントリが含まれています。".into());
+        }
+        let name = {
+            let raw_path = entry
+                .path()
+                .map_err(|e| format!("モデルアーカイブのパス読込に失敗しました（{e}）。"))?;
+            let mut components = raw_path
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir));
+            let Some(std::path::Component::Normal(file_name)) = components.next() else {
+                return Err("モデルアーカイブに不正なパスが含まれています。".into());
+            };
+            if components.next().is_some() {
+                return Err("モデルアーカイブに予期しない階層パスが含まれています。".into());
+            }
+            file_name
+                .to_str()
+                .ok_or("モデルアーカイブに不正なファイル名が含まれています。")?
+                .to_string()
+        };
+        if !V2_MODEL_FILES.contains(&name.as_str()) || !seen.insert(name.clone()) {
+            return Err(format!("モデルアーカイブに予期しないファイルが含まれています: {name}"));
+        }
+        let out_path = stage.path().join(&name);
+        let mut out = fs::File::create(&out_path)
+            .map_err(|e| format!("モデルファイルの書出しに失敗しました（{e}）。"))?;
+        let mut limited = (&mut entry).take(256 * 1024 * 1024);
+        let written = std::io::copy(&mut limited, &mut out)
+            .map_err(|e| format!("モデルファイルの展開に失敗しました（{e}）。"))?;
+        if written == 0 {
+            return Err(format!("モデルファイル {name} が空です。"));
+        }
+    }
+
+    for required in V2_MODEL_FILES {
+        if !seen.contains(required) {
+            return Err(format!("モデルアーカイブに必要なファイル {required} が不足しています。"));
+        }
+    }
+
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("モデル保存先ディレクトリを作成できませんでした（{e}）。"))?;
+    for required in V2_MODEL_FILES {
+        let src = stage.path().join(required);
+        let dst = dest_dir.join(required);
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::rename(&src, &dst)
+            .map_err(|e| format!("モデルファイル {required} の配置に失敗しました（{e}）。"))?;
+    }
+    Ok(())
+}
+
+fn discover_installed_assets() -> (bool, Vec<InstalledAssetInfo>) {
+    let roots = asset_search_roots();
     let lex_dirs: Vec<PathBuf> = roots
         .iter()
         .flat_map(|r| [r.join("lexicon"), r.join(".experiments/v2-assets/lexicon")])
@@ -107,6 +250,7 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
     let data_dirs: Vec<PathBuf> = roots.iter().map(|r| r.join("data")).collect();
 
     let mut out = Vec::new();
+    let model_installed = find_installed_v2_model_dir(&roots).is_some();
 
     // 1. SudachiDict main trie lexicon
     let vocab = find_first_existing(&lex_dirs, "vocab_trie.klex");
@@ -133,18 +277,7 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
         });
     }
 
-    // 2. Micro-GraphRAG knowledge graph
-    if let Some(gp) = find_first_existing(&lex_dirs, "knowledge.kgraph") {
-        let sz = gp.metadata().map(|m| m.len()).unwrap_or(0);
-        out.push(InstalledAssetInfo {
-            name: "文脈知識グラフ (Micro-GraphRAG)".into(),
-            license: "ODC-By 1.0".into(),
-            installed: true,
-            detail: format!("導入済み ({})", format_bytes(sz)),
-        });
-    }
-
-    // 3. English lexicon
+    // 2. English lexicon
     if let Some(ep) = find_first_existing(&lex_dirs, "english_freq.tsv") {
         let bi = find_first_existing(&lex_dirs, "english_bigram.tsv");
         let total = ep.metadata().map(|m| m.len()).unwrap_or(0)
@@ -187,7 +320,7 @@ fn discover_installed_assets() -> Vec<InstalledAssetInfo> {
         });
     }
 
-    out
+    (model_installed, out)
 }
 
 const NO_CONFIG: &str =
@@ -248,6 +381,7 @@ fn get_state() -> Result<AppState, String> {
     let stats = load_stats(&stats_path_for(path));
     let avg_response_ms = stats.avg_response_ms();
     let avg_ai_ms = stats.avg_ai_ms();
+    let (model_installed, installed_assets) = discover_installed_assets();
     Ok(AppState {
         version: kaeru_ime::VERSION,
         encrypted_settings,
@@ -257,7 +391,8 @@ fn get_state() -> Result<AppState, String> {
         stats,
         avg_response_ms,
         avg_ai_ms,
-        installed_assets: discover_installed_assets(),
+        model_installed,
+        installed_assets,
     })
 }
 
@@ -643,6 +778,75 @@ fn reset_stats() -> Result<AppState, String> {
 }
 
 #[tauri::command]
+async fn download_v2_model() -> Result<AppState, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        use ring::digest::{Context, SHA256};
+        use std::io::{Read, Write};
+
+        let dest_dir = user_v2_model_dir()
+            .ok_or("モデルの保存先ディレクトリを特定できません。ホームディレクトリを確認してください。")?;
+        let parent = dest_dir
+            .parent()
+            .ok_or("モデルの保存先ディレクトリを解決できません。")?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("モデル保存先を作成できませんでした（{e}）。"))?;
+
+        let stage = tempfile::Builder::new()
+            .prefix(".kaeru-v2-dl-")
+            .tempdir_in(parent)
+            .map_err(|e| format!("一時ダウンロードディレクトリを作成できませんでした（{e}）。"))?;
+        let archive_path = stage.path().join("kaeru-v2-20m-pack.tar.gz");
+
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(600)))
+            .build()
+            .new_agent();
+        let resp = agent
+            .get(V2_MODEL_PACK_URL)
+            .call()
+            .map_err(|e| format!("Kaeru v2 モデルのダウンロードに失敗しました（{e}）。ネットワーク接続を確認してください。"))?;
+
+        let mut reader = resp.into_body().into_reader();
+        let mut file = fs::File::create(&archive_path)
+            .map_err(|e| format!("一時ファイルを作成できませんでした（{e}）。"))?;
+        let mut digest = Context::new(&SHA256);
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("モデルデータの受信中にエラーが発生しました（{e}）。"))?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > MAX_V2_PACK_BYTES {
+                return Err("モデルアーカイブのサイズが上限を超えました。".into());
+            }
+            digest.update(&buf[..n]);
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("一時ファイルへの書込みに失敗しました（{e}）。"))?;
+        }
+        file.sync_all()
+            .map_err(|e| format!("一時ファイルの同期に失敗しました（{e}）。"))?;
+        drop(file);
+
+        let actual_sha = hex::encode(digest.finish().as_ref());
+        if actual_sha != V2_MODEL_PACK_SHA256 {
+            return Err(format!(
+                "モデルアーカイブの SHA-256 検証に失敗しました（expected {V2_MODEL_PACK_SHA256}, actual {actual_sha}）。"
+            ));
+        }
+
+        extract_verified_v2_pack(&archive_path, &dest_dir)?;
+        let _ = restart_ibus_engine();
+        get_state()
+    })
+    .await
+    .map_err(|e| format!("モデル導入タスクが中断されました（{e}）。"))?
+}
+
+#[tauri::command]
 fn restart_ibus_engine() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -664,6 +868,14 @@ fn restart_ibus_engine() -> bool {
                 .args(["engine", &active_engine])
                 .status();
         }
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // KaeruBridge.swift automatically relaunches kaeru-macos-engine.sh on next input.
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", "kaeru-ime ibus-stdio"])
+            .status();
         true
     }
     #[cfg(target_os = "windows")]
@@ -689,7 +901,7 @@ fn restart_ibus_engine() -> bool {
         }
         false
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         false
     }
@@ -782,6 +994,7 @@ pub fn run() {
             vault_damage,
             recreate,
             reset_stats,
+            download_v2_model,
             restart_ibus_engine,
         ])
         .run(tauri::generate_context!())
@@ -794,6 +1007,59 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn extract_verified_v2_pack_accepts_flat_allowlist_and_rejects_traversal_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let make_tar_gz = |entries: &[(&str, &[u8])]| -> PathBuf {
+            let path = tmp.path().join(format!("pack-{}.tar.gz", entries.len()));
+            let f = fs::File::create(&path).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(gz);
+            for (name, data) in entries {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, *name, *data).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap();
+            path
+        };
+
+        // Valid 5-file pack succeeds and populates destination cleanly.
+        let valid_archive = make_tar_gz(&[
+            ("explorer.k3", b"e"),
+            ("charlm.kclm", b"c"),
+            ("words.klex", b"w"),
+            ("bilingual_spare.klex", b"b"),
+            ("reserve.klex", b"r"),
+        ]);
+        let dst = tmp.path().join("models/kaeru-v2-20m");
+        assert!(!is_complete_v2_model_dir(&dst));
+        extract_verified_v2_pack(&valid_archive, &dst).unwrap();
+        assert!(is_complete_v2_model_dir(&dst));
+
+        // Missing file fails closed without creating partial destination.
+        let incomplete = make_tar_gz(&[("explorer.k3", b"e"), ("charlm.kclm", b"c")]);
+        let dst_incomplete = tmp.path().join("models/incomplete");
+        assert!(extract_verified_v2_pack(&incomplete, &dst_incomplete).is_err());
+        assert!(!is_complete_v2_model_dir(&dst_incomplete));
+
+        // Unexpected file / subdirectory fails closed.
+        let unexpected = make_tar_gz(&[
+            ("explorer.k3", b"e"),
+            ("charlm.kclm", b"c"),
+            ("words.klex", b"w"),
+            ("bilingual_spare.klex", b"b"),
+            ("reserve.klex", b"r"),
+            ("libllama.so", b"bad"),
+        ]);
+        let dst_bad = tmp.path().join("models/bad");
+        assert!(extract_verified_v2_pack(&unexpected, &dst_bad).is_err());
+        assert!(!dst_bad.exists());
+    }
 
     #[test]
     fn native_relaunch_opens_settings_after_update_and_restore() {
@@ -887,7 +1153,7 @@ mod tests {
         fs::write(&cfg_file, r#"{"private_enabled":true}"#).unwrap();
         std::env::set_var("KAERU_IME_CONFIG", &cfg_file);
         let initial = get_state().unwrap();
-        assert_eq!(initial.config.active_model, "kaeru_large");
+        assert_eq!(initial.config.active_model, "kaeru_v2_20m");
         assert!(initial
             .installed_assets
             .iter()

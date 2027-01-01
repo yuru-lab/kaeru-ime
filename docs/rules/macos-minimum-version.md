@@ -1,9 +1,8 @@
 # macOS minimum version
 
 Every Mach-O file shipped in `KaeruIME.app` (the Swift IMK host `KaeruIME`, the Rust
-binaries `kaeru-ime` and `kaeru-settings`, the embedded `Kaeru Settings.app`, and the
-`libllama` / `libggml` dylibs in `Contents/Frameworks`) declares a minimum macOS no newer
-than the floor the Homebrew cask promises.
+binaries `kaeru-ime` and `kaeru-settings`, and the embedded `Kaeru Settings.app`)
+declares a minimum macOS no newer than the floor the Homebrew cask promises.
 
 ## What must hold
 
@@ -15,8 +14,7 @@ than the floor the Homebrew cask promises.
   changes all three in the same PR.
 - **Every compiler targets the floor.** `build-macos.sh` exports
   `MACOSX_DEPLOYMENT_TARGET` for cargo/rustc/cc and passes `-target <arch>-apple-macos<floor>`
-  to `swiftc`. llama.cpp is built outside the script, so wherever it is built (by hand or
-  in a release job) it gets `-DCMAKE_OSX_DEPLOYMENT_TARGET=<floor>`.
+  to `swiftc`.
 - **A bundle that breaks the floor is never packaged.** `build-macos.sh` stops with a
   non-zero exit before signing, listing every offending file.
 

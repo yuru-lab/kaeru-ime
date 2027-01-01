@@ -21,9 +21,7 @@
 //!
 //! Set `KAERU_TRACE=1` in the environment to print compact 1-line transition traces to stderr.
 use crate::candidate_pool::{CandidateLayer, CandidatePool, NUM_CANDIDATE_LAYERS};
-use crate::decoder::{
-    CandidateItem, ConversionEngine, ConvertRequest, ConvertResult, DecoderMode, PromptFormat,
-};
+use crate::decoder::{CandidateItem, ConversionEngine, ConvertRequest, ConvertResult};
 use crate::lexicon::{is_latin_acronym, LexiconProvider};
 use crate::romaji::tokenize_romaji;
 use crate::segmenter::is_noun_particle;
@@ -31,7 +29,7 @@ use crate::route_fsm::{ConversionRoute, ConversionRouteFsm, MixedSegment};
 use crate::typo::{normalize_hiragana, to_katakana, EditKind};
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Ordered stages of `ConversionPipelineFsm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -84,12 +82,6 @@ fn trace_stderr_enabled() -> bool {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReadingSearch {
-    Grammar,
-    Lexical,
-}
-
 /// Internal FSM state carrier transitioning linearly from `ClassifyRoute` to `Done`.
 struct PipelineContext {
     route: ConversionRoute,
@@ -112,18 +104,18 @@ pub struct ConversionPipelineFsm;
 
 impl ConversionPipelineFsm {
     /// Executes the full non-recursive conversion state machine for `req`.
-    pub fn run<L: LexiconProvider>(
-        engine: &mut ConversionEngine<L>,
+    pub fn run(
+        engine: &mut ConversionEngine,
         req: &ConvertRequest,
     ) -> Result<ConvertResult, String> {
-        let automatic = engine.llama.job().is_some();
+        let automatic = engine.is_automatic();
         crate::release_metrics::measure(automatic, req.budget_ms, || {
             Self::run_pipeline(engine, req)
         })
     }
 
-    fn run_pipeline<L: LexiconProvider>(
-        engine: &mut ConversionEngine<L>,
+    fn run_pipeline(
+        engine: &mut ConversionEngine,
         req: &ConvertRequest,
     ) -> Result<ConvertResult, String> {
         let t0 = Instant::now();
@@ -145,7 +137,7 @@ impl ConversionPipelineFsm {
 
         let mut stage = PipelineStage::ClassifyRoute;
         loop {
-            engine.llama.check_job()?;
+            engine.check_gate()?;
             ctx.stages.push(stage);
             stage = match stage {
                 PipelineStage::ClassifyRoute => Self::step_classify_route(engine, req, &mut ctx),
@@ -158,28 +150,31 @@ impl ConversionPipelineFsm {
                 PipelineStage::DecodeJapanese => Self::step_decode_japanese(engine, req, &mut ctx)?,
                 PipelineStage::ResolveAnchor => Self::step_resolve_anchor(engine, &mut ctx),
                 PipelineStage::EvaluateTypo => {
-                    let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
-                    engine.llama.set_deadline(budget);
                     ctx.variants =
                         crate::typo::expand_typo_variants(&ctx.norm, &engine.lexical.lexicon);
-                    Self::step_evaluate_typo(engine, &ctx)
+                    if engine.is_aborted() {
+                        PipelineStage::EnrichCandidates
+                    } else if ctx.verified_raw_ascii.is_some()
+                        && crate::reading_cursor::ReadingAligner::correction_eligible(&ctx.norm)
+                    {
+                        PipelineStage::VerifyCorrection
+                    } else if ctx.variants.is_empty() {
+                        PipelineStage::EnrichCandidates
+                    } else {
+                        PipelineStage::ExpandReadings
+                    }
                 }
                 PipelineStage::VerifyCorrection => {
-                    let search = engine.verify_correction(
+                    let settled = engine.verify_correction(
                         &ctx.norm,
-                        &ctx.effective_req.left_context,
+                        &ctx.effective_req,
+                        &ctx.variants,
                         &mut ctx.pool,
                     );
-                    if search == ReadingSearch::Grammar {
-                        ctx.variants.retain(|(_, kind, _)| {
-                            matches!(kind, EditKind::ParticleSlip | EditKind::TrailingSlip)
-                        });
-                    }
-                    if !engine.llama.is_aborted() && !ctx.variants.is_empty() {
-                        PipelineStage::ExpandReadings
-                    } else {
-                        engine.llama.clear_deadline();
+                    if settled || engine.is_aborted() || ctx.variants.is_empty() {
                         PipelineStage::EnrichCandidates
+                    } else {
+                        PipelineStage::ExpandReadings
                     }
                 }
                 PipelineStage::ExpandReadings => {
@@ -189,7 +184,6 @@ impl ConversionPipelineFsm {
                         &ctx.variants,
                         &mut ctx.pool,
                     );
-                    engine.llama.clear_deadline();
                     PipelineStage::EnrichCandidates
                 }
                 PipelineStage::RescoreContext => Self::step_rescore_context(engine, &mut ctx),
@@ -229,8 +223,8 @@ impl ConversionPipelineFsm {
         })
     }
 
-    fn step_classify_route<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
+    fn step_classify_route(
+        engine: &ConversionEngine,
         req: &ConvertRequest,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
@@ -319,8 +313,8 @@ impl ConversionPipelineFsm {
         PipelineStage::ApplyPersonal
     }
 
-    fn step_compose_mixed_segments<L: LexiconProvider>(
-        engine: &mut ConversionEngine<L>,
+    fn step_compose_mixed_segments(
+        engine: &mut ConversionEngine,
         req: &ConvertRequest,
         ctx: &mut PipelineContext,
     ) -> Result<PipelineStage, String> {
@@ -331,7 +325,11 @@ impl ConversionPipelineFsm {
             _ => return Ok(PipelineStage::FinalizePool),
         };
 
-        let mut running_ctx = req.left_context.clone();
+        let mut running_ctx = if req.private {
+            String::new()
+        } else {
+            req.left_context.clone()
+        };
         // Store per-segment candidate choices so we can compose primary + alternates linearly
         let mut per_seg_choices: Vec<(bool, Vec<String>)> = Vec::with_capacity(segments.len());
 
@@ -461,8 +459,8 @@ impl ConversionPipelineFsm {
         Ok(PipelineStage::ApplyPersonal)
     }
 
-    fn step_decode_japanese<L: LexiconProvider>(
-        engine: &mut ConversionEngine<L>,
+    fn step_decode_japanese(
+        engine: &mut ConversionEngine,
         req: &ConvertRequest,
         ctx: &mut PipelineContext,
     ) -> Result<PipelineStage, String> {
@@ -479,35 +477,12 @@ impl ConversionPipelineFsm {
             }
         }
 
-        let saved_bw = engine.config.beam_width;
         let norm_chars = ctx.norm.chars().count();
-        if saved_bw == 1 && norm_chars <= 8 {
-            // For short conversions (`<= 8` chars), expand greedy `beam_width=1` to `3`
-            // (using the already-allocated KV sequence pool) so major alternate conversions
-            // (`2回`/`2階`/`二回`, `スペースを2回`, etc.) appear alongside Rank #1!
-            engine.config.beam_width = 3;
-        }
+        let (mut beams, mut blocked, is_chunked) =
+            engine.decode_exact_beams(&ctx.norm, &ctx.effective_req, Some(&mut ctx.pool))?;
 
-        let budget = Duration::from_millis(req.budget_ms.max(10) as u64);
-        engine.llama.set_deadline(budget);
-        let decoded = engine.decode_exact_beams(&ctx.norm, &ctx.effective_req, Some(&mut ctx.pool));
-        engine.llama.clear_deadline();
-
-        let (mut beams, mut blocked, is_chunked) = match decoded {
-            Ok(v) => v,
-            Err(e) => {
-                engine.config.beam_width = saved_bw;
-                return Err(e);
-            }
-        };
-
-        // Context-distortion rescue for short utterances (`<= 8` chars):
-        // When `left_context` biases zenz into an unrecognized katakana fallback (`ニカイ`),
-        // a truncated particle+verb stem (`に書い`, `に買`, `に描い`), or a kana/mis-split fallback
-        // on a counter expression (`にかい`, `にかいは` -> `に下位は`), decode once with empty
-        // context and promote the clean context-free candidate while keeping context beams as alts!
-        if engine.config.mode != DecoderMode::RawGreedy
-            && !is_chunked
+        // Context-distortion rescue for short utterances (`<= 8` chars)
+        if !is_chunked
             && norm_chars <= 8
             && !ctx.effective_req.left_context.is_empty()
             && !beams.is_empty()
@@ -515,12 +490,9 @@ impl ConversionPipelineFsm {
         {
             let mut no_ctx_req = ctx.effective_req.clone();
             no_ctx_req.left_context.clear();
-            let rescue_budget = Duration::from_millis((req.budget_ms / 2).max(120) as u64);
-            engine.llama.set_deadline(rescue_budget);
             let mut rescue_pool = CandidatePool::new();
             let rescue_res =
                 engine.decode_exact_beams(&ctx.norm, &no_ctx_req, Some(&mut rescue_pool));
-            engine.llama.clear_deadline();
             if let Ok((no_ctx_beams, rblk, _)) = rescue_res {
                 blocked += rblk;
                 if let Some(best_clean) = no_ctx_beams.first() {
@@ -540,15 +512,12 @@ impl ConversionPipelineFsm {
                                 merged.push(c);
                             }
                         }
-                        // Keep only the chosen prompt's evidence. The merged scores are synthetic.
                         ctx.pool = rescue_pool;
                         beams = merged;
                     }
                 }
             }
         }
-
-        engine.config.beam_width = saved_bw;
 
         ctx.exact_beams = beams;
         ctx.blocked += blocked;
@@ -557,11 +526,8 @@ impl ConversionPipelineFsm {
         Ok(PipelineStage::RescoreContext)
     }
 
-    /// Detects short-utterance Top-1 distortions caused by noisy `left_context` (e.g. `ニカイ`,
-    /// `に書い`, `に買`, `に下位は`) while never triggering on legitimate contextual Kanji words
-    /// (`箸`, `牡蠣`, `橋`, `テスト`, `スペース`).
-    fn needs_context_free_rescue<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
+    fn needs_context_free_rescue(
+        engine: &ConversionEngine,
         norm: &str,
         top_text: &str,
     ) -> bool {
@@ -623,39 +589,37 @@ impl ConversionPipelineFsm {
         false
     }
 
-    fn step_evaluate_typo<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
-        ctx: &PipelineContext,
-    ) -> PipelineStage {
-        if ctx.verified_raw_ascii.is_some()
-            && engine.config.prompt_format == PromptFormat::ZenzV3
-            && engine.llama.has_v2_pua_tags()
-            && crate::reading_cursor::ReadingAligner::correction_eligible(&ctx.norm)
-        {
-            PipelineStage::VerifyCorrection
-        } else {
-            PipelineStage::ExpandReadings
-        }
-    }
-
-    fn step_rescore_context<L: LexiconProvider>(
-        engine: &mut ConversionEngine<L>,
+    fn step_rescore_context(
+        engine: &mut ConversionEngine,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
         if !ctx.exact_beams.is_empty() {
-            let budget = Duration::from_millis(ctx.effective_req.budget_ms.max(10) as u64);
-            engine.llama.set_deadline(budget);
-            engine.rescore_and_disambiguate_exact(
-                &ctx.norm,
-                &ctx.effective_req,
-                &mut ctx.exact_beams,
-                &mut ctx.pool,
-            );
-
+            let left_ctx = if ctx.effective_req.private {
+                ""
+            } else {
+                ctx.effective_req.left_context.as_str()
+            };
+            let is_counter = engine.config.rewriters.number_format
+                && (!crate::rewriters::japanese_counter_candidates(&ctx.norm).is_empty()
+                    || [
+                        ctx.norm.strip_suffix(is_noun_particle),
+                        ctx.norm.strip_suffix("から"),
+                        ctx.norm.strip_suffix("まで"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|stem| !crate::rewriters::japanese_counter_candidates(stem).is_empty()));
+            if !left_ctx.is_empty() && !is_counter {
+                engine.rescore_short_contextual_homophones(
+                    &ctx.norm,
+                    left_ctx,
+                    &mut ctx.exact_beams,
+                );
+            }
             let best_score = ctx.exact_beams[0].score;
             if let Some(index) = preferred_short_beam(
                 &ctx.norm,
-                &ctx.effective_req.left_context,
+                left_ctx,
                 &ctx.exact_beams,
                 |key| engine.lexical.lexicon.exact_lookup(key, 8),
             ) {
@@ -663,22 +627,63 @@ impl ConversionPipelineFsm {
             }
 
             let top = &ctx.exact_beams[0];
-            // A compound can rank below the shortlist of homophones.
-            if let Some(text) = noun_with_particles(&ctx.norm, top, |key| {
+            let particle_alt = noun_with_particles(&ctx.norm, top, |key| {
                 engine.lexical.lexicon.exact_lookup(key, usize::MAX)
-            }) {
-                // Compare complete clauses without changing the user's punctuation.
+            })
+            .or_else(|| {
+                // Colloquial sentence-final `〜かよ` after a common noun (`としょかよ` -> `図書かよ`
+                // instead of rare bureaucratic `図書課よ`), only when `stem + かよ` is already
+                // an exact neural beam.
+                let stem_r = ctx.norm.strip_suffix("かよ")?;
+                let top_stem = top.text.strip_suffix('よ')?;
+                let mut chs = top_stem.chars();
+                let last_c = chs.next_back()?;
+                if !crate::reading_cursor::is_kanji(last_c) {
+                    return None;
+                }
+                let base_s = chs.as_str();
+                let is_common_noun = engine
+                    .lexical
+                    .lexicon
+                    .exact_lookup(stem_r, 8)
+                    .iter()
+                    .any(|e| e.pos_cat == 1 && e.surface == base_s && e.cost < 6000);
+                if !is_common_noun {
+                    return None;
+                }
+                let alt = format!("{base_s}かよ");
+                ctx.exact_beams
+                    .iter()
+                    .any(|b| exact_beam(b) && b.text == alt)
+                    .then_some(alt)
+            });
+            if let Some(text) = particle_alt {
                 let stop = if ctx.norm.ends_with(CLAUSE_PUNCTUATION) {
                     ""
                 } else {
                     "。"
                 };
                 let delta = engine.compare_naturalness_delta(
-                    &ctx.effective_req.left_context,
+                    left_ctx,
                     &format!("{}{stop}", top.text),
                     &format!("{text}{stop}"),
                 );
-                if delta.is_some_and(|d| d > 0.) && !engine.llama.is_aborted() {
+                // `noun_with_particles` already verified that the trailing kanji is not a cheaper
+                // productive suffix than the grammatical particles (e.g. `資料化も` -> `資料かも`,
+                // `図書課よ` -> `図書かよ`); allow near-tied CharLM deltas when the compound+kanji
+                // stem is not itself an attested dictionary word.
+                let min_delta = if engine
+                    .lexical
+                    .lexicon
+                    .exact_lookup(&ctx.norm, 8)
+                    .iter()
+                    .any(|e| e.surface == top.text)
+                {
+                    0.0
+                } else {
+                    -2.5
+                };
+                if delta.is_some_and(|d| d > min_delta) && !engine.is_aborted() {
                     let i = ctx
                         .exact_beams
                         .iter()
@@ -699,12 +704,16 @@ impl ConversionPipelineFsm {
                     }
                 }
             }
-            engine.llama.clear_deadline();
+            let runner_up_margin = if ctx.norm.chars().count() <= 4 {
+                4.5
+            } else {
+                8.5
+            };
             for (idx, item) in ctx.exact_beams.drain(..).enumerate() {
                 if idx == 0 {
                     ctx.pool.push(CandidateLayer::PrimaryExact, item);
-                } else if item.score >= best_score - 8.5
-                    && !ConversionEngine::<L>::has_tail_kata_corruption(&item.text)
+                } else if item.score >= best_score - runner_up_margin
+                    && !ConversionEngine::has_tail_kata_corruption(&item.text)
                 {
                     ctx.pool
                         .push(CandidateLayer::ContextualAltsAndRewrites, item);
@@ -714,8 +723,8 @@ impl ConversionPipelineFsm {
         PipelineStage::ResolveAnchor
     }
 
-    fn step_resolve_anchor<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
+    fn step_resolve_anchor(
+        engine: &ConversionEngine,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
         let norm = ctx.norm.clone();
@@ -723,13 +732,20 @@ impl ConversionPipelineFsm {
         // Explicit calculations and numeric forms take priority over model guesses.
         let rewrites = crate::rewriters::run_rewriters(&norm, &engine.config.rewriters);
         let top_score = ctx.pool.primary_exact().map(|c| c.score).unwrap_or(0.0);
+        let mut front_rewrites: Vec<CandidateItem> = Vec::new();
         for (idx, mut rw) in rewrites.into_iter().enumerate() {
             if matches!(rw.source.as_ref(), "delegate_calc" | "delegate_number") {
                 rw.score = top_score + 1.0 - (idx as f32) * 0.05;
                 ctx.pool.push(CandidateLayer::ExplicitDelegate, rw);
-            } else {
+            } else if rw.source == "symbol" {
                 ctx.pool.push(CandidateLayer::ContextualAltsAndRewrites, rw);
+            } else {
+                front_rewrites.push(rw);
             }
+        }
+        for rw in front_rewrites.into_iter().rev() {
+            ctx.pool
+                .push_front(CandidateLayer::ContextualAltsAndRewrites, rw);
         }
 
         if engine.config.rewriters.number_format {
@@ -754,7 +770,7 @@ impl ConversionPipelineFsm {
         if let Some(top_text) = ctx.pool.primary_exact().map(|c| c.text.clone()) {
             if let Some(alt) = Self::opposite_digit_width(&top_text) {
                 if alt != top_text {
-                    ctx.pool.push(
+                    ctx.pool.push_front(
                         CandidateLayer::ContextualAltsAndRewrites,
                         CandidateItem {
                             text: alt,
@@ -773,8 +789,7 @@ impl ConversionPipelineFsm {
         //    are ALWAYS enriched even when neural beam returns empty or AI is disabled!
         let should_eval_typo = ctx.effective_req.allow_typos
             && !ctx.pool.has_layer(CandidateLayer::ExplicitDelegate)
-            && !ctx.is_chunked
-            && engine.config.mode == DecoderMode::ReadingCursorBeam;
+            && !ctx.is_chunked;
         // Synthetic anchors and repairs must not shift the scale for homophones.
         let base_score = ctx.pool.last_body_score(-10.0) - 2.0;
         ctx.enrichment_score = base_score;
@@ -838,8 +853,8 @@ impl ConversionPipelineFsm {
         }
     }
 
-    fn step_enrich_candidates<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
+    fn step_enrich_candidates(
+        engine: &ConversionEngine,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
         let norm = ctx.norm.clone();
@@ -958,12 +973,6 @@ impl ConversionPipelineFsm {
             }
         }
 
-        // 5c. Micro-GraphRAG zero-copy 1-hop contextual disambiguation (<0.2ms, +0 MiB RssAnon):
-        //     Evaluates exact non-rewriter candidates across `ContextualAltsAndRewrites` + `LexiconCommonKanji`
-        //     (so `beam_width=1` homophones like `橋/端/箸` get disambiguated cleanly without ever touching
-        //     `ExplicitDelegate` or `VerifiedTypoRepair`).
-        Self::apply_graph_rag_disambiguation(engine, ctx);
-
         // 6. Guaranteed hiragana & katakana literals (reserved 2 tail slots)
         for lit in [norm.clone(), to_katakana(&norm)] {
             if !lit.is_empty() {
@@ -983,72 +992,8 @@ impl ConversionPipelineFsm {
         PipelineStage::ApplyPersonal
     }
 
-    fn apply_graph_rag_disambiguation<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
-        ctx: &mut PipelineContext,
-    ) {
-        let Some(ref g) = engine.lexical.graph else {
-            return;
-        };
-        let raw_left_only = ctx
-            .effective_req
-            .left_context
-            .split(" ||| ")
-            .next()
-            .unwrap_or("");
-        if raw_left_only.is_empty()
-            || ctx.pool.has_layer(CandidateLayer::ExplicitDelegate)
-        {
-            return;
-        }
-        let Some(primary) = ctx.pool.primary_exact().cloned() else {
-            return;
-        };
-        if matches!(
-            primary.source.as_str(),
-            "delegate_calc" | "delegate_date" | "rewriter"
-        ) {
-            return;
-        }
-        let ctx_anchors = g.extract_context_anchors(raw_left_only, 16);
-        if ctx_anchors.is_empty() {
-            return;
-        }
-        let s0 = g.score_candidate_against_anchors(&ctx_anchors, &primary.text);
-        let mut support = std::collections::HashMap::new();
-        for layer in [
-            CandidateLayer::ContextualAltsAndRewrites,
-            CandidateLayer::LexiconCommonKanji,
-        ] {
-            for c in ctx.pool.layer_items(layer) {
-                if !c.reading_verified
-                    || c.edit_kind != EditKind::Exact
-                    || matches!(
-                        c.source.as_str(),
-                        "delegate_calc" | "delegate_date" | "rewriter"
-                    )
-                {
-                    continue;
-                }
-                let si = g.score_candidate_against_anchors(&ctx_anchors, &c.text);
-                if si >= 2.5 && si >= s0 + 2.0 {
-                    let delta = ((si - s0) * 0.70).min(3.5);
-                    // A graph match is evidence, not a replacement search anchor.
-                    // Only let it overturn the original score gap when it clears it.
-                    let advantage = c.score + delta - primary.score;
-                    if advantage > 0. {
-                        support.insert(c.text.clone(), delta / 3.5);
-                    }
-                }
-            }
-        }
-        for (text, delta) in support {
-            ctx.pool.support(&text, 0.0, delta);
-        }
-    }
-
-    fn step_apply_personal<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
+    fn step_apply_personal(
+        engine: &ConversionEngine,
         req: &ConvertRequest,
         ctx: &mut PipelineContext,
     ) -> PipelineStage {
@@ -1093,18 +1038,15 @@ impl ConversionPipelineFsm {
         if !resolved_word.eq_ignore_ascii_case(raw_span) {
             push_uniq(resolved_word.to_string());
         }
-        for f in ConversionEngine::<crate::lexicon::VocabTrie>::build_ascii_case_candidates(
-            raw_span,
-            prefer_upper,
-        ) {
+        for f in ConversionEngine::build_ascii_case_candidates(raw_span, prefer_upper) {
             push_uniq(f);
         }
         forms
     }
 
     // Numbers in dictionary compounds are indexed by pronunciation, not digit width.
-    fn mixed_number_word<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
+    fn mixed_number_word(
+        engine: &ConversionEngine,
         reading: &str,
     ) -> Option<String> {
         let is_digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
@@ -1175,8 +1117,8 @@ impl ConversionPipelineFsm {
         }
     }
 
-    fn enrich_pure_kana_ascii<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
+    fn enrich_pure_kana_ascii(
+        engine: &ConversionEngine,
         ctx: &mut PipelineContext,
         norm: &str,
         top_score: f32,
@@ -1230,7 +1172,7 @@ impl ConversionPipelineFsm {
             && (upper_count >= 2 || eng_freq.is_some() || jp_unrecognized_kana)
         {
             let promoted: Vec<CandidateItem> =
-                ConversionEngine::<L>::build_ascii_case_candidates(raw_trimmed, false)
+                ConversionEngine::build_ascii_case_candidates(raw_trimmed, false)
                     .into_iter()
                     .take(2)
                     .enumerate()
@@ -1246,24 +1188,42 @@ impl ConversionPipelineFsm {
             return;
         }
 
-        if jp_unrecognized_kana && raw_trimmed.len() >= 3 {
-            let forms = if is_latin_acronym(raw_trimmed) {
-                Some(ConversionEngine::<L>::build_ascii_case_candidates(
+        if (jp_unrecognized_kana && raw_trimmed.len() >= 3)
+            || (raw_trimmed.len() <= 4
+                && top_cand.text.is_ascii()
+                && top_cand.text.eq_ignore_ascii_case(raw_trimmed))
+        {
+            let prefer_upper = if top_cand.text.is_ascii()
+                && top_cand.text.eq_ignore_ascii_case(raw_trimmed)
+            {
+                top_cand.text.bytes().all(|b| b.is_ascii_uppercase())
+            } else {
+                is_latin_acronym(raw_trimmed) || raw_trimmed.len() == 3
+            };
+            let forms = if top_cand.text.is_ascii()
+                && top_cand.text.eq_ignore_ascii_case(raw_trimmed)
+            {
+                Some(ConversionEngine::build_ascii_case_candidates(
+                    raw_trimmed,
+                    prefer_upper,
+                ))
+            } else if is_latin_acronym(raw_trimmed) {
+                Some(ConversionEngine::build_ascii_case_candidates(
                     raw_trimmed,
                     true,
                 ))
             } else if eng_freq.is_some_and(|lf| lf >= 14.4) {
-                Some(ConversionEngine::<L>::build_ascii_case_candidates(
+                Some(ConversionEngine::build_ascii_case_candidates(
                     raw_trimmed,
                     false,
                 ))
             } else if raw_trimmed.len() == 3 {
-                Some(ConversionEngine::<L>::build_ascii_case_candidates(
+                Some(ConversionEngine::build_ascii_case_candidates(
                     raw_trimmed,
                     true,
                 ))
             } else if raw_trimmed.len() == 4 {
-                Some(ConversionEngine::<L>::build_ascii_case_candidates(
+                Some(ConversionEngine::build_ascii_case_candidates(
                     raw_trimmed,
                     false,
                 ))
@@ -1292,7 +1252,7 @@ impl ConversionPipelineFsm {
         // offering English/acronym forms in `KanaAndProperTail` after Kanji candidates.
         let extra_forms = if raw_trimmed.len() <= 3 {
             Some(
-                ConversionEngine::<L>::build_ascii_case_candidates(raw_trimmed, true)
+                ConversionEngine::build_ascii_case_candidates(raw_trimmed, true)
                     .into_iter()
                     .take(2)
                     .collect(),
@@ -1348,16 +1308,41 @@ impl ConversionPipelineFsm {
             if !kata_runs.is_empty() {
                 let tokens = tokenize_romaji(raw_trimmed, true);
                 let mut replacements: Vec<(usize, usize, Vec<String>)> = Vec::new();
-                for (ks, ke) in kata_runs {
-                    let kata_span = &top_owned[ks..ke];
+                for (orig_ks, ke) in kata_runs {
+                    let mut ks = orig_ks;
+                    let mut kata_span = &top_owned[ks..ke];
                     let rest = &top_owned[ke..];
-                    let hira_span = normalize_hiragana(kata_span);
-                    let span_chars = hira_span.chars().count();
+                    let mut hira_span = normalize_hiragana(kata_span);
+                    let mut span_chars = hira_span.chars().count();
                     let followed_by_boundary = rest.is_empty()
                         || rest.chars().next().is_some_and(|c| {
                             is_noun_particle(c)
                                 || matches!(c, 'っ' | '、' | '。' | '？' | '！' | '：' | '（' | '）')
                         });
+                    // Split merged Katakana word + trailing acronym (`カエルイメ` -> `カエル` + `イメ`)
+                    if span_chars >= 5 && followed_by_boundary {
+                        let byte_starts: Vec<usize> =
+                            kata_span.char_indices().map(|(b, _)| b).collect();
+                        for tail_len in [2usize, 3] {
+                            if span_chars >= tail_len + 2 {
+                                let split_b = byte_starts[span_chars - tail_len];
+                                let pfx_hira = normalize_hiragana(&kata_span[..split_b]);
+                                if engine
+                                    .lexical
+                                    .lexicon
+                                    .exact_lookup(&pfx_hira, 4)
+                                    .iter()
+                                    .any(|e| e.cost < 6500 && !e.surface.is_ascii())
+                                {
+                                    ks = orig_ks + split_b;
+                                    kata_span = &top_owned[ks..ke];
+                                    hira_span = normalize_hiragana(kata_span);
+                                    span_chars = tail_len;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if !(2..=4).contains(&span_chars)
                         || !followed_by_boundary
                         || engine
@@ -1400,17 +1385,17 @@ impl ConversionPipelineFsm {
                             .as_ref()
                             .and_then(|e| e.word_log_freq(&acc_raw));
                         let forms = if is_latin_acronym(&acc_raw) {
-                            Some(ConversionEngine::<L>::build_ascii_case_candidates(
+                            Some(ConversionEngine::build_ascii_case_candidates(
                                 &acc_raw,
                                 true,
                             ))
                         } else if pref_freq.is_some_and(|lf| lf >= 14.4) {
-                            Some(ConversionEngine::<L>::build_ascii_case_candidates(
+                            Some(ConversionEngine::build_ascii_case_candidates(
                                 &acc_raw,
                                 false,
                             ))
                         } else if acc_raw.len() == 3 || (ks == 0 && acc_raw.len() <= 3) {
-                            Some(ConversionEngine::<L>::build_ascii_case_candidates(
+                            Some(ConversionEngine::build_ascii_case_candidates(
                                 &acc_raw,
                                 true,
                             ))
@@ -1458,8 +1443,8 @@ impl ConversionPipelineFsm {
         }
     }
 
-    fn enrich_phrase_homophones<L: LexiconProvider>(
-        engine: &ConversionEngine<L>,
+    fn enrich_phrase_homophones(
+        engine: &ConversionEngine,
         ctx: &mut PipelineContext,
         norm: &str,
     ) {
@@ -1589,7 +1574,11 @@ impl ConversionPipelineFsm {
 const CLAUSE_PUNCTUATION: [char; 4] = ['、', '。', '？', '！'];
 
 fn exact_beam(item: &CandidateItem) -> bool {
-    item.source == "cursor_beam" && item.reading_verified && item.edit_kind == EditKind::Exact
+    matches!(
+        item.source.as_str(),
+        "neural_beam" | "neural_fast" | "cursor_beam"
+    ) && item.reading_verified
+        && item.edit_kind == EditKind::Exact
 }
 
 fn noun_with_particles(
@@ -1641,9 +1630,10 @@ fn noun_with_particles(
         cost += i32::from(e.cost);
     }
     let count = part.chars().count() as i32;
+    let margin = if count == 1 { 1500 } else { 0 };
     if lookup(part)
         .iter()
-        .any(|e| e.surface == kanji && i32::from(e.cost) * count <= cost)
+        .any(|e| e.surface == kanji && i32::from(e.cost) * count + margin <= cost)
     {
         return None;
     }

@@ -204,12 +204,6 @@ pub(super) fn identify() -> Option<(Channel, String)> {
         || env::current_exe().ok()? != exe
         || exe.canonicalize().ok()? != exe
         || !Path::new("/usr/bin/python3").is_file()
-        || !home
-            .join("Library/Application Support/kaeru-ime/models/kaeru-large-Q5_K_M.gguf")
-            .is_file()
-        || !dir
-            .join("KaeruIME.app/Contents/Frameworks/libllama.dylib")
-            .is_file()
         || !dir
             .join("KaeruIME.app/Contents/Resources/lexicon/vocab_trie.klex")
             .is_file()

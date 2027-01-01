@@ -114,12 +114,12 @@ class CheckMacosMinTest(unittest.TestCase):
 
     def test_reports_every_offender_not_only_the_first(self):
         self.put("Contents/MacOS/KaeruIME", thin(build_version((27, 3))))
-        self.put("Contents/Frameworks/libllama.0.9.0.dylib", thin(build_version((15, 1))))
+        self.put("Contents/Frameworks/libhelper.0.9.0.dylib", thin(build_version((15, 1))))
         self.put("Contents/MacOS/kaeru-ime", thin(build_version((11, 0))))
         result = self.run_checker("14.0", self.app)
         self.assert_exit(1, result)
         self.assertIn("Contents/MacOS/KaeruIME: minos 27.3.0", result[2])
-        self.assertIn("Contents/Frameworks/libllama.0.9.0.dylib: minos 15.1.0", result[2])
+        self.assertIn("Contents/Frameworks/libhelper.0.9.0.dylib: minos 15.1.0", result[2])
         self.assertNotIn("kaeru-ime:", result[2])
 
     def test_fails_a_fat_binary_when_one_slice_is_too_new(self):
@@ -145,11 +145,11 @@ class CheckMacosMinTest(unittest.TestCase):
         self.assertIn("1 Mach-O file(s) checked", result[1])
 
     def test_skips_symlinks(self):
-        self.put("Contents/Frameworks/libllama.0.9.0.dylib", thin(build_version((14, 0))))
+        self.put("Contents/Frameworks/libhelper.0.9.0.dylib", thin(build_version((14, 0))))
         outside = os.path.join(self._tmp.name, "too-new.dylib")
         with open(outside, "wb") as f:
             f.write(thin(build_version((27, 3))))
-        os.symlink(outside, os.path.join(self.app, "Contents", "Frameworks", "libllama.dylib"))
+        os.symlink(outside, os.path.join(self.app, "Contents", "Frameworks", "libhelper.dylib"))
         result = self.run_checker("14.0", self.app)
         self.assert_exit(0, result)
         self.assertIn("1 Mach-O file(s) checked", result[1])

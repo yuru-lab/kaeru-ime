@@ -18,11 +18,15 @@ use std::{
 };
 use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
 
-const HOME: &str = r"C:\Program Files\KaeruIME Updater";
+const HOME: &str = super::UPDATER_HOME;
 const STOP: &str =
     "Windows の更新準備ができません。ほかのログインを終了し、導入元を確認してください。";
 const BUSY: &str = "入力中のアプリが開いています。入力を終え、Kaeru を使うアプリを閉じてください。";
-const REPAIR:&str="Windows 版の更新を確認できません。インストール時の worker.exe で --kaeru-windows-recover を実行してください。";
+const REPAIR: &str = "Windows 版の更新を確認できません。インストール元の版にある kaeru-updater.exe（0.4.0 未満からの更新時は worker.exe）で --kaeru-windows-recover を実行してください。";
+
+fn pending_repair_message() -> String {
+    super::recovery_instruction(fs::read(gate().join("plan")).ok().as_deref())
+}
 
 fn disk(e: io::Error) -> String {
     format!("Windows 更新処理に失敗しました（{e}）。権限と空き容量を確認してください。")
@@ -37,7 +41,7 @@ pub(super) fn gate() -> PathBuf {
     base().join("pending")
 }
 pub(in crate::updates) fn worker_path() -> PathBuf {
-    base().join(VERSION).join("worker.exe")
+    base().join(VERSION).join("kaeru-updater.exe")
 }
 
 fn id() -> Option<String> {
@@ -194,8 +198,9 @@ pub(in crate::updates) fn entry() -> Option<Result<(), String>> {
         return Some(Err(STOP.into()));
     }
     if mode != Some("--kaeru-probe") && gate().try_exists().unwrap_or(true) {
-        os::notice(REPAIR);
-        return Some(Err(REPAIR.into()));
+        let msg = pending_repair_message();
+        os::notice(&msg);
+        return Some(Err(msg));
     }
     None
 }

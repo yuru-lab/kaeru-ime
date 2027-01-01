@@ -1,10 +1,9 @@
 use kaeru_engine::{
     neural::{
         DecodeMode, InferenceGate, NeuralAssets, NeuralEngine, NeuralError, NeuralLexicons,
-        NeuralLoadError, ResidentNeuralEngine, ResidentState, CHARLM_FILENAME, CHARLM_MAGIC,
-        EXPLORER_FILENAME, EXPLORER_MAGIC,
+        ResidentState, CHARLM_FILENAME, CHARLM_MAGIC, EXPLORER_FILENAME, EXPLORER_MAGIC,
     },
-    KanjiReadingsTable, LexicalPredictor, TankanjiIndex, VocabTrie,
+    EngineConfig, KanjiReadingsTable, LexicalPredictor, ResidentEngine, TankanjiIndex, VocabTrie,
 };
 use std::{
     path::PathBuf,
@@ -69,21 +68,22 @@ fn real_model_conversion_unload_reload_cancel_and_ajimee_parity() {
     let kanji = KanjiReadingsTable::open(&lex_dir.join("kanji_readings.klex")).unwrap();
     let tankanji = Arc::new(TankanjiIndex::from_kanji_table(&kanji));
     let vocab = VocabTrie::open(&lex_dir.join("vocab_trie.klex")).unwrap();
-    let lexical = Arc::new(LexicalPredictor::new(kanji, vocab, None, None));
+    let lexical = Arc::new(LexicalPredictor::new(kanji, vocab, None));
     let lexicons = Arc::new(NeuralLexicons::open(&lex_dir, Some(&model_dir)).unwrap());
 
-    let mut resident = ResidentNeuralEngine::new_dormant(
+    let mut resident = ResidentEngine::new_dormant(
         assets,
         Arc::clone(&lexicons),
-        Arc::clone(&lexical),
         Arc::clone(&tankanji),
+        Arc::clone(&lexical),
+        EngineConfig::default(),
     );
     assert_eq!(resident.state(), ResidentState::Dormant);
 
     let _ = resident.get().expect("load locked kaeru-v2-20m");
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(resident.state(), ResidentState::Loaded);
-    let engine = resident.get().unwrap();
+    let engine = resident.get().unwrap().neural();
 
     let gate = InferenceGate::none();
 
@@ -342,7 +342,6 @@ fn real_model_conversion_unload_reload_cancel_and_ajimee_parity() {
     resident.unload();
     assert_eq!(resident.state(), ResidentState::Dormant);
     assert!(Arc::ptr_eq(resident.lexical(), &lexical));
-    assert!(Arc::ptr_eq(resident.lexicons(), &lexicons));
 
     let t_reload = Instant::now();
     let _ = resident.get().expect("reload after idle unload");
@@ -352,5 +351,5 @@ fn real_model_conversion_unload_reload_cancel_and_ajimee_parity() {
     // 7. Live disable unloads immediately and stays Disabled.
     resident.set_disabled(true);
     assert_eq!(resident.state(), ResidentState::Disabled);
-    assert_eq!(resident.get().err(), Some(NeuralLoadError::Disabled));
+    assert!(resident.get().is_err());
 }

@@ -70,8 +70,7 @@ pub struct UserConfig {
     pub learning_limit: usize,
     /// Enable AI contextual reranking during Space conversion.
     pub ai_rerank_enabled: bool,
-    /// Active AI model tier: `"kaeru_large"` (flagship 97.7M), `"kaeru_medium"` (balanced 55.9M),
-    /// `"kaeru_small"` (ultra-light 33.6M), or `"none"` (dictionary-only).
+    /// Active AI model ID: `"kaeru_v2_20m"` (Pure Rust v2 20 MiB standard) or `"none"` (dictionary-only).
     pub active_model: String,
     /// Live conversion ON/OFF (disabled by default for predictable manual Space conversion).
     pub live_conversion_enabled: bool,
@@ -94,10 +93,6 @@ pub struct UserConfig {
     /// Show the candidate popup window on the 2nd Space/Convert press (MS-IME / Mozc style)
     /// instead of opening it immediately on the 1st Space press.
     pub show_candidates_on_second_space: bool,
-    /// Enable optional GPU layer offloading for Kaeru v2 (`llama.cpp` CUDA/Vulkan backend when installed).
-    pub gpu_offload: bool,
-    /// Maximum CPU workers for IME inference. Small hosts can use fewer workers.
-    pub v2_threads: u8,
     /// Enable Zenkaku/Hankaku key to toggle direct ASCII input inside Kaeru IME.
     pub toggle_ascii_key: bool,
     /// UI theme preference ("system", "light", "dark").
@@ -129,7 +124,7 @@ pub struct UserConfig {
     pub dictionary_groups: Vec<String>,
     /// Custom user dictionary entries (applied to both live prediction and conversion).
     pub user_dictionary: Vec<UserDictEntry>,
-    /// Optional `zenz-v3.2` conversion profile/domain tag (`\u{ee03}{profile}`, e.g. `プログラミング`).
+    /// Optional conversion domain/profile label (e.g. `プログラミング`).
     #[serde(default)]
     pub conversion_profile: String,
     /// Per-plugin ON/OFF flags for deterministic rewriters (date/weekday, calc, symbols, epoch, uuid, base).
@@ -147,7 +142,7 @@ impl Default for UserConfig {
             private_enabled: false,
             learning_limit: 1000,
             ai_rerank_enabled: true,
-            active_model: "kaeru_large".to_string(),
+            active_model: "kaeru_v2_20m".to_string(),
             live_conversion_enabled: false,
             inline_prediction_enabled: true,
             inline_prediction_style: "ghost".to_string(),
@@ -155,8 +150,6 @@ impl Default for UserConfig {
             inline_prediction_excluded_apps: default_inline_prediction_excluded_apps(),
             auto_ascii_enabled: true,
             show_candidates_on_second_space: true,
-            gpu_offload: false,
-            v2_threads: 4,
             toggle_ascii_key: true,
             theme: "system".to_string(),
             check_for_updates: true,
@@ -199,23 +192,14 @@ impl UserConfig {
         self.max_candidates = self.max_candidates.clamp(4, 64);
         self.suggestion_limit = self.suggestion_limit.clamp(1, 50);
         self.learning_limit = self.learning_limit.clamp(100, 5000);
-        self.v2_threads = match self.v2_threads {
-            0 | 1 => 1,
-            2 | 3 => 2,
-            _ => 4,
-        };
         if self.candidate_cost_cutoff < 0 {
             self.candidate_cost_cutoff = 0;
         }
-        // Normalize model tier IDs cleanly (`kaeru_large` / `kaeru_medium` / `kaeru_small` / `none`),
-        // migrating legacy frog/v2 IDs seamlessly to the unified `kaeru_{large,medium,small}` tiers.
+        // Normalize active model ID (`kaeru_v2_20m` / `none`), migrating legacy model tiers
+        // seamlessly to the unified Pure Rust v2 standard model.
         self.active_model = match self.active_model.as_str() {
             "none" => "none".to_string(),
-            "kaeru_medium" | "medium" | "kaeru_amagaeru" | "amagaeru" => "kaeru_medium".to_string(),
-            "kaeru_small" | "small" | "kaeru_otama" | "otama" | "otamajakushi" => {
-                "kaeru_small".to_string()
-            }
-            _ => "kaeru_large".to_string(),
+            _ => "kaeru_v2_20m".to_string(),
         };
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".to_string();
@@ -915,7 +899,7 @@ pub fn update_config(
 
 fn write_bootstrap(path: &Path, safe: &UserConfig) -> Result<(), String> {
     // Launchers only need these non-personal values. Never serialize a whole UserConfig here.
-    let bootstrap = serde_json::json!({"encrypted_settings":true,"active_model":safe.active_model,"gpu_offload":safe.gpu_offload,"v2_threads":safe.v2_threads});
+    let bootstrap = serde_json::json!({"encrypted_settings":true,"active_model":safe.active_model});
     let tmp = path.with_extension(format!("bootstrap.{}.tmp", std::process::id()));
     let publish = || -> std::io::Result<()> {
         use std::io::Write;
@@ -1009,82 +993,61 @@ mod tests {
         });
         cfg.active_style_preset = "blog".into();
         let cfg = cfg.sanitized();
-        assert_eq!(cfg.active_model, "kaeru_large");
-        assert_eq!(
-            UserConfig {
-                active_model: "kaeru_tonosama".into(),
-                ..UserConfig::default()
-            }
-            .sanitized()
-            .active_model,
-            "kaeru_large"
-        );
-        assert_eq!(
-            UserConfig {
-                active_model: "kaeru_v2_std".into(),
-                ..UserConfig::default()
-            }
-            .sanitized()
-            .active_model,
-            "kaeru_large"
-        );
-        assert_eq!(
-            UserConfig {
-                active_model: "kaeru_medium".into(),
-                ..UserConfig::default()
-            }
-            .sanitized()
-            .active_model,
-            "kaeru_medium"
-        );
-        assert_eq!(
-            UserConfig {
-                active_model: "kaeru_amagaeru".into(),
-                ..UserConfig::default()
-            }
-            .sanitized()
-            .active_model,
-            "kaeru_medium"
-        );
-        assert_eq!(
-            UserConfig {
-                active_model: "kaeru_small".into(),
-                ..UserConfig::default()
-            }
-            .sanitized()
-            .active_model,
-            "kaeru_small"
-        );
-        assert_eq!(
-            UserConfig {
-                active_model: "kaeru_otama".into(),
-                ..UserConfig::default()
-            }
-            .sanitized()
-            .active_model,
-            "kaeru_small"
-        );
+        assert_eq!(cfg.active_model, "kaeru_v2_20m");
+        for legacy in [
+            "kaeru_large",
+            "kaeru_medium",
+            "kaeru_small",
+            "kaeru_tonosama",
+            "kaeru_amagaeru",
+            "kaeru_otama",
+            "kaeru_v2_std",
+            "zenz",
+        ] {
+            assert_eq!(
+                UserConfig {
+                    active_model: legacy.into(),
+                    ..UserConfig::default()
+                }
+                .sanitized()
+                .active_model,
+                "kaeru_v2_20m",
+                "legacy model {legacy} should migrate to kaeru_v2_20m"
+            );
+        }
         assert_eq!(
             UserConfig {
                 active_model: "none".into(),
-                v2_threads: 1,
                 ..UserConfig::default()
             }
             .sanitized()
             .active_model,
             "none"
         );
-        assert_eq!(
-            UserConfig {
-                v2_threads: 2,
-                ..UserConfig::default()
-            }
-            .sanitized()
-            .v2_threads,
-            2
-        );
         assert_eq!(cfg.effective_style_rules().len(), 1);
         assert_eq!(cfg.effective_style_rules()[0].to, "聖竜");
+
+        // Legacy plaintext and Vault configs containing removed `gpu_offload` / `v2_threads`
+        // keys must deserialize cleanly without error and drop obsolete keys from bootstrap.
+        let legacy_json = br#"{"active_model":"kaeru_large","gpu_offload":true,"v2_threads":2,"theme":"dark"}"#;
+        let parsed = decode_legacy(legacy_json).unwrap().sanitized();
+        assert_eq!(parsed.active_model, "kaeru_v2_20m");
+        assert_eq!(parsed.theme, "dark");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, legacy_json).unwrap();
+        let loaded = UserConfigHandle::load(Some(path.clone()), None);
+        assert_eq!(loaded.get().active_model, "kaeru_v2_20m");
+        let mut updated = loaded.get().clone();
+        updated.theme = "light".into();
+        update_config(&path, loaded.get(), &updated).unwrap();
+        let bootstrap = fs::read_to_string(&path).unwrap();
+        assert!(bootstrap.contains("\"kaeru_v2_20m\""));
+        assert!(!bootstrap.contains("gpu_offload") && !bootstrap.contains("v2_threads"));
+        let restored = UserConfigHandle::load(Some(path), None);
+        assert_eq!(restored.get().active_model, "kaeru_v2_20m");
+        assert_eq!(restored.get().theme, "light");
     }
 
     #[test]

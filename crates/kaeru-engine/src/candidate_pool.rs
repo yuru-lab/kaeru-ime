@@ -1,7 +1,7 @@
 //! Group contributions by origin for generation and tracing. The display order is
 //! decided once, after context scoring and before reserving missing literals.
 use crate::decoder::CandidateItem;
-use crate::llama_ffi::DraftConfidence;
+use crate::neural::RepairEvidence as NeuralRepairEvidence;
 use crate::ranking::{rank, Evidence};
 use crate::typo::EditKind;
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ pub enum CandidateLayer {
     PersonalExact = 0,
     /// Explicit calculations and numeric forms (`1280*1.1=`, `１０：３０`, `５じ`).
     ExplicitDelegate = 1,
-    /// Rank #1 exact surface (neural best, GraphRAG/Rescore winner, or unrecognized-kana acronym).
+    /// Rank #1 exact surface (neural best, contextual rescore winner, or unrecognized-kana acronym).
     PrimaryExact = 2,
     /// Repair proposals, separate from the exact anchor.
     VerifiedTypoRepair = 3,
@@ -51,40 +51,24 @@ struct RepairSupport {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RepairEvidence {
     Manual,
-    Tagged(DraftConfidence),
-    SameReading(DraftConfidence),
-}
-
-impl DraftConfidence {
-    pub(crate) fn reliable_mean(self) -> bool {
-        self.mean_logp >= -0.15
-    }
+    Neural(NeuralRepairEvidence),
 }
 
 impl RepairEvidence {
     fn supports_repair(self, delta: f32) -> bool {
-        let (confidence, same_reading) = match self {
+        let ev = match self {
             Self::Manual => return false,
-            Self::Tagged(c) => (c, false),
-            Self::SameReading(c) => (c, true),
+            Self::Neural(ev) => ev,
         };
-        let Some(change) = confidence.change_logp else {
-            return false;
-        };
-        // The changed token must beat all alternatives combined. An easy
-        // prefix or suffix can otherwise mask an uncertain rewrite.
-        if !(change >= -std::f32::consts::LN_2 && confidence.reliable_mean()) {
+        if !ev.edit_verified || !ev.nat_gain.is_finite() || !ev.min_char_logp.is_finite() {
             return false;
         }
-        let decisive = change >= 0.8_f32.ln() && confidence.mean_logp >= 0.95_f32.ln();
-        delta
-            >= if decisive {
-                0.75
-            } else if same_reading {
-                1.0
-            } else {
-                1.5
-            }
+        // Guard against uncertain character transitions masking an unnatural rewrite.
+        if ev.min_char_logp < -3.2 {
+            return false;
+        }
+        let decisive = ev.min_char_logp >= -1.2;
+        delta >= if decisive { 1.0 } else { 1.5 }
     }
 }
 
@@ -127,6 +111,19 @@ impl CandidatePool {
             layer
         };
         self.buckets[target.index()].push(item);
+    }
+
+    /// Inserts a deterministic exact rewrite ahead of lower-priority items in `layer`.
+    pub fn push_front(&mut self, layer: CandidateLayer, item: CandidateItem) {
+        if item.text.is_empty() {
+            return;
+        }
+        let target = if layer == CandidateLayer::PrimaryExact && item.edit_kind != EditKind::Exact {
+            CandidateLayer::VerifiedTypoRepair
+        } else {
+            layer
+        };
+        self.buckets[target.index()].insert(0, item);
     }
 
     /// Promotes exact item(s) to `PrimaryExact`, demoting any existing `PrimaryExact` items cleanly
@@ -176,6 +173,7 @@ impl CandidatePool {
         can_lead
     }
 
+    #[cfg(test)]
     pub(crate) fn support(&mut self, text: &str, model: f32, context: f32) {
         let entry = self.evidence.entry(text.to_owned()).or_default();
         if model.is_finite() && model != 0. {
@@ -250,7 +248,9 @@ impl CandidatePool {
         // Near-tied beams may differ by the last kanji across quantized KV
         // batches. A verified whole dictionary word corroborates the longer beam.
         let base = self.primary_exact()?;
-        if base.source != "cursor_beam" || !base.reading_verified {
+        if !matches!(base.source.as_str(), "neural_beam" | "neural_fast" | "cursor_beam")
+            || !base.reading_verified
+        {
             return None;
         }
         let words = self.layer_items(CandidateLayer::LexiconCommonKanji);
@@ -263,7 +263,7 @@ impl CandidatePool {
         self.layer_items(CandidateLayer::ContextualAltsAndRewrites)
             .iter()
             .find(|alt| {
-                alt.source == "cursor_beam"
+                matches!(alt.source.as_str(), "neural_beam" | "neural_fast" | "cursor_beam")
                     && alt.reading_verified
                     && alt.edit_kind == EditKind::Exact
                     && alt.text != base.text
@@ -512,47 +512,48 @@ mod tests {
     fn repair_needs_confirmation_against_the_actual_winner() {
         let mut pool = CandidatePool::new();
         pool.push(CandidateLayer::PrimaryExact, mk("ああ", EditKind::Exact));
-        use RepairEvidence::{Manual, SameReading, Tagged};
-        let strong = DraftConfidence {
-            mean_logp: -0.01,
-            change_logp: Some(-0.01),
+        use RepairEvidence::{Manual, Neural};
+        let strong = NeuralRepairEvidence {
+            nat_gain: 3.0,
+            min_char_logp: -0.5,
+            edit_verified: true,
         };
         for (delta, confirmed, first) in [
+            (1.1, Neural(strong), "あ"),
+            (3., Manual, "ああ"),
+            (0.5, Neural(strong), "ああ"),
+            (3., Neural(strong), "あ"),
             (
-                1.,
-                SameReading(DraftConfidence {
-                    mean_logp: -0.12,
+                3.,
+                Neural(NeuralRepairEvidence {
+                    min_char_logp: -4.0,
+                    ..strong
+                }),
+                "ああ",
+            ),
+            (
+                3.,
+                Neural(NeuralRepairEvidence {
+                    edit_verified: false,
+                    ..strong
+                }),
+                "ああ",
+            ),
+            (
+                1.2,
+                Neural(NeuralRepairEvidence {
+                    min_char_logp: -2.0,
+                    ..strong
+                }),
+                "ああ",
+            ),
+            (
+                1.8,
+                Neural(NeuralRepairEvidence {
+                    min_char_logp: -2.0,
                     ..strong
                 }),
                 "あ",
-            ),
-            (3., Manual, "ああ"),
-            (0.5, Tagged(strong), "ああ"),
-            (3., Tagged(strong), "あ"),
-            (1., Tagged(strong), "あ"),
-            (
-                3.,
-                Tagged(DraftConfidence {
-                    change_logp: Some(-1.),
-                    ..strong
-                }),
-                "ああ",
-            ),
-            (
-                3.,
-                Tagged(DraftConfidence {
-                    change_logp: None,
-                    ..strong
-                }),
-                "ああ",
-            ),
-            (
-                1.,
-                Tagged(DraftConfidence {
-                    mean_logp: -0.12,
-                    ..strong
-                }),
-                "ああ",
             ),
         ] {
             let mut trial = pool.clone();
@@ -562,7 +563,7 @@ mod tests {
             assert_eq!(out[0].text, first, "{delta}, {confirmed:?}");
             assert_eq!(out.len(), 2);
         }
-        pool.add_repair(mk("あ", EditKind::CommonSlip), Some(3.), Tagged(strong));
+        pool.add_repair(mk("あ", EditKind::CommonSlip), Some(3.), Neural(strong));
         pool.promote_to_primary(vec![mk("別", EditKind::Exact)]);
         assert_eq!(pool.clone().finalize(10).0[0].text, "別");
         pool.push(CandidateLayer::PersonalExact, mk("登録", EditKind::Exact));
@@ -578,16 +579,17 @@ mod tests {
             mk("箸", EditKind::Exact),
         );
         let repair = CandidateItem {
-            source: "tagged".into(),
+            source: "kaeru_neural_typo".into(),
             score: -2.5,
             ..mk("半紙", EditKind::CommonSlip)
         };
         pool.add_repair(
             repair,
             Some(3.),
-            RepairEvidence::Tagged(DraftConfidence {
-                mean_logp: -0.01,
-                change_logp: Some(-0.01),
+            RepairEvidence::Neural(NeuralRepairEvidence {
+                nat_gain: 3.0,
+                min_char_logp: -0.5,
+                edit_verified: true,
             }),
         );
         for (context, expected) in [(0., ["半紙", "橋", "箸"]), (1., ["箸", "橋", "半紙"])]
@@ -599,7 +601,7 @@ mod tests {
             assert_eq!(texts, expected, "check repair base after context={context}");
             assert_eq!(counts, [0, 0, 1, 1, 0, 1, 0, 0, 0]);
             let item = out.iter().find(|c| c.text == "半紙").unwrap();
-            assert_eq!((item.source.as_str(), item.score), ("tagged", -2.5));
+            assert_eq!((item.source.as_str(), item.score), ("kaeru_neural_typo", -2.5));
             assert_eq!(item.edit_kind, EditKind::CommonSlip);
             assert!(item.reading_verified);
         }
