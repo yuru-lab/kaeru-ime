@@ -57,6 +57,18 @@ fn has_klex_magic(path: &Path) -> bool {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+fn has_orphan_ggml(root: &Path) -> bool {
+    fs::read_dir(root).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name().to_str().is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                lower.starts_with("ggml") && lower.ends_with(".dll")
+            })
+        })
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn select_probe_mode(root: &Path, selected: &Assets, version: &str) -> Option<ProbeMode> {
     if root.join("llama.dll").symlink_metadata().is_ok() {
         return Some(ProbeMode::Legacy {
@@ -64,7 +76,10 @@ fn select_probe_mode(root: &Path, selected: &Assets, version: &str) -> Option<Pr
             lexicon: selected.lexicon.clone(),
         });
     }
-    if !is_v2_target(version) || !has_klex_magic(&selected.lexicon.join("vocab_trie.klex")) {
+    if !is_v2_target(version)
+        || has_orphan_ggml(root)
+        || !has_klex_magic(&selected.lexicon.join("vocab_trie.klex"))
+    {
         return None;
     }
     if let Some(dir) = selected
@@ -386,6 +401,11 @@ mod tests {
         // Valid KRUVOC01 lexicon: legacy < 0.4.0 without llama.dll fails closed.
         fs::write(lex.join("vocab_trie.klex"), b"KRUVOC01payload").unwrap();
         assert_eq!(select_probe_mode(root, &assets, "0.3.7"), None);
+
+        // Orphan ggml*.dll without llama.dll fails closed even on 0.4.0 (Setup parity).
+        fs::write(root.join("ggml-cpu.dll"), "ggml").unwrap();
+        assert_eq!(select_probe_mode(root, &assets, "0.4.0"), None);
+        fs::remove_file(root.join("ggml-cpu.dll")).unwrap();
 
         // Partial kaeru-v2-20m (only explorer.k3) falls back to lexical bridge.
         let v2 = root.join("models/kaeru-v2-20m");
