@@ -31,6 +31,7 @@ BARE_VERB_STEM_MIN_COST = 12000
 # get dropped by the per-kanji reading cap.
 JOYO_OFFICIAL_READING_BOOST = 1000
 EXPECTED_JOYO_COUNT = 2136
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def kata_to_hira(s: str) -> str:
@@ -93,9 +94,18 @@ def read_kanji_readings_klex(klex_path: Path) -> dict[str, list[str]]:
     pool = data[pool_offset : pool_offset + pool_len]
     out: dict[str, list[str]] = {}
     pos = 24
-    for _ in range(num_single):
+    for idx in range(num_single):
         cp, off, ln = struct.unpack_from("<III", data, pos)
         pos += 12
+        if cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+            raise ValueError(
+                f"invalid Unicode scalar codepoint 0x{cp:X} at single entry {idx} in {klex_path}"
+            )
+        if off + ln > pool_len:
+            raise ValueError(
+                f"out-of-bounds pool slice (off={off}, len={ln}, pool_len={pool_len}) "
+                f"at single entry {idx} (U+{cp:04X}) in {klex_path}"
+            )
         ch = chr(cp)
         blob = pool[off : off + ln].decode("utf-8")
         out[ch] = [r for r in blob.split("\x00") if r]
@@ -106,7 +116,8 @@ def apply_itaiji_tsv_to_readings(
     kanji_readings: dict[str, set[str]],
     itaiji_tsv: Path,
 ) -> None:
-    """Mirror crates/kaeru-engine/src/tankanji.rs::extend_variants_tsv."""
+    """Mirror crates/kaeru-engine/src/tankanji.rs::extend_variants_tsv (non-transitive base lookup)."""
+    base_readings = {ch: set(rds) for ch, rds in kanji_readings.items()}
     raw = itaiji_tsv.read_text(encoding="utf-8").lstrip("\ufeff")
     for line in raw.splitlines():
         trimmed = line.strip()
@@ -129,7 +140,7 @@ def apply_itaiji_tsv_to_readings(
                     kanji_readings[ch].add(rd)
         else:
             base_ch = key_col[0]
-            base_rds = set(kanji_readings.get(base_ch, ()))
+            base_rds = base_readings.get(base_ch, set())
             if base_rds:
                 for ch in variants:
                     kanji_readings[ch].update(base_rds)
@@ -682,8 +693,9 @@ def main():
     ap.add_argument("--sudachi-csv", type=Path, default=Path(".experiments/v2-assets/sudachi/small_lex.csv"))
     ap.add_argument("--notcore-csv", type=Path, default=None, help="Optional filtered slang/neologism notcore_lex.csv")
     ap.add_argument("--extra-tsv", type=Path, action="append", default=None)
-    ap.add_argument("--joyo-tsv", type=Path, default=Path("data/joyo_kanji.tsv"), help="Official Joyo Kanji TSV for seeding and --verify-joyo")
-    ap.add_argument("--itaiji-tsv", type=Path, default=Path("data/itaiji_variants.tsv"), help="Itaiji variant TSV applied during --verify-joyo")
+    ap.add_argument("--joyo-tsv", type=Path, default=REPO_ROOT / "data/joyo_kanji.tsv", help="Official Joyo Kanji TSV for seeding and --verify-joyo")
+    ap.add_argument("--no-joyo", action="store_true", help="Skip Joyo Kanji seeding during build")
+    ap.add_argument("--itaiji-tsv", type=Path, default=REPO_ROOT / "data/itaiji_variants.tsv", help="Itaiji variant TSV applied during --verify-joyo")
     ap.add_argument("--no-itaiji", action="store_true", help="In --verify-joyo mode, verify kanji_readings.klex standalone without itaiji_variants.tsv")
     ap.add_argument("--verify-joyo", type=Path, default=None, metavar="KLEX_PATH", help="Audit an existing kanji_readings.klex for 100%% Joyo Kanji coverage and exit")
     ap.add_argument("--out-dir", type=Path, default=Path(".experiments/v2-assets/lexicon"))
@@ -703,12 +715,29 @@ def main():
         if not args.joyo_tsv.is_file():
             print(
                 f"ERROR: Joyo Kanji TSV not found: {args.joyo_tsv} "
-                "(pass --joyo-tsv data/joyo_kanji.tsv from repo root)",
+                "(pass --joyo-tsv data/joyo_kanji.tsv)",
                 file=sys.stderr,
             )
             sys.exit(2)
-        itaiji_path = None if args.no_itaiji else args.itaiji_tsv
-        ok, report = verify_joyo_klex(args.verify_joyo, args.joyo_tsv, itaiji_path)
+        itaiji_path: Path | None = None
+        if not args.no_itaiji:
+            if not args.itaiji_tsv.is_file():
+                print(
+                    f"ERROR: Itaiji variants TSV not found: {args.itaiji_tsv} "
+                    "(pass --itaiji-tsv data/itaiji_variants.tsv or --no-itaiji for standalone check)",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            itaiji_path = args.itaiji_tsv
+        try:
+            ok, report = verify_joyo_klex(args.verify_joyo, args.joyo_tsv, itaiji_path)
+        except (ValueError, UnicodeDecodeError, OSError) as exc:
+            print(
+                f"ERROR: failed to read/verify {args.verify_joyo}: {exc} "
+                "(check that the file is a valid KRUKLX01 kanji_readings.klex)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
         print(json.dumps(report, indent=2, ensure_ascii=False))
         if not ok:
             print(
@@ -723,8 +752,17 @@ def main():
             sys.exit(1)
         sys.exit(0)
 
-    extra_tsvs = args.extra_tsv if args.extra_tsv else [Path("data/extra_dict.tsv")]
-    joyo_tsv = args.joyo_tsv if args.joyo_tsv.is_file() else None
+    extra_tsvs = args.extra_tsv if args.extra_tsv else [REPO_ROOT / "data/extra_dict.tsv"]
+    joyo_tsv: Path | None = None
+    if not args.no_joyo and not args.skip_kanji:
+        if not args.joyo_tsv.is_file():
+            print(
+                f"ERROR: Joyo Kanji TSV not found: {args.joyo_tsv} "
+                "(pass --joyo-tsv data/joyo_kanji.tsv or --no-joyo to skip seeding)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        joyo_tsv = args.joyo_tsv
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     single_kanji, filtered_multi, pruned_vocab, stats = extract_kanji_and_vocab(

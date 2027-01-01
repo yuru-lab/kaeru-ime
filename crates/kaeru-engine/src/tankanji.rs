@@ -8,7 +8,7 @@
 //!      all its Kyujitai/Itaiji variants (`髙`).
 use crate::lexicon::KanjiReadingsTable;
 use crate::typo::normalize_hiragana;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 const DEFAULT_ITAIJI_TSV: &str = include_str!("../../../data/itaiji_variants.tsv");
@@ -19,7 +19,6 @@ const DEFAULT_JOYO_TSV: &str = include_str!("../../../data/joyo_kanji.tsv");
 pub struct TankanjiIndex {
     by_reading_ranked: HashMap<String, Vec<(u8, char)>>,
     readings_by_kanji: HashMap<char, Vec<String>>,
-    joyo: HashSet<char>,
     joyo_by_reading: HashMap<String, Vec<char>>,
 }
 
@@ -55,7 +54,6 @@ impl TankanjiIndex {
             by_reading_ranked.insert(rd, ranked);
         }
 
-        let mut joyo: HashSet<char> = HashSet::with_capacity(2200);
         let mut joyo_by_reading: HashMap<String, Vec<char>> = HashMap::with_capacity(1024);
         for line in DEFAULT_JOYO_TSV.lines() {
             let t = line.trim();
@@ -66,7 +64,6 @@ impl TankanjiIndex {
             let Some(ch) = cols.next().and_then(|s| s.chars().next()) else {
                 continue;
             };
-            joyo.insert(ch);
             if let Some(rds_col) = cols.next() {
                 for rd_raw in rds_col.split(',') {
                     let rd = normalize_hiragana(rd_raw);
@@ -83,7 +80,6 @@ impl TankanjiIndex {
         let mut idx = Self {
             by_reading_ranked,
             readings_by_kanji,
-            joyo,
             joyo_by_reading,
         };
         idx.extend_variants_tsv(DEFAULT_ITAIJI_TSV);
@@ -160,19 +156,17 @@ impl TankanjiIndex {
         self.by_reading_ranked.len()
     }
 
-    /// Returns true when `ch` is one of the 2,136 official Joyo Kanji (`data/joyo_kanji.tsv`).
+    /// Returns official Joyo Kanji whose standalone ON or bare-KUN reading matches `reading`.
     #[inline]
-    pub fn is_joyo(&self, ch: char) -> bool {
-        self.joyo.contains(&ch)
-    }
-
-    /// Returns true when `(reading, ch)` is an official Joyo Kanji standalone ON or bare-KUN reading.
-    #[inline]
-    pub fn is_joyo_reading(&self, reading: &str, ch: char) -> bool {
+    pub fn joyo_chars(&self, reading: &str) -> &[char] {
+        if let Some(chars) = self.joyo_by_reading.get(reading) {
+            return chars.as_slice();
+        }
         let norm = normalize_hiragana(reading);
         self.joyo_by_reading
             .get(&norm)
-            .is_some_and(|chars| chars.contains(&ch))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Returns ALL matching single kanji characters for `reading` paired with their

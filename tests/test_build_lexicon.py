@@ -147,6 +147,105 @@ class TestBuildLexicon(unittest.TestCase):
             self.assertNotEqual(proc_fail.returncode, 0)
             self.assertIn("FAIL: Joyo Kanji verification failed", proc_fail.stderr)
 
+    def test_missing_tsv_and_corrupt_klex_fail_loudly_without_traceback(self) -> None:
+        import struct
+
+        joyo_tsv = REPO_ROOT / "data" / "joyo_kanji.tsv"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. Missing --itaiji-tsv in --verify-joyo mode must exit 2 with ERROR:
+            empty_klex = tmp / "empty.klex"
+            empty_klex.write_bytes(b"KRUKLX01" + struct.pack("<IIII", 0, 0, 0, 0))
+            proc_missing_itaiji = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools" / "build_lexicon.py"),
+                    "--verify-joyo",
+                    str(empty_klex),
+                    "--joyo-tsv",
+                    str(joyo_tsv),
+                    "--itaiji-tsv",
+                    str(tmp / "missing_itaiji.tsv"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_missing_itaiji.returncode, 2)
+            self.assertIn("ERROR: Itaiji variants TSV not found", proc_missing_itaiji.stderr)
+
+            # 2. Missing --joyo-tsv in build mode must exit 2 with ERROR:
+            mini_csv = tmp / "mini.csv"
+            mini_csv.write_text(_sudachi_row("山", 2800, "名詞", "普通名詞", "ヤマ") + "\n", encoding="utf-8")
+            proc_missing_joyo = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools" / "build_lexicon.py"),
+                    "--sudachi-csv",
+                    str(mini_csv),
+                    "--joyo-tsv",
+                    str(tmp / "missing_joyo.tsv"),
+                    "--out-dir",
+                    str(tmp / "out"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_missing_joyo.returncode, 2)
+            self.assertIn("ERROR: Joyo Kanji TSV not found", proc_missing_joyo.stderr)
+
+            # 3. OOB pool slice and surrogate codepoint must raise ValueError (and CLI exits 2 cleanly)
+            oob_klex = tmp / "oob.klex"
+            oob_klex.write_bytes(
+                b"KRUKLX01"
+                + struct.pack("<IIII", 1, 0, 4, 0)
+                + struct.pack("<III", ord("亜"), 100, 10)
+                + b"abcd"
+            )
+            with self.assertRaises(ValueError):
+                bl.read_kanji_readings_klex(oob_klex)
+
+            surr_klex = tmp / "surr.klex"
+            surr_klex.write_bytes(
+                b"KRUKLX01"
+                + struct.pack("<IIII", 1, 0, 1, 0)
+                + struct.pack("<III", 0xD800, 0, 1)
+                + b"a"
+            )
+            with self.assertRaises(ValueError):
+                bl.read_kanji_readings_klex(surr_klex)
+
+            proc_corrupt = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools" / "build_lexicon.py"),
+                    "--verify-joyo",
+                    str(oob_klex),
+                    "--joyo-tsv",
+                    str(joyo_tsv),
+                    "--no-itaiji",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_corrupt.returncode, 2)
+            self.assertIn("ERROR: failed to read/verify", proc_corrupt.stderr)
+            self.assertNotIn("Traceback", proc_corrupt.stderr)
+
+    def test_apply_itaiji_tsv_is_non_transitive(self) -> None:
+        from collections import defaultdict
+
+        with tempfile.TemporaryDirectory() as td:
+            itaiji = Path(td) / "itaiji.tsv"
+            itaiji.write_text("@てすと\t甲\n甲\t乙\n", encoding="utf-8")
+            readings = defaultdict(set)
+            bl.apply_itaiji_tsv_to_readings(readings, itaiji)
+            self.assertIn("てすと", readings["甲"])
+            # Mirrors Rust TankanjiIndex::extend_variants_tsv (reads immutable pre-itaiji base readings)
+            self.assertNotIn("てすと", readings["乙"])
+
 
 if __name__ == "__main__":
     unittest.main()
