@@ -1,7 +1,7 @@
-# Build the official single-file Windows GUI Setup Installer (`dist\KaeruIME-Setup-0.4.0-x64.exe`)
+# Build the official single-file Windows GUI Setup Installer (`dist\KaeruIME-Setup-0.4.1-x64.exe`)
 # using Inno Setup 6. Bundles ONLY permissive-licensed Pure Rust binaries, lexicon, and upstream licenses.
 param(
-    [string]$Version = "0.4.0",
+    [string]$Version = "0.4.1",
     [string]$LexDir = ""
 )
 $ErrorActionPreference = "Stop"
