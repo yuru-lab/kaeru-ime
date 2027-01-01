@@ -16,7 +16,7 @@ mod network;
 mod weights;
 
 use crate::{lexicon::VocabTrie, tankanji::TankanjiIndex};
-use charlm::{decode_lattice_beam, BeamConfig, CharLm};
+use charlm::{decode_pinch_point, CharLm, PinchConfig};
 use explorer::{Explorer, DEFAULT_EXPLORER_DEPTH};
 use graph::Extras;
 use std::{
@@ -154,7 +154,8 @@ impl std::error::Error for NeuralError {}
 pub enum DecodeMode {
     /// Fast 2-stage skip gate (live preedit / rapid typing).
     Fast,
-    /// Full CharLM-driven lattice beam (explicit Space / ambiguous / right-context / corrections).
+    /// Exact pinch-point Local-CharLM decoder with clause-end punctuation splitting
+    /// (explicit Space / ambiguous / right-context / corrections).
     Beam,
 }
 
@@ -261,6 +262,91 @@ pub struct NeuralEngine {
     charlm: CharLm,
 }
 
+/// Split long punctuated readings (`>= 20` chars) at clause/sentence terminators (`、` `。` `！`
+/// `？` `!` `?` `）` `」`) while keeping opening brackets (`（` `「`) attached so parenthetical
+/// right context stays intact, and merging tiny trailing fragments (`<= 3` chars).
+pub(crate) fn split_clause_reading(reading: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    for ch in reading.chars() {
+        cur.push(ch);
+        cur_len += 1;
+        if matches!(ch, '、' | '。' | '！' | '？' | '!' | '?' | '）' | '」') && cur_len >= 6 {
+            chunks.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+    }
+    if !cur.is_empty() {
+        if cur_len <= 3 && !chunks.is_empty() {
+            chunks.last_mut().unwrap().push_str(&cur);
+        } else {
+            chunks.push(cur);
+        }
+    }
+    chunks
+}
+
+/// Return true if any user correction reading matches the full reading or crosses a split-clause
+/// boundary, in which case clause splitting must be bypassed so Phase 20a corrections stay intact.
+pub(crate) fn correction_crosses_clause_split(
+    clauses: &[String],
+    corrections: &[(String, String)],
+) -> bool {
+    if clauses.len() <= 1 || corrections.is_empty() {
+        return false;
+    }
+    let to_hira = |c: char| -> char {
+        if ('\u{30A1}'..='\u{30F6}').contains(&c) {
+            char::from_u32(c as u32 - 0x60).unwrap_or(c)
+        } else {
+            c
+        }
+    };
+    let mut full_hira: Vec<char> = Vec::new();
+    let mut bounds: Vec<usize> = Vec::with_capacity(clauses.len() + 1);
+    bounds.push(0);
+    for c in clauses {
+        full_hira.extend(c.chars().map(to_hira));
+        bounds.push(full_hira.len());
+    }
+    let internal_bounds = &bounds[1..bounds.len() - 1];
+    for (corr_r, corr_s) in corrections {
+        if corr_s.is_empty() {
+            continue;
+        }
+        let cr: Vec<char> = crate::typo::normalize_hiragana(corr_r)
+            .chars()
+            .map(to_hira)
+            .collect();
+        if cr.is_empty() || cr.len() > full_hira.len() {
+            continue;
+        }
+        for start in 0..=(full_hira.len() - cr.len()) {
+            if full_hira[start..start + cr.len()] == cr[..] {
+                let end = start + cr.len();
+                if (start == 0 && end == full_hira.len())
+                    || internal_bounds.iter().any(|&b| start < b && b < end)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Separate leading/trailing whitespace from a split clause so `Explorer::score_lattice`
+/// (`normalize_hiragana` -> `trim()`) cannot silently drop post-punctuation spaces or shift
+/// correction/Mode-2 character alignment.
+pub(crate) fn split_clause_whitespace(clause: &str) -> (&str, &str, &str) {
+    let trimmed_start = clause.trim_start();
+    let lead_ws = &clause[..clause.len() - trimmed_start.len()];
+    let core = trimmed_start.trim_end();
+    let trail_ws = &trimmed_start[core.len()..];
+    (lead_ws, core, trail_ws)
+}
+
 impl NeuralEngine {
     pub fn open(assets: &NeuralAssets) -> Result<Self, String> {
         assets.validate_headers()?;
@@ -291,17 +377,158 @@ impl NeuralEngine {
         gate.check()?;
         let reading = crate::typo::normalize_hiragana(reading);
         let top_k = top_k.max(1);
-        let force_beam = mode == DecodeMode::Beam
+        let force_pinch = mode == DecodeMode::Beam
             || !right_context.is_empty()
             || !corrections.is_empty();
-        let lattice = self.explorer.score_lattice(
+
+        if force_pinch && reading.chars().count() >= 20 {
+            let clauses = split_clause_reading(&reading);
+            if clauses.len() > 1 && !correction_crosses_clause_split(&clauses, corrections) {
+                let mut running_left = left_context.to_owned();
+                let mut clause_cands: Vec<Vec<NeuralCandidate>> = Vec::with_capacity(clauses.len());
+                let mut total_calls = 0usize;
+                for (ci, clause) in clauses.iter().enumerate() {
+                    let (lead_ws, core, trail_ws) = split_clause_whitespace(clause);
+                    if core.is_empty() {
+                        running_left.push_str(clause);
+                        clause_cands.push(vec![NeuralCandidate {
+                            text: clause.clone(),
+                            score: 0.0,
+                            word_cost: 0,
+                        }]);
+                        continue;
+                    }
+                    if !lead_ws.is_empty() {
+                        running_left.push_str(lead_ws);
+                    }
+                    let clause_right = if ci + 1 == clauses.len() {
+                        right_context
+                    } else {
+                        ""
+                    };
+                    let mut sub = self.convert_single_clause(
+                        core,
+                        &running_left,
+                        clause_right,
+                        corrections,
+                        trie,
+                        tankanji,
+                        lexicons,
+                        true,
+                        false,
+                        top_k,
+                        gate,
+                    )?;
+                    total_calls += sub.decode_calls;
+                    if !lead_ws.is_empty() || !trail_ws.is_empty() {
+                        for cand in &mut sub.candidates {
+                            cand.text = format!("{lead_ws}{}{trail_ws}", cand.text);
+                        }
+                    }
+                    if let Some(top) = sub.candidates.first() {
+                        // `lead_ws` was already pushed to `running_left` before decoding `core`.
+                        running_left.push_str(&top.text[lead_ws.len()..]);
+                    } else if !trail_ws.is_empty() {
+                        running_left.push_str(trail_ws);
+                    }
+                    clause_cands.push(sub.candidates);
+                }
+                let mut top_text = String::new();
+                let mut top_score = 0.0_f64;
+                let mut top_cost = 0_i64;
+                for cs in &clause_cands {
+                    if let Some(first) = cs.first() {
+                        top_text.push_str(&first.text);
+                        top_score += first.score;
+                        top_cost += first.word_cost;
+                    }
+                }
+                let mut out = Vec::with_capacity(top_k);
+                if !top_text.is_empty() {
+                    out.push(NeuralCandidate {
+                        text: top_text,
+                        score: top_score,
+                        word_cost: top_cost,
+                    });
+                }
+                // Build runner-up full-sentence candidates by varying uncertain clauses first.
+                let mut alts: Vec<(f64, usize, usize)> = Vec::new();
+                for (ci, cs) in clause_cands.iter().enumerate() {
+                    if cs.len() >= 2 {
+                        let base = cs[0].score;
+                        for (ai, alt) in cs.iter().enumerate().skip(1) {
+                            alts.push((base - alt.score, ci, ai));
+                        }
+                    }
+                }
+                alts.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (gap, ci, ai) in alts {
+                    if out.len() >= top_k {
+                        break;
+                    }
+                    let mut text = String::new();
+                    let mut wcost = 0_i64;
+                    for (j, cs) in clause_cands.iter().enumerate() {
+                        let pick = if j == ci { cs.get(ai) } else { cs.first() };
+                        if let Some(c) = pick {
+                            text.push_str(&c.text);
+                            wcost += c.word_cost;
+                        }
+                    }
+                    if !text.is_empty() && !out.iter().any(|c| c.text == text) {
+                        out.push(NeuralCandidate {
+                            text,
+                            score: top_score - gap,
+                            word_cost: wcost,
+                        });
+                    }
+                }
+                return Ok(NeuralResult {
+                    candidates: out,
+                    decode_calls: total_calls.max(1),
+                    used_beam: true,
+                });
+            }
+        }
+
+        self.convert_single_clause(
             &reading,
+            left_context,
+            right_context,
+            corrections,
+            trie,
+            tankanji,
+            lexicons,
+            force_pinch,
+            true,
+            top_k,
+            gate,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn convert_single_clause(
+        &self,
+        reading: &str,
+        left_context: &str,
+        right_context: &str,
+        corrections: &[(String, String)],
+        trie: &VocabTrie,
+        tankanji: &TankanjiIndex,
+        lexicons: &NeuralLexicons,
+        force_pinch: bool,
+        allow_exact_full: bool,
+        top_k: usize,
+        gate: &InferenceGate,
+    ) -> Result<NeuralResult, NeuralError> {
+        let lattice = self.explorer.score_lattice(
+            reading,
             left_context,
             trie,
             tankanji,
             lexicons,
             DEFAULT_EXPLORER_DEPTH,
-            force_beam,
+            force_pinch,
             gate,
         )?;
         if lattice.reading_len == 0 || lattice.edges.is_empty() {
@@ -312,7 +539,7 @@ impl NeuralEngine {
             });
         }
 
-        if !force_beam {
+        if !force_pinch {
             let mut cands = self.explorer.decode_fast(&lattice, top_k.max(10));
             if cands.len() <= 1 || (cands[0].score - cands[1].score) >= DEFAULT_TAU_SKIP {
                 cands.truncate(top_k);
@@ -338,7 +565,7 @@ impl NeuralEngine {
                 let top_texts: Vec<&str> = cands[..top_n].iter().map(|c| c.text.as_str()).collect();
                 let lm_r = self.charlm.score_candidates_with_reading_gated(
                     left_context,
-                    &reading,
+                    reading,
                     &top_texts,
                     true,
                     gate,
@@ -357,28 +584,62 @@ impl NeuralEngine {
             });
         }
 
-        let wide_beam = lattice.reading_len <= 24
+        let rich_short = lattice.reading_len <= 5
             || !right_context.is_empty()
             || !corrections.is_empty();
-        let cfg = BeamConfig {
-            beam_width: if wide_beam { 10 } else { 8 },
+        let medium_clause = !rich_short && lattice.reading_len <= 20;
+        let cfg = PinchConfig {
+            max_regret: if rich_short {
+                8.0
+            } else if medium_clause {
+                6.5
+            } else {
+                5.5
+            },
+            max_edges_per_pos: if rich_short {
+                24
+            } else if medium_clause {
+                18
+            } else {
+                16
+            },
+            max_beam: if rich_short {
+                10
+            } else if medium_clause {
+                6
+            } else {
+                4
+            },
+            beam_margin: if rich_short {
+                f64::INFINITY
+            } else if medium_clause {
+                6.5
+            } else {
+                4.0
+            },
             top_k,
-            max_regret: if wide_beam { 8.0 } else { 6.0 },
-            max_edges_per_pos: 24,
             w_path: DEFAULT_W_PATH,
             w_lm: DEFAULT_W_LM,
             w_read: DEFAULT_W_READ,
             w_right: DEFAULT_W_RIGHT,
+            tau_dual: if rich_short {
+                f64::INFINITY
+            } else if medium_clause {
+                3.0
+            } else {
+                2.0
+            },
             right_context: right_context.to_owned(),
             corrections: corrections.to_vec(),
-            ..BeamConfig::default()
+            allow_exact_full,
+            ..PinchConfig::default()
         };
-        let (candidates, nodes_eval, _lm_rows) = decode_lattice_beam(
+        let (candidates, nodes_eval, _lm_rows) = decode_pinch_point(
             lattice.reading_len,
             &lattice.edges,
             &lattice.scores,
             self.explorer.transitions.as_ref(),
-            &reading,
+            reading,
             left_context,
             &self.charlm,
             &cfg,
@@ -443,6 +704,52 @@ mod tests {
 
         let expired = InferenceGate::with_deadline(Instant::now() - Duration::from_millis(1));
         assert_eq!(expired.check(), Err(NeuralError::DeadlineExceeded));
+    }
+
+    #[test]
+    fn split_clause_reading_splits_only_terminators_and_merges_short_tails() {
+        // Opening bracket `（` is NOT split so parenthetical right context stays intact.
+        assert_eq!(
+            split_clause_reading("））のこうかん（そうしょうしてぎせいかんという）"),
+            vec!["））のこうかん（そうしょうしてぎせいかんという）"]
+        );
+        // Commas split clauses >= 6 chars; tiny trailing fragment `<= 3` merges onto previous.
+        assert_eq!(
+            split_clause_reading("きょうはあさからあめがふっていたので、いえでほんをよんでいました。"),
+            vec![
+                "きょうはあさからあめがふっていたので、",
+                "いえでほんをよんでいました。",
+            ]
+        );
+        assert_eq!(
+            split_clause_reading("きょうはあさからあめが、いい"),
+            vec!["きょうはあさからあめが、いい"]
+        );
+        // Post-punctuation whitespace is separated cleanly so score_lattice trimming cannot delete it.
+        let ws_clauses = split_clause_reading("ほんとうですか？　いえでほんをよみました。");
+        assert_eq!(ws_clauses, vec!["ほんとうですか？", "　いえでほんをよみました。"]);
+        assert_eq!(
+            split_clause_whitespace(&ws_clauses[1]),
+            ("　", "いえでほんをよみました。", "")
+        );
+        // Corrections crossing a clause boundary or matching the full reading bypass clause splitting,
+        // while single-clause corrections remain eligible for splitting (with allow_exact_full=false).
+        let corr_clauses = split_clause_reading("きょうはあめが、ふっていたのでいえにいた。");
+        assert!(correction_crosses_clause_split(
+            &corr_clauses,
+            &[("あめが、ふって".into(), "雨が、降って".into())]
+        ));
+        assert!(correction_crosses_clause_split(
+            &corr_clauses,
+            &[(
+                "きょうはあめが、ふっていたのでいえにいた。".into(),
+                "今日は雨が、降っていたので家にいた。".into()
+            )]
+        ));
+        assert!(!correction_crosses_clause_split(
+            &corr_clauses,
+            &[("いえにいた。".into(), "家にいた。".into())]
+        ));
     }
 
     #[test]

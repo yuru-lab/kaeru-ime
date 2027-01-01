@@ -224,7 +224,7 @@ pub struct PersonalIndex {
     session_terms: Vec<SessionTerm>,
     session_seq: u64,
     /// Bounded ring of recent explicit non-top-1 user corrections `(reading, surface)`
-    /// projected into Pure Rust v2 `BeamConfig::corrections` (Phase 20a Bayesian memory).
+    /// projected into Pure Rust v2 `PinchConfig::corrections` (Phase 20a Bayesian memory).
     explicit_corrections: Vec<(String, String)>,
 }
 

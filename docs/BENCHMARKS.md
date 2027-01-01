@@ -4,8 +4,8 @@
 
 Starting with **v0.4.0**, Kaeru IME uses the 100% Pure Rust v2 engine (`explorer.k3` 1.47 MiB + `charlm.kclm` 18.39 MiB + read-only `.klex` lexicons, zero `llama.cpp`/GGUF dependencies). Measured on Linux x86_64 (Intel Core i5-12600, single-threaded SIMD):
 
-- **Release Quality Gate (100 cases, `scripts/release_quality.py`)**: Total **86.2** (+9.0 pt vs v0.3.6 `77.2`) — `daily=100.0`, `business=100.0`, `homophone=100.0`, `long=87.0`, `typo=41.0`, `tech=100.0`, `mixed=68.0`, `prediction=66.0`; `key_p95_ms=0.04 ms`, `short_p95_ms=412.0 ms`.
-- **AJIMEE v1 (200 cases, `neural_engine_tests --ignored --release`)**: Beam **171/200 (85.50%, p50=181.2 ms)**, Fast **167/200 (83.50%, p50=39.2 ms)**, mid-flight cancel **0.20 ms**, cold open **47.6 ms**, reload **23.7 ms**.
+- **Release Quality Gate (100 cases, `scripts/release_quality.py`)**: Total **86.2** (+9.0 pt vs v0.3.6 `77.2`) — `daily=100.0`, `business=100.0`, `homophone=100.0`, `long=87.0`, `typo=41.0`, `tech=100.0`, `mixed=68.0`, `prediction=66.0`; `key_p95_ms=0.05 ms`, `short_p95_ms=180.8 ms`.
+- **AJIMEE v1 (200 cases, `neural_engine_tests --ignored --release`)**: Pinch-Point Beam **172/200 (86.00%, p50=60.6 ms)**, Fast **167/200 (83.50%, p50=40.0 ms)**, mid-flight cancel **0.12 ms**, cold open **49.6 ms**, reload **23.0 ms**.
 - **Startup & Memory (`kaeru-ime` release)**: cold startup **66.3 ms**, hot `RssAnon` **58.0 MiB**.
 
 ---
