@@ -455,7 +455,11 @@ unsafe extern "system" fn popup_wnd_proc(
             let page_delta: isize = if delta < 0 { 1 } else { -1 };
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
             if !ptr.is_null() {
-                let cb = (*ptr).try_borrow().ok().map(|st| Rc::clone(&st.on_page));
+                let cb = (*ptr).try_borrow().ok().and_then(|st| {
+                    st.lookup
+                        .accepts_pointer(st.painted_at, GetMessageTime())
+                        .then(|| Rc::clone(&st.on_page))
+                });
                 if let Some(f) = cb {
                     f(page_delta);
                 }

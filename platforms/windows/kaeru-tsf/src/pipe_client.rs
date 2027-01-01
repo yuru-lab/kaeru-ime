@@ -14,8 +14,9 @@
 //! 2. **Bounded wait on the UI thread**: UI calls wait on a channel with an explicit timeout
 //!    (`recv_timeout`) and `OVERLAPPED` I/O cancellation on the worker, so even a stalled server
 //!    or kernel broker can NEVER freeze a host application.
-//! 3. **Fire-and-forget lifecycle events**: `focus_in` / `focus_out` / `reset` use non-blocking
-//!    `try_send` only when already connected (`0µs` on the UI thread).
+//! 3. **Lifecycle events**: `focus_out` and best-effort `reset` notifications are queued only
+//!    when connected. Key dispatch can wait up to a short timeout for `focus_in` or a deferred
+//!    `reset`. For native typing, the prediction worker handles both without blocking the UI.
 //! 4. **Safe DLL lifetime**: the worker thread holds a `DllObjectGuard` until it exits, preventing
 //!    `CoFreeUnusedLibraries` from unloading `kaeru_tsf.dll` while the thread is still running.
 pub use crate::client_state::{IbusAction, LookupView, PreeditSpan};
