@@ -151,7 +151,7 @@ impl ConversionRouteFsm {
         // / distance-1 spell search around `[d_bs..d_be]`. Checking `latin_entry(word)` catches
         // acronyms whose trailing consonant collides with 3-letter romaji digraphs (e.g. `pdf` + `wo`
         // tokenized as `p|d|fwo` in `pdfwohiraku`) even when absent from `english_freq.tsv`.
-        const LATIN_DICT_FALLBACK_LOG_FREQ: f32 = 14.0;
+        const CURATED_LATIN_LOG_FREQ: f32 = 14.0;
         let bs_min = d_bs.saturating_sub(8);
         let be_max = (d_be + 8).min(raw.len());
         for bs in bs_min..=d_bs {
@@ -172,7 +172,7 @@ impl ConversionRouteFsm {
                 let exact_lf = eng_lf.or_else(|| {
                     crate::lexicon::latin_entry(word)
                         .filter(|entry| !entry.readings.is_empty())
-                        .map(|_| LATIN_DICT_FALLBACK_LOG_FREQ)
+                        .map(|_| CURATED_LATIN_LOG_FREQ)
                 });
                 let spell_fix = if exact_lf.is_none() && word.len() >= 4 {
                     english.and_then(|eng| {
@@ -206,9 +206,6 @@ impl ConversionRouteFsm {
                         .is_some_and(|c| Self::is_jp_boundary_char(c) || c == 'っ');
                 let is_interior = bs > 0 && be < raw.len();
                 if is_interior && !(left_clean && right_clean) {
-                    continue;
-                }
-                if !(bs == 0 && be == raw.len()) && !left_clean && !right_clean {
                     continue;
                 }
                 if right_kana

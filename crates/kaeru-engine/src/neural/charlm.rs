@@ -26,6 +26,8 @@ const MAX_VOCAB_SIZE: usize = 65536;
 const MAX_MODEL_DIM: usize = 16384;
 const LM_HEAD_CHUNK_ROWS: usize = 16;
 
+type TrieCandidatePaths = Vec<Vec<(usize, usize)>>;
+
 fn read_exact_chunked(r: &mut impl Read, total: usize, label: &str) -> Result<Vec<u8>, String> {
     const CHUNK: usize = 64 * 1024;
     let mut out = Vec::with_capacity(total.min(CHUNK));
@@ -611,16 +613,13 @@ impl CharLm {
     }
 
     /// Score candidates with Mode 1 and return `(total_logp, min_char_logp)` per candidate.
-    pub fn score_candidates_with_min_char_gated(
+    fn eval_candidate_trie_gated(
         &self,
         left_context: &str,
         candidates: &[&str],
         gate: &InferenceGate,
-    ) -> Result<Vec<(f64, f32)>, NeuralError> {
+    ) -> Result<(CharLmSession<'_>, TrieCandidatePaths), NeuralError> {
         gate.check()?;
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut sess = self.new_session_gated(left_context, gate)?;
         let mut paths: Vec<Vec<(usize, usize)>> = Vec::with_capacity(candidates.len());
         let mut parents: Vec<usize> = Vec::new();
@@ -638,6 +637,20 @@ impl CharLm {
         if !parents.is_empty() {
             sess.ensure_log_probs_gated(&parents, gate)?;
         }
+        Ok((sess, paths))
+    }
+
+    pub fn score_candidates_with_min_char_gated(
+        &self,
+        left_context: &str,
+        candidates: &[&str],
+        gate: &InferenceGate,
+    ) -> Result<Vec<(f64, f32)>, NeuralError> {
+        gate.check()?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (sess, paths) = self.eval_candidate_trie_gated(left_context, candidates, gate)?;
         let mut out = Vec::with_capacity(candidates.len());
         let base_steps = paths.first();
         for (ci, steps) in paths.iter().enumerate() {
@@ -695,23 +708,7 @@ impl CharLm {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let mut sess = self.new_session_gated(left_context, gate)?;
-        let mut paths: Vec<Vec<(usize, usize)>> = Vec::with_capacity(candidates.len());
-        let mut parents: Vec<usize> = Vec::new();
-        for cand in candidates {
-            let mut cur = sess.root_node();
-            let mut steps = Vec::new();
-            for ch in cand.chars() {
-                let tok = self.id(ch);
-                parents.push(cur);
-                steps.push((cur, tok));
-                cur = sess.ensure_child(cur, tok);
-            }
-            paths.push(steps);
-        }
-        if !parents.is_empty() {
-            sess.ensure_log_probs_gated(&parents, gate)?;
-        }
+        let (sess, paths) = self.eval_candidate_trie_gated(left_context, candidates, gate)?;
         let mut out = Vec::with_capacity(candidates.len());
         for steps in &paths {
             if steps.is_empty() {

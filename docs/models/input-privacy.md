@@ -159,6 +159,6 @@ stateDiagram-v2
 | 根拠 | 参照 | 再検討条件 |
 |---|---|---|
 | 既存の選択・予約・確定に権限のガードを追加する | [入力の所有権](japanese-preedit.md)、[Windows の復旧](windows-tsf-composition.md) | IPC・確定方式の変更 |
-| Pure Rust v2 推論はリクエスト単位でステートレスに実行し、Private 時は左右文脈・個人履歴・補正リングを完全に空にする | [Pure Rust v2 エンジン](pure-rust-v2-engine.md)、[decoder.rs](../../crates/kaeru-engine/src/decoder.rs) | 推論ランタイム変更 |
+| Pure Rust v2 推論はリクエスト単位でステートレスに実行し、Private 時は外部の左右文脈・個人履歴・補正リングを完全に空にする（同一未確定入力内の先行セグメント／句のみ参照） | [Pure Rust v2 エンジン](pure-rust-v2-engine.md)、[decoder.rs](../../crates/kaeru-engine/src/decoder.rs) | 推論ランタイム変更 |
 | 保管庫の停止を入力拒否と分ける | [保管庫の停止](personal-vault.md#状態と遷移) | 保存先・鍵管理変更 |
 | 引渡し順を保ったまま、次の編集で古い学習差分だけを破棄する | [引渡し処理](../../src/ibus/controller.rs)、[連続確定の検査](../../src/ibus/tests.rs) | ホストの反映通知や校正の検証方法を変えるとき |

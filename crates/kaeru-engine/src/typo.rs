@@ -1031,58 +1031,36 @@ pub fn expand_typo_variants(
     //     - `しあす -> します` (missing `m`), `ましあ -> ました` (missing `t`),
     //     - `ていまう`/`でいまう` -> `ています`/`でいます` (missing `s`; leaves grammatical `てしまう` untouched),
     //     - `でしたた -> でした` / `ましたた -> ました` (duplicated final `た`).
-    if n >= 5 && chars[n - 3..n] == ['し', 'あ', 'す'] {
-        let mut mutated = chars.clone();
-        mutated[n - 2] = 'ま';
-        let full_mut: String = mutated.into_iter().collect();
+    let mut push_polite_slip = |full_mut: String, priority: f32| {
         if seen_muts.insert(full_mut.clone()) {
             scored.push((
-                12_000.0,
+                priority,
                 full_mut,
                 EditKind::CommonSlip,
                 EditKind::CommonSlip.penalty(),
             ));
         }
+    };
+    if n >= 5 && chars[n - 3..n] == ['し', 'あ', 'す'] {
+        let mut mutated = chars.clone();
+        mutated[n - 2] = 'ま';
+        push_polite_slip(mutated.into_iter().collect(), 12_000.0);
     }
     if n >= 5 && chars[n - 3..n] == ['ま', 'し', 'あ'] {
         let mut mutated = chars.clone();
         mutated[n - 1] = 'た';
-        let full_mut: String = mutated.into_iter().collect();
-        if seen_muts.insert(full_mut.clone()) {
-            scored.push((
-                12_000.0,
-                full_mut,
-                EditKind::CommonSlip,
-                EditKind::CommonSlip.penalty(),
-            ));
-        }
+        push_polite_slip(mutated.into_iter().collect(), 12_000.0);
     }
     if n >= 6 && matches!(chars[n - 4], 'て' | 'で') && chars[n - 3..n] == ['い', 'ま', 'う'] {
         let mut mutated = chars.clone();
         mutated[n - 1] = 'す';
-        let full_mut: String = mutated.into_iter().collect();
-        if seen_muts.insert(full_mut.clone()) {
-            scored.push((
-                12_000.0,
-                full_mut,
-                EditKind::CommonSlip,
-                EditKind::CommonSlip.penalty(),
-            ));
-        }
+        push_polite_slip(mutated.into_iter().collect(), 12_000.0);
     }
     if n >= 5
         && matches!(chars[n - 4], 'で' | 'ま')
         && chars[n - 3..n] == ['し', 'た', 'た']
     {
-        let full_mut: String = chars[..n - 1].iter().collect();
-        if seen_muts.insert(full_mut.clone()) {
-            scored.push((
-                11_000.0,
-                full_mut,
-                EditKind::CommonSlip,
-                EditKind::CommonSlip.penalty(),
-            ));
-        }
+        push_polite_slip(chars[..n - 1].iter().collect(), 11_000.0);
     }
 
     // 6b-aux. Accept duplicated-kana / stray-`っ` deletions inside inflected verb+aux endings
@@ -1271,14 +1249,6 @@ pub fn rescue_stranded_romaji_consonant(
         }
     }
     best.map(|(_, s)| s)
-}
-
-/// Backwards-compatible alias for `expand_typo_variants`.
-pub fn expand_qwerty_soft_variants(
-    reading: &str,
-    lexicon: &dyn LexiconProvider,
-) -> Vec<(String, EditKind, f32)> {
-    expand_typo_variants(reading, lexicon)
 }
 
 #[cfg(test)]

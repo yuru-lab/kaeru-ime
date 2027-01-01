@@ -86,7 +86,7 @@ stateDiagram-v2
 | `Disabled` | `Request(r)` (`Session`) | 任意（`private` / `explicitSpace` 不問） | `Disabled` | 辞書のみ応答を返却（モデル読込なし） | `active_model == "none"` 等 |
 | `Disabled` | `ConfigReload(true, _)` (`Session`) | モデル有効化 | `Unloaded` | 新アセットパスを `DormantEngine` へ反映 | 次回要求で読込 |
 | `Unloaded` | `Request(r)` (`Session`) | `lexicalOnly`（`private && !explicitSpace`） | `Unloaded` | 辞書応答（`PersonalIndex` 除外）を即時返却 | モデルを起こさない |
-| `Unloaded` | `Request(r1)` (`Session`) | `needsNeural`（`!private \|\| explicitSpace`） | `Loading(r1)` | `explorer.k3` / `charlm.kclm` を読込（共有 `Arc<LexicalPredictor>` は常駐済み） | `private && explicitSpace` 時は文脈・訂正記憶空・学習なし |
+| `Unloaded` | `Request(r1)` (`Session`) | `needsNeural`（`!private \|\| explicitSpace`） | `Loading(r1)` | `explorer.k3` / `charlm.kclm` を読込（共有 `Arc<LexicalPredictor>` は常駐済み） | `private && explicitSpace` 時は外部文脈・訂正記憶空・学習なし（同一未確定入力内の先行セグメント／句のみ参照） |
 | `Unloaded` | `ConfigReload(false, _)` (`Session`) | モデル無効化 | `Disabled` | 以降のリクエストでモデル読込を抑止 | — |
 | `Loading(r1)` | `Request(r2)` (`Session`) | `needsNeural` かつ `r2 > r1` | `Loading(r2)` | `r1` の `cancel` を立て、読込完了後の実行対象を `r2` に置換 | 高速打鍵中の再読込 |
 | `Loading(r1)` | `Request(r2)` (`Session`) | `lexicalOnly` | `Loading(r1)`（`r1` 取消） | `r1` を取消済みとして `r2` に辞書応答を即時返却（読込完了時は `Ready` へ） | Private 欄へのフォーカス移動 |
@@ -97,7 +97,7 @@ stateDiagram-v2
 | `Loading(r1)` | `ConfigReload(false, _)` | モデル無効化 | `Disabled` | `r1` 取消、途中読込結果を破棄して重み未保持へ | — |
 | `Loading(r1)` | `ConfigReload(true, true)` | アセット変更 | `Unloaded` | `r1` 取消、新パスを反映して次回再読込 | — |
 | `Ready` | `Request(r)` (`Session`) | `lexicalOnly` | `Ready` | 辞書応答（`PersonalIndex` 除外）を即時返却 | 自動変換・予測・訂正記憶をバイパス |
-| `Ready` | `Request(r2)` (`Session`) | `needsNeural` | `Running(r2)` | 世代更新・新 `InferenceGate` 発行・推論開始。`private == false` のみ文脈・明示訂正を注入；`private && explicitSpace` は空文脈・空訂正・非学習でローカル変換 | `docs/models/input-privacy.md` / `release_quality.py` 準拠 |
+| `Ready` | `Request(r2)` (`Session`) | `needsNeural` | `Running(r2)` | 世代更新・新 `InferenceGate` 発行・推論開始。`private == false` のみ外部文脈・明示訂正を注入；`private && explicitSpace` は外部の左右文脈・訂正記憶を空・非学習にしてローカル変換（同一未確定入力内の先行セグメント／句のみ参照） | `docs/models/input-privacy.md` / `release_quality.py` 準拠 |
 | `Running(r1)` | `Request(r2)` (`Session`) | `needsNeural` かつ `r2 > r1` | `Running(r2)` | `r1` の `InferenceGate.cancel = true` で各ステップ境界中断 → `Mutex` 解放後 `r2` 開始 | メインスレッド同期要求も同様に先行ワーカーを中断 |
 | `Running(r1)` | `Request(r2)` (`Session`) | `lexicalOnly` | `Ready` | `r1` の `cancel = true` で中断し、`r2` に辞書応答を即時返却 | Private 欄への切替時に進行中ジョブを遮断 |
 | `Running(r1)` | `Finished(r1, res)` (runner) | `r1 == current_rev` | `Ready` | 候補列を `CandidatePool` へ渡して返却 | リクエスト間で KV 状態を持たない |
@@ -114,7 +114,7 @@ stateDiagram-v2
 
 1. **単一進行中ジョブ**: `Mutex<ResidentEngine>` により同時に実行されるニューラル推論は常に最大 1 件（完全 1 スレッド、内部スレッドプールなし）。
 2. **ステートレス推論（ゼロ漏洩）**: `CharLm` はリクエストごとに新規の KV キャッシュ領域を使い、リクエスト間・入力コンテキスト（`context_id`）間で KV 状態を持ち越さない。
-3. **Private 入力の完全隔離**: `private == true` では (a) 自動変換・予測・ゼロクエリ・確定後校正でニューラル推論を実行しない、(b) 明示 `Space` 押下時のみ空文脈・空訂正記憶・`PersonalIndex` 除外でローカル変換し `has_neural_candidate == true` を満たす（`docs/models/input-privacy.md` 準拠）、(c) 確定結果を一切学習・保存しない。
+3. **Private 入力の完全隔離**: `private == true` では (a) 自動変換・予測・ゼロクエリ・確定後校正でニューラル推論を実行しない、(b) 明示 `Space` 押下時のみ外部の左右文脈・訂正記憶・`PersonalIndex` を完全に空にしてローカル変換し（同一未確定入力内の先行セグメント／句のみ参照）`has_neural_candidate == true` を満たす（`docs/models/input-privacy.md` 準拠）、(c) 確定結果を一切学習・保存しない。
 4. **修復候補の学習除外**: `typo.rs` 由来の非完全一致修復候補は `is_repair` メタデータを保持し、確定しても `PersonalIndex`・明示訂正リング・`pending_retro_fix` に登録しない。
 5. **ハルシネーション 0%**: 本変換・タイポ修復・予測変換・ゼロクエリ予測のすべての候補は辞書ラティス／個人履歴／登録辞書／リライタ／記号／検証済み 1 編集修復の合法候補のみから構成され、自由生成を行わない。
 6. **コミット非ブロック**: メイン入力スレッドが同期要求を行う前にワーカーの `InferenceGate.cancel` を立て、`Explorer` / `CharLm` が各ステップ境界（`< 2 ms`）で協調離脱するため、`Enter` / `Space` / `FocusOut` が `Mutex` 待ちでハングしない。
@@ -137,7 +137,7 @@ stateDiagram-v2
 | バックグラウンド推論がメインスレッドの `Space`/`FocusOut` をブロック | `Mutex` 獲得前の `InferenceGate.cancel` 通知＋`Explorer`/`CharLm` 内の協調キャンセル・締切チェック | 4（構造的協調中断） |
 | 破損・欠損モデルで IME デーモンがクラッシュまたは毎打鍵再読込 | `KRUPH3SL` / `KRCLM001` マジック・次元・有限値検証＋`ResidentEngine::Failed(cause)` 非リトライ状態 | 4（起動時＋状態機械ガード） |
 | `active_model == "none"` なのに次打鍵で再読込される | 明示的 `ResidentEngine::Disabled` 状態（3 OS ランチャーはモデル配置時に `--model-dir` を常時渡し、`kaeru-ime` 側が設定に応じて重みを読まずに `Disabled` 初期化することで、設定画面からの再起動なしライブ切替も両立） | 4（状態機械ガード） |
-| Private 入力欄からの履歴漏洩・意図しない学習 | `lexicalOnly` 入口ガード＋明示 `Space` 時の空文脈・空訂正強制＋確定時ガード | 4（二重境界ガード） |
+| Private 入力欄からの履歴漏洩・意図しない学習 | `lexicalOnly` 入口ガード＋明示 `Space` 時の外部左右文脈・訂正記憶の空化強制＋確定時ガード | 4（二重境界ガード） |
 | 辞書ヒープ展開による RAM 肥大（Linux 266 MiB / Windows 379 MiB） | Unix `mmap` + Windows `CreateFileMappingW`/`MapViewOfFile` の read-only `.klex` 統一＋`Arc<LexicalPredictor>` 共有 | 5（データ表現による構造排除） |
 
 ## 未確定事項

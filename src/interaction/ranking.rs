@@ -122,7 +122,7 @@ impl<'a> Popup<'a> {
             let prior = 0.67 / (1. + 0.22 * i as f32) + 0.08 * lexical.clamp(-2., 2.);
             let corroborated = extends && model > 0.;
             // Both prompts use the same left context. Avoid counting it twice.
-            let context = if suffix > 0 && !known && !self.converted.contains(text) && phonetic && model == 0. {
+            let context = if extends && suffix > 0 && phonetic && model == 0. {
                 margin
             } else {
                 margin.clamp(-0.15, 0.)

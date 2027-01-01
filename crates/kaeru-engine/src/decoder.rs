@@ -700,10 +700,9 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
         matches
     }
 
-    /// Collect and rank by prior, including local context and history, without model scoring.
     /// Returns true when `(reading, top)` is an unattested incomplete mid-word prefix (>= 3 chars,
     /// no common exact lexicon match, and backed by a common strictly-longer prefix word whose
-    /// surface either matches a pure-kana fallback or shares >= 2 leading chars with `top`).
+    /// surface either matches a pure-kana rendering or shares >= 2 leading chars with `top`).
     pub fn is_incomplete_prefix(&self, reading: &str, top: Option<&str>) -> bool {
         let Some(top) = top.filter(|s| !s.is_empty()) else {
             return false;
@@ -737,6 +736,7 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
             })
     }
 
+    /// Collect and rank by prior, including local context and history, without model scoring.
     pub fn predict(&self, req: &PredictRequest) -> PredictResult {
         let start = Instant::now();
         let (words, _) = self.collect(req);
@@ -1291,7 +1291,6 @@ impl ConversionEngine {
         running_ctx: &str,
         kana: &str,
         req: &ConvertRequest,
-        _after_ascii: bool,
     ) -> Result<(Vec<String>, usize), String> {
         self.check_gate()?;
         // Callers already omit external `req.left_context` when `req.private` is true, so
@@ -2328,16 +2327,9 @@ impl ConversionEngine {
         //    only the grammatical/semantic naturalness of the appended suffix (0% hallucination).
         //    Skip appending boilerplate suffixes onto incomplete mid-word fragments (e.g. `しんかんせ`,
         //    `図書カ`, `こんに`) when real lexical prefix completions already exist.
-        let top_is_complete_word = converted.is_some_and(|top| {
-            out.is_empty()
-                || self
-                    .lexical
-                    .lexicon
-                    .exact_lookup(&norm, 6)
-                    .iter()
-                    .any(|e| e.surface == top && e.cost < 8500)
-        });
-        if let Some(top) = converted.filter(|s| !s.is_empty() && top_is_complete_word) {
+        let allow_continuations = converted
+            .is_some_and(|top| out.is_empty() || !self.is_incomplete_prefix(&norm, Some(top)));
+        if let Some(top) = converted.filter(|s| !s.is_empty() && allow_continuations) {
             let mut suffixes: Vec<String> = Vec::new();
             let mut seen_suffix: HashSet<String> = HashSet::new();
             let mut push_suffix = |suffix: String| {
@@ -2539,19 +2531,14 @@ impl ConversionEngine {
         let mut running_ctx = isolated_left;
         let mut per_seg: Vec<(bool, Vec<String>)> = Vec::with_capacity(segments.len());
         let mut failed = false;
-        for (i, seg) in segments.iter().enumerate() {
+        for seg in &segments {
             match seg {
                 crate::route_fsm::MixedSegment::Ascii { raw_span, .. } => {
                     running_ctx.push_str(raw_span);
                     per_seg.push((true, vec![raw_span.clone()]));
                 }
                 crate::route_fsm::MixedSegment::Japanese { kana, .. } => {
-                    let after_ascii = i > 0
-                        && matches!(
-                            segments[i - 1],
-                            crate::route_fsm::MixedSegment::Ascii { .. }
-                        );
-                    match self.decode_pure_japanese_segment(&running_ctx, kana, &req, after_ascii) {
+                    match self.decode_pure_japanese_segment(&running_ctx, kana, &req) {
                         Ok((cands, _)) if !cands.is_empty() => {
                             running_ctx.push_str(&cands[0]);
                             per_seg.push((false, cands));
