@@ -1,6 +1,6 @@
-//! Windows TSF Display Attribute Provider (`ITfDisplayAttributeProvider`) for native
-//! composition underlines (identical to MS-IME / Google Japanese Input):
-//! - Composing (未変換): dotted underline (`TF_LS_DOT`, `TF_ATTR_INPUT`)
+//! Windows TSF Display Attribute Provider (`ITfDisplayAttributeProvider`) for unified
+//! underline-only composition styling across all 3 OSes:
+//! - Composing (未変換): thin solid underline (`TF_LS_SOLID`, `fBoldLine = false`, `TF_ATTR_INPUT`)
 //! - Converting focused bunsetsu (注目文節): bold solid underline (`TF_LS_SOLID`, `fBoldLine = true`)
 //! - Converting other bunsetsu (非注目文節): thin solid underline (`TF_LS_SOLID`, `fBoldLine = false`)
 use std::cell::Cell;
@@ -14,8 +14,7 @@ use windows::Win32::UI::TextServices::{
     ITfCategoryMgr, ITfContext, ITfDisplayAttributeInfo, ITfDisplayAttributeInfo_Impl, ITfRange,
     GUID_PROP_ATTRIBUTE, TF_ANCHOR_END, TF_ANCHOR_START, TF_ATTR_CONVERTED, TF_ATTR_INPUT,
     TF_ATTR_OTHER, TF_ATTR_TARGET_CONVERTED, TF_CT_COLORREF, TF_CT_NONE, TF_DA_ATTR_INFO,
-    TF_DA_COLOR, TF_DA_COLOR_0, TF_DA_LINESTYLE, TF_DISPLAYATTRIBUTE, TF_LS_DOT, TF_LS_NONE,
-    TF_LS_SOLID,
+    TF_DA_COLOR, TF_DA_COLOR_0, TF_DA_LINESTYLE, TF_DISPLAYATTRIBUTE, TF_LS_NONE, TF_LS_SOLID,
 };
 
 pub const GUID_ATTR_INPUT: GUID = GUID::from_u128(0x7e4a_1b82_0001_4f61_b2a5_3c8e_7f10_29a1);
@@ -63,7 +62,7 @@ fn all_specs() -> [AttrSpec; 4] {
         AttrSpec {
             guid: GUID_ATTR_INPUT,
             desc: "Kaeru IME Input",
-            da: make_attr(TF_LS_DOT, false, TF_ATTR_INPUT),
+            da: make_attr(TF_LS_SOLID, false, TF_ATTR_INPUT),
         },
         AttrSpec {
             guid: GUID_ATTR_TARGET_CONVERTED,

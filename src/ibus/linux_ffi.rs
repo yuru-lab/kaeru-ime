@@ -78,7 +78,6 @@ mod native_ibus {
         ibus_text_get_text: unsafe extern "C" fn(*mut c_void) -> *const c_char,
         ibus_attr_list_new: unsafe extern "C" fn() -> *mut c_void,
         ibus_attr_underline_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
-        ibus_attr_background_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
         ibus_attr_foreground_new: unsafe extern "C" fn(c_uint, c_uint, c_uint) -> *mut c_void,
         ibus_attr_list_append: unsafe extern "C" fn(*mut c_void, *mut c_void),
         ibus_text_set_attributes: unsafe extern "C" fn(*mut c_void, *mut c_void),
@@ -91,6 +90,8 @@ mod native_ibus {
             unsafe extern "C" fn(*mut c_void, *mut *mut c_void, *mut c_uint, *mut c_uint),
         ibus_engine_delete_surrounding_text: unsafe extern "C" fn(*mut c_void, c_int, c_uint),
         ibus_lookup_table_new: unsafe extern "C" fn(c_uint, c_uint, c_int, c_int) -> *mut c_void,
+        ibus_lookup_table_set_orientation: unsafe extern "C" fn(*mut c_void, c_int),
+        ibus_lookup_table_append_label: unsafe extern "C" fn(*mut c_void, *mut c_void),
         ibus_lookup_table_append_candidate: unsafe extern "C" fn(*mut c_void, *mut c_void),
         ibus_engine_update_lookup_table: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int),
         ibus_engine_hide_lookup_table: unsafe extern "C" fn(*mut c_void),
@@ -180,7 +181,6 @@ mod native_ibus {
             ibus_text_get_text: load_sym(ibus, "ibus_text_get_text")?,
             ibus_attr_list_new: load_sym(ibus, "ibus_attr_list_new")?,
             ibus_attr_underline_new: load_sym(ibus, "ibus_attr_underline_new")?,
-            ibus_attr_background_new: load_sym(ibus, "ibus_attr_background_new")?,
             ibus_attr_foreground_new: load_sym(ibus, "ibus_attr_foreground_new")?,
             ibus_attr_list_append: load_sym(ibus, "ibus_attr_list_append")?,
             ibus_text_set_attributes: load_sym(ibus, "ibus_text_set_attributes")?,
@@ -197,6 +197,11 @@ mod native_ibus {
                 "ibus_engine_delete_surrounding_text",
             )?,
             ibus_lookup_table_new: load_sym(ibus, "ibus_lookup_table_new")?,
+            ibus_lookup_table_set_orientation: load_sym(
+                ibus,
+                "ibus_lookup_table_set_orientation",
+            )?,
+            ibus_lookup_table_append_label: load_sym(ibus, "ibus_lookup_table_append_label")?,
             ibus_lookup_table_append_candidate: load_sym(
                 ibus,
                 "ibus_lookup_table_append_candidate",
@@ -502,6 +507,34 @@ mod native_ibus {
             })
     }
 
+    const IBUS_ATTR_UNDERLINE_SINGLE: c_uint = 1;
+    const IBUS_ATTR_UNDERLINE_DOUBLE: c_uint = 2;
+    const IBUS_ORIENTATION_VERTICAL: c_int = 1;
+
+    /// Pure underline-only attribute mapping for Linux IBus preedit spans:
+    /// - Ghost / `no_underline` spans receive no underline.
+    /// - Single-clause preedit (composing or single-segment converting) and unfocused clauses
+    ///   receive a clean single underline (`IBUS_ATTR_UNDERLINE_SINGLE`).
+    /// - Only the focused clause in multi-segment conversion receives `IBUS_ATTR_UNDERLINE_DOUBLE`
+    ///   so active-clause distinction stays pure underline-only with zero background/text color.
+    fn preedit_underline_kind(span: &PreeditSpan, has_multiple_clauses: bool) -> Option<c_uint> {
+        if span.ghost || span.no_underline {
+            None
+        } else if span.focused && has_multiple_clauses {
+            Some(IBUS_ATTR_UNDERLINE_DOUBLE)
+        } else {
+            Some(IBUS_ATTR_UNDERLINE_SINGLE)
+        }
+    }
+
+    fn has_multiple_underlined_clauses(spans: &[PreeditSpan]) -> bool {
+        spans
+            .iter()
+            .filter(|s| !s.ghost && !s.no_underline && !s.text.is_empty())
+            .count()
+            > 1
+    }
+
     struct NativePreedit<'a> {
         text: &'a str,
         spans: &'a [PreeditSpan],
@@ -599,10 +632,11 @@ mod native_ibus {
                 let attrs = (ffi.ibus_attr_list_new)();
                 if preedit.spans.is_empty() {
                     let total_chars = preedit.text.chars().count() as c_uint;
-                    // IBUS_ATTR_UNDERLINE_SINGLE = 1, IBUS_ATTR_UNDERLINE_DOUBLE = 2
-                    let base_ul = (ffi.ibus_attr_underline_new)(1, 0, total_chars);
+                    let base_ul =
+                        (ffi.ibus_attr_underline_new)(IBUS_ATTR_UNDERLINE_SINGLE, 0, total_chars);
                     (ffi.ibus_attr_list_append)(attrs, base_ul);
                 } else {
+                    let multi_clause = has_multiple_underlined_clauses(preedit.spans);
                     let mut offset = 0u32;
                     for span in preedit.spans {
                         let len = span.text.chars().count() as u32;
@@ -614,25 +648,11 @@ mod native_ibus {
                                     offset + len,
                                 );
                                 (ffi.ibus_attr_list_append)(attrs, fg);
-                            } else if !span.no_underline {
-                                let ul_kind = if span.focused { 2 } else { 1 };
+                            } else if let Some(ul_kind) = preedit_underline_kind(span, multi_clause)
+                            {
                                 let ul =
                                     (ffi.ibus_attr_underline_new)(ul_kind, offset, offset + len);
                                 (ffi.ibus_attr_list_append)(attrs, ul);
-                                if span.focused {
-                                    let bg = (ffi.ibus_attr_background_new)(
-                                        0x00eaf2e8,
-                                        offset,
-                                        offset + len,
-                                    );
-                                    let fg = (ffi.ibus_attr_foreground_new)(
-                                        0x00245438,
-                                        offset,
-                                        offset + len,
-                                    );
-                                    (ffi.ibus_attr_list_append)(attrs, bg);
-                                    (ffi.ibus_attr_list_append)(attrs, fg);
-                                }
                             }
                         }
                         offset += len;
@@ -666,10 +686,22 @@ mod native_ibus {
                 c_int::from(action.lookup.cursor_visible),
                 1,
             );
+            (ffi.ibus_lookup_table_set_orientation)(tbl, IBUS_ORIENTATION_VERTICAL);
+            if action.lookup.compact_chip {
+                let lbl = (ffi.ibus_text_new_from_string)(c"⇥".as_ptr());
+                (ffi.ibus_lookup_table_append_label)(tbl, lbl);
+            } else {
+                for n in 1..=page_size {
+                    if let Ok(c_lbl) = CString::new(n.to_string()) {
+                        let lbl = (ffi.ibus_text_new_from_string)(c_lbl.as_ptr());
+                        (ffi.ibus_lookup_table_append_label)(tbl, lbl);
+                    }
+                }
+            }
             for (i, cand) in action.lookup.candidates.iter().enumerate() {
                 let display = if action.lookup.compact_chip {
                     match action.lookup.annotations.get(i).map(String::as_str) {
-                        Some(ann) if !ann.is_empty() => format!("{cand}  [{ann}]"),
+                        Some(ann) if !ann.is_empty() && ann != "Tab" => format!("{cand}  [{ann}]"),
                         _ => cand.clone(),
                     }
                 } else {
@@ -685,8 +717,10 @@ mod native_ibus {
                 .insert(engine as usize, action.lookup.candidate_id);
         } else if let Some(pill) = pill {
             let tbl = (ffi.ibus_lookup_table_new)(1, 0, 0, 1);
-            let display = format!("{pill}  [Tab]");
-            if let Ok(c_str) = CString::new(display.as_str()) {
+            (ffi.ibus_lookup_table_set_orientation)(tbl, IBUS_ORIENTATION_VERTICAL);
+            let lbl = (ffi.ibus_text_new_from_string)(c"⇥".as_ptr());
+            (ffi.ibus_lookup_table_append_label)(tbl, lbl);
+            if let Ok(c_str) = CString::new(pill) {
                 let txt = (ffi.ibus_text_new_from_string)(c_str.as_ptr());
                 (ffi.ibus_lookup_table_append_candidate)(tbl, txt);
             }
@@ -1674,6 +1708,52 @@ mod native_ibus {
                 (ghost.text, ghost.mode, ghost.pill),
                 ("put", 0, Some("input"))
             );
+        }
+
+        #[test]
+        fn preedit_underline_is_single_except_focused_multi_clause() {
+            let mk = |text: &str, focused: bool, ghost: bool, no_underline: bool| PreeditSpan {
+                text: text.into(),
+                focused,
+                ghost,
+                no_underline,
+            };
+            // Composing / single-segment converting / ghost / no_underline
+            assert_eq!(
+                preedit_underline_kind(&mk("かお", false, false, false), false),
+                Some(IBUS_ATTR_UNDERLINE_SINGLE)
+            );
+            assert_eq!(
+                preedit_underline_kind(&mk("顔", true, false, false), false),
+                Some(IBUS_ATTR_UNDERLINE_SINGLE)
+            );
+            assert_eq!(
+                preedit_underline_kind(&mk("ns", false, true, false), true),
+                None
+            );
+            assert_eq!(
+                preedit_underline_kind(&mk("test", true, false, true), true),
+                None
+            );
+            // Multi-segment converting: focused gets DOUBLE, unfocused gets SINGLE
+            assert_eq!(
+                preedit_underline_kind(&mk("今日は", true, false, false), true),
+                Some(IBUS_ATTR_UNDERLINE_DOUBLE)
+            );
+            assert_eq!(
+                preedit_underline_kind(&mk("晴れ", false, false, false), true),
+                Some(IBUS_ATTR_UNDERLINE_SINGLE)
+            );
+            // Empty / ghost / no_underline spans do not count as multiple clauses
+            assert!(!has_multiple_underlined_clauses(&[
+                mk("入力", true, false, false),
+                mk("中", false, true, false),
+                mk("", false, false, false),
+            ]));
+            assert!(has_multiple_underlined_clauses(&[
+                mk("今日は", true, false, false),
+                mk("晴れ", false, false, false),
+            ]));
         }
     }
 }

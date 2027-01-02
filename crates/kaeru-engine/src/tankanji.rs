@@ -21,6 +21,7 @@ const DEFAULT_JOYO_TSV: &str = include_str!("../../../data/joyo_kanji.tsv");
 pub struct TankanjiIndex {
     by_reading_ranked: HashMap<String, Vec<(u8, char)>>,
     joyo_by_reading: HashMap<String, Vec<char>>,
+    joyo_all_by_reading: HashMap<String, Vec<char>>,
 }
 
 impl TankanjiIndex {
@@ -53,6 +54,7 @@ impl TankanjiIndex {
         }
 
         let mut joyo_by_reading: HashMap<String, Vec<char>> = HashMap::with_capacity(1024);
+        let mut joyo_all_by_reading: HashMap<String, Vec<char>> = HashMap::with_capacity(2048);
         for line in DEFAULT_JOYO_TSV.lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with('#') {
@@ -66,9 +68,24 @@ impl TankanjiIndex {
                 for rd_raw in rds_col.split(',') {
                     let rd = normalize_hiragana(rd_raw);
                     if !rd.is_empty() {
-                        let bucket = joyo_by_reading.entry(rd).or_default();
+                        let bucket = joyo_by_reading.entry(rd.clone()).or_default();
                         if !bucket.contains(&ch) {
                             bucket.push(ch);
+                        }
+                        let all_bucket = joyo_all_by_reading.entry(rd).or_default();
+                        if !all_bucket.contains(&ch) {
+                            all_bucket.push(ch);
+                        }
+                    }
+                }
+            }
+            if let Some(all_col) = cols.next() {
+                for rd_raw in all_col.split(',') {
+                    let rd = normalize_hiragana(rd_raw);
+                    if !rd.is_empty() {
+                        let all_bucket = joyo_all_by_reading.entry(rd).or_default();
+                        if !all_bucket.contains(&ch) {
+                            all_bucket.push(ch);
                         }
                     }
                 }
@@ -77,10 +94,14 @@ impl TankanjiIndex {
         for v in joyo_by_reading.values_mut() {
             v.shrink_to_fit();
         }
+        for v in joyo_all_by_reading.values_mut() {
+            v.shrink_to_fit();
+        }
 
         let mut idx = Self {
             by_reading_ranked,
             joyo_by_reading,
+            joyo_all_by_reading,
         };
         idx.extend_variants_tsv(DEFAULT_ITAIJI_TSV);
         idx
@@ -189,6 +210,18 @@ impl TankanjiIndex {
             .get(&norm)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Returns true if `ch` has `reading` as any official Joyo Kanji reading (standalone or okurigana stem).
+    #[inline]
+    pub fn is_joyo_reading(&self, reading: &str, ch: char) -> bool {
+        if let Some(chars) = self.joyo_all_by_reading.get(reading) {
+            return chars.contains(&ch);
+        }
+        let norm = normalize_hiragana(reading);
+        self.joyo_all_by_reading
+            .get(&norm)
+            .is_some_and(|chars| chars.contains(&ch))
     }
 
     /// Returns ALL matching single kanji characters for `reading` paired with their

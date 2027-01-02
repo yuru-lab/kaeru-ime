@@ -766,25 +766,44 @@ impl Session {
                     return Vec::new();
                 }
                 log_neural_conversion(&result, len, false);
-                let converted = Self::display_candidates(&result, &rules)
-                    .map(|(text, repair)| {
+                let mut live_converted = Vec::new();
+                let mut popup_converted = Vec::new();
+                let mut live_seen = HashSet::new();
+                let mut popup_seen = HashSet::new();
+                let mut protected = 0usize;
+                let mut protected_prefix_open = true;
+                for (raw_idx, cand) in result.candidates.iter().take(6).enumerate() {
+                    let text = styled_candidate(&cand.text, &cand.source, &rules);
+                    if text.is_empty() || text.chars().count() > 256 {
+                        continue;
+                    }
+                    let repair = cand.edit_kind != kaeru_engine::EditKind::Exact
+                        || is_repair_source(&cand.source);
+                    if live_seen.insert(text.clone()) {
                         if repair {
                             delivery.repairs.push(text.clone());
                         }
-                        text
-                    })
-                    .collect();
-                let confidence = result.confidence;
-                let protected = result
-                    .candidates
-                    .iter()
-                    .take_while(|c| {
-                        matches!(
-                            c.source.as_str(),
+                        live_converted.push(text.clone());
+                    }
+                    // Exclude non-anchor Layer-6 literal items from `Popup.converted` so they
+                    // never displace prefix completions in the typing popup.
+                    if raw_idx > 0 && cand.source == "literal" {
+                        continue;
+                    }
+                    if popup_seen.insert(text.clone()) {
+                        let is_protected = matches!(
+                            cand.source.as_str(),
                             "user_dictionary" | "delegate_calc" | "delegate_number"
-                        )
-                    })
-                    .count();
+                        );
+                        if protected_prefix_open && is_protected {
+                            protected += 1;
+                        } else {
+                            protected_prefix_open = false;
+                        }
+                        popup_converted.push(text);
+                    }
+                }
+                let confidence = result.confidence;
                 let context = req.left_context.clone();
                 let conversion = Conversion::new(v2, &req, result, &rules);
                 if Instant::now() >= deadline || cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -800,7 +819,7 @@ impl Session {
                 }
                 drop(delivery.full);
                 if live || delivery.demanded.load(std::sync::atomic::Ordering::Acquire) {
-                    return converted;
+                    return live_converted;
                 }
                 let left = context.split(" ||| ").next().unwrap_or_default();
                 let mut rescored = Vec::new();
@@ -832,7 +851,7 @@ impl Session {
                 }
                 let mut extra = Vec::new();
                 if neural && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    let top = converted.first().filter(|_| (3..=64).contains(&len));
+                    let top = popup_converted.first().filter(|_| (3..=64).contains(&len));
                     extra = v2.predict_popup(&context, &reading, top.map(String::as_str));
                     for c in &mut extra {
                         if let Some((anchor, suffix)) =
@@ -845,9 +864,9 @@ impl Session {
                     }
                 }
                 let incomplete_prefix =
-                    v2.is_incomplete_prefix(&reading, converted.first().map(String::as_str));
+                    v2.is_incomplete_prefix(&reading, popup_converted.first().map(String::as_str));
                 Popup {
-                    converted,
+                    converted: popup_converted,
                     reading: &reading,
                     confidence,
                     protected,
@@ -1339,7 +1358,7 @@ impl Session {
             );
             let ready = model.convert(&req, rules, prepared)?;
             let v2_cands = ready.result.candidates;
-            let mut seg_cands: Vec<SegmentCandidate> = Vec::with_capacity(v2_cands.len() + 2);
+            let mut seg_cands: Vec<SegmentCandidate> = Vec::with_capacity(v2_cands.len());
             let mut seen = HashSet::new();
             for cand in v2_cands {
                 let candidate = project_neural_candidate(cand, rules);
@@ -1348,20 +1367,6 @@ impl Session {
                     && seen.insert(candidate.text.clone())
                 {
                     seg_cands.push(candidate);
-                }
-            }
-            let norm_hira = normalize(&request.reading);
-            for lit in [norm_hira.clone(), to_katakana(&norm_hira)] {
-                if !lit.is_empty()
-                    && lit.chars().count() <= 256
-                    && seen.insert(lit.clone())
-                    && seg_cands.len() < 64
-                {
-                    seg_cands.push(SegmentCandidate {
-                        text: lit,
-                        source: "literal".into(),
-                        cost: None,
-                    });
                 }
             }
             let selected_text = seg_cands
@@ -1376,16 +1381,8 @@ impl Session {
                         .into_iter()
                         .enumerate()
                         .map(|(idx, (seg_r, seg_s, items))| {
-                            let mut sc_list = Vec::with_capacity(items.len());
+                            let mut sc_list = Vec::with_capacity(items.len() + 1);
                             let mut sc_seen = HashSet::new();
-                            let styled_sel = seg_s;
-                            if sc_seen.insert(styled_sel.clone()) {
-                                sc_list.push(SegmentCandidate {
-                                    text: styled_sel.clone(),
-                                    source: "neural_beam".into(),
-                                    cost: None,
-                                });
-                            }
                             for item in items {
                                 let candidate = project_neural_candidate(item, rules);
                                 if !candidate.text.is_empty()
@@ -1395,11 +1392,39 @@ impl Session {
                                     sc_list.push(candidate);
                                 }
                             }
+                            if !seg_s.is_empty() && sc_seen.insert(seg_s.clone()) {
+                                // Keep any leading protected registrations / explicit delegates ahead of seg_s.
+                                let insert_at = sc_list
+                                    .iter()
+                                    .take_while(|c| {
+                                        matches!(
+                                            c.source.as_str(),
+                                            "user_dictionary" | "delegate_calc" | "delegate_number"
+                                        )
+                                    })
+                                    .count();
+                                sc_list.insert(
+                                    insert_at,
+                                    SegmentCandidate {
+                                        text: seg_s.clone(),
+                                        source: "neural_beam".into(),
+                                        cost: None,
+                                    },
+                                );
+                            }
+                            let selected_index = sc_list
+                                .iter()
+                                .position(|c| c.text == seg_s)
+                                .unwrap_or(0);
+                            let selected_text = sc_list
+                                .get(selected_index)
+                                .map(|c| c.text.clone())
+                                .unwrap_or(seg_s);
                             SegmentState {
                                 index: idx,
                                 reading: seg_r,
-                                selected_index: 0,
-                                selected_text: styled_sel,
+                                selected_index,
+                                selected_text,
                                 total_candidates: sc_list.len(),
                                 candidates: sc_list,
                             }
@@ -1900,16 +1925,9 @@ impl Session {
                     && sc_seen.insert(candidate.text.clone())
                 {
                     sc_list.push(candidate);
-                }
-            }
-            let norm_first = normalize(&first_reading);
-            for lit in [norm_first.clone(), to_katakana(&norm_first)] {
-                if !lit.is_empty() && sc_seen.insert(lit.clone()) {
-                    sc_list.push(SegmentCandidate {
-                        text: lit,
-                        source: "literal".into(),
-                        cost: None,
-                    });
+                    if sc_list.len() >= self.max_candidates {
+                        break;
+                    }
                 }
             }
             let first_sel = sc_list

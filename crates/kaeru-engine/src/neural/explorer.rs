@@ -225,6 +225,18 @@ impl Explorer {
         if !base.is_empty() {
             base.remove(0);
         }
+        // Track short native Japanese spans (<= 2 kana) that already have a common non-ASCII
+        // dictionary word (`cost < 6500`) BEFORE `words.klex` extends `base`.
+        let common_native_spans: HashSet<(usize, usize)> = base
+            .iter()
+            .filter(|n| {
+                n.end > n.start
+                    && (n.end - n.start) <= 2
+                    && n.wcost < 6500
+                    && !n.surface.is_ascii()
+            })
+            .map(|n| (n.start, n.end))
+            .collect();
         gate.check()?;
         if let Some(extras) = &lexicons.words {
             extras.extend(&reading, &mut base, usize::MAX);
@@ -238,8 +250,12 @@ impl Explorer {
         self.expand_secondary(&reading, &base, tankanji, lexicons, gate, |s_pos, e_pos, text, wcost| {
             let Some(g) = edge_gate.logit(s_pos, e_pos, text, 1, wcost) else {
                 // Keep gate-rejected Latin/spare edges (wcost < 18000) in reserve,
-                // never re-inject gate-rejected single-kanji kun-yomi bare stems (wcost >= 18000).
-                if include_reserve && wcost < 18_000 {
+                // never re-inject gate-rejected single-kanji kun-yomi bare stems (wcost >= 18000)
+                // or gate-rejected lowercase bilingual_spare edges over common short native spans.
+                let suppress_native_spare = common_native_spans.contains(&(s_pos, e_pos))
+                    && text.is_ascii()
+                    && !text.bytes().any(|b| b.is_ascii_uppercase());
+                if include_reserve && wcost < 18_000 && !suppress_native_spare {
                     reserve.push(Node {
                         start: s_pos,
                         end: e_pos,
@@ -287,14 +303,24 @@ impl Explorer {
                         gate.check()?;
                     }
                     let mut cs = e.surface.chars();
-                    let is_single_char = matches!((cs.next(), cs.next()), (Some(_), None));
-                    let is_bare_stem = is_single_char && {
-                        let c0 = e.surface.chars().next().unwrap();
+                    let single_char = match (cs.next(), cs.next()) {
+                        (Some(c0), None) => Some(c0),
+                        _ => None,
+                    };
+                    let is_bare_stem = single_char.is_some_and(|c0| {
                         (e.cost as i64) >= BARE_SINGLE_KANJI_WCOST_2KANA
                             || ((e.end_char - e.start_char) >= 2
                                 && multi_prefix.contains(&(e.start_char, e.end_char, c0)))
-                    };
-                    if !is_bare_stem {
+                    });
+                    let is_native_span = common_native_spans.contains(&(e.start_char, e.end_char));
+                    let skip_native_oov = is_native_span
+                        && single_char.is_some_and(|c0| {
+                            crate::reading_cursor::is_kanji(c0) && !self.vocab.contains_key(&c0)
+                        });
+                    let skip_native_ascii = is_native_span
+                        && e.surface.is_ascii()
+                        && (e.pos_cat == 2 || e.cost >= 10_000);
+                    if !is_bare_stem && !skip_native_oov && !skip_native_ascii {
                         reserve.push(Node {
                             start: e.start_char,
                             end: e.end_char,

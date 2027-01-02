@@ -86,7 +86,6 @@ pub struct ConvertResult {
     pub candidates: Vec<CandidateItem>,
     pub elapsed_us: u64,
     pub mode: DecoderMode,
-    pub hallucination_blocked: usize,
     pub trace: ConversionTrace,
     /// Top-two exact surface log-likelihood gap per reading character, clipped to [0, 1].
     #[serde(skip)]
@@ -521,8 +520,8 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
     }
 
     /// Pure lexical conversion (personal exact matches + deterministic rewriters + SudachiDict
-    /// Viterbi N-best lattice) used when neural inference is disabled (`active_model = "none"`)
-    /// or unavailable (`ResidentEngine` in `Disabled` / `Failed` state).
+    /// Viterbi N-best lattice) routed through `CandidatePool` so `active_model = "none"`, neural
+    /// fallback, and `kaeru-engine-ffi` obey the exact same 11-layer hierarchy & literal guarantees.
     pub fn convert_lexical(
         &self,
         request: &ConvertRequest,
@@ -532,26 +531,23 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
         let norm = normalize_hiragana(&request.reading);
         let personal = self.personal_for(request.private);
         let cap = request.max_candidates.max(1);
-        let mut cands: Vec<CandidateItem> = Vec::new();
-        let mut seen = HashSet::new();
-        let mut push_uniq = |item: CandidateItem| {
-            if !item.text.is_empty() && seen.insert(item.text.clone()) {
-                cands.push(item);
-            }
-        };
+        let mut pool = CandidatePool::new();
         if let Some(p) = personal.as_deref() {
             for hit in p.exact_matches(&norm) {
-                push_uniq(CandidateItem {
-                    text: hit.surface,
-                    source: hit.source.into(),
-                    score: hit.boost,
-                    edit_kind: EditKind::Exact,
-                    reading_verified: true,
-                });
+                pool.push(
+                    CandidateLayer::PersonalExact,
+                    CandidateItem {
+                        text: hit.surface,
+                        source: hit.source.into(),
+                        score: hit.boost,
+                        edit_kind: EditKind::Exact,
+                        reading_verified: true,
+                    },
+                );
             }
         }
-        for rw in crate::rewriters::run_rewriters(&norm, rewriters) {
-            push_uniq(rw);
+        for (layer, rw) in crate::rewriters::run_rewriters(&norm, rewriters) {
+            pool.push(layer, rw);
         }
         let builder = LatticeBuilder::new(&self.lexicon, personal.as_deref());
         for (i, path) in builder
@@ -559,24 +555,46 @@ impl<L: LexiconProvider> LexicalPredictor<L> {
             .into_iter()
             .enumerate()
         {
-            push_uniq(CandidateItem {
-                text: path.surface,
-                source: "lexicon_lattice".into(),
-                score: -(i as f32) * 0.25,
-                edit_kind: EditKind::Exact,
-                reading_verified: true,
-            });
+            let layer = if i == 0 {
+                CandidateLayer::PrimaryExact
+            } else {
+                CandidateLayer::LexiconCommonKanji
+            };
+            pool.push(
+                layer,
+                CandidateItem {
+                    text: path.surface,
+                    source: "lexicon_lattice".into(),
+                    score: -(i as f32) * 0.25,
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                },
+            );
         }
-        cands.truncate(cap);
+        for lit in [norm.clone(), to_katakana(&norm)] {
+            if !lit.is_empty() {
+                pool.push(
+                    CandidateLayer::GuaranteedLiterals,
+                    CandidateItem {
+                        text: lit,
+                        source: "literal".into(),
+                        score: -20.0,
+                        edit_kind: EditKind::Exact,
+                        reading_verified: true,
+                    },
+                );
+            }
+        }
+        let (candidates, layer_counts) = pool.finalize(cap);
         ConvertResult {
-            candidates: cands,
+            candidates,
             confidence: 0.0,
             elapsed_us: t0.elapsed().as_micros() as u64,
             mode: DecoderMode::NeuralBeam,
-            hallucination_blocked: 0,
             trace: ConversionTrace {
                 route: "LexicalOnly",
-                ..Default::default()
+                stages: Vec::new(),
+                layer_counts,
             },
         }
     }
@@ -1314,7 +1332,7 @@ impl ConversionEngine {
         running_ctx: &str,
         kana: &str,
         req: &ConvertRequest,
-    ) -> Result<(Vec<String>, usize), String> {
+    ) -> Result<Vec<String>, String> {
         self.check_gate()?;
         // Callers already omit external `req.left_context` when `req.private` is true, so
         // `running_ctx` contains only already-composed segments of the current utterance
@@ -1336,7 +1354,7 @@ impl ConversionEngine {
             req.max_candidates.clamp(4, 12),
             &gate,
         )?;
-        Ok((items.into_iter().map(|c| c.text).collect(), 0))
+        Ok(items.into_iter().map(|c| c.text).collect())
     }
 
     pub(crate) fn decode_exact_beams(
@@ -1344,7 +1362,7 @@ impl ConversionEngine {
         norm: &str,
         req: &ConvertRequest,
         pool: Option<&mut CandidatePool>,
-    ) -> Result<(Vec<CandidateItem>, usize, bool), String> {
+    ) -> Result<(Vec<CandidateItem>, bool), String> {
         self.check_gate()?;
         let (left, right) = if req.private {
             (String::new(), String::new())
@@ -1439,7 +1457,7 @@ impl ConversionEngine {
                     });
                 }
             }
-            return Ok((out, 0, true));
+            return Ok((out, true));
         }
 
         let top_k = if norm_chars <= 3 {
@@ -1500,7 +1518,7 @@ impl ConversionEngine {
                 p.set_confidence(0.5);
             }
         }
-        Ok((items, 0, false))
+        Ok((items, false))
     }
 
     /// Evaluates verified-keystroke typo repair hypotheses (`PipelineStage::VerifyCorrection`).
@@ -1538,9 +1556,8 @@ impl ConversionEngine {
         req: &ConvertRequest,
         variants: &[(String, EditKind, f32)],
         pool: &mut CandidatePool,
-    ) -> usize {
+    ) {
         self.evaluate_typo_variants(norm, req, variants, pool, false);
-        0
     }
 
     /// Fast (< 0.5 ms) lexical lattice fallback over `variants` when `VerifyCorrection` already
@@ -1552,7 +1569,7 @@ impl ConversionEngine {
         variants: &[(String, EditKind, f32)],
         pool: &mut CandidatePool,
     ) {
-        let base_score = pool.last_body_score(-10.0) - 2.0;
+        let base_score = -12.0;
         let personal = self.lexical.personal_for(req.private);
         let aligner =
             crate::reading_cursor::ReadingAligner::new(&self.lexical.kanji, personal.as_deref());
@@ -1819,7 +1836,7 @@ impl ConversionEngine {
             }
         }
         let (t1_kanji, _, _) = self.ordered_lexicon_homophones(norm, 12, 12500);
-        for surf in t1_kanji.into_iter().take(6) {
+        for (surf, _) in t1_kanji.into_iter().take(6) {
             if !shortlist.contains(&surf) {
                 shortlist.push(surf);
             }
@@ -1957,18 +1974,26 @@ impl ConversionEngine {
         &self,
         reading: &str,
         base_score: f32,
-    ) -> Vec<CandidateItem> {
-        rank_tankanji_candidates(&self.tankanji, reading, |ch| self.single_kanji_freq_key(ch))
-            .into_iter()
-            .enumerate()
-            .map(|(i, ch)| CandidateItem {
-                text: ch.to_string(),
-                source: "tankanji".into(),
-                score: base_score - (i as f32) * 0.01,
-                edit_kind: EditKind::Exact,
-                reading_verified: true,
-            })
-            .collect()
+    ) -> (Vec<CandidateItem>, Vec<CandidateItem>) {
+        let (primary_chars, secondary_chars) =
+            rank_tankanji_candidates(&self.tankanji, reading, |ch| self.single_kanji_freq_key(ch));
+        let to_items = |chars: Vec<char>, offset: f32| -> Vec<CandidateItem> {
+            chars
+                .into_iter()
+                .enumerate()
+                .map(|(i, ch)| CandidateItem {
+                    text: ch.to_string(),
+                    source: "tankanji".into(),
+                    score: offset - (i as f32) * 0.01,
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                })
+                .collect()
+        };
+        (
+            to_items(primary_chars, base_score),
+            to_items(secondary_chars, base_score - 4.0),
+        )
     }
 
     pub(crate) fn ordered_lexicon_homophones(
@@ -1976,17 +2001,15 @@ impl ConversionEngine {
         reading: &str,
         limit: usize,
         max_cost: i16,
-    ) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let mut tier1_common_kanji = Vec::new();
+    ) -> (Vec<(String, i16)>, Vec<String>, Vec<String>) {
+        let mut tier1_common_kanji: Vec<(String, i16)> = Vec::new();
         let mut tier1_rare_kanji = Vec::new();
         let mut tier2_kana = Vec::new();
         let mut tier3_proper_other = Vec::new();
         let mut seen = HashSet::new();
         const COMMON_VOCAB_CUTOFF: u32 = 4500;
-        let has_kanji = |s: &str| {
-            s.chars()
-                .any(|c| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}'))
-        };
+        let is_kanji = |c: char| matches!(c, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}');
+        let has_kanji = |s: &str| s.chars().any(is_kanji);
         for entry in self.lexical.lexicon.exact_lookup(reading, limit.max(64)) {
             if entry.cost > max_cost
                 || is_noisy_lexicon_surface(&entry.surface, reading)
@@ -1996,17 +2019,30 @@ impl ConversionEngine {
             }
             if entry.pos_cat != 2 && has_kanji(&entry.surface) {
                 let mut chs = entry.surface.chars();
-                let is_low_priority_single = match (chs.next(), chs.next()) {
+                let is_common_kanji = match (chs.next(), chs.next()) {
                     (Some(c), None) => {
                         let (is_rare, tok_id) = self.single_kanji_freq_key(c);
-                        is_rare != 0 || tok_id > COMMON_VOCAB_CUTOFF || entry.cost > 6800
+                        (self.tankanji.is_joyo_reading(reading, c) && entry.cost <= 9800)
+                            || (is_rare == 0 && tok_id <= 2000 && entry.cost <= 9200)
+                            || (is_rare == 0
+                                && tok_id <= COMMON_VOCAB_CUTOFF
+                                && entry.cost <= 6800)
                     }
-                    _ => false,
+                    _ => {
+                        entry.cost <= 9500
+                            && entry.surface.chars().all(|c| {
+                                if !is_kanji(c) {
+                                    return true;
+                                }
+                                let (is_rare, _) = self.single_kanji_freq_key(c);
+                                is_rare == 0
+                            })
+                    }
                 };
-                if is_low_priority_single {
-                    tier1_rare_kanji.push(entry.surface);
+                if is_common_kanji {
+                    tier1_common_kanji.push((entry.surface, entry.cost));
                 } else {
-                    tier1_common_kanji.push(entry.surface);
+                    tier1_rare_kanji.push(entry.surface);
                 }
             } else if entry.pos_cat != 2 && !entry.surface.chars().any(|c| c.is_ascii_alphabetic())
             {
@@ -2017,6 +2053,83 @@ impl ConversionEngine {
         }
         tier1_rare_kanji.extend(tier3_proper_other);
         (tier1_common_kanji, tier2_kana, tier1_rare_kanji)
+    }
+
+    /// Re-orders common lexicon homophones by unigram CharLM fluency and demotes extreme archaic
+    /// high-cost outliers (`cost >= 6500`) into the tail bucket using a single batched pass bounded
+    /// by the active request gate (`self.scoped_gate(budget_ms)`).
+    pub(crate) fn rank_and_filter_common_homophones(
+        &self,
+        t1: Vec<(String, i16)>,
+        budget_ms: u32,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let needs_scoring = t1.len() >= 2 && t1.iter().any(|(_, cost)| *cost >= 6500);
+        if !needs_scoring {
+            return Ok((t1.into_iter().map(|(s, _)| s).collect(), Vec::new()));
+        }
+        let split = t1.len().min(16);
+        let (head, tail) = t1.split_at(split);
+        let refs: Vec<&str> = head.iter().map(|(s, _)| s.as_str()).collect();
+        let gate = self.scoped_gate(budget_ms);
+        let scores = match self.neural.score_candidates("", &refs, false, &gate) {
+            Ok(sc) => sc,
+            Err(NeuralError::Cancelled) => return Err("cancelled".into()),
+            Err(NeuralError::DeadlineExceeded) => {
+                crate::release_metrics::record_deadline(Some(Instant::now()));
+                return Ok((t1.into_iter().map(|(s, _)| s).collect(), Vec::new()));
+            }
+            Err(_) => {
+                return Ok((t1.into_iter().map(|(s, _)| s).collect(), Vec::new()));
+            }
+        };
+
+        let mut best_score = f64::NEG_INFINITY;
+        let mut best_chars = 1usize;
+        let mut best_mean_logp = f64::NEG_INFINITY;
+        for ((surf, _), &sc) in head.iter().zip(&scores) {
+            if sc.is_finite() {
+                let chars = surf.chars().count().max(1);
+                let mean = sc / (chars as f64);
+                if sc > best_score {
+                    best_score = sc;
+                    best_chars = chars;
+                }
+                if mean > best_mean_logp {
+                    best_mean_logp = mean;
+                }
+            }
+        }
+        if !best_score.is_finite() {
+            return Ok((t1.into_iter().map(|(s, _)| s).collect(), Vec::new()));
+        }
+
+        let mut kept: Vec<(String, i16, f64)> = Vec::with_capacity(head.len());
+        let mut demoted: Vec<String> = Vec::new();
+        for ((surf, cost), &sc) in head.iter().zip(&scores) {
+            let chars = surf.chars().count().max(1);
+            let mean = if sc.is_finite() {
+                sc / (chars as f64)
+            } else {
+                f64::NEG_INFINITY
+            };
+            let is_archaic_outlier = *cost >= 6500
+                && sc.is_finite()
+                && sc < best_score - 5.5
+                && (mean < best_mean_logp - 1.5
+                    || (chars >= 2 && best_chars == 1 && sc < best_score - 6.0));
+            if is_archaic_outlier {
+                demoted.push(surf.clone());
+            } else {
+                kept.push((surf.clone(), *cost, sc));
+            }
+        }
+        kept.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let mut common: Vec<String> = kept.into_iter().map(|(s, _, _)| s).collect();
+        common.extend(tail.iter().map(|(s, _)| s.clone()));
+        Ok((common, demoted))
     }
 
     pub fn segment_and_candidates(
@@ -2039,138 +2152,306 @@ impl ConversionEngine {
             "でも", "は", "が", "を", "に", "で", "と", "の", "へ", "も", "て", "ば", "し", "か",
             "ね", "よ",
         ];
-        segs.into_iter().map(move |(seg_r, seg_s)| {
-            let mut pool = CandidatePool::new();
-            pool.push(
-                CandidateLayer::PrimaryExact,
-                CandidateItem {
-                    text: seg_s.clone(),
-                    source: "neural_beam".into(),
-                    score: 0.0,
-                    edit_kind: EditKind::Exact,
-                    reading_verified: true,
-                },
-            );
+
+        struct StemInfo {
+            stem: String,
+            part: &'static str,
+            st1: Vec<(String, i16)>,
+            st2: Vec<String>,
+            st3: Vec<String>,
+        }
+
+        struct PreparedSeg {
+            seg_r: String,
+            seg_s: String,
+            norm_r: String,
+            t1: Vec<(String, i16)>,
+            t2: Vec<String>,
+            t3: Vec<String>,
+            stem_info: Option<StemInfo>,
+        }
+
+        let mut prepared: Vec<PreparedSeg> = Vec::with_capacity(segs.len());
+        let mut batch_surfaces: Vec<String> = Vec::new();
+        let mut batch_seen: HashSet<String> = HashSet::new();
+        let mut collect_for_batch = |list: &[(String, i16)]| {
+            if list.len() >= 2 && list.iter().any(|(_, c)| *c >= 6500) {
+                for (surf, _) in list.iter().take(6) {
+                    if batch_surfaces.len() >= 16 {
+                        break;
+                    }
+                    if batch_seen.insert(surf.clone()) {
+                        batch_surfaces.push(surf.clone());
+                    }
+                }
+            }
+        };
+
+        for (seg_r, seg_s) in segs {
             let norm_r = normalize_hiragana(&seg_r);
-            if let Some(p) = &personal {
-                for hit in p.exact_matches(&norm_r) {
+            let (t1, t2, t3) = self.ordered_lexicon_homophones(&norm_r, limit.max(64), 12500);
+            collect_for_batch(&t1);
+            let mut stem_info = None;
+            for &part in PARTICLES {
+                if let Some(stem) = norm_r.strip_suffix(part) {
+                    if !stem.is_empty() {
+                        let (st1, st2, st3) =
+                            self.ordered_lexicon_homophones(stem, limit.max(48), 11500);
+                        collect_for_batch(&st1);
+                        stem_info = Some(StemInfo {
+                            stem: stem.to_string(),
+                            part,
+                            st1,
+                            st2,
+                            st3,
+                        });
+                        break;
+                    }
+                }
+            }
+            prepared.push(PreparedSeg {
+                seg_r,
+                seg_s,
+                norm_r,
+                t1,
+                t2,
+                t3,
+                stem_info,
+            });
+        }
+
+        // Single batched CharLM unigram pass across ALL segments (at most 1 call, <= 16 surfaces).
+        let score_map: std::collections::HashMap<String, f64> = if !batch_surfaces.is_empty() {
+            let refs: Vec<&str> = batch_surfaces.iter().map(String::as_str).collect();
+            let gate = self.scoped_gate(120);
+            match self.neural.score_candidates("", &refs, false, &gate) {
+                Ok(scores) => batch_surfaces.into_iter().zip(scores).collect(),
+                Err(_) => std::collections::HashMap::new(),
+            }
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        let partition_by_scores = |list: Vec<(String, i16)>| -> (Vec<String>, Vec<String>) {
+            if score_map.is_empty() || list.len() < 2 {
+                return (list.into_iter().map(|(s, _)| s).collect(), Vec::new());
+            }
+            let mut best_sc = f64::NEG_INFINITY;
+            let mut best_chars = 1usize;
+            let mut best_mean = f64::NEG_INFINITY;
+            for (s, _) in &list {
+                if let Some(&sc) = score_map.get(s) {
+                    if sc.is_finite() {
+                        let chars = s.chars().count().max(1);
+                        let m = sc / (chars as f64);
+                        if sc > best_sc {
+                            best_sc = sc;
+                            best_chars = chars;
+                        }
+                        best_mean = best_mean.max(m);
+                    }
+                }
+            }
+            if !best_sc.is_finite() {
+                return (list.into_iter().map(|(s, _)| s).collect(), Vec::new());
+            }
+            let mut common = Vec::new();
+            let mut demoted = Vec::new();
+            for (s, cost) in list {
+                if cost >= 6500 {
+                    if let Some(&sc) = score_map.get(&s) {
+                        let chars = s.chars().count().max(1);
+                        let m = sc / (chars as f64);
+                        if sc.is_finite()
+                            && sc < best_sc - 5.5
+                            && (m < best_mean - 1.5
+                                || (chars >= 2 && best_chars == 1 && sc < best_sc - 6.0))
+                        {
+                            demoted.push(s);
+                            continue;
+                        }
+                    }
+                }
+                common.push(s);
+            }
+            (common, demoted)
+        };
+
+        let results: Vec<(String, String, Vec<CandidateItem>)> = prepared
+            .into_iter()
+            .map(|seg| {
+                let mut pool = CandidatePool::new();
+                pool.push(
+                    CandidateLayer::PrimaryExact,
+                    CandidateItem {
+                        text: seg.seg_s.clone(),
+                        source: "neural_beam".into(),
+                        score: 0.0,
+                        edit_kind: EditKind::Exact,
+                        reading_verified: true,
+                    },
+                );
+                if let Some(p) = &personal {
+                    for hit in p.exact_matches(&seg.norm_r) {
+                        pool.push(
+                            CandidateLayer::PersonalExact,
+                            CandidateItem {
+                                text: hit.surface,
+                                source: hit.source.into(),
+                                score: hit.boost,
+                                edit_kind: EditKind::Exact,
+                                reading_verified: true,
+                            },
+                        );
+                    }
+                }
+                for (layer, rw) in
+                    crate::rewriters::run_rewriters(&seg.norm_r, &self.config.rewriters)
+                {
+                    pool.push(layer, rw);
+                }
+                let (t1_common, t1_demoted) = partition_by_scores(seg.t1);
+                for (i, surf) in t1_common.into_iter().enumerate() {
                     pool.push(
-                        CandidateLayer::PersonalExact,
+                        CandidateLayer::LexiconCommonKanji,
                         CandidateItem {
-                            text: hit.surface,
-                            source: hit.source.into(),
-                            score: hit.boost,
+                            text: surf,
+                            source: "lexicon_exact".into(),
+                            score: -1.0 - (i as f32) * 0.05,
                             edit_kind: EditKind::Exact,
                             reading_verified: true,
                         },
                     );
                 }
-            }
-            for rw in crate::rewriters::run_rewriters(&norm_r, &self.config.rewriters) {
-                let layer = if rw.source == "delegate_calc" {
-                    CandidateLayer::ExplicitDelegate
-                } else {
-                    CandidateLayer::ContextualAltsAndRewrites
-                };
-                pool.push(layer, rw);
-            }
-            let (t1, t2, t3) = self.ordered_lexicon_homophones(&norm_r, limit.max(64), 12500);
-            for (i, surf) in t1.into_iter().enumerate() {
-                pool.push(
-                    CandidateLayer::LexiconCommonKanji,
-                    CandidateItem {
-                        text: surf,
-                        source: "lexicon_exact".into(),
-                        score: -1.0 - (i as f32) * 0.05,
-                        edit_kind: EditKind::Exact,
-                        reading_verified: true,
-                    },
-                );
-            }
-            for &part in PARTICLES {
-                if let Some(stem) = norm_r.strip_suffix(part) {
-                    if !stem.is_empty() {
-                        if self.config.rewriters.number_format {
-                            for (i, surf) in crate::rewriters::japanese_counter_candidates(stem)
-                                .into_iter()
-                                .enumerate()
-                            {
-                                pool.push(
-                                    CandidateLayer::ContextualAltsAndRewrites,
-                                    CandidateItem {
-                                        text: format!("{surf}{part}"),
-                                        source: "rewriter".into(),
-                                        score: -1.5 - (i as f32) * 0.05,
-                                        edit_kind: EditKind::Exact,
-                                        reading_verified: true,
-                                    },
-                                );
-                            }
-                        }
-                        let (st1, st2, _) =
-                            self.ordered_lexicon_homophones(stem, limit.max(48), 11500);
-                        for (i, surf) in st1.into_iter().chain(st2).enumerate() {
+                if let Some(StemInfo {
+                    stem,
+                    part,
+                    st1,
+                    st2,
+                    st3,
+                }) = seg.stem_info
+                {
+                    if self.config.rewriters.number_format {
+                        for (i, surf) in crate::rewriters::japanese_counter_candidates(&stem)
+                            .into_iter()
+                            .enumerate()
+                        {
                             pool.push(
-                                CandidateLayer::LexiconCommonKanji,
+                                CandidateLayer::ContextualAltsAndRewrites,
                                 CandidateItem {
                                     text: format!("{surf}{part}"),
-                                    source: "lexicon_stem".into(),
-                                    score: -2.0 - (i as f32) * 0.05,
+                                    source: "rewriter".into(),
+                                    score: -1.5 - (i as f32) * 0.05,
                                     edit_kind: EditKind::Exact,
                                     reading_verified: true,
                                 },
                             );
                         }
-                        if stem.chars().count() <= 4 {
-                            for tk in self.ordered_tankanji_candidates(stem, -8.0) {
-                                pool.push(
-                                    CandidateLayer::RankedTankanji,
-                                    CandidateItem {
-                                        text: format!("{}{part}", tk.text),
-                                        source: "tankanji_stem".into(),
-                                        score: tk.score,
-                                        edit_kind: EditKind::Exact,
-                                        reading_verified: true,
-                                    },
-                                );
-                            }
+                    }
+                    let (st1_common, st1_demoted) = partition_by_scores(st1);
+                    for (i, surf) in st1_common.into_iter().enumerate() {
+                        pool.push(
+                            CandidateLayer::LexiconCommonKanji,
+                            CandidateItem {
+                                text: format!("{surf}{part}"),
+                                source: "lexicon_stem".into(),
+                                score: -2.0 - (i as f32) * 0.05,
+                                edit_kind: EditKind::Exact,
+                                reading_verified: true,
+                            },
+                        );
+                    }
+                    for (i, surf) in st2
+                        .into_iter()
+                        .chain(st1_demoted)
+                        .chain(st3)
+                        .enumerate()
+                    {
+                        pool.push(
+                            CandidateLayer::KanaAndProperTail,
+                            CandidateItem {
+                                text: format!("{surf}{part}"),
+                                source: "lexicon_stem".into(),
+                                score: -15.0 - (i as f32) * 0.05,
+                                edit_kind: EditKind::Exact,
+                                reading_verified: true,
+                            },
+                        );
+                    }
+                    if stem.chars().count() <= 4 {
+                        let (tk_primary, tk_secondary) =
+                            self.ordered_tankanji_candidates(&stem, -8.0);
+                        for tk in tk_primary {
+                            pool.push(
+                                CandidateLayer::RankedTankanji,
+                                CandidateItem {
+                                    text: format!("{}{part}", tk.text),
+                                    source: "tankanji_stem".into(),
+                                    score: tk.score,
+                                    edit_kind: EditKind::Exact,
+                                    reading_verified: true,
+                                },
+                            );
                         }
-                        break;
+                        for tk in tk_secondary {
+                            pool.push(
+                                CandidateLayer::KanaAndProperTail,
+                                CandidateItem {
+                                    text: format!("{}{part}", tk.text),
+                                    source: "tankanji_stem".into(),
+                                    score: tk.score,
+                                    edit_kind: EditKind::Exact,
+                                    reading_verified: true,
+                                },
+                            );
+                        }
                     }
                 }
-            }
-            if norm_r.chars().count() <= 6 {
-                for tk in self.ordered_tankanji_candidates(&norm_r, -12.0) {
-                    pool.push(CandidateLayer::RankedTankanji, tk);
+                if seg.norm_r.chars().count() <= 6 {
+                    let (tk_primary, tk_secondary) =
+                        self.ordered_tankanji_candidates(&seg.norm_r, -12.0);
+                    for tk in tk_primary {
+                        pool.push(CandidateLayer::RankedTankanji, tk);
+                    }
+                    for tk in tk_secondary {
+                        pool.push(CandidateLayer::KanaAndProperTail, tk);
+                    }
                 }
-            }
-            for (i, surf) in t2.into_iter().chain(t3).enumerate() {
-                pool.push(
-                    CandidateLayer::KanaAndProperTail,
-                    CandidateItem {
-                        text: surf,
-                        source: "lexicon_exact".into(),
-                        score: -16.0 - (i as f32) * 0.05,
-                        edit_kind: EditKind::Exact,
-                        reading_verified: true,
-                    },
-                );
-            }
-            for lit in [norm_r.clone(), to_katakana(&norm_r)] {
-                pool.push(
-                    CandidateLayer::GuaranteedLiterals,
-                    CandidateItem {
-                        text: lit,
-                        source: "literal".into(),
-                        score: -20.0,
-                        edit_kind: EditKind::Exact,
-                        reading_verified: true,
-                    },
-                );
-            }
-            let (cands, _) = pool.finalize(limit);
-            (seg_r, seg_s, cands)
-        })
+                for (i, surf) in seg
+                    .t2
+                    .into_iter()
+                    .chain(t1_demoted)
+                    .chain(seg.t3)
+                    .enumerate()
+                {
+                    pool.push(
+                        CandidateLayer::KanaAndProperTail,
+                        CandidateItem {
+                            text: surf,
+                            source: "lexicon_exact".into(),
+                            score: -16.0 - (i as f32) * 0.05,
+                            edit_kind: EditKind::Exact,
+                            reading_verified: true,
+                        },
+                    );
+                }
+                for lit in [seg.norm_r.clone(), to_katakana(&seg.norm_r)] {
+                    pool.push(
+                        CandidateLayer::GuaranteedLiterals,
+                        CandidateItem {
+                            text: lit,
+                            source: "literal".into(),
+                            score: -20.0,
+                            edit_kind: EditKind::Exact,
+                            reading_verified: true,
+                        },
+                    );
+                }
+                let (cands, _) = pool.finalize(limit);
+                (seg.seg_r, seg.seg_s, cands)
+            })
+            .collect();
+        results.into_iter()
     }
 
     pub(crate) fn has_tail_kata_corruption(text: &str) -> bool {
@@ -2576,7 +2857,7 @@ impl ConversionEngine {
                 }
                 crate::route_fsm::MixedSegment::Japanese { kana, .. } => {
                     match self.decode_pure_japanese_segment(&running_ctx, kana, &req) {
-                        Ok((cands, _)) if !cands.is_empty() => {
+                        Ok(cands) if !cands.is_empty() => {
                             running_ctx.push_str(&cands[0]);
                             per_seg.push((false, cands));
                         }
@@ -2727,15 +3008,19 @@ pub(crate) fn effective_mixed_left_context(private: bool, left_context: &str) ->
 ///
 /// Tier 0: Official Joyo Kanji standalone readings (`data/joyo_kanji.tsv` col 2) so
 ///   crowded 1/2-kana readings (`い`, `か`, `こう`) surface every official Joyo match
-///   ahead of secondary/nanori readings and non-Joyo kanji inside the 64-candidate window.
-/// Tier 1: Other in-vocab kanji (Jinmeiyo / JIS Level 2 / Kyujitai / Itaiji / secondary Joyo).
-/// Tier 2: In-vocab non-kanji symbols/kana.
-/// Tier 3: OOV rare kanji.
+/// Splits single-kanji candidates into `(primary, secondary)`:
+/// - `primary` (`CandidateLayer::RankedTankanji`):
+///   - Tier 0: Official Joyo standalone readings (col 2, incl. OOV `𠮟`), sorted by `vocab_id + rank * 341`.
+///   - Tier 1: Joyo col-3 readings & primary `rank <= 1` common in-vocab kanji (`freq_key <= 4500`,
+///     incl. direct Itaiji `髙`/`﨑`/`齋`/`邊`), sorted by `(rank, freq_key)`.
+///   - Tier 2: In-vocab non-kanji marks (`々`/`ゐ`).
+/// - `secondary` (`CandidateLayer::KanaAndProperTail`):
+///   - `rank >= 2` secondary/nanori/inferred readings, rare `freq_key > 4500`, and OOV non-Joyo kanji.
 pub(crate) fn rank_tankanji_candidates(
     tankanji: &TankanjiIndex,
     reading: &str,
     mut freq_key_fn: impl FnMut(char) -> (u8, u32),
-) -> Vec<char> {
+) -> (Vec<char>, Vec<char>) {
     let is_kanji_ideograph = |c: char| {
         matches!(
             c,
@@ -2745,52 +3030,56 @@ pub(crate) fn rank_tankanji_candidates(
                 | '\u{20000}'..='\u{2FA1F}'
         )
     };
-    // Vocab-normalized reading-priority step (`n_vocab / 24 = 8192 / 24 ≈ 341`),
-    // matching the frequency-vs-reading-rank balance so common secondary readings (`様` for `よう`)
-    // rank ahead of obscure primary-reading kanji.
     const RANK_STEP: u32 = 341;
     const OOV_JOYO_FREQ_KEY: u32 = 8_192;
+    const COMMON_VOCAB_CUTOFF: u32 = 4500;
     let norm_reading = normalize_hiragana(reading);
     let joyo_official = tankanji.joyo_chars(&norm_reading);
-    let mut items: Vec<((u8, u32), char)> = tankanji
-        .lookup_ranked(&norm_reading)
-        .iter()
-        .map(|&(rank, ch)| {
-            let (is_rare, freq_key) = freq_key_fn(ch);
-            let is_joyo_official = joyo_official.contains(&ch);
-            let key = if is_joyo_official && is_kanji_ideograph(ch) {
-                let base = if is_rare == 0 {
-                    freq_key
-                } else {
-                    OOV_JOYO_FREQ_KEY
-                };
+    let mut primary: Vec<((u8, u32, u32), char)> = Vec::new();
+    let mut secondary: Vec<((u8, u8, u32), char)> = Vec::new();
+
+    for &(rank, ch) in tankanji.lookup_ranked(&norm_reading) {
+        let (is_rare, freq_key) = freq_key_fn(ch);
+        let is_joyo_official = joyo_official.contains(&ch);
+        let is_joyo_any = tankanji.is_joyo_reading(&norm_reading, ch);
+        if is_joyo_official && is_kanji_ideograph(ch) {
+            let base = if is_rare == 0 {
+                freq_key
+            } else {
+                OOV_JOYO_FREQ_KEY
+            };
+            primary.push((
                 (
                     0u8,
                     base.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
-                )
-            } else if is_rare == 0 && is_kanji_ideograph(ch) {
-                (
-                    1u8,
-                    freq_key.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
-                )
-            } else if is_rare == 0 {
+                    0,
+                ),
+                ch,
+            ));
+        } else if is_rare == 0
+            && is_kanji_ideograph(ch)
+            && (is_joyo_any || (rank <= 1 && freq_key <= COMMON_VOCAB_CUTOFF))
+        {
+            primary.push(((1u8, rank as u32, freq_key), ch));
+        } else if is_rare == 0 && !is_kanji_ideograph(ch) {
+            primary.push((
                 (
                     2u8,
                     freq_key.saturating_add((rank as u32).saturating_mul(RANK_STEP)),
-                )
-            } else {
-                (
-                    3u8,
-                    (rank as u32)
-                        .saturating_mul(100_000)
-                        .saturating_add(freq_key),
-                )
-            };
-            (key, ch)
-        })
-        .collect();
-    items.sort_unstable_by_key(|&(key, _)| key);
-    items.into_iter().map(|(_, ch)| ch).collect()
+                    0,
+                ),
+                ch,
+            ));
+        } else {
+            secondary.push(((is_rare, rank, freq_key), ch));
+        }
+    }
+    primary.sort_unstable_by_key(|&(key, _)| key);
+    secondary.sort_unstable_by_key(|&(key, _)| key);
+    (
+        primary.into_iter().map(|(_, ch)| ch).collect(),
+        secondary.into_iter().map(|(_, ch)| ch).collect(),
+    )
 }
 
 #[cfg(test)]
@@ -3111,13 +3400,14 @@ mod tests {
 
         // Give crowded non-Joyo & secondary `水` better raw freq_key (10) than `囲` (5000),
         // and mark `𠮟` and `驫` as OOV (`is_rare = 1`).
-        let ranked_i = super::rank_tankanji_candidates(&idx, "い", |ch| match ch {
+        let (prim_i, sec_i) = super::rank_tankanji_candidates(&idx, "い", |ch| match ch {
             '囲' => (0, 5000),
             '胃' => (0, 4000),
             'ゐ' => (0, 5),
             '驫' => (1, 999_999),
             _ => (0, 10),
         });
+        let ranked_i: Vec<char> = prim_i.iter().chain(sec_i.iter()).copied().collect();
         let pos = |target: char| {
             ranked_i
                 .iter()
@@ -3129,32 +3419,41 @@ mod tests {
         assert!(pos('囲') < 64, "`囲` must surface inside Top-64, got pos {}", pos('囲'));
         assert!(pos('囲') < pos('水'), "official Joyo `囲` must beat secondary Joyo `水`");
         assert!(pos('水') < pos('ゐ'), "Tier 1 in-vocab kanji must beat Tier 2 non-kanji `ゐ`");
-        assert!(pos('ゐ') < pos('驫'), "Tier 2 non-kanji must beat Tier 3 OOV kanji `驫`");
+        assert!(prim_i.contains(&'ゐ'), "in-vocab non-kanji `ゐ` stays in primary");
+        assert!(sec_i.contains(&'驫'), "OOV non-Joyo `驫` routed to secondary");
+        assert!(pos('ゐ') < pos('驫'), "Tier 2 non-kanji must beat secondary OOV kanji `驫`");
 
-        // OOV official Joyo `𠮟` (CJK Ext B) stays in Tier 0 ahead of OOV non-Joyo `驫`
-        let ranked_shitsu = super::rank_tankanji_candidates(&idx, "しつ", |ch| match ch {
-            '𠮟' => (1, 999_999),
-            '驫' => (0, 10),
-            _ => (0, 100),
-        });
+        // OOV official Joyo `𠮟` (CJK Ext B) stays in Tier 0 primary ahead of non-Joyo `驫`
+        let (prim_shitsu, sec_shitsu) =
+            super::rank_tankanji_candidates(&idx, "しつ", |ch| match ch {
+                '𠮟' => (1, 999_999),
+                '驫' => (0, 10),
+                _ => (0, 100),
+            });
+        let ranked_shitsu: Vec<char> = prim_shitsu
+            .iter()
+            .chain(sec_shitsu.iter())
+            .copied()
+            .collect();
         let pos_shitsu = |target: char| {
             ranked_shitsu
                 .iter()
                 .position(|&c| c == target)
                 .unwrap_or_else(|| panic!("missing `{target}` in {ranked_shitsu:?}"))
         };
+        assert!(prim_shitsu.contains(&'𠮟'));
         assert!(
             pos_shitsu('𠮟') < pos_shitsu('驫'),
             "OOV official Joyo `𠮟` must rank in Tier 0 ahead of non-Joyo `驫`"
         );
 
-        // Non-Joyo Itaiji `髙` remains in Tier 1 directly after official Joyo `高`
-        let ranked_taka = super::rank_tankanji_candidates(&idx, "たか", |_| (0, 100));
+        // Non-Joyo Itaiji `髙` remains in Tier 1 primary directly after official Joyo `高`
+        let (prim_taka, _) = super::rank_tankanji_candidates(&idx, "たか", |_| (0, 100));
         let pos_taka = |target: char| {
-            ranked_taka
+            prim_taka
                 .iter()
                 .position(|&c| c == target)
-                .unwrap_or_else(|| panic!("missing `{target}` in {ranked_taka:?}"))
+                .unwrap_or_else(|| panic!("missing `{target}` in {prim_taka:?}"))
         };
         assert!(pos_taka('高') < pos_taka('髙'));
     }

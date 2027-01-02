@@ -1,6 +1,7 @@
 //! Unified 3-OS IME controller, JSONL stdio transport, and Linux IBus C-FFI adapter.
 mod controller;
 mod linux_ffi;
+mod lookup_fsm;
 mod prediction;
 mod protocol;
 mod stdio;

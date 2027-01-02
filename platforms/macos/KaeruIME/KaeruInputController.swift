@@ -674,7 +674,7 @@ final class KaeruInputController: IMKInputController {
             ]
             if span.ghost == true {
                 attrs[.foregroundColor] = NSColor.placeholderTextColor
-                attrs[.underlineStyle] = NSUnderlineStyle.patternDot.rawValue | NSUnderlineStyle.single.rawValue
+                attrs[.underlineStyle] = 0
             } else if span.no_underline == true {
                 attrs[.underlineStyle] = 0
             } else if span.focused {

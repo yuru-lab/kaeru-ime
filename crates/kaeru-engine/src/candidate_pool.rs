@@ -1,36 +1,40 @@
-//! Group contributions by origin for generation and tracing. The display order is
-//! decided once, after context scoring and before reserving missing literals.
+//! Strict 11-layer deterministic candidate pool.
+//!
+//! Candidates are grouped by provenance layer and finalized in strict tier order
+//! without cross-layer score-decay interleaving.
 use crate::decoder::CandidateItem;
 use crate::neural::RepairEvidence as NeuralRepairEvidence;
-use crate::ranking::{rank, Evidence};
 use crate::typo::EditKind;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-pub const NUM_CANDIDATE_LAYERS: usize = 9;
+pub const NUM_CANDIDATE_LAYERS: usize = 11;
 
-/// Generation paths, numbered for ConversionTrace.
+/// Generation paths, numbered in strict display priority order for `ConversionTrace`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum CandidateLayer {
-    /// User-registered dictionary & high-priority personal exact matches (empty when `private`).
+    /// User-registered dictionary (protected, registration order) & personal history.
     PersonalExact = 0,
     /// Explicit calculations and numeric forms (`1280*1.1=`, `１０：３０`, `５じ`).
     ExplicitDelegate = 1,
-    /// Rank #1 exact surface (neural best, contextual rescore winner, or unrecognized-kana acronym).
+    /// Rank #1 exact surface (neural best, contextual rescore winner, or acronym promotion).
     PrimaryExact = 2,
-    /// Repair proposals, separate from the exact anchor.
+    /// Confirmed or manual typo repair proposals, separate from the exact anchor.
     VerifiedTypoRepair = 3,
-    /// Date/digit-width rewriters, neural runner-up beams, phrase homophones (`期待：`), auxiliary ASCII.
+    /// Neural runner-up beams, date/counter/digit-width rewriters, phrase homophones, direct non-kana symbols, rescued ASCII.
     ContextualAltsAndRewrites = 4,
-    /// Common SudachiDict Kanji compounds & frequent standalone 1-char Kanji.
+    /// Common exact-word Kanji homophones (Joyo-aware + CharLM-ordered).
     LexiconCommonKanji = 5,
-    /// Vocab-normalized reading-rank × BPE-frequency single Kanji (`単漢字`) & Kyujitai/Itaiji.
-    RankedTankanji = 6,
-    /// Clean kana dictionary words, rare/archaic single Kanji, proper nouns (`pos_cat == 2`), extra ASCII.
-    KanaAndProperTail = 7,
-    /// Reserved tail slots (up to 2) for hiragana / katakana / raw literal fallback.
-    GuaranteedLiterals = 8,
+    /// Hiragana / katakana / raw literals (also 2-slot tail-reserved on small display caps).
+    GuaranteedLiterals = 6,
+    /// Kana-reading non-emoji symbols (`※`, `①`, `→`, `（）`, `㍽`, math, Greek, units).
+    Symbols = 7,
+    /// Primary single-kanji (`単漢字`: Joyo + primary `rank <= 1` common in-vocab + direct Itaiji).
+    RankedTankanji = 8,
+    /// Kana-reading emoji and kaomoji (VS16-deduplicated).
+    EmojiAndKaomoji = 9,
+    /// Rare/secondary/OOV tankanji, archaic high-cost lexicon words, proper nouns (`pos_cat == 2`), extra ASCII.
+    KanaAndProperTail = 10,
 }
 
 impl CandidateLayer {
@@ -77,12 +81,11 @@ impl RepairEvidence {
     }
 }
 
-/// Request-local accumulator. The two support components have different units.
+/// Request-local candidate accumulator finalized in strict tier order.
 #[derive(Clone, Debug)]
 pub struct CandidatePool {
     buckets: [Vec<CandidateItem>; NUM_CANDIDATE_LAYERS],
     confidence: f32,
-    evidence: HashMap<String, (f32, f32)>,
     repairs: Vec<RepairSupport>,
 }
 
@@ -97,7 +100,6 @@ impl CandidatePool {
         Self {
             buckets: std::array::from_fn(|_| Vec::new()),
             confidence: 0.,
-            evidence: HashMap::new(),
             repairs: Vec::new(),
         }
     }
@@ -155,9 +157,11 @@ impl CandidatePool {
     pub(crate) fn set_confidence(&mut self, margin: f32) {
         self.confidence = margin;
     }
+
     pub(crate) fn confidence(&self) -> f32 {
         self.confidence
     }
+
     pub(crate) fn add_repair(
         &mut self,
         item: CandidateItem,
@@ -178,17 +182,6 @@ impl CandidatePool {
         can_lead
     }
 
-    #[cfg(test)]
-    pub(crate) fn support(&mut self, text: &str, model: f32, context: f32) {
-        let entry = self.evidence.entry(text.to_owned()).or_default();
-        if model.is_finite() && model != 0. {
-            entry.0 = model;
-        }
-        if context.is_finite() {
-            entry.1 = (entry.1 + context).clamp(-1., 1.);
-        }
-    }
-
     /// Returns the first candidate currently in `PrimaryExact`, if any.
     pub fn primary_exact(&self) -> Option<&CandidateItem> {
         self.buckets[CandidateLayer::PrimaryExact.index()].first()
@@ -203,9 +196,13 @@ impl CandidatePool {
         &self.buckets[layer.index()]
     }
 
-    /// Returns total candidates currently accumulated across layers 0..=7 (before deduplication).
+    /// Returns total candidates currently accumulated across core word layers `0..=5`
+    /// (`PersonalExact` through `LexiconCommonKanji`, before deduplication).
     pub fn body_raw_len(&self) -> usize {
-        self.buckets[..8].iter().map(Vec::len).sum()
+        self.buckets[..=CandidateLayer::LexiconCommonKanji.index()]
+            .iter()
+            .map(Vec::len)
+            .sum()
     }
 
     /// Returns per-layer item counts for `ConversionTrace`.
@@ -213,48 +210,243 @@ impl CandidatePool {
         std::array::from_fn(|i| self.buckets[i].len())
     }
 
-    /// Scale for synthetic scores used during enrichment, independent of bucket order.
-    pub fn last_body_score(&self, default: f32) -> f32 {
-        self.buckets
-            .iter()
-            .flatten()
-            .map(|c| c.score)
-            .reduce(f32::min)
-            .unwrap_or(default)
-    }
-
     pub fn finalize(
         mut self,
         max_candidates: usize,
     ) -> (Vec<CandidateItem>, [usize; NUM_CANDIDATE_LAYERS]) {
         let counts = self.layer_counts();
-        let literals =
-            std::mem::take(&mut self.buckets[CandidateLayer::GuaranteedLiterals.index()]);
-        let mut body = self.take_body_with_evidence();
-        let rank_body = |rows: &[(CandidateItem, Evidence)]| {
-            rank(
-                rows.iter().map(|(item, e)| (item.text.as_str(), *e)),
-                self.confidence,
-            )
-        };
-        let mut order = rank_body(&body);
-        if let Some(&first) = order.first() {
-            if apply_repair_support(&mut body, first, self.repairs) {
-                order = rank_body(&body);
+        let whole_word = self.corroborated_word();
+
+        // 1. Split PersonalExact into protected user_dictionary (registration order) and
+        //    learned_history (`personal_history`, sorted by score desc, never displacing PrimaryExact).
+        let personal = std::mem::take(&mut self.buckets[CandidateLayer::PersonalExact.index()]);
+        let mut user_registered = Vec::new();
+        let mut learned_history = Vec::new();
+        for item in personal {
+            if item.source == "personal_history" {
+                learned_history.push(item);
+            } else {
+                user_registered.push(item);
             }
         }
-        (
-            display_candidates(body, order, literals, max_candidates),
-            counts,
-        )
+        learned_history.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+        let explicit_delegate =
+            std::mem::take(&mut self.buckets[CandidateLayer::ExplicitDelegate.index()]);
+        let mut primary_exact =
+            std::mem::take(&mut self.buckets[CandidateLayer::PrimaryExact.index()]);
+        let mut contextual_alts =
+            std::mem::take(&mut self.buckets[CandidateLayer::ContextualAltsAndRewrites.index()]);
+
+        // 2. Apply near-tied whole-word corroboration cleanly within PrimaryExact.
+        if let Some(ref corroborated) = whole_word {
+            if let Some(pos) = contextual_alts
+                .iter()
+                .position(|c| c.edit_kind == EditKind::Exact && c.text == *corroborated)
+            {
+                let item = contextual_alts.remove(pos);
+                primary_exact.insert(0, item);
+            }
+        }
+
+        // 3. Determine pre-repair leader (user_registered > ExplicitDelegate > PrimaryExact).
+        //    learned_history NEVER displaces PrimaryExact[0].
+        let pre_repair_leader = user_registered
+            .first()
+            .or_else(|| explicit_delegate.first())
+            .or_else(|| primary_exact.first())
+            .map(|c| c.text.as_str());
+        let primary_is_leader =
+            user_registered.is_empty() && explicit_delegate.is_empty() && !primary_exact.is_empty();
+
+        // 4. Filter and rank VerifiedTypoRepair strictly against the actual pre-repair leader.
+        let mut repair_support: HashMap<String, (f32, bool)> = HashMap::new();
+        let mut max_any_delta: HashMap<String, f32> = HashMap::new();
+        for sup in &self.repairs {
+            max_any_delta
+                .entry(sup.text.clone())
+                .and_modify(|d| *d = d.max(sup.delta))
+                .or_insert(sup.delta);
+        }
+        if let Some(leader) = pre_repair_leader {
+            for sup in &self.repairs {
+                if sup.base == leader {
+                    repair_support
+                        .entry(sup.text.clone())
+                        .and_modify(|e| {
+                            if sup.delta > e.0 {
+                                *e = (sup.delta, sup.can_lead);
+                            }
+                        })
+                        .or_insert((sup.delta, sup.can_lead));
+                }
+            }
+        }
+
+        let mut repairs: Vec<(usize, CandidateItem)> =
+            std::mem::take(&mut self.buckets[CandidateLayer::VerifiedTypoRepair.index()])
+                .into_iter()
+                .enumerate()
+                .collect();
+        repairs.sort_by(|(idx_a, a), (idx_b, b)| {
+            let sup_a = repair_support.get(&a.text);
+            let sup_b = repair_support.get(&b.text);
+            sup_b
+                .is_some()
+                .cmp(&sup_a.is_some())
+                .then_with(|| {
+                    let da = sup_a.map_or(f32::NEG_INFINITY, |s| s.0);
+                    let db = sup_b.map_or(f32::NEG_INFINITY, |s| s.0);
+                    db.total_cmp(&da)
+                })
+                .then_with(|| a.edit_kind.penalty().total_cmp(&b.edit_kind.penalty()))
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+
+        let lexicon_common =
+            std::mem::take(&mut self.buckets[CandidateLayer::LexiconCommonKanji.index()]);
+        let guaranteed_literals =
+            std::mem::take(&mut self.buckets[CandidateLayer::GuaranteedLiterals.index()]);
+        let symbols = std::mem::take(&mut self.buckets[CandidateLayer::Symbols.index()]);
+        let ranked_tankanji =
+            std::mem::take(&mut self.buckets[CandidateLayer::RankedTankanji.index()]);
+        let emoji_kaomoji =
+            std::mem::take(&mut self.buckets[CandidateLayer::EmojiAndKaomoji.index()]);
+        let kana_proper_tail =
+            std::mem::take(&mut self.buckets[CandidateLayer::KanaAndProperTail.index()]);
+
+        // 5. Exact-over-repair dedup guard: collect all EditKind::Exact texts across every layer
+        //    so a repair candidate can NEVER shadow an exact match with repair provenance.
+        let mut exact_texts = HashSet::new();
+        for slice in [
+            user_registered.as_slice(),
+            explicit_delegate.as_slice(),
+            primary_exact.as_slice(),
+            learned_history.as_slice(),
+            contextual_alts.as_slice(),
+            lexicon_common.as_slice(),
+            guaranteed_literals.as_slice(),
+            symbols.as_slice(),
+            ranked_tankanji.as_slice(),
+            emoji_kaomoji.as_slice(),
+            kana_proper_tail.as_slice(),
+        ] {
+            for item in slice {
+                if item.edit_kind == EditKind::Exact && !item.text.is_empty() {
+                    exact_texts.insert(item.text.clone());
+                }
+            }
+        }
+
+        let mut filtered_repairs: Vec<CandidateItem> = repairs
+            .into_iter()
+            .map(|(_, item)| item)
+            .filter(|item| !exact_texts.contains(&item.text))
+            .collect();
+
+        let promoted_repair = if primary_is_leader {
+            filtered_repairs
+                .first()
+                .and_then(|top| {
+                    repair_support
+                        .get(&top.text)
+                        .filter(|s| s.1)
+                        .map(|_| ())
+                })
+                .map(|_| filtered_repairs.remove(0))
+        } else {
+            None
+        };
+
+        let mut strong_repairs = Vec::new();
+        let mut weak_repairs = Vec::new();
+        for item in filtered_repairs {
+            let is_negative_delta = repair_support
+                .get(&item.text)
+                .map(|(delta, _)| *delta <= 0.0)
+                .unwrap_or_else(|| max_any_delta.get(&item.text).is_some_and(|&d| d <= 0.0));
+            if is_negative_delta {
+                weak_repairs.push(item);
+            } else {
+                strong_repairs.push(item);
+            }
+        }
+
+        // 6. Emit layers in strict deterministic tier order with first-seen-wins deduplication.
+        let mut reserve_literals = Vec::new();
+        {
+            let mut seen_lit = HashSet::new();
+            for lit in &guaranteed_literals {
+                if !lit.text.is_empty() && seen_lit.insert(lit.text.clone()) {
+                    reserve_literals.push(lit.clone());
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(max_candidates.max(1));
+        let mut seen = HashSet::new();
+        let mut emit = |items: Vec<CandidateItem>| {
+            for item in items {
+                if !item.text.is_empty() && seen.insert(item.text.clone()) {
+                    out.push(item);
+                }
+            }
+        };
+
+        emit(user_registered);
+        emit(explicit_delegate);
+        if let Some(promoted) = promoted_repair {
+            emit(vec![promoted]);
+        }
+        emit(primary_exact);
+        emit(strong_repairs);
+        emit(learned_history);
+        emit(contextual_alts);
+        emit(lexicon_common);
+        emit(guaranteed_literals);
+        emit(symbols);
+        emit(ranked_tankanji);
+        emit(emoji_kaomoji);
+        emit(weak_repairs);
+        emit(kana_proper_tail);
+
+        // 7. Truncate to display cap while guaranteeing up to 2 tail slots for missing literals.
+        let cap = max_candidates.max(1);
+        out.truncate(cap);
+        if cap >= 3 && !reserve_literals.is_empty() {
+            reserve_literals.truncate(2);
+            let to_add: Vec<CandidateItem> = reserve_literals
+                .iter()
+                .filter(|lit| !out.iter().any(|c| c.text == lit.text))
+                .cloned()
+                .collect();
+            if !to_add.is_empty() {
+                let mut need_drop = (out.len() + to_add.len()).saturating_sub(cap);
+                let mut idx = out.len();
+                while need_drop > 0 && idx > 0 {
+                    idx -= 1;
+                    if !reserve_literals.iter().any(|lit| lit.text == out[idx].text) {
+                        out.remove(idx);
+                        need_drop -= 1;
+                    }
+                }
+                for lit in to_add {
+                    if out.len() >= cap {
+                        break;
+                    }
+                    out.push(lit);
+                }
+            }
+        }
+
+        (out, counts)
     }
 
     fn corroborated_word(&self) -> Option<String> {
-        // Near-tied beams may differ by the last kanji across quantized KV
-        // batches. A verified whole dictionary word corroborates the longer beam.
+        // Near-tied beams may differ by the last kanji across quantized batches.
+        // A verified whole dictionary word corroborates the longer beam.
         let base = self.primary_exact()?;
-        if !matches!(base.source.as_str(), "neural_beam" | "neural_fast" | "cursor_beam")
-            || !base.reading_verified
+        if !matches!(base.source.as_str(), "neural_beam" | "neural_fast") || !base.reading_verified
         {
             return None;
         }
@@ -268,7 +460,7 @@ impl CandidatePool {
         self.layer_items(CandidateLayer::ContextualAltsAndRewrites)
             .iter()
             .find(|alt| {
-                matches!(alt.source.as_str(), "neural_beam" | "neural_fast" | "cursor_beam")
+                matches!(alt.source.as_str(), "neural_beam" | "neural_fast")
                     && alt.reading_verified
                     && alt.edit_kind == EditKind::Exact
                     && alt.text != base.text
@@ -280,145 +472,6 @@ impl CandidatePool {
             })
             .map(|alt| alt.text.clone())
     }
-
-    fn take_body_with_evidence(&mut self) -> Vec<(CandidateItem, Evidence)> {
-        let anchor_text = self.primary_exact().map(|c| c.text.clone());
-        let whole_word = self.corroborated_word();
-        let mut body = Vec::with_capacity(self.body_raw_len());
-        for (group, items) in self.buckets.iter_mut().enumerate() {
-            for (i, item) in items.drain(..).enumerate() {
-                let (model, context) = self.evidence.get(&item.text).copied().unwrap_or_default();
-                // A weak beam is evidence against that path, not against a separate
-                // exact dictionary hit. Keep positive context support on both.
-                let (model, context) = if item.source == "lexicon_exact" {
-                    (0., context.max(0.))
-                } else {
-                    (model, context)
-                };
-                let anchor = group == CandidateLayer::PrimaryExact.index() && i == 0;
-                let personal = group == CandidateLayer::PersonalExact.index();
-                let protected = (personal && item.source != "personal_history")
-                    || group == CandidateLayer::ExplicitDelegate.index();
-                let repair = item.edit_kind != EditKind::Exact;
-                // Within one generator, position reflects lexicon cost, frequency
-                // or search order. Never compare their synthetic raw scores.
-                let support = 1. / (1. + i as f32 * 0.13);
-                let prior = if group == CandidateLayer::ExplicitDelegate.index() {
-                    0.98 * support
-                } else if group == CandidateLayer::PrimaryExact.index() || protected {
-                    support
-                } else if personal {
-                    (item.score / 4.).clamp(0., 1.)
-                } else if repair {
-                    support
-                } else {
-                    let quality = if group == CandidateLayer::KanaAndProperTail.index() {
-                        0.24
-                    } else if item.source == "tankanji" {
-                        0.41
-                    } else {
-                        0.76
-                    };
-                    quality * support
-                };
-                let corroborated = !repair && whole_word.as_ref() == Some(&item.text);
-                let e = Evidence {
-                    prior: if corroborated {
-                        1.
-                    } else if anchor && whole_word.is_some() {
-                        0.76 / 1.13
-                    } else {
-                        prior
-                    },
-                    // Quantized prefill can shift near-tied alternatives across a
-                    // lexical score. Use half-nat bins, keeping the leader gap intact.
-                    model: (model * 2.).round() * 0.15,
-                    // A frequent spelling supports a candidate but is not
-                    // independent context evidence for a different reading.
-                    context: if repair { 0. } else { context },
-                    cost: item.edit_kind.penalty() * 0.045
-                        + if item.source == "lexicon_lattice"
-                            && anchor_text.as_ref().is_some_and(|base| {
-                                base.chars()
-                                    .rev()
-                                    .take(2)
-                                    .ne(item.text.chars().rev().take(2))
-                            })
-                        {
-                            0.35
-                        } else {
-                            0.
-                        },
-                    repair,
-                    anchor,
-                    protected,
-                    corroborated,
-                };
-                body.push((item, e));
-            }
-        }
-        body
-    }
-}
-
-// A comparison remains valid only against the winner after context and personal matches.
-fn apply_repair_support(
-    body: &mut [(CandidateItem, Evidence)],
-    first: usize,
-    repairs: Vec<RepairSupport>,
-) -> bool {
-    let mut changed = false;
-    for support in repairs {
-        if support.base != body[first].0.text {
-            continue;
-        }
-        if let Some((_, e)) = body
-            .iter_mut()
-            .find(|(c, e)| e.repair && c.text == support.text)
-        {
-            e.context = (support.delta / 3.).clamp(-1., 1.);
-            e.corroborated = support.can_lead;
-            changed = true;
-        }
-    }
-    changed
-}
-
-fn display_candidates(
-    body: Vec<(CandidateItem, Evidence)>,
-    order: Vec<usize>,
-    mut literals: Vec<CandidateItem>,
-    max_candidates: usize,
-) -> Vec<CandidateItem> {
-    let cap = max_candidates.max(1);
-    let mut body: Vec<_> = body.into_iter().map(|(item, _)| Some(item)).collect();
-    let mut out: Vec<_> = order
-        .into_iter()
-        .take(cap)
-        .map(|i| body[i].take().unwrap())
-        .collect();
-
-    let mut seen = HashSet::new();
-    literals.retain(|item| !item.text.is_empty() && seen.insert(item.text.clone()));
-    // Reserve only for literals missing from the guaranteed ranked prefix.
-    if cap >= 3 {
-        let prefix = &out[..out.len().min(cap - 2)];
-        let missing = literals
-            .iter()
-            .filter(|lit| !prefix.iter().any(|c| c.text == lit.text))
-            .take(2)
-            .count();
-        out.truncate(cap - missing);
-    }
-    for lit in literals {
-        if out.len() >= cap {
-            break;
-        }
-        if !out.iter().any(|c| c.text == lit.text) {
-            out.push(lit);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -436,67 +489,13 @@ mod tests {
     }
 
     #[test]
-    fn a_weak_beam_does_not_penalize_an_independent_dictionary_hit() {
-        let order = |context| {
-            let mut pool = CandidatePool::new();
-            pool.push(CandidateLayer::PrimaryExact, mk("孝行", EditKind::Exact));
-            pool.push(
-                CandidateLayer::ContextualAltsAndRewrites,
-                mk("高校", EditKind::Exact),
-            );
-            for text in ["高校", "行々"] {
-                let mut word = mk(text, EditKind::Exact);
-                word.source = "lexicon_exact".into();
-                pool.push(CandidateLayer::LexiconCommonKanji, word);
-            }
-            pool.support("高校", 0., context);
-            pool.finalize(3)
-                .0
-                .into_iter()
-                .map(|i| i.text)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(order(-0.15), ["孝行", "高校", "行々"]);
-        assert_eq!(order(-0.15), order(-0.09));
-        assert_eq!(order(1.)[0], "高校");
-    }
-
-    #[test]
-    fn small_prefill_noise_does_not_swap_alternatives() {
-        let order = |gap| {
-            let mut pool = CandidatePool::new();
-            pool.push(CandidateLayer::PrimaryExact, mk("形", EditKind::Exact));
-            pool.push(
-                CandidateLayer::ContextualAltsAndRewrites,
-                mk("型", EditKind::Exact),
-            );
-            pool.push(
-                CandidateLayer::LexiconCommonKanji,
-                mk("方", EditKind::Exact),
-            );
-            pool.push(
-                CandidateLayer::LexiconCommonKanji,
-                mk("過多", EditKind::Exact),
-            );
-            pool.support("型", gap, 0.);
-            pool.finalize(4)
-                .0
-                .into_iter()
-                .map(|i| i.text)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(order(-0.46), order(-0.58));
-        assert_ne!(order(-0.46), order(-1.));
-    }
-
-    #[test]
     fn near_tied_abbreviation_needs_an_independent_whole_word_match() {
         let first = |gap: f32, dictionary| {
             let mut pool = CandidatePool::new();
             let mut short = mk("蕎", EditKind::Exact);
-            short.source = "cursor_beam".into();
+            short.source = "neural_beam".into();
             let mut full = mk("蕎麦", EditKind::Exact);
-            full.source = "cursor_beam".into();
+            full.source = "neural_beam".into();
             full.score = -gap;
             pool.push(CandidateLayer::PrimaryExact, short);
             pool.push(CandidateLayer::ContextualAltsAndRewrites, full.clone());
@@ -594,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn repair_support_only_applies_while_context_keeps_the_same_winner() {
+    fn repair_support_only_applies_while_leader_stays_the_same() {
         let mut pool = CandidatePool::new();
         pool.push(CandidateLayer::PrimaryExact, mk("橋", EditKind::Exact));
         pool.push(
@@ -615,19 +614,38 @@ mod tests {
                 edit_verified: true,
             }),
         );
-        for (context, expected) in [(0., ["半紙", "橋", "箸"]), (1., ["箸", "橋", "半紙"])]
-        {
-            let mut trial = pool.clone();
-            trial.support("箸", 0., context);
-            let (out, counts) = trial.finalize(3);
-            let texts: Vec<_> = out.iter().map(|c| c.text.as_str()).collect();
-            assert_eq!(texts, expected, "check repair base after context={context}");
-            assert_eq!(counts, [0, 0, 1, 1, 0, 1, 0, 0, 0]);
-            let item = out.iter().find(|c| c.text == "半紙").unwrap();
-            assert_eq!((item.source.as_str(), item.score), ("kaeru_neural_typo", -2.5));
-            assert_eq!(item.edit_kind, EditKind::CommonSlip);
-            assert!(item.reading_verified);
-        }
+
+        // Same leader ("橋") -> corroborated repair leads
+        let (out, counts) = pool.clone().finalize(3);
+        let texts: Vec<_> = out.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["半紙", "橋", "箸"]);
+        assert_eq!(counts, [0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0]);
+        let item = out.iter().find(|c| c.text == "半紙").unwrap();
+        assert_eq!((item.source.as_str(), item.score), ("kaeru_neural_typo", -2.5));
+        assert_eq!(item.edit_kind, EditKind::CommonSlip);
+        assert!(item.reading_verified);
+
+        // Leader replaced via promote_to_primary ("箸") -> repair base no longer matches
+        let mut promoted = pool.clone();
+        promoted.promote_to_primary(vec![mk("箸", EditKind::Exact)]);
+        let texts: Vec<_> = promoted
+            .finalize(3)
+            .0
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(texts, ["箸", "半紙", "橋"]);
+
+        // Leader replaced by ExplicitDelegate -> repair cannot lead
+        let mut delegated = pool.clone();
+        delegated.push(CandidateLayer::ExplicitDelegate, mk("100", EditKind::Exact));
+        let texts: Vec<_> = delegated
+            .finalize(4)
+            .0
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        assert_eq!(texts, ["100", "橋", "半紙", "箸"]);
     }
 
     #[test]
@@ -679,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_registrations_keep_order_and_provenance_despite_model_evidence() {
+    fn explicit_registrations_keep_order_and_provenance() {
         let mut pool = CandidatePool::new();
         for text in ["好", "幸"] {
             let mut entry = mk(text, EditKind::Exact);
@@ -688,8 +706,6 @@ mod tests {
         }
         pool.push(CandidateLayer::PrimaryExact, mk("幸", EditKind::Exact));
         pool.push(CandidateLayer::ExplicitDelegate, mk("幸", EditKind::Exact));
-        pool.support("好", -1., -1.);
-        pool.support("幸", 1., 1.);
         let (out, _) = pool.finalize(2);
         assert_eq!(out[0].text, "好");
         assert_eq!(out[1].text, "幸");
@@ -699,7 +715,6 @@ mod tests {
     #[test]
     fn typo_cannot_hijack_primary_exact() {
         let mut pool = CandidatePool::new();
-        // Even if someone pushes a Typo into PrimaryExact first, it MUST be demoted to VerifiedTypoRepair!
         pool.push(
             CandidateLayer::PrimaryExact,
             mk("雰囲気", EditKind::CommonSlip),
@@ -746,7 +761,6 @@ mod tests {
 
         let (out, _) = pool.finalize(8);
         let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
-        // Explicit choices and the literal reserve survive truncation.
         assert_eq!(
             texts,
             vec![
@@ -771,38 +785,181 @@ mod tests {
         let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, vec!["IME", "ime", "イメ"]);
     }
-}
-
-#[cfg(test)]
-mod contextual_tests {
-    use super::*;
 
     #[test]
-    fn stronger_context_can_outweigh_the_search_winner_only_when_uncertain() {
-        let choice = |gap, support| {
-            let mut pool = CandidatePool::new();
-            pool.set_confidence(gap);
-            for (layer, text) in [
-                (CandidateLayer::PrimaryExact, "橋"),
-                (CandidateLayer::LexiconCommonKanji, "箸"),
-            ] {
-                pool.push(
-                    layer,
-                    CandidateItem {
-                        text: text.into(),
-                        source: "test".into(),
-                        score: 0.0,
-                        edit_kind: EditKind::Exact,
-                        reading_verified: true,
-                    },
-                );
-            }
-            pool.support("箸", 0.0, support);
-            pool.finalize(2).0.remove(0).text
-        };
-        assert_eq!(choice(0.0, 0.0), "橋");
-        assert_eq!(choice(0.0, 1.0), "箸");
-        assert_eq!(choice(1.0, 1.0), "橋");
-        assert_eq!(choice(0.0, f32::NAN), "橋");
+    fn strict_layer_order_never_interleaves_symbols_kanji_tankanji_and_emoji() {
+        let mut pool = CandidatePool::new();
+        pool.push(CandidateLayer::PrimaryExact, mk("顔", EditKind::Exact));
+        for w in ["薫", "香"] {
+            pool.push(CandidateLayer::LexiconCommonKanji, mk(w, EditKind::Exact));
+        }
+        pool.push(
+            CandidateLayer::GuaranteedLiterals,
+            mk("かお", EditKind::Exact),
+        );
+        pool.push(
+            CandidateLayer::GuaranteedLiterals,
+            mk("カオ", EditKind::Exact),
+        );
+        for s in ["※", "○"] {
+            pool.push(CandidateLayer::Symbols, mk(s, EditKind::Exact));
+        }
+        for k in ["貌", "馨"] {
+            pool.push(CandidateLayer::RankedTankanji, mk(k, EditKind::Exact));
+        }
+        for e in ["😀", "😃", "😄", "😊", "😂"] {
+            pool.push(CandidateLayer::EmojiAndKaomoji, mk(e, EditKind::Exact));
+        }
+        for t in ["郎", "央", "夫"] {
+            pool.push(CandidateLayer::KanaAndProperTail, mk(t, EditKind::Exact));
+        }
+        let (out, _) = pool.finalize(32);
+        let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "顔", "薫", "香", "かお", "カオ", "※", "○", "貌", "馨", "😀", "😃", "😄", "😊",
+                "😂", "郎", "央", "夫"
+            ]
+        );
+    }
+
+    #[test]
+    fn tankanji_stem_respects_ranked_tankanji_layer() {
+        let mut pool = CandidatePool::new();
+        pool.push(CandidateLayer::PrimaryExact, mk("顔", EditKind::Exact));
+        pool.push(
+            CandidateLayer::LexiconCommonKanji,
+            mk("花緒", EditKind::Exact),
+        );
+        pool.push(
+            CandidateLayer::GuaranteedLiterals,
+            mk("かお", EditKind::Exact),
+        );
+        let mut stem = mk("貌", EditKind::Exact);
+        stem.source = "tankanji_stem".into();
+        pool.push(CandidateLayer::RankedTankanji, stem);
+
+        let (out, _) = pool.finalize(10);
+        let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["顔", "花緒", "かお", "貌"]);
+    }
+
+    #[test]
+    fn personal_history_never_displaces_primary_exact() {
+        let mut pool = CandidatePool::new();
+        pool.push(CandidateLayer::PrimaryExact, mk("箸", EditKind::Exact));
+        let mut hist = mk("橋", EditKind::Exact);
+        hist.source = "personal_history".into();
+        hist.score = 10.0;
+        pool.push(CandidateLayer::PersonalExact, hist);
+        pool.push(
+            CandidateLayer::LexiconCommonKanji,
+            mk("端", EditKind::Exact),
+        );
+
+        let (out, _) = pool.finalize(10);
+        let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["箸", "橋", "端"]);
+    }
+
+    #[test]
+    fn verified_repair_never_shadows_exact_candidate_in_later_layer() {
+        let mut pool = CandidatePool::new();
+        pool.push(CandidateLayer::PrimaryExact, mk("橋", EditKind::Exact));
+        let mut repair = mk("箸", EditKind::CommonSlip);
+        repair.source = "kaeru_neural_typo".into();
+        pool.add_repair(
+            repair,
+            Some(4.0),
+            RepairEvidence::Neural(NeuralRepairEvidence {
+                nat_gain: 4.0,
+                min_char_logp: -0.5,
+                edit_verified: true,
+            }),
+        );
+        let mut exact = mk("箸", EditKind::Exact);
+        exact.source = "lexicon_exact".into();
+        pool.push(CandidateLayer::LexiconCommonKanji, exact);
+
+        let (out, _) = pool.finalize(10);
+        assert_eq!(out[0].text, "橋");
+        assert_eq!(out[1].text, "箸");
+        assert_eq!(out[1].edit_kind, EditKind::Exact);
+        assert_eq!(out[1].source, "lexicon_exact");
+    }
+
+    #[test]
+    fn negative_delta_repairs_never_crowd_contextual_alts() {
+        let mut pool = CandidatePool::new();
+        pool.push(
+            CandidateLayer::PrimaryExact,
+            mk("顔を洗う", EditKind::Exact),
+        );
+        pool.push(
+            CandidateLayer::ContextualAltsAndRewrites,
+            mk("顔をあわす", EditKind::Exact),
+        );
+        pool.push(
+            CandidateLayer::GuaranteedLiterals,
+            mk("かおをあらう", EditKind::Exact),
+        );
+        pool.add_repair(
+            mk("顔を煽ら", EditKind::CommonSlip),
+            Some(-8.9),
+            RepairEvidence::Manual,
+        );
+        let (out, _) = pool.finalize(10);
+        let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["顔を洗う", "顔をあわす", "かおをあらう", "顔を煽ら"]);
+    }
+
+    #[test]
+    fn negative_delta_repairs_stay_weak_after_leader_change() {
+        let mut pool = CandidatePool::new();
+        pool.push(
+            CandidateLayer::PrimaryExact,
+            mk("顔を洗う", EditKind::Exact),
+        );
+        pool.push(
+            CandidateLayer::ContextualAltsAndRewrites,
+            mk("顔をあわす", EditKind::Exact),
+        );
+        pool.add_repair(
+            mk("顔を煽ら", EditKind::CommonSlip),
+            Some(-8.9),
+            RepairEvidence::Manual,
+        );
+        // Simulate a leader change after add_repair (e.g. user registration or promote_to_primary).
+        let mut reg = mk("顔洗う", EditKind::Exact);
+        reg.source = "user_dictionary".into();
+        pool.push(CandidateLayer::PersonalExact, reg);
+
+        let (out, _) = pool.finalize(10);
+        let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["顔洗う", "顔を洗う", "顔をあわす", "顔を煽ら"]);
+    }
+
+    #[test]
+    fn literal_already_at_tail_does_not_truncate_valid_cap_slot() {
+        let mut pool = CandidatePool::new();
+        pool.push(CandidateLayer::PrimaryExact, mk("顔", EditKind::Exact));
+        pool.push(
+            CandidateLayer::LexiconCommonKanji,
+            mk("薫", EditKind::Exact),
+        );
+        pool.push(
+            CandidateLayer::LexiconCommonKanji,
+            mk("馨", EditKind::Exact),
+        );
+        pool.push(
+            CandidateLayer::GuaranteedLiterals,
+            mk("かお", EditKind::Exact),
+        );
+        pool.push(CandidateLayer::Symbols, mk("📱", EditKind::Exact));
+
+        let (out, _) = pool.finalize(5);
+        let texts: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["顔", "薫", "馨", "かお", "📱"]);
     }
 }

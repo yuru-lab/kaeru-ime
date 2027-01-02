@@ -1,4 +1,5 @@
 //! OS-agnostic stateful IME controller shared across macOS (IMK), Windows (TSF), and Linux (IBus).
+use super::lookup_fsm::{CandidateCursor, LookupEvent, PageDirection};
 use super::prediction::{fresh, Event, Prediction, Predictions, Request as Kind};
 use super::protocol::*;
 use crate::interaction::Session;
@@ -56,9 +57,8 @@ struct ConvertingState {
     buf: PreeditBuffer,
     revision: u64,
     snapshot: Value,
-    selected: usize,
+    cursor: CandidateCursor,
     navigating: bool,
-    lookup_visible: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1504,13 +1504,7 @@ impl IbusBridge {
         act
     }
 
-    fn candidate_source_annotation(_source: &str) -> &'static str {
-        ""
-    }
-
-    fn converting_display_candidates_and_annotations(
-        conv: &ConvertingState,
-    ) -> (Vec<String>, Vec<String>) {
+    fn converting_display_candidates(conv: &ConvertingState) -> Vec<String> {
         let detail = conv.snapshot["detail"].as_str().unwrap_or("");
         let focused_seg = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
         if detail == "segment_editing" {
@@ -1520,41 +1514,29 @@ impl IbusBridge {
                 .and_then(|s| s["candidates"].as_array())
                 .filter(|c| !c.is_empty())
             {
-                let mut texts = Vec::with_capacity(seg_cands.len());
-                let mut anns = Vec::with_capacity(seg_cands.len());
+                let mut texts = Vec::with_capacity(seg_cands.len().min(64));
                 for c in seg_cands.iter().take(64) {
                     if let Some(t) = c["text"].as_str() {
                         texts.push(t.to_string());
-                        anns.push(
-                            Self::candidate_source_annotation(c["source"].as_str().unwrap_or(""))
-                                .to_string(),
-                        );
                     }
                 }
-                return (texts, anns);
+                return texts;
             }
         }
         let arr = conv.snapshot["candidates"].as_array();
         let mut texts = Vec::with_capacity(arr.map_or(0, |a| a.len()));
-        let mut anns = Vec::with_capacity(arr.map_or(0, |a| a.len()));
         if let Some(arr) = arr {
             for c in arr {
                 if let Some(t) = c["text"].as_str() {
                     texts.push(t.to_string());
-                    anns.push(
-                        Self::candidate_source_annotation(c["source"].as_str().unwrap_or(""))
-                            .to_string(),
-                    );
                 }
             }
         }
-        (texts, anns)
+        texts
     }
 
     fn converting_candidate_count(conv: &ConvertingState) -> usize {
-        Self::converting_display_candidates_and_annotations(conv)
-            .0
-            .len()
+        Self::converting_display_candidates(conv).len()
     }
 
     fn converting_selected_full_text(conv: &ConvertingState, idx: usize) -> String {
@@ -1595,8 +1577,11 @@ impl IbusBridge {
         conv: &ConvertingState,
         commit_text: Option<String>,
     ) -> IbusAction {
-        let (candidates, annotations) = Self::converting_display_candidates_and_annotations(conv);
-        let selected = conv.selected.min(candidates.len().saturating_sub(1));
+        let candidates = Self::converting_display_candidates(conv);
+        let selected = conv
+            .cursor
+            .selected()
+            .min(candidates.len().saturating_sub(1));
         let phase = conv.snapshot["phase"]
             .as_str()
             .unwrap_or("base")
@@ -1700,17 +1685,24 @@ impl IbusBridge {
                 spans,
                 ghost_display: None,
             },
-            lookup: LookupView {
-                candidate_id: conv.lookup_visible.then_some(conv.view_id),
-                visible: conv.lookup_visible && !candidates.is_empty(),
-                page_size: PAGE_SIZE as u32,
-                cursor_pos: selected as u32,
-                cursor_visible: true,
-                compact_chip: false,
-                candidates,
-                annotations,
-                phase,
-                detail,
+            lookup: {
+                let visible = conv.cursor.is_visible() && !candidates.is_empty();
+                LookupView {
+                    candidate_id: visible.then_some(conv.view_id),
+                    visible,
+                    page_size: if visible {
+                        conv.cursor.page_size() as u32
+                    } else {
+                        0
+                    },
+                    cursor_pos: selected as u32,
+                    cursor_visible: true,
+                    compact_chip: false,
+                    candidates,
+                    annotations: Vec::new(),
+                    phase,
+                    detail,
+                }
             },
             poll_id: None,
             poll_after_ms,
@@ -1771,7 +1763,7 @@ impl IbusBridge {
         } else {
             vec![PreeditSpan {
                 text: user_text.clone(),
-                focused: true,
+                focused: false,
                 ghost: false,
                 no_underline: false,
             }]
@@ -2135,6 +2127,8 @@ impl IbusBridge {
                 }
                 conv.view_id = fresh();
                 conv.snapshot = latest;
+                let total = Self::converting_candidate_count(conv);
+                conv.cursor.step(LookupEvent::PollRefreshed { total });
                 Ok(Self::build_converting_action(
                     context_id, comp_id, conv, None,
                 ))
@@ -2307,7 +2301,8 @@ impl IbusBridge {
             }
         }
         .lookup;
-        let idx = view.cursor_pos as usize / PAGE_SIZE * PAGE_SIZE + page_index;
+        let ps = (view.page_size as usize).max(1);
+        let idx = view.cursor_pos as usize / ps * ps + page_index;
         if !view.visible
             || candidate_id != view.candidate_id
             || page_index >= view.page_size as usize
@@ -2321,15 +2316,13 @@ impl IbusBridge {
                 self.accept_prediction(context_id, comp.clone(), idx, AfterCommit::Idle)
             }
             ContextMode::Converting(conv) => {
-                let mut conv = conv.clone();
-                conv.selected = idx;
-                self.commit_conversion(context_id, conv, AfterCommit::Idle)
+                self.commit_conversion(context_id, conv.clone(), idx, AfterCommit::Idle)
             }
         }
     }
 
     pub fn page_step(&mut self, context_id: &str, page_delta: isize) -> IbusAction {
-        if !self.current_target(context_id) {
+        if !self.current_target(context_id) || page_delta == 0 {
             return self.empty_action(context_id, false, None);
         }
         self.reload_config_if_changed();
@@ -2344,13 +2337,14 @@ impl IbusBridge {
         if total == 0 {
             return self.empty_action(context_id, false, None);
         }
+        let dir = if page_delta > 0 {
+            PageDirection::Next
+        } else {
+            PageDirection::Prev
+        };
         conv.view_id = fresh();
         conv.navigating = true;
-        conv.lookup_visible = true;
-        let total_pages = total.div_ceil(PAGE_SIZE).max(1) as isize;
-        let cur_page = (conv.selected / PAGE_SIZE) as isize;
-        let next_page = (cur_page + page_delta).rem_euclid(total_pages) as usize;
-        conv.selected = (next_page * PAGE_SIZE).min(total - 1);
+        conv.cursor.step(LookupEvent::PageStep { dir, total });
         Self::build_converting_action(context_id, comp_id, conv, None)
     }
 
@@ -2372,8 +2366,7 @@ impl IbusBridge {
         }
         conv.view_id = fresh();
         conv.navigating = true;
-        conv.lookup_visible = true;
-        conv.selected = (conv.selected as isize + delta).rem_euclid(total as isize) as usize;
+        conv.cursor.step(LookupEvent::CursorStep { delta, total });
         Self::build_converting_action(context_id, comp_id, conv, None)
     }
 
@@ -2385,8 +2378,11 @@ impl IbusBridge {
     ) -> IbusAction {
         conv.view_id = fresh();
         conv.revision = snapshot["revision"].as_u64().unwrap_or(conv.revision);
-        conv.selected = snapshot["selected_index"].as_u64().unwrap_or(0) as usize;
+        let selected = snapshot["selected_index"].as_u64().unwrap_or(0) as usize;
         conv.snapshot = snapshot;
+        let total = Self::converting_candidate_count(&conv);
+        conv.cursor
+            .step(LookupEvent::SegmentChanged { selected, total });
         conv.navigating = true;
         let ctx = self.contexts.get_mut(context_id).unwrap();
         let action = Self::build_converting_action(context_id, ctx.composition_id, &conv, None);
@@ -2398,13 +2394,14 @@ impl IbusBridge {
         &mut self,
         context_id: &str,
         conv: ConvertingState,
+        selected: usize,
         next: AfterCommit,
     ) -> Result<IbusAction, String> {
         let mixed = conv.snapshot["detail"] == "temp_ascii_mixed";
         if !mixed && !self.session.can_commit(conv.revision) {
             return Ok(self.empty_action(context_id, false, None));
         }
-        let text = Self::converting_selected_full_text(&conv, conv.selected);
+        let text = Self::converting_selected_full_text(&conv, selected);
         if mixed {
             // Temporary ASCII suggestions do not belong to the conversion session.
             self.session.cancel();
@@ -2417,9 +2414,7 @@ impl IbusBridge {
                 .then_some(conv.buf.kana_prefix());
             // Record explicit non-top-1 non-repair selections into the bounded in-memory
             // correction ring (never when private or repair) for Bayesian transfer in Pure Rust v2.
-            if conv.selected > 0
-                && self.contexts[context_id].privacy == PrivacyMode::Normal
-            {
+            if selected > 0 && self.contexts[context_id].privacy == PrivacyMode::Normal {
                 if let Some(r) = reading {
                     self.session.record_explicit_correction(r, &text);
                 }
@@ -2442,7 +2437,8 @@ impl IbusBridge {
         let ContextMode::Converting(conv) = &self.contexts[context_id].mode else {
             return Ok(self.empty_action(context_id, false, None));
         };
-        self.commit_conversion(context_id, conv.clone(), next)
+        let selected = conv.cursor.selected();
+        self.commit_conversion(context_id, conv.clone(), selected, next)
     }
 
     fn finish_commit(&mut self, context_id: &str, text: String, next: AfterCommit) -> IbusAction {
@@ -2847,7 +2843,8 @@ impl IbusBridge {
                 .commit_text
             }
             ContextMode::Converting(conv) => {
-                match self.commit_conversion(context_id, conv, AfterCommit::SwitchMode) {
+                let selected = conv.cursor.selected();
+                match self.commit_conversion(context_id, conv, selected, AfterCommit::SwitchMode) {
                     Ok(action) => action.commit_text,
                     Err(_) => return self.keep_action(context_id),
                 }
@@ -3267,6 +3264,7 @@ impl IbusBridge {
                         }
                         let candidates_json: Vec<Value> =
                             mixed_cands.iter().map(|t| json!({"text": t})).collect();
+                        let initial_selected = comp.prediction.selected().unwrap_or(0);
                         let conv = ConvertingState {
                             view_id: fresh(),
                             buf: PreeditBuffer::from_kana(reading),
@@ -3277,13 +3275,8 @@ impl IbusBridge {
                                 "revision": 0,
                                 "candidates": candidates_json,
                             }),
-                            selected: comp
-                                .prediction
-                                .selected()
-                                .unwrap_or(0)
-                                .min(mixed_cands.len() - 1),
+                            cursor: CandidateCursor::visible(initial_selected, mixed_cands.len()),
                             navigating: live_tab,
-                            lookup_visible: true,
                         };
                         let action =
                             Self::build_converting_action(context_id, comp_id, &conv, None);
@@ -3325,16 +3318,21 @@ impl IbusBridge {
                         self.stats.flush_if_dirty();
                     }
                 }
+                let show_popup = cfg.live_conversion_enabled
+                    || !cfg.show_candidates_on_second_space
+                    || key == ImeKey::Down;
+                let total = snapshot["candidates"].as_array().map_or(0, |a| a.len());
                 let conv = ConvertingState {
                     view_id: fresh(),
                     buf,
                     revision,
                     snapshot,
-                    selected: 0,
+                    cursor: if show_popup {
+                        CandidateCursor::visible(0, total)
+                    } else {
+                        CandidateCursor::hidden()
+                    },
                     navigating: live_tab,
-                    lookup_visible: cfg.live_conversion_enabled
-                        || !cfg.show_candidates_on_second_space
-                        || key == ImeKey::Down,
                 };
                 let action = Self::build_converting_action(context_id, comp_id, &conv, None);
                 self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);
@@ -3407,11 +3405,24 @@ impl IbusBridge {
             InputCommand::ConvertingCursorStep(delta) => Ok(self.cursor_step(context_id, delta)),
             InputCommand::ConvertingPageStep(delta) => Ok(self.page_step(context_id, delta)),
             InputCommand::ConvertingSelectNumber(page_idx) => {
-                let ContextMode::Converting(conv) = &self.contexts[context_id].mode else {
+                let ctx = &self.contexts[context_id];
+                let ContextMode::Converting(conv) = &ctx.mode else {
                     return Ok(self.empty_action(context_id, false, None));
                 };
-                if conv.lookup_visible {
-                    self.candidate_clicked(context_id, page_idx, Some(conv.view_id))
+                if conv.cursor.is_visible() {
+                    let total = Self::converting_candidate_count(conv);
+                    if let Some(idx) = conv.cursor.index_for_page_row(page_idx, total) {
+                        self.commit_conversion(context_id, conv.clone(), idx, AfterCommit::Idle)
+                    } else {
+                        // Out-of-bounds digit (e.g. '6'..'8' in 5-row Compact mode): swallow cleanly
+                        // with handled=true so OS frontends never leak the digit or drop preedit.
+                        Ok(Self::build_converting_action(
+                            context_id,
+                            ctx.composition_id,
+                            conv,
+                            None,
+                        ))
+                    }
                 } else {
                     let ch = char::from_digit((page_idx + 1) as u32, 10).unwrap_or('1');
                     self.commit_current_conversion(context_id, AfterCommit::Start(ch))
@@ -3442,7 +3453,7 @@ impl IbusBridge {
                 let reading = selection["reading"]
                     .as_str()
                     .unwrap_or(conv.buf.kana_prefix());
-                let surface = selection["candidates"][conv.selected]["text"].as_str();
+                let surface = selection["candidates"][conv.cursor.selected()]["text"].as_str();
                 if !surface.is_some_and(|s| self.session.delete_learning_entry(reading, s)) {
                     return Ok(Self::build_converting_action(
                         context_id,
@@ -3506,7 +3517,7 @@ impl IbusBridge {
                     conv.revision,
                     focused,
                     delta,
-                    Some(conv.selected),
+                    Some(conv.cursor.selected()),
                 ) else {
                     return Ok(Self::build_converting_action(
                         context_id, comp_id, &conv, None,
@@ -3523,7 +3534,7 @@ impl IbusBridge {
                 let focused = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
                 let seg_len = conv.snapshot["candidate_segments"]
-                    .get(conv.selected)
+                    .get(conv.cursor.selected())
                     .and_then(|v| v.as_array())
                     .or_else(|| conv.snapshot["segments"].as_array())
                     .map_or(0, |arr| arr.len());
@@ -3537,7 +3548,7 @@ impl IbusBridge {
                     conv.revision,
                     target,
                     None,
-                    Some(conv.selected),
+                    Some(conv.cursor.selected()),
                 )?;
                 Ok(self.show_segment_edit(context_id, conv, next_snap))
             }
@@ -3552,17 +3563,18 @@ impl IbusBridge {
                 };
                 let detail = conv.snapshot["detail"].as_str().unwrap_or("");
                 let focused = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
+                let selected = conv.cursor.selected();
                 let seg_arr_opt = if detail == "segment_editing" {
                     conv.snapshot["segments"].as_array()
                 } else {
                     conv.snapshot["candidate_segments"]
-                        .get(conv.selected)
+                        .get(selected)
                         .and_then(|v| v.as_array())
                         .or_else(|| conv.snapshot["segments"].as_array())
                 };
                 let Some(segs) = seg_arr_opt.filter(|s| s.len() > 1 && focused + 1 < s.len())
                 else {
-                    return self.commit_conversion(context_id, conv, AfterCommit::Idle);
+                    return self.commit_conversion(context_id, conv, selected, AfterCommit::Idle);
                 };
 
                 if !self.session.can_commit(conv.revision) {
@@ -3577,7 +3589,7 @@ impl IbusBridge {
                     let t = if detail == "segment_editing" && i == focused {
                         seg["candidates"]
                             .as_array()
-                            .and_then(|c| c.get(conv.selected))
+                            .and_then(|c| c.get(selected))
                             .and_then(|c| c["text"].as_str())
                             .or_else(|| seg["selected_text"].as_str())
                             .unwrap_or(r)
@@ -3594,7 +3606,7 @@ impl IbusBridge {
                     }
                 }
                 if committed_prefix.is_empty() || tail_reading.is_empty() {
-                    return self.commit_conversion(context_id, conv, AfterCommit::Idle);
+                    return self.commit_conversion(context_id, conv, selected, AfterCommit::Idle);
                 }
 
                 self.session.cancel();
@@ -3640,9 +3652,8 @@ impl IbusBridge {
                     buf: PreeditBuffer::from_kana(tail_reading),
                     revision: next_rev,
                     snapshot: next_snap,
-                    selected: 0,
+                    cursor: CandidateCursor::hidden(),
                     navigating: false,
-                    lookup_visible: false,
                 };
                 let action = Self::build_converting_action(
                     context_id,
@@ -3713,14 +3724,14 @@ impl IbusBridge {
             true,
         )?;
         let rev = snap["revision"].as_u64().unwrap_or(0);
+        let total = snap["candidates"].as_array().map_or(0, |a| a.len());
         let conv = ConvertingState {
             view_id: fresh(),
             buf: PreeditBuffer::from_kana(reading),
             revision: rev,
             snapshot: snap,
-            selected: 0,
+            cursor: CandidateCursor::visible(0, total),
             navigating: false,
-            lookup_visible: true,
         };
         let action = Self::build_converting_action(context_id, comp_id, &conv, None);
         self.contexts.get_mut(context_id).unwrap().mode = ContextMode::Converting(conv);

@@ -293,6 +293,8 @@ def extract_kanji_and_vocab(
     single_kanji: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     # multi-char stem (jukujikun / compounds / ASCII-brand) -> {reading: min_cost}
     multi_readings: dict[str, dict[str, int]] = defaultdict(dict)
+    # Common non-proper 2-kanji compounds eligible for Pass 2 decomposition
+    pass2_compounds: dict[str, set[str]] = defaultdict(set)
 
     # First pass: collect all valid entries from SudachiDict (Apache-2.0)
     raw_rows = 0
@@ -368,6 +370,16 @@ def extract_kanji_and_vocab(
                         old_c = multi_readings[stem_s].get(stem_r)
                         if old_c is None or c16 < old_c:
                             multi_readings[stem_s][stem_r] = c16
+                    if (
+                        len(surface) == 2
+                        and surface == stem_s
+                        and pos2 != "固有名詞"
+                        and c16 <= 10000
+                        and is_kanji(surface[0])
+                        and is_kanji(surface[1])
+                        and surface[1] != "々"
+                    ):
+                        pass2_compounds[surface].add(stem_r)
 
     # Optional filtered modern slang/neologism import from Apache-2.0 SudachiDict `notcore_lex.csv`
     # Captures modern words like `ドパガキ`, `メロい`, `沼る`, `AIエージェント` (~34k rows, ~2.5 MiB)
@@ -458,29 +470,56 @@ def extract_kanji_and_vocab(
                         joyo_seeded += 1
                     single_kanji[kanji][rd] += JOYO_OFFICIAL_READING_BOOST
 
-    # Second pass: decompose 2-kanji compounds where 1 kanji already has known readings to enrich single_kanji!
+    def is_composable_by_single(surf: str, reading: str, single_map: dict[str, set[str] | dict[str, int]]) -> bool:
+        if not all(is_kanji(c) and c != "々" for c in surf):
+            return False
+        n = len(surf)
+        memo: dict[tuple[int, int], bool] = {}
+
+        def dfs(si: int, ri: int) -> bool:
+            if si == n:
+                return ri == len(reading)
+            key = (si, ri)
+            if key in memo:
+                return memo[key]
+            rmap = single_map.get(surf[si])
+            if not rmap:
+                memo[key] = False
+                return False
+            for kr in rmap:
+                if reading.startswith(kr, ri) and dfs(si + 1, ri + len(kr)):
+                    memo[key] = True
+                    return True
+            memo[key] = False
+            return False
+
+        return dfs(0, 0)
+
+    # Second pass: decompose common non-proper 2-kanji compounds ONLY when not already
+    # composable by known Pass-1 single-kanji readings (prevents bogus splits like 高央/たかお -> 央:かお).
     known_single = {k: set(v.keys()) for k, v in single_kanji.items()}
     inferred_additions = 0
-    for surf, rmap in list(multi_readings.items()):
-        if len(surf) == 2 and is_kanji(surf[0]) and is_kanji(surf[1]) and surf[1] != "々":
-            c0, c1 = surf[0], surf[1]
-            r0s = known_single.get(c0, set())
-            r1s = known_single.get(c1, set())
-            for r in rmap:
-                if r0s and len(r) >= 2:
-                    for p in r0s:
-                        if r.startswith(p) and 1 <= len(r) - len(p) <= 4:
-                            rem = r[len(p):]
-                            if rem not in single_kanji[c1]:
-                                single_kanji[c1][rem] += 1
-                                inferred_additions += 1
-                if r1s and len(r) >= 2:
-                    for suf in r1s:
-                        if r.endswith(suf) and 1 <= len(r) - len(suf) <= 4:
-                            rem = r[:-len(suf)]
-                            if rem not in single_kanji[c0]:
-                                single_kanji[c0][rem] += 1
-                                inferred_additions += 1
+    for surf, rset in pass2_compounds.items():
+        c0, c1 = surf[0], surf[1]
+        r0s = known_single.get(c0, set())
+        r1s = known_single.get(c1, set())
+        for r in rset:
+            if is_composable_by_single(surf, r, known_single):
+                continue
+            if r0s and len(r) >= 2:
+                for p in r0s:
+                    if r.startswith(p) and 1 <= len(r) - len(p) <= 4:
+                        rem = r[len(p):]
+                        if rem not in single_kanji[c1]:
+                            single_kanji[c1][rem] = 0
+                            inferred_additions += 1
+            if r1s and len(r) >= 2:
+                for suf in r1s:
+                    if r.endswith(suf) and 1 <= len(r) - len(suf) <= 4:
+                        rem = r[:-len(suf)]
+                        if rem not in single_kanji[c0]:
+                            single_kanji[c0][rem] = 0
+                            inferred_additions += 1
 
     # Prune vocab entries per reading to top-K by cost
     pruned_vocab: dict[str, list[tuple[str, int, int, int]]] = {}
@@ -496,35 +535,12 @@ def extract_kanji_and_vocab(
 
     # Prune multi_readings: remove entries that are purely trivial 2-kanji concatenations of known single readings
     # ONLY keep entries that are useful jukujikun / irregular / ASCII / high-frequency compounds (<= 120k entries)
-    def is_composable_by_single(surf: str, reading: str) -> bool:
-        if not all(is_kanji(c) and c != "々" for c in surf):
-            return False
-        n = len(surf)
-        memo: dict[tuple[int, int], bool] = {}
-        def dfs(si: int, ri: int) -> bool:
-            if si == n:
-                return ri == len(reading)
-            key = (si, ri)
-            if key in memo:
-                return memo[key]
-            rmap = single_kanji.get(surf[si])
-            if not rmap:
-                memo[key] = False
-                return False
-            for kr in rmap:
-                if reading.startswith(kr, ri) and dfs(si + 1, ri + len(kr)):
-                    memo[key] = True
-                    return True
-            memo[key] = False
-            return False
-        return dfs(0, 0)
-
     filtered_multi: dict[str, list[str]] = {}
     for surf, rmap in multi_readings.items():
         # Always keep ASCII/foreign, iteration mark 々, or non-composable (jukujikun/rendaku/irregular)
         kept_rs = []
         for r, c in sorted(rmap.items(), key=lambda x: x[1]):
-            if c <= 9000 or not is_composable_by_single(surf, r):
+            if c <= 9000 or not is_composable_by_single(surf, r, single_kanji):
                 kept_rs.append(r)
         if kept_rs:
             filtered_multi[surf] = kept_rs[:8]

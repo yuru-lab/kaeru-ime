@@ -618,6 +618,50 @@ pub fn is_ack_response(line: &str) -> bool {
         .is_some_and(|t| t == "surrounding_ok")
 }
 
+// Pure OS-agnostic popup UI helpers shared between `popup.rs` (Windows) and Linux unit tests.
+
+/// Parses a Windows DWM `AccentColor` registry DWORD (`0xAABBGGRR`) into `(r, g, b)`.
+/// Returns `None` if the color is fully transparent (`alpha == 0`).
+pub fn parse_dwm_accent_colorref(dword: u32) -> Option<(u8, u8, u8)> {
+    let alpha = (dword >> 24) & 0xFF;
+    if alpha == 0 {
+        return None;
+    }
+    let r = (dword & 0xFF) as u8;
+    let g = ((dword >> 8) & 0xFF) as u8;
+    let b = ((dword >> 16) & 0xFF) as u8;
+    Some((r, g, b))
+}
+
+/// Returns `true` when an accent fill color is bright enough that dark charcoal text yields
+/// higher contrast than white text (WCAG perceived luminance threshold).
+pub fn accent_uses_dark_text(r: u8, g: u8, b: u8) -> bool {
+    // Rec. 709 integer luminance scaled by 1000: threshold ~165/255 (~0.65)
+    let lum = 213u32 * u32::from(r) + 715u32 * u32::from(g) + 72u32 * u32::from(b);
+    lum >= 165_000
+}
+
+/// Footer is shown ONLY when the candidate list spans more than one page.
+pub fn popup_has_footer(total_candidates: usize, page_size: usize) -> bool {
+    let ps = page_size.max(1);
+    total_candidates > ps
+}
+
+/// Subtle inset row divider is drawn below `row` ONLY when another row follows AND neither
+/// `row` nor `row + 1` is selected or hovered (matching macOS Sequoia candidate window).
+pub fn popup_draw_row_divider(
+    row: usize,
+    visible_count: usize,
+    selected_row: Option<usize>,
+    hovered_row: Option<usize>,
+) -> bool {
+    if row + 1 >= visible_count {
+        return false;
+    }
+    let touched = |idx: usize| selected_row == Some(idx) || hovered_row == Some(idx);
+    !touched(row) && !touched(row + 1)
+}
+
 #[cfg(test)]
 #[path = "client_state_test.rs"]
 mod client_state_test;

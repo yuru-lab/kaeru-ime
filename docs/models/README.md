@@ -16,6 +16,7 @@ at each edge, guards with their level, and *Why this shape*.
 | [deb-update.md](deb-update.md) | Package configuration and shared admission | Implemented in part |
 | [settings-update.md](settings-update.md) | Settings launch and stable release notice | Current |
 | [japanese-preedit.md](japanese-preedit.md) | Japanese typing, prediction and live preview scheduling across the Rust controller and OS timers | Current |
+| [converting-lookup.md](converting-lookup.md) | Converting-mode progressive candidate lookup presentation (`Hidden` → `Compact` 5 → `Expanded` 8) across Linux, macOS, and Windows | Current |
 | [input-privacy.md](input-privacy.md) | Input permissions, session revocation and commit acknowledgements | Implemented in part |
 | [settings-editing.md](settings-editing.md) | User dictionary and writing style editing, saving and invalidation | Current |
 | [personal-vault.md](personal-vault.md) | Key access, learning preferences, encrypted persistence, migration and recovery | Implemented in part |
