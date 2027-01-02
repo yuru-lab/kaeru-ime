@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build standard Ubuntu/Debian `.deb` package (`dist/kaeru-ime_0.4.1_amd64.deb`).
-# Installable via double-click (Ubuntu App Center) or `sudo apt install ./kaeru-ime_0.4.1_amd64.deb`.
+# Build standard Ubuntu/Debian `.deb` package (`dist/kaeru-ime_0.4.2_amd64.deb`).
+# Installable via double-click (Ubuntu App Center) or `sudo apt install ./kaeru-ime_0.4.2_amd64.deb`.
 # Bundles ONLY permissive-licensed Pure Rust binaries, lexicon, and full upstream copyright/licenses.
 set -euo pipefail
 
-VERSION="${1:-0.4.1}"
+VERSION="${1:-0.4.2}"
 ARCH="amd64"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LEX_DIR="${2:-${KAERU_LEXICON_DIR:-$ROOT/.experiments/v2-assets/lexicon}}"
