@@ -15,6 +15,7 @@ final class KaeruCandidateWindow {
 
     var onSelect: ((Int) -> Void)?
     var onPage: ((Int) -> Void)?
+    var onTabSelect: ((Int) -> Void)?
 
     private final class NonActivatingPanel: NSPanel {
         override var canBecomeKey: Bool { false }
@@ -24,6 +25,7 @@ final class KaeruCandidateWindow {
     private final class CandidateListView: NSView {
         static let rowHeight: CGFloat = 30.0
         static let footerHeight: CGFloat = 22.0
+        static let tabBarHeight: CGFloat = 32.0
         static let padX: CGFloat = 6.0
         static let padY: CGFloat = 6.0
         static let numColWidth: CGFloat = 18.0
@@ -35,8 +37,12 @@ final class KaeruCandidateWindow {
         var selectedRowInPage: Int? = nil
         var hoveredRowInPage: Int? = nil
         var footerText: String? = nil
+        var tabTitles: [String] = []
+        var activeTabIndex: Int = 0
+        var hoveredTabIndex: Int? = nil
         var onRowClick: ((Int) -> Void)?
         var onScrollPage: ((Int) -> Void)?
+        var onTabClick: ((Int) -> Void)?
 
         override var isFlipped: Bool { true }
         override var isOpaque: Bool { false }
@@ -58,6 +64,56 @@ final class KaeruCandidateWindow {
             trackingArea = ta
         }
 
+        private var hasTabs: Bool {
+            !isCompactChip && tabTitles.count > 1
+        }
+
+        private func tabBarRects() -> (container: NSRect, segments: [NSRect])? {
+            guard hasTabs else { return nil }
+            let sepY = Self.padY + CGFloat(pageItems.count) * Self.rowHeight + 2.0
+            let barTop = sepY + 5.0
+            let barH: CGFloat = 24.0
+            let footReserve: CGFloat
+            if let footer = footerText {
+                let footFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                footReserve = ceil((footer as NSString).size(withAttributes: [.font: footFont]).width) + 14.0
+            } else {
+                footReserve = 0.0
+            }
+            let availLeft = Self.padX + 6.0
+            let availRight = bounds.width - Self.padX - 6.0 - footReserve
+            let availW = max(60.0, availRight - availLeft)
+            let tabFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            let segWidths: [CGFloat] = tabTitles.map { title in
+                let tw = (title as NSString).size(withAttributes: [.font: tabFont]).width
+                return max(44.0, ceil(tw) + 18.0)
+            }
+            let totalW = min(segWidths.reduce(0, +), availW)
+            let startX = footReserve > 0
+                ? availLeft
+                : floor(availLeft + (availW - totalW) * 0.5)
+            let scale = totalW / max(1.0, segWidths.reduce(0, +))
+            var x = startX
+            var segs: [NSRect] = []
+            for w in segWidths {
+                let sw = w * scale
+                segs.append(NSRect(x: x, y: barTop, width: sw, height: barH))
+                x += sw
+            }
+            let container = NSRect(x: startX, y: barTop, width: totalW, height: barH)
+            return (container, segs)
+        }
+
+        private func tabIndex(at point: NSPoint) -> Int? {
+            guard let (_, segs) = tabBarRects() else { return nil }
+            for (idx, rect) in segs.enumerated() {
+                if rect.contains(point) {
+                    return idx
+                }
+            }
+            return nil
+        }
+
         private func rowIndex(at point: NSPoint) -> Int? {
             let y = point.y - Self.padY
             guard y >= 0 else { return nil }
@@ -68,15 +124,18 @@ final class KaeruCandidateWindow {
         override func mouseMoved(with event: NSEvent) {
             let pt = convert(event.locationInWindow, from: nil)
             let newHover = rowIndex(at: pt)
-            if newHover != hoveredRowInPage {
+            let newTabHover = newHover == nil ? tabIndex(at: pt) : nil
+            if newHover != hoveredRowInPage || newTabHover != hoveredTabIndex {
                 hoveredRowInPage = newHover
+                hoveredTabIndex = newTabHover
                 needsDisplay = true
             }
         }
 
         override func mouseExited(with event: NSEvent) {
-            if hoveredRowInPage != nil {
+            if hoveredRowInPage != nil || hoveredTabIndex != nil {
                 hoveredRowInPage = nil
+                hoveredTabIndex = nil
                 needsDisplay = true
             }
         }
@@ -86,6 +145,8 @@ final class KaeruCandidateWindow {
             let pt = convert(event.locationInWindow, from: nil)
             if let row = rowIndex(at: pt) {
                 onRowClick?(row) // The controller resolves a page-relative row.
+            } else if let tab = tabIndex(at: pt) {
+                onTabClick?(tab)
             }
         }
 
@@ -113,11 +174,33 @@ final class KaeruCandidateWindow {
             if isCompactChip {
                 width = min(max(ceil(maxTextWidth) + Self.chipBadgeWidth + Self.padX * 2 + 24.0, 96.0), 420.0)
             } else {
-                width = min(max(ceil(maxTextWidth) + Self.numColWidth + Self.padX * 2 + 28.0, 148.0), 420.0)
+                var minW: CGFloat = 148.0
+                if hasTabs {
+                    let tabFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+                    let tabsW: CGFloat = tabTitles.reduce(0.0) { acc, t in
+                        acc + max(44.0, ceil((t as NSString).size(withAttributes: [.font: tabFont]).width) + 18.0)
+                    }
+                    let footW: CGFloat
+                    if let footer = footerText {
+                        let footFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                        footW = ceil((footer as NSString).size(withAttributes: [.font: footFont]).width) + 18.0
+                    } else {
+                        footW = 0.0
+                    }
+                    minW = max(minW, tabsW + footW + (Self.padX + 6.0) * 2)
+                }
+                width = min(max(ceil(maxTextWidth) + Self.numColWidth + Self.padX * 2 + 28.0, minW), 440.0)
             }
             let rowsH = CGFloat(pageItems.count) * Self.rowHeight
-            let footH: CGFloat = footerText != nil ? (Self.footerHeight + 4.0) : 0.0
-            let height = Self.padY * 2 + rowsH + footH
+            let bottomH: CGFloat
+            if hasTabs {
+                bottomH = Self.tabBarHeight + 4.0
+            } else if footerText != nil {
+                bottomH = Self.footerHeight + 4.0
+            } else {
+                bottomH = 0.0
+            }
+            let height = Self.padY * 2 + rowsH + bottomH
             return NSSize(width: width, height: height)
         }
 
@@ -226,24 +309,69 @@ final class KaeruCandidateWindow {
                 (text as NSString).draw(in: textRect, withAttributes: textAttrs)
             }
 
-            if let footer = footerText {
+            if hasTabs || footerText != nil {
                 let sepY = Self.padY + CGFloat(pageItems.count) * Self.rowHeight + 2.0
                 NSColor.separatorColor.withAlphaComponent(0.28).setFill()
                 NSRect(x: Self.padX + 8.0, y: sepY, width: bounds.width - (Self.padX + 8.0) * 2, height: 0.5).fill()
 
-                let footFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-                let footAttrs: [NSAttributedString.Key: Any] = [
-                    .font: footFont,
-                    .foregroundColor: NSColor.secondaryLabelColor,
-                ]
-                let footSz = (footer as NSString).size(withAttributes: footAttrs)
-                (footer as NSString).draw(
-                    at: NSPoint(
-                        x: bounds.width - Self.padX - 10.0 - footSz.width,
-                        y: sepY + (Self.footerHeight - footSz.height) * 0.5 + 1.0
-                    ),
-                    withAttributes: footAttrs
-                )
+                if let (container, segs) = tabBarRects() {
+                    let trackPath = NSBezierPath(roundedRect: container, xRadius: 7.0, yRadius: 7.0)
+                    NSColor.labelColor.withAlphaComponent(0.06).setFill()
+                    trackPath.fill()
+
+                    let activeFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+                    let normalFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+                    for (idx, segRect) in segs.enumerated() {
+                        let isActive = idx == activeTabIndex
+                        let isHovered = !isActive && hoveredTabIndex == idx
+                        if isActive {
+                            let pill = NSBezierPath(roundedRect: segRect.insetBy(dx: 1.0, dy: 1.0), xRadius: 6.0, yRadius: 6.0)
+                            NSColor.labelColor.withAlphaComponent(0.14).setFill()
+                            pill.fill()
+                        } else if isHovered {
+                            let pill = NSBezierPath(roundedRect: segRect.insetBy(dx: 1.0, dy: 1.0), xRadius: 6.0, yRadius: 6.0)
+                            NSColor.labelColor.withAlphaComponent(0.07).setFill()
+                            pill.fill()
+                        }
+
+                        if idx + 1 < segs.count && idx != activeTabIndex && idx + 1 != activeTabIndex {
+                            let divX = segRect.maxX - 0.25
+                            NSColor.separatorColor.withAlphaComponent(0.30).setFill()
+                            NSRect(x: divX, y: segRect.minY + 5.0, width: 0.5, height: segRect.height - 10.0).fill()
+                        }
+
+                        let label = tabTitles[idx] as NSString
+                        let attrs: [NSAttributedString.Key: Any] = [
+                            .font: isActive ? activeFont : normalFont,
+                            .foregroundColor: isActive ? NSColor.labelColor : NSColor.secondaryLabelColor,
+                        ]
+                        let sz = label.size(withAttributes: attrs)
+                        label.draw(
+                            at: NSPoint(
+                                x: segRect.minX + (segRect.width - sz.width) * 0.5,
+                                y: segRect.minY + (segRect.height - sz.height) * 0.5
+                            ),
+                            withAttributes: attrs
+                        )
+                    }
+                }
+
+                if let footer = footerText {
+                    let footFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+                    let footAttrs: [NSAttributedString.Key: Any] = [
+                        .font: footFont,
+                        .foregroundColor: NSColor.secondaryLabelColor,
+                    ]
+                    let footSz = (footer as NSString).size(withAttributes: footAttrs)
+                    let barH = hasTabs ? Self.tabBarHeight : Self.footerHeight
+                    (footer as NSString).draw(
+                        at: NSPoint(
+                            x: bounds.width - Self.padX - 10.0 - footSz.width,
+                            y: sepY + (barH - footSz.height) * 0.5 + 1.0
+                        ),
+                        withAttributes: footAttrs
+                    )
+                }
             }
 
             // Crisp 0.5pt inset outer hairline border (adapts live to Light & Dark Mode)
@@ -302,6 +430,9 @@ final class KaeruCandidateWindow {
         lv.onScrollPage = { [weak self] delta in
             self?.onPage?(delta)
         }
+        lv.onTabClick = { [weak self] tabIdx in
+            self?.onTabSelect?(tabIdx)
+        }
     }
 
     private func queryCaretRect(for client: IMKTextInput) -> NSRect? {
@@ -352,11 +483,17 @@ final class KaeruCandidateWindow {
         let start = pageIdx * pageSize
         let end = min(start + pageSize, total)
 
+        let tabs = compactChip ? [] : (lookup.tabs ?? [])
+        let activeTab = min(max(0, lookup.active_tab ?? 0), max(0, tabs.count - 1))
+
         listView.pageItems = Array(lookup.candidates[start..<end])
         listView.isCompactChip = compactChip
         listView.paintedAt = nil
         listView.selectedRowInPage = (!compactChip && cursorVisible) ? (cursorPos - start) : nil
         listView.hoveredRowInPage = nil
+        listView.tabTitles = tabs.count > 1 ? tabs : []
+        listView.activeTabIndex = activeTab
+        listView.hoveredTabIndex = nil
         listView.footerText = (!compactChip && totalPages > 1) ? "\(pageIdx + 1) / \(totalPages)" : nil
 
         let sz = listView.idealSize()
@@ -405,6 +542,7 @@ final class KaeruCandidateWindow {
     func hide() {
         onSelect = nil
         onPage = nil
+        onTabSelect = nil
         if isVisible {
             panel.orderOut(nil)
             isVisible = false

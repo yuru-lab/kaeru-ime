@@ -57,6 +57,10 @@ pub struct LookupView {
     #[serde(default)]
     pub annotations: Vec<String>,
     #[serde(default)]
+    pub tabs: Vec<String>,
+    #[serde(default)]
+    pub active_tab: usize,
+    #[serde(default)]
     pub phase: String,
     #[serde(default)]
     pub detail: String,
@@ -660,6 +664,44 @@ pub fn popup_draw_row_divider(
     }
     let touched = |idx: usize| selected_row == Some(idx) || hovered_row == Some(idx);
     !touched(row) && !touched(row + 1)
+}
+
+/// Category tab bar is shown ONLY for non-chip popups with more than one tab.
+pub fn popup_has_tabs(lookup: &LookupView) -> bool {
+    !lookup.compact_chip && lookup.tabs.len() > 1
+}
+
+/// Partitions a horizontal tab strip `[left, right]` evenly into `count` segment ranges.
+pub fn popup_tab_segment_bounds(left: i32, right: i32, count: usize) -> Vec<(i32, i32)> {
+    if count == 0 || right <= left {
+        return Vec::new();
+    }
+    let total_w = right - left;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let seg_l = left + (total_w * i as i32) / count as i32;
+        let seg_r = if i + 1 == count {
+            right
+        } else {
+            left + (total_w * (i + 1) as i32) / count as i32
+        };
+        out.push((seg_l, seg_r));
+    }
+    out
+}
+
+/// Returns the 0-based tab index hit by `(x, y)` inside `[top, bottom)` and `segments`.
+pub fn popup_hit_tab(
+    x: i32,
+    y: i32,
+    top: i32,
+    bottom: i32,
+    segments: &[(i32, i32)],
+) -> Option<usize> {
+    if y < top || y >= bottom {
+        return None;
+    }
+    segments.iter().position(|&(l, r)| x >= l && x < r)
 }
 
 #[cfg(test)]

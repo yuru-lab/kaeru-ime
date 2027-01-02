@@ -271,6 +271,16 @@ final class KaeruInputController: IMKInputController {
                 "context_id": self.contextId,
             ], session: session)
         }
+        KaeruCandidateWindow.shared.onTabSelect = { [weak self] tabIdx in
+            guard let self = self else { return }
+            var request: [String: Any] = [
+                "type": "tab_selected",
+                "context_id": self.contextId,
+                "tab_index": tabIdx,
+            ]
+            request["candidate_id"] = lookup.candidate_id
+            self.dispatchPopup(request, session: session)
+        }
         KaeruCandidateWindow.shared.update(lookup: lookup, for: client)
     }
 

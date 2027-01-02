@@ -5,6 +5,7 @@
 //! grammar so it floats cleanly below the caret without ever stealing keyboard focus.
 use crate::client_state::{
     accent_uses_dark_text, parse_dwm_accent_colorref, popup_draw_row_divider, popup_has_footer,
+    popup_has_tabs, popup_hit_tab, popup_tab_segment_bounds,
 };
 use crate::pipe_client::LookupView;
 use std::cell::RefCell;
@@ -50,6 +51,7 @@ const CHIP_ROW_HEIGHT: i32 = 28;
 const PAD_X: i32 = 8;
 const PAD_Y: i32 = 6;
 const FOOTER_HEIGHT: i32 = 20;
+const TAB_BAR_HEIGHT: i32 = 30;
 
 struct PopupState {
     lookup: LookupView,
@@ -57,12 +59,14 @@ struct PopupState {
     dwm_rounded: bool,
     last_dark: Option<bool>,
     hovered_row: Option<usize>,
+    hovered_tab: Option<usize>,
     tracking_mouse: bool,
     timer: Option<(usize, Option<u64>)>,
     painted_at: Option<i32>,
     on_poll: Rc<dyn Fn(Option<u64>)>,
     on_click: Rc<dyn Fn(usize, Option<u64>)>,
     on_page: Rc<dyn Fn(isize)>,
+    on_tab_select: Rc<dyn Fn(usize, Option<u64>)>,
 }
 
 pub struct CandidatePopup {
@@ -263,6 +267,7 @@ impl CandidatePopup {
         on_poll: Box<dyn Fn(Option<u64>)>,
         on_click: Box<dyn Fn(usize, Option<u64>)>,
         on_page: Box<dyn Fn(isize)>,
+        on_tab_select: Box<dyn Fn(usize, Option<u64>)>,
     ) -> Option<Self> {
         let hinst = crate::dll_hinstance();
         let cls_w = to_wide(POPUP_CLASS_NAME);
@@ -304,12 +309,14 @@ impl CandidatePopup {
                 dwm_rounded,
                 last_dark: Some(dark),
                 hovered_row: None,
+                hovered_tab: None,
                 tracking_mouse: false,
                 timer: None,
                 painted_at: None,
                 on_poll: Rc::from(on_poll),
                 on_click: Rc::from(on_click),
                 on_page: Rc::from(on_page),
+                on_tab_select: Rc::from(on_tab_select),
             }));
             let raw = Rc::into_raw(Rc::clone(&state));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
@@ -355,6 +362,7 @@ impl CandidatePopup {
         if let Ok(mut st) = self.state.try_borrow_mut() {
             st.lookup.visible = false;
             st.hovered_row = None;
+            st.hovered_tab = None;
             st.tracking_mouse = false;
         }
         unsafe {
@@ -383,6 +391,7 @@ impl CandidatePopup {
             if let Ok(mut st) = self.state.try_borrow_mut() {
                 st.painted_at = None;
                 st.hovered_row = None;
+                st.hovered_tab = None;
                 st.tracking_mouse = false;
                 st.lookup = lookup.clone();
                 st.dpi = dpi;
@@ -441,14 +450,26 @@ impl CandidatePopup {
                     .any(|a| !a.is_empty());
                 let ann_extra_w = if has_ann { scale_px(44, dpi) } else { 0 };
                 let row_h = scale_px(ROW_HEIGHT, dpi);
-                let footer_h = if popup_has_footer(lookup.candidates.len(), page_size) {
+                let has_tabs = popup_has_tabs(lookup);
+                let has_footer = popup_has_footer(lookup.candidates.len(), page_size);
+                let bottom_h = if has_tabs {
+                    scale_px(TAB_BAR_HEIGHT, dpi) + scale_px(4, dpi)
+                } else if has_footer {
                     scale_px(FOOTER_HEIGHT, dpi) + scale_px(4, dpi)
                 } else {
                     0
                 };
-                let w = (text_w + scale_px(56, dpi) + ann_extra_w)
-                    .clamp(scale_px(156, dpi), scale_px(440, dpi));
-                let h = pad_y * 2 + (visible_count as i32) * row_h + footer_h;
+                let tab_min_w = if has_tabs {
+                    let per_tab = scale_px(56, dpi);
+                    let foot_w = if has_footer { scale_px(44, dpi) } else { 0 };
+                    (lookup.tabs.len() as i32) * per_tab + foot_w + scale_px(24, dpi)
+                } else {
+                    0
+                };
+                let max_w = scale_px(440, dpi);
+                let min_w = scale_px(156, dpi).max(tab_min_w).min(max_w);
+                let w = (text_w + scale_px(56, dpi) + ann_extra_w).clamp(min_w, max_w);
+                let h = pad_y * 2 + (visible_count as i32) * row_h + bottom_h;
                 (w, h)
             };
 
@@ -488,6 +509,62 @@ impl CandidatePopup {
             let _ = InvalidateRect(self.hwnd, None, true);
         }
     }
+}
+
+fn tab_bar_layout(
+    lookup: &LookupView,
+    client_w: i32,
+    dpi: i32,
+) -> Option<(RECT, Vec<(i32, i32)>)> {
+    if !lookup.visible || lookup.candidates.is_empty() || !popup_has_tabs(lookup) {
+        return None;
+    }
+    let page_size = (lookup.page_size as usize).clamp(1, 8);
+    let cur = lookup.cursor_pos as usize;
+    let page_start = (cur / page_size) * page_size;
+    let visible_count = lookup
+        .candidates
+        .len()
+        .saturating_sub(page_start)
+        .min(page_size);
+    let pad_y = scale_px(PAD_Y, dpi);
+    let row_h = scale_px(ROW_HEIGHT, dpi);
+    let sep_y = pad_y + (visible_count as i32) * row_h + scale_px(2, dpi);
+    let bar_top = sep_y + scale_px(4, dpi);
+    let bar_h = scale_px(24, dpi);
+    let has_footer = popup_has_footer(lookup.candidates.len(), page_size);
+    let margin = scale_px(10, dpi);
+    let foot_reserve = if has_footer { scale_px(44, dpi) } else { 0 };
+    let avail_l = margin;
+    let avail_r = (client_w - margin - foot_reserve).max(avail_l + scale_px(60, dpi));
+    let ideal_w = ((lookup.tabs.len() as i32) * scale_px(54, dpi)).min(avail_r - avail_l);
+    let strip_l = if has_footer {
+        avail_l
+    } else {
+        avail_l + ((avail_r - avail_l) - ideal_w) / 2
+    };
+    let strip_r = strip_l + ideal_w;
+    let segs = popup_tab_segment_bounds(strip_l, strip_r, lookup.tabs.len());
+    Some((
+        RECT {
+            left: strip_l,
+            top: bar_top,
+            right: strip_r,
+            bottom: bar_top + bar_h,
+        },
+        segs,
+    ))
+}
+
+fn hovered_tab_at_point(
+    lookup: &LookupView,
+    x: i32,
+    y: i32,
+    client_w: i32,
+    dpi: i32,
+) -> Option<usize> {
+    let (bar_rc, segs) = tab_bar_layout(lookup, client_w, dpi)?;
+    popup_hit_tab(x, y, bar_rc.top, bar_rc.bottom, &segs)
 }
 
 fn hovered_row_at_y(lookup: &LookupView, y: i32, dpi: i32) -> Option<usize> {
@@ -539,7 +616,10 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let mut rc = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
             if !ptr.is_null() {
                 let mut repaint = false;
@@ -555,9 +635,15 @@ unsafe extern "system" fn popup_wnd_proc(
                             st.tracking_mouse = true;
                         }
                     }
-                    let next = hovered_row_at_y(&st.lookup, y, st.dpi);
-                    if st.hovered_row != next {
-                        st.hovered_row = next;
+                    let next_row = hovered_row_at_y(&st.lookup, y, st.dpi);
+                    let next_tab = if next_row.is_none() {
+                        hovered_tab_at_point(&st.lookup, x, y, rc.right - rc.left, st.dpi)
+                    } else {
+                        None
+                    };
+                    if st.hovered_row != next_row || st.hovered_tab != next_tab {
+                        st.hovered_row = next_row;
+                        st.hovered_tab = next_tab;
                         repaint = true;
                     }
                 }
@@ -573,7 +659,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 let mut repaint = false;
                 if let Ok(mut st) = (*ptr).try_borrow_mut() {
                     st.tracking_mouse = false;
-                    if st.hovered_row.take().is_some() {
+                    if st.hovered_row.take().is_some() || st.hovered_tab.take().is_some() {
                         repaint = true;
                     }
                 }
@@ -584,18 +670,45 @@ unsafe extern "system" fn popup_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let mut rc = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PopupState>;
             if !ptr.is_null() {
-                let callback = (*ptr).try_borrow().ok().and_then(|st| {
+                enum ClickTarget {
+                    Row(Rc<dyn Fn(usize, Option<u64>)>, usize, Option<u64>),
+                    Tab(Rc<dyn Fn(usize, Option<u64>)>, usize, Option<u64>),
+                }
+                let target = (*ptr).try_borrow().ok().and_then(|st| {
                     let lookup = &st.lookup;
-                    let row = hovered_row_at_y(lookup, y, st.dpi)?;
-                    lookup
-                        .accepts_click(row, st.painted_at, GetMessageTime())
-                        .then(|| (Rc::clone(&st.on_click), row, lookup.candidate_id))
+                    let msg_time = GetMessageTime();
+                    if let Some(row) = hovered_row_at_y(lookup, y, st.dpi) {
+                        return lookup
+                            .accepts_click(row, st.painted_at, msg_time)
+                            .then(|| {
+                                ClickTarget::Row(Rc::clone(&st.on_click), row, lookup.candidate_id)
+                            });
+                    }
+                    if let Some(tab) =
+                        hovered_tab_at_point(lookup, x, y, rc.right - rc.left, st.dpi)
+                    {
+                        return lookup
+                            .accepts_pointer(st.painted_at, msg_time)
+                            .then(|| {
+                                ClickTarget::Tab(
+                                    Rc::clone(&st.on_tab_select),
+                                    tab,
+                                    lookup.candidate_id,
+                                )
+                            });
+                    }
+                    None
                 });
-                if let Some((callback, row, candidate_id)) = callback {
-                    callback(row, candidate_id);
+                match target {
+                    Some(ClickTarget::Row(cb, row, cid)) => cb(row, cid),
+                    Some(ClickTarget::Tab(cb, tab, cid)) => cb(tab, cid),
+                    None => {}
                 }
             }
             LRESULT(0)
@@ -649,13 +762,24 @@ unsafe extern "system" fn popup_wnd_proc(
             } else {
                 (rgb(255, 255, 255), rgb(224, 236, 255))
             };
-            let (bg_c, border_c, div_c, hover_c, badge_bg_c, num_c, text_c, foot_c) = if dark {
+            let (
+                bg_c,
+                border_c,
+                div_c,
+                hover_c,
+                badge_bg_c,
+                tab_active_c,
+                num_c,
+                text_c,
+                foot_c,
+            ) = if dark {
                 (
                     rgb(36, 37, 40),
                     rgb(68, 70, 76),
                     rgb(52, 54, 58),
                     rgb(52, 54, 60),
-                    rgb(54, 56, 62),
+                    rgb(50, 52, 57),
+                    rgb(68, 71, 78),
                     rgb(146, 150, 158),
                     rgb(242, 243, 245),
                     rgb(154, 158, 166),
@@ -667,6 +791,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     rgb(235, 236, 240),
                     rgb(238, 240, 244),
                     rgb(234, 236, 241),
+                    rgb(218, 221, 228),
                     rgb(142, 146, 154),
                     rgb(28, 30, 34),
                     rgb(124, 128, 136),
@@ -680,6 +805,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let sel_brush = CreateSolidBrush(sel_bg_c);
             let hover_brush = CreateSolidBrush(hover_c);
             let badge_brush = CreateSolidBrush(badge_bg_c);
+            let tab_active_brush = CreateSolidBrush(tab_active_c);
 
             FillRect(hdc, &rc, bg_brush);
             let old_pen = SelectObject(hdc, null_pen);
@@ -693,12 +819,14 @@ unsafe extern "system" fn popup_wnd_proc(
             let main_font = make_font(-scale_px(16, dpi), false);
             let bold_font = make_font(-scale_px(16, dpi), true);
             let small_font = make_font(-scale_px(12, dpi), false);
+            let small_bold_font = make_font(-scale_px(12, dpi), true);
             let old_font = SelectObject(hdc, main_font);
 
             if !ptr.is_null() {
                 if let Ok(mut st) = (*ptr).try_borrow_mut() {
                     st.painted_at.get_or_insert_with(|| GetTickCount() as i32);
                     let hovered_row = st.hovered_row;
+                    let hovered_tab = st.hovered_tab;
                     let lk = &st.lookup;
                     if lk.compact_chip && !lk.candidates.is_empty() {
                         let cand = &lk.candidates[0];
@@ -907,30 +1035,120 @@ unsafe extern "system" fn popup_wnd_proc(
                             }
                         }
 
-                        // Minimal quiet page indicator ONLY when multiple pages exist
-                        if popup_has_footer(lk.candidates.len(), page_size) {
+                        // Bottom category tab bar (macOS Sequoia segmented pill) and/or multi-page counter
+                        let has_tabs = popup_has_tabs(lk);
+                        let has_footer = popup_has_footer(lk.candidates.len(), page_size);
+                        if has_tabs || has_footer {
                             let sep_y = pad_y + (visible_count as i32) * row_h + scale_px(2, dpi);
                             let sep_inset = margin_x + pad_x;
                             SelectObject(hdc, div_pen);
                             let _ = MoveToEx(hdc, rc.left + sep_inset, sep_y, None);
                             let _ = LineTo(hdc, rc.right - sep_inset, sep_y);
 
-                            let mut foot_rc = RECT {
-                                left: rc.left + sep_inset,
-                                top: sep_y + scale_px(2, dpi),
-                                right: rc.right - sep_inset,
-                                bottom: sep_y + scale_px(2, dpi) + footer_h,
-                            };
-                            SelectObject(hdc, small_font);
-                            SetTextColor(hdc, foot_c);
-                            let mut foot_w = to_wide(&format!("{} / {}", page_idx + 1, total_pages));
-                            let foot_len = foot_w.len().saturating_sub(1);
-                            let _ = DrawTextW(
-                                hdc,
-                                &mut foot_w[..foot_len],
-                                &mut foot_rc,
-                                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                            );
+                            if let Some((bar_rc, segs)) =
+                                tab_bar_layout(lk, rc.right - rc.left, dpi)
+                            {
+                                let active_tab = lk.active_tab.min(lk.tabs.len().saturating_sub(1));
+                                SelectObject(hdc, null_pen);
+                                SelectObject(hdc, badge_brush);
+                                let _ = RoundRect(
+                                    hdc,
+                                    bar_rc.left,
+                                    bar_rc.top,
+                                    bar_rc.right,
+                                    bar_rc.bottom,
+                                    scale_px(12, dpi),
+                                    scale_px(12, dpi),
+                                );
+                                for (idx, &(seg_l, seg_r)) in segs.iter().enumerate() {
+                                    let is_active = idx == active_tab;
+                                    let is_hov = !is_active && hovered_tab == Some(idx);
+                                    if is_active || is_hov {
+                                        SelectObject(hdc, null_pen);
+                                        SelectObject(
+                                            hdc,
+                                            if is_active {
+                                                tab_active_brush
+                                            } else {
+                                                hover_brush
+                                            },
+                                        );
+                                        let inset = scale_px(1, dpi);
+                                        let _ = RoundRect(
+                                            hdc,
+                                            seg_l + inset,
+                                            bar_rc.top + inset,
+                                            seg_r - inset,
+                                            bar_rc.bottom - inset,
+                                            scale_px(10, dpi),
+                                            scale_px(10, dpi),
+                                        );
+                                    }
+                                    if idx + 1 < segs.len()
+                                        && idx != active_tab
+                                        && idx + 1 != active_tab
+                                    {
+                                        SelectObject(hdc, div_pen);
+                                        let pad_div = scale_px(5, dpi);
+                                        let _ =
+                                            MoveToEx(hdc, seg_r, bar_rc.top + pad_div, None);
+                                        let _ = LineTo(hdc, seg_r, bar_rc.bottom - pad_div);
+                                    }
+                                    let mut tab_rc = RECT {
+                                        left: seg_l,
+                                        top: bar_rc.top,
+                                        right: seg_r,
+                                        bottom: bar_rc.bottom,
+                                    };
+                                    SelectObject(
+                                        hdc,
+                                        if is_active {
+                                            small_bold_font
+                                        } else {
+                                            small_font
+                                        },
+                                    );
+                                    SetTextColor(hdc, if is_active { text_c } else { foot_c });
+                                    let mut lbl_w = to_wide(&lk.tabs[idx]);
+                                    let lbl_len = lbl_w.len().saturating_sub(1);
+                                    if lbl_len > 0 {
+                                        let _ = DrawTextW(
+                                            hdc,
+                                            &mut lbl_w[..lbl_len],
+                                            &mut tab_rc,
+                                            DT_CENTER
+                                                | DT_VCENTER
+                                                | DT_SINGLELINE
+                                                | DT_NOPREFIX,
+                                        );
+                                    }
+                                }
+                            }
+
+                            if has_footer {
+                                let bar_h = if has_tabs {
+                                    scale_px(TAB_BAR_HEIGHT, dpi)
+                                } else {
+                                    footer_h
+                                };
+                                let mut foot_rc = RECT {
+                                    left: rc.left + sep_inset,
+                                    top: sep_y + scale_px(2, dpi),
+                                    right: rc.right - sep_inset,
+                                    bottom: sep_y + scale_px(2, dpi) + bar_h,
+                                };
+                                SelectObject(hdc, small_font);
+                                SetTextColor(hdc, foot_c);
+                                let mut foot_w =
+                                    to_wide(&format!("{} / {}", page_idx + 1, total_pages));
+                                let foot_len = foot_w.len().saturating_sub(1);
+                                let _ = DrawTextW(
+                                    hdc,
+                                    &mut foot_w[..foot_len],
+                                    &mut foot_rc,
+                                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                );
+                            }
                         }
                     }
                 }
@@ -946,9 +1164,11 @@ unsafe extern "system" fn popup_wnd_proc(
             let _ = DeleteObject(sel_brush);
             let _ = DeleteObject(hover_brush);
             let _ = DeleteObject(badge_brush);
+            let _ = DeleteObject(tab_active_brush);
             let _ = DeleteObject(main_font);
             let _ = DeleteObject(bold_font);
             let _ = DeleteObject(small_font);
+            let _ = DeleteObject(small_bold_font);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }

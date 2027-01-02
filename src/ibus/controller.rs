@@ -1,5 +1,7 @@
 //! OS-agnostic stateful IME controller shared across macOS (IMK), Windows (TSF), and Linux (IBus).
-use super::lookup_fsm::{CandidateCursor, LookupEvent, PageDirection};
+use super::lookup_fsm::{
+    build_candidate_tabs, CandidateCursor, CandidateTab, LookupEvent, PageDirection, TabSlice,
+};
 use super::prediction::{fresh, Event, Prediction, Predictions, Request as Kind};
 use super::protocol::*;
 use crate::interaction::Session;
@@ -1382,6 +1384,8 @@ impl IbusBridge {
                     compact_chip: true,
                     candidates: vec![top],
                     annotations: vec!["Tab".to_string()],
+                    tabs: Vec::new(),
+                    active_tab: 0,
                     phase: "zero_query".to_string(),
                     detail: "zero_query".to_string(),
                 },
@@ -1416,6 +1420,8 @@ impl IbusBridge {
                 compact_chip: false,
                 candidates: ctx.zero_query_preds.clone(),
                 annotations,
+                tabs: Vec::new(),
+                active_tab: 0,
                 phase: "zero_query".to_string(),
                 detail: "zero_query_expanded".to_string(),
             },
@@ -1504,7 +1510,7 @@ impl IbusBridge {
         act
     }
 
-    fn converting_display_candidates(conv: &ConvertingState) -> Vec<String> {
+    fn converting_raw_entries(conv: &ConvertingState) -> Vec<(&str, &str)> {
         let detail = conv.snapshot["detail"].as_str().unwrap_or("");
         let focused_seg = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
         if detail == "segment_editing" {
@@ -1514,29 +1520,59 @@ impl IbusBridge {
                 .and_then(|s| s["candidates"].as_array())
                 .filter(|c| !c.is_empty())
             {
-                let mut texts = Vec::with_capacity(seg_cands.len().min(64));
+                let mut items = Vec::with_capacity(seg_cands.len().min(64));
                 for c in seg_cands.iter().take(64) {
                     if let Some(t) = c["text"].as_str() {
-                        texts.push(t.to_string());
+                        items.push((t, c["source"].as_str().unwrap_or("")));
                     }
                 }
-                return texts;
+                return items;
             }
         }
         let arr = conv.snapshot["candidates"].as_array();
-        let mut texts = Vec::with_capacity(arr.map_or(0, |a| a.len()));
+        let mut items = Vec::with_capacity(arr.map_or(0, |a| a.len()));
         if let Some(arr) = arr {
             for c in arr {
                 if let Some(t) = c["text"].as_str() {
-                    texts.push(t.to_string());
+                    items.push((t, c["source"].as_str().unwrap_or("")));
                 }
             }
         }
-        texts
+        items
+    }
+
+    fn converting_tab_projection(
+        conv: &ConvertingState,
+    ) -> (Vec<TabSlice>, usize, Vec<String>, usize, usize) {
+        let raw = Self::converting_raw_entries(conv);
+        let tabs = build_candidate_tabs(raw.iter().copied());
+        if tabs.is_empty() {
+            return (Vec::new(), 0, Vec::new(), 0, 0);
+        }
+        let active_tab_idx = tabs
+            .iter()
+            .position(|t| t.tab == conv.cursor.tab())
+            .unwrap_or(0);
+        let active = &tabs[active_tab_idx];
+        let candidates: Vec<String> = active
+            .raw_indices
+            .iter()
+            .filter_map(|&idx| raw.get(idx).map(|(t, _)| (*t).to_string()))
+            .collect();
+        let tab_selected = conv
+            .cursor
+            .selected()
+            .min(candidates.len().saturating_sub(1));
+        let raw_selected = active
+            .raw_indices
+            .get(tab_selected)
+            .copied()
+            .unwrap_or(0);
+        (tabs, active_tab_idx, candidates, tab_selected, raw_selected)
     }
 
     fn converting_candidate_count(conv: &ConvertingState) -> usize {
-        Self::converting_display_candidates(conv).len()
+        Self::converting_raw_entries(conv).len()
     }
 
     fn converting_selected_full_text(conv: &ConvertingState, idx: usize) -> String {
@@ -1577,11 +1613,9 @@ impl IbusBridge {
         conv: &ConvertingState,
         commit_text: Option<String>,
     ) -> IbusAction {
-        let candidates = Self::converting_display_candidates(conv);
-        let selected = conv
-            .cursor
-            .selected()
-            .min(candidates.len().saturating_sub(1));
+        let (tabs, active_tab_idx, candidates, tab_selected, raw_selected) =
+            Self::converting_tab_projection(conv);
+        let selected_surface = candidates.get(tab_selected).cloned();
         let phase = conv.snapshot["phase"]
             .as_str()
             .unwrap_or("base")
@@ -1592,7 +1626,7 @@ impl IbusBridge {
             .to_string();
         let focused_seg = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
         let selected_segments = conv.snapshot["candidate_segments"]
-            .get(selected)
+            .get(raw_selected)
             .and_then(|v| v.as_array());
         let segs = selected_segments.or_else(|| conv.snapshot["segments"].as_array());
 
@@ -1601,14 +1635,13 @@ impl IbusBridge {
         if let Some(seg_arr) = segs.filter(|a| a.len() > 1 || detail == "segment_editing") {
             let selected_seg_texts = conv.snapshot["candidate_segment_texts"]
                 .as_array()
-                .and_then(|arr| arr.get(selected))
+                .and_then(|arr| arr.get(raw_selected))
                 .and_then(|v| v.as_array());
             let mut cursor_set = false;
             for (i, seg) in seg_arr.iter().enumerate() {
                 let text = if i == focused_seg && detail == "segment_editing" {
-                    candidates
-                        .get(selected)
-                        .cloned()
+                    selected_surface
+                        .clone()
                         .or_else(|| seg["selected_text"].as_str().map(str::to_owned))
                         .unwrap_or_default()
                 } else if selected_segments.is_some() {
@@ -1636,7 +1669,7 @@ impl IbusBridge {
                 });
             }
             if detail != "segment_editing" {
-                if let Some(target_sentence) = candidates.get(selected) {
+                if let Some(ref target_sentence) = selected_surface {
                     let current_concat: String = spans.iter().map(|s| s.text.as_str()).collect();
                     if &current_concat != target_sentence {
                         spans.clear();
@@ -1651,10 +1684,7 @@ impl IbusBridge {
                 }
             }
         } else {
-            let surface = candidates
-                .get(selected)
-                .cloned()
-                .unwrap_or_else(|| conv.buf.kana_prefix().to_owned());
+            let surface = selected_surface.unwrap_or_else(|| conv.buf.kana_prefix().to_owned());
             cursor_chars = surface.chars().count() as u32;
             spans.push(PreeditSpan {
                 text: surface,
@@ -1687,6 +1717,7 @@ impl IbusBridge {
             },
             lookup: {
                 let visible = conv.cursor.is_visible() && !candidates.is_empty();
+                let show_tabs = visible && tabs.len() > 1;
                 LookupView {
                     candidate_id: visible.then_some(conv.view_id),
                     visible,
@@ -1695,11 +1726,17 @@ impl IbusBridge {
                     } else {
                         0
                     },
-                    cursor_pos: selected as u32,
+                    cursor_pos: tab_selected as u32,
                     cursor_visible: true,
                     compact_chip: false,
                     candidates,
                     annotations: Vec::new(),
+                    tabs: if show_tabs {
+                        tabs.iter().map(|t| t.tab.label().to_string()).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    active_tab: if show_tabs { active_tab_idx } else { 0 },
                     phase,
                     detail,
                 }
@@ -1806,6 +1843,8 @@ impl IbusBridge {
                         compact_chip: true,
                         candidates: vec![top.clone()],
                         annotations: vec!["Tab".to_string()],
+                        tabs: Vec::new(),
+                        active_tab: 0,
                         phase: "prediction".to_string(),
                         detail: "prediction_chip".to_string(),
                     };
@@ -1821,6 +1860,8 @@ impl IbusBridge {
                 compact_chip: false,
                 candidates: comp.prediction.words().to_vec(),
                 annotations: Vec::new(),
+                tabs: Vec::new(),
+                active_tab: 0,
                 phase: if comp.prediction.prefix().is_some() {
                     "live_conversion".to_string()
                 } else {
@@ -2127,8 +2168,15 @@ impl IbusBridge {
                 }
                 conv.view_id = fresh();
                 conv.snapshot = latest;
-                let total = Self::converting_candidate_count(conv);
-                conv.cursor.step(LookupEvent::PollRefreshed { total });
+                let (tabs, active_tab_idx, candidates, _, _) =
+                    Self::converting_tab_projection(conv);
+                let tab_still_available = tabs
+                    .get(active_tab_idx)
+                    .is_some_and(|t| t.tab == conv.cursor.tab());
+                conv.cursor.step(LookupEvent::PollRefreshed {
+                    total: candidates.len(),
+                    tab_still_available,
+                });
                 Ok(Self::build_converting_action(
                     context_id, comp_id, conv, None,
                 ))
@@ -2316,9 +2364,74 @@ impl IbusBridge {
                 self.accept_prediction(context_id, comp.clone(), idx, AfterCommit::Idle)
             }
             ContextMode::Converting(conv) => {
-                self.commit_conversion(context_id, conv.clone(), idx, AfterCommit::Idle)
+                let (tabs, active_tab_idx, _, _, _) = Self::converting_tab_projection(conv);
+                let raw_idx = tabs
+                    .get(active_tab_idx)
+                    .and_then(|t| t.raw_indices.get(idx).copied())
+                    .unwrap_or(idx);
+                self.commit_conversion(context_id, conv.clone(), raw_idx, AfterCommit::Idle)
             }
         }
+    }
+
+    pub fn select_tab(
+        &mut self,
+        context_id: &str,
+        tab_index: usize,
+        candidate_id: Option<u64>,
+    ) -> IbusAction {
+        if !self.current_target(context_id) || candidate_id.is_none() {
+            return self.empty_action(context_id, false, None);
+        }
+        self.reload_config_if_changed();
+        let Some(ctx) = self.contexts.get_mut(context_id) else {
+            return self.empty_action(context_id, false, None);
+        };
+        let comp_id = ctx.composition_id;
+        let ContextMode::Converting(conv) = &mut ctx.mode else {
+            return self.empty_action(context_id, false, None);
+        };
+        if !conv.cursor.is_visible() || candidate_id != Some(conv.view_id) {
+            return self.empty_action(context_id, false, None);
+        }
+        let (tabs, _, _, _, _) = Self::converting_tab_projection(conv);
+        if tabs.len() <= 1 || tab_index >= tabs.len() {
+            return self.empty_action(context_id, false, None);
+        }
+        let available: Vec<CandidateTab> = tabs.iter().map(|t| t.tab).collect();
+        conv.view_id = fresh();
+        conv.navigating = true;
+        conv.cursor.step(LookupEvent::SelectTab {
+            tab_index,
+            available: &available,
+        });
+        Self::build_converting_action(context_id, comp_id, conv, None)
+    }
+
+    pub fn tab_step(&mut self, context_id: &str, delta: isize) -> IbusAction {
+        if !self.current_target(context_id) || delta == 0 {
+            return self.empty_action(context_id, false, None);
+        }
+        self.reload_config_if_changed();
+        let Some(ctx) = self.contexts.get_mut(context_id) else {
+            return self.empty_action(context_id, false, None);
+        };
+        let comp_id = ctx.composition_id;
+        let ContextMode::Converting(conv) = &mut ctx.mode else {
+            return self.empty_action(context_id, false, None);
+        };
+        let (tabs, _, _, _, _) = Self::converting_tab_projection(conv);
+        if !conv.cursor.is_visible() || tabs.len() <= 1 {
+            return Self::build_converting_action(context_id, comp_id, conv, None);
+        }
+        let available: Vec<CandidateTab> = tabs.iter().map(|t| t.tab).collect();
+        conv.view_id = fresh();
+        conv.navigating = true;
+        conv.cursor.step(LookupEvent::TabStep {
+            delta,
+            available: &available,
+        });
+        Self::build_converting_action(context_id, comp_id, conv, None)
     }
 
     pub fn page_step(&mut self, context_id: &str, page_delta: isize) -> IbusAction {
@@ -2333,7 +2446,8 @@ impl IbusBridge {
         let ContextMode::Converting(conv) = &mut ctx.mode else {
             return self.empty_action(context_id, false, None);
         };
-        let total = Self::converting_candidate_count(conv);
+        let (_, _, candidates, _, _) = Self::converting_tab_projection(conv);
+        let total = candidates.len();
         if total == 0 {
             return self.empty_action(context_id, false, None);
         }
@@ -2360,7 +2474,8 @@ impl IbusBridge {
         let ContextMode::Converting(conv) = &mut ctx.mode else {
             return self.empty_action(context_id, false, None);
         };
-        let total = Self::converting_candidate_count(conv);
+        let (_, _, candidates, _, _) = Self::converting_tab_projection(conv);
+        let total = candidates.len();
         if total == 0 {
             return self.empty_action(context_id, false, None);
         }
@@ -2437,8 +2552,8 @@ impl IbusBridge {
         let ContextMode::Converting(conv) = &self.contexts[context_id].mode else {
             return Ok(self.empty_action(context_id, false, None));
         };
-        let selected = conv.cursor.selected();
-        self.commit_conversion(context_id, conv.clone(), selected, next)
+        let (_, _, _, _, raw_selected) = Self::converting_tab_projection(conv);
+        self.commit_conversion(context_id, conv.clone(), raw_selected, next)
     }
 
     fn finish_commit(&mut self, context_id: &str, text: String, next: AfterCommit) -> IbusAction {
@@ -2843,8 +2958,9 @@ impl IbusBridge {
                 .commit_text
             }
             ContextMode::Converting(conv) => {
-                let selected = conv.cursor.selected();
-                match self.commit_conversion(context_id, conv, selected, AfterCommit::SwitchMode) {
+                let (_, _, _, _, raw_selected) = Self::converting_tab_projection(&conv);
+                match self.commit_conversion(context_id, conv, raw_selected, AfterCommit::SwitchMode)
+                {
                     Ok(action) => action.commit_text,
                     Err(_) => return self.keep_action(context_id),
                 }
@@ -3404,15 +3520,34 @@ impl IbusBridge {
             }
             InputCommand::ConvertingCursorStep(delta) => Ok(self.cursor_step(context_id, delta)),
             InputCommand::ConvertingPageStep(delta) => Ok(self.page_step(context_id, delta)),
+            InputCommand::ConvertingTabStep(delta) => {
+                let has_multi_tabs = matches!(
+                    &self.contexts[context_id].mode,
+                    ContextMode::Converting(conv)
+                        if conv.cursor.is_visible()
+                            && Self::converting_tab_projection(conv).0.len() > 1
+                );
+                if has_multi_tabs {
+                    Ok(self.tab_step(context_id, delta))
+                } else {
+                    Ok(self.cursor_step(context_id, delta))
+                }
+            }
             InputCommand::ConvertingSelectNumber(page_idx) => {
                 let ctx = &self.contexts[context_id];
                 let ContextMode::Converting(conv) = &ctx.mode else {
                     return Ok(self.empty_action(context_id, false, None));
                 };
                 if conv.cursor.is_visible() {
-                    let total = Self::converting_candidate_count(conv);
-                    if let Some(idx) = conv.cursor.index_for_page_row(page_idx, total) {
-                        self.commit_conversion(context_id, conv.clone(), idx, AfterCommit::Idle)
+                    let (tabs, active_tab_idx, candidates, _, _) =
+                        Self::converting_tab_projection(conv);
+                    if let Some(tab_idx) = conv.cursor.index_for_page_row(page_idx, candidates.len())
+                    {
+                        let raw_idx = tabs
+                            .get(active_tab_idx)
+                            .and_then(|t| t.raw_indices.get(tab_idx).copied())
+                            .unwrap_or(tab_idx);
+                        self.commit_conversion(context_id, conv.clone(), raw_idx, AfterCommit::Idle)
                     } else {
                         // Out-of-bounds digit (e.g. '6'..'8' in 5-row Compact mode): swallow cleanly
                         // with handled=true so OS frontends never leak the digit or drop preedit.
@@ -3453,7 +3588,8 @@ impl IbusBridge {
                 let reading = selection["reading"]
                     .as_str()
                     .unwrap_or(conv.buf.kana_prefix());
-                let surface = selection["candidates"][conv.cursor.selected()]["text"].as_str();
+                let (_, _, _, _, raw_selected) = Self::converting_tab_projection(conv);
+                let surface = selection["candidates"][raw_selected]["text"].as_str();
                 if !surface.is_some_and(|s| self.session.delete_learning_entry(reading, s)) {
                     return Ok(Self::build_converting_action(
                         context_id,
@@ -3513,11 +3649,12 @@ impl IbusBridge {
                 };
                 let focused = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let (_, _, _, _, raw_selected) = Self::converting_tab_projection(&conv);
                 let Ok(next_snap) = self.session.resize_selected_segment(
                     conv.revision,
                     focused,
                     delta,
-                    Some(conv.cursor.selected()),
+                    Some(raw_selected),
                 ) else {
                     return Ok(Self::build_converting_action(
                         context_id, comp_id, &conv, None,
@@ -3533,12 +3670,16 @@ impl IbusBridge {
                 };
                 let focused = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
                 let comp_id = self.contexts.get(context_id).unwrap().composition_id;
+                let (tabs, _, _, _, raw_selected) = Self::converting_tab_projection(&conv);
                 let seg_len = conv.snapshot["candidate_segments"]
-                    .get(conv.cursor.selected())
+                    .get(raw_selected)
                     .and_then(|v| v.as_array())
                     .or_else(|| conv.snapshot["segments"].as_array())
                     .map_or(0, |arr| arr.len());
                 if seg_len <= 1 {
+                    if conv.cursor.is_visible() && tabs.len() > 1 {
+                        return Ok(self.tab_step(context_id, step));
+                    }
                     return Ok(Self::build_converting_action(
                         context_id, comp_id, &conv, None,
                     ));
@@ -3548,7 +3689,7 @@ impl IbusBridge {
                     conv.revision,
                     target,
                     None,
-                    Some(conv.cursor.selected()),
+                    Some(raw_selected),
                 )?;
                 Ok(self.show_segment_edit(context_id, conv, next_snap))
             }
@@ -3563,7 +3704,7 @@ impl IbusBridge {
                 };
                 let detail = conv.snapshot["detail"].as_str().unwrap_or("");
                 let focused = conv.snapshot["focused_segment"].as_u64().unwrap_or(0) as usize;
-                let selected = conv.cursor.selected();
+                let (_, _, _, _, selected) = Self::converting_tab_projection(&conv);
                 let seg_arr_opt = if detail == "segment_editing" {
                     conv.snapshot["segments"].as_array()
                 } else {

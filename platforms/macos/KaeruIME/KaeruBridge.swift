@@ -68,6 +68,8 @@ struct KaeruLookupView: Decodable {
     let compact_chip: Bool?
     let candidates: [String]
     let annotations: [String]?
+    let tabs: [String]?
+    let active_tab: Int?
     let phase: String
     let detail: String
 }

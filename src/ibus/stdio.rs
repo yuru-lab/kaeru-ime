@@ -73,6 +73,12 @@ enum StdioCommand {
         index: usize,
         candidate_id: Option<u64>,
     },
+    TabSelected {
+        #[serde(default = "default_context_id")]
+        context_id: String,
+        tab_index: usize,
+        candidate_id: Option<u64>,
+    },
     PageUp {
         #[serde(default = "default_context_id")]
         context_id: String,
@@ -152,6 +158,7 @@ pub(super) fn dispatch(
             | SetContentType { context_id, .. }
             | SetSurroundingText { context_id, .. }
             | CandidateClicked { context_id, .. }
+            | TabSelected { context_id, .. }
             | PageUp { context_id }
             | PageDown { context_id }
             | CursorUp { context_id }
@@ -249,6 +256,11 @@ pub(super) fn dispatch(
                 .map_err(bridge_failure(Op::CandidateClicked))?,
         )
         .unwrap(),
+        StdioCommand::TabSelected {
+            context_id,
+            tab_index,
+            candidate_id,
+        } => serde_json::to_value(bridge.select_tab(&context_id, tab_index, candidate_id)).unwrap(),
         StdioCommand::PageUp { context_id } => {
             serde_json::to_value(bridge.page_step(&context_id, -1)).unwrap()
         }

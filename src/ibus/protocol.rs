@@ -87,6 +87,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LookupView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +105,10 @@ pub struct LookupView {
     pub candidates: Vec<String>,
     #[serde(default)]
     pub annotations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub active_tab: usize,
     pub phase: String,
     pub detail: String,
 }

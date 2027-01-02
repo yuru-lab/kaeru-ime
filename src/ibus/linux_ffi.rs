@@ -95,6 +95,8 @@ mod native_ibus {
         ibus_lookup_table_append_candidate: unsafe extern "C" fn(*mut c_void, *mut c_void),
         ibus_engine_update_lookup_table: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int),
         ibus_engine_hide_lookup_table: unsafe extern "C" fn(*mut c_void),
+        ibus_engine_update_auxiliary_text: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int),
+        ibus_engine_hide_auxiliary_text: unsafe extern "C" fn(*mut c_void),
         ibus_prop_list_new: unsafe extern "C" fn() -> *mut c_void,
         ibus_prop_list_append: unsafe extern "C" fn(*mut c_void, *mut c_void),
         ibus_property_new: unsafe extern "C" fn(
@@ -208,6 +210,8 @@ mod native_ibus {
             )?,
             ibus_engine_update_lookup_table: load_sym(ibus, "ibus_engine_update_lookup_table")?,
             ibus_engine_hide_lookup_table: load_sym(ibus, "ibus_engine_hide_lookup_table")?,
+            ibus_engine_update_auxiliary_text: load_sym(ibus, "ibus_engine_update_auxiliary_text")?,
+            ibus_engine_hide_auxiliary_text: load_sym(ibus, "ibus_engine_hide_auxiliary_text")?,
             ibus_prop_list_new: load_sym(ibus, "ibus_prop_list_new")?,
             ibus_prop_list_append: load_sym(ibus, "ibus_prop_list_append")?,
             ibus_property_new: load_sym(ibus, "ibus_property_new")?,
@@ -565,6 +569,27 @@ mod native_ibus {
         }
     }
 
+    /// Formats the Linux IBus auxiliary text bar showing active category tabs (`[標準]  単漢字  記号`)
+    /// when multiple tabs are present, or `None` when only a single tab exists.
+    fn format_ibus_tab_aux(tabs: &[String], active_tab: usize) -> Option<String> {
+        if tabs.len() <= 1 {
+            return None;
+        }
+        let active = active_tab.min(tabs.len() - 1);
+        let parts: Vec<String> = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                if i == active {
+                    format!("[{label}]")
+                } else {
+                    label.clone()
+                }
+            })
+            .collect();
+        Some(parts.join("  "))
+    }
+
     unsafe fn apply_action_to_engine(
         st: &mut NativeDaemonState,
         engine: *mut c_void,
@@ -574,6 +599,7 @@ mod native_ibus {
         if !st.bridge.current_target(id) {
             cancel_poll(st, engine);
             st.displayed_lookups.remove(&(engine as usize));
+            (st.ffi.ibus_engine_hide_auxiliary_text)(engine);
             (st.ffi.ibus_engine_hide_lookup_table)(engine);
             (st.ffi.ibus_engine_hide_preedit_text)(engine);
             return;
@@ -605,6 +631,7 @@ mod native_ibus {
         let hide_preedit_first = action.commit_text.is_some()
             && (!action.preedit.visible || action.preedit.text.is_empty());
         if hide_preedit_first {
+            (ffi.ibus_engine_hide_auxiliary_text)(engine);
             (ffi.ibus_engine_hide_lookup_table)(engine);
             (ffi.ibus_engine_hide_preedit_text)(engine);
         }
@@ -713,9 +740,20 @@ mod native_ibus {
                 }
             }
             (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
+            if let Some(aux) =
+                format_ibus_tab_aux(&action.lookup.tabs, action.lookup.active_tab)
+            {
+                if let Ok(c_aux) = CString::new(aux.as_str()) {
+                    let aux_txt = (ffi.ibus_text_new_from_string)(c_aux.as_ptr());
+                    (ffi.ibus_engine_update_auxiliary_text)(engine, aux_txt, 1);
+                }
+            } else {
+                (ffi.ibus_engine_hide_auxiliary_text)(engine);
+            }
             st.displayed_lookups
                 .insert(engine as usize, action.lookup.candidate_id);
         } else if let Some(pill) = pill {
+            (ffi.ibus_engine_hide_auxiliary_text)(engine);
             let tbl = (ffi.ibus_lookup_table_new)(1, 0, 0, 1);
             (ffi.ibus_lookup_table_set_orientation)(tbl, IBUS_ORIENTATION_VERTICAL);
             let lbl = (ffi.ibus_text_new_from_string)(c"⇥".as_ptr());
@@ -727,6 +765,7 @@ mod native_ibus {
             (ffi.ibus_engine_update_lookup_table)(engine, tbl, 1);
             st.displayed_lookups.insert(engine as usize, None);
         } else if !hide_preedit_first {
+            (ffi.ibus_engine_hide_auxiliary_text)(engine);
             (ffi.ibus_engine_hide_lookup_table)(engine);
         }
 
@@ -995,6 +1034,7 @@ mod native_ibus {
                     } else {
                         if action.dismiss_ui {
                             st.displayed_lookups.remove(&(engine as usize));
+                            (st.ffi.ibus_engine_hide_auxiliary_text)(engine);
                             (st.ffi.ibus_engine_hide_lookup_table)(engine);
                             (st.ffi.ibus_engine_hide_preedit_text)(engine);
                         }
@@ -1027,6 +1067,7 @@ mod native_ibus {
                 if let Some((timer, _)) = st.pending_ghosts.remove(&(engine as usize)) {
                     (st.ffi.g_source_remove)(timer);
                 }
+                (st.ffi.ibus_engine_hide_auxiliary_text)(engine);
                 (st.ffi.ibus_engine_hide_lookup_table)(engine);
                 (st.ffi.ibus_engine_hide_preedit_text)(engine);
             }
@@ -1131,6 +1172,7 @@ mod native_ibus {
                         if st.bridge.set_surrounding_text(&ctx_id, s, cursor_pos) {
                             cancel_poll(&mut st, engine);
                             st.displayed_lookups.remove(&(engine as usize));
+                            (st.ffi.ibus_engine_hide_auxiliary_text)(engine);
                             (st.ffi.ibus_engine_hide_lookup_table)(engine);
                             (st.ffi.ibus_engine_hide_preedit_text)(engine);
                         }
@@ -1754,6 +1796,25 @@ mod native_ibus {
                 mk("今日は", true, false, false),
                 mk("晴れ", false, false, false),
             ]));
+        }
+
+        #[test]
+        fn ibus_tab_aux_formats_active_tab_and_hides_single_tab() {
+            assert_eq!(format_ibus_tab_aux(&[], 0), None);
+            assert_eq!(format_ibus_tab_aux(&["標準".into()], 0), None);
+            let tabs = vec!["標準".into(), "単漢字".into(), "記号".into()];
+            assert_eq!(
+                format_ibus_tab_aux(&tabs, 0).as_deref(),
+                Some("[標準]  単漢字  記号")
+            );
+            assert_eq!(
+                format_ibus_tab_aux(&tabs, 2).as_deref(),
+                Some("標準  単漢字  [記号]")
+            );
+            assert_eq!(
+                format_ibus_tab_aux(&tabs, 99).as_deref(),
+                Some("標準  単漢字  [記号]")
+            );
         }
     }
 }

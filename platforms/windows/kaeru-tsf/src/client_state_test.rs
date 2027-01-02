@@ -974,3 +974,23 @@ fn enter_recovery_requires_the_same_authorization_for_preedit_permission_and_key
     reply.privacy_generation = 2;
     assert!(!permission.can_recover_preedit(1, Some(&reply)));
 }
+
+#[test]
+fn popup_tab_helpers_partition_and_hit_test_segments_cleanly() {
+    let mut lk = LookupView::default();
+    assert!(!popup_has_tabs(&lk));
+    lk.tabs = vec!["標準".into()];
+    assert!(!popup_has_tabs(&lk));
+    lk.tabs = vec!["標準".into(), "単漢字".into(), "記号".into()];
+    assert!(popup_has_tabs(&lk));
+    lk.compact_chip = true;
+    assert!(!popup_has_tabs(&lk));
+
+    let segs = popup_tab_segment_bounds(10, 190, 3);
+    assert_eq!(segs, vec![(10, 70), (70, 130), (130, 190)]);
+    assert_eq!(popup_hit_tab(15, 100, 90, 114, &segs), Some(0));
+    assert_eq!(popup_hit_tab(70, 100, 90, 114, &segs), Some(1));
+    assert_eq!(popup_hit_tab(189, 113, 90, 114, &segs), Some(2));
+    assert_eq!(popup_hit_tab(189, 114, 90, 114, &segs), None);
+    assert_eq!(popup_hit_tab(9, 100, 90, 114, &segs), None);
+}

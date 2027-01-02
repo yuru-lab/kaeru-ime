@@ -431,6 +431,22 @@ impl KaeruTextService {
                     json!({"type": ty, "context_id": cid}),
                 );
             }),
+            Box::new({
+                let inner_tab = Rc::clone(&inner);
+                let sink_tab = Rc::clone(&sink);
+                move |tab_idx, candidate_id| {
+                    let cid = inner_tab
+                        .try_borrow()
+                        .map(|s| s.context_id.clone())
+                        .unwrap_or_default();
+                    let mut request =
+                        json!({"type": "tab_selected", "context_id": cid, "tab_index": tab_idx});
+                    if let Some(id) = candidate_id {
+                        request["candidate_id"] = json!(id);
+                    }
+                    Self::dispatch_pipe_cmd(&inner_tab, &sink_tab, request);
+                }
+            }),
         );
         if let Ok(st) = inner.try_borrow() {
             if st.accepts_ui(target) && st.ui.popup.borrow().is_none() {
@@ -706,6 +722,8 @@ impl KaeruTextService {
                 compact_chip: true,
                 candidates: vec![pill_text],
                 annotations: vec!["Tab".to_string()],
+                tabs: Vec::new(),
+                active_tab: 0,
                 phase: "inline_ghost".to_string(),
                 detail: String::new(),
             }
@@ -897,6 +915,8 @@ impl KaeruTextService {
                         compact_chip: true,
                         candidates: vec![pill_text],
                         annotations: vec!["Tab".to_string()],
+                        tabs: Vec::new(),
+                        active_tab: 0,
                         phase: "english_ghost".to_string(),
                         detail: String::new(),
                     };
