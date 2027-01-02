@@ -1,4 +1,4 @@
-//! Request-local evidence. Decoder scores from different prompts are not comparable.
+//! Evidence-based ranking for typing-popup prediction/completion blending (`Popup::rank`).
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Default)]

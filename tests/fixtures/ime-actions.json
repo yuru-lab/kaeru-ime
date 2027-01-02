@@ -5,7 +5,7 @@
     "dismiss_ui": false, "delete_surrounding_chars": 0, "commit_text": null,
     "preedit": {
       "visible": true, "text": "あめ", "cursor_chars": 2,
-      "spans": [{"text": "あめ", "focused": true, "ghost": false, "no_underline": false}]
+      "spans": [{"text": "あめ", "focused": false, "ghost": false, "no_underline": false}]
     },
     "lookup": {
       "visible": false, "page_size": 0, "cursor_pos": 0, "cursor_visible": false,
@@ -20,7 +20,7 @@
     "dismiss_ui": false, "delete_surrounding_chars": 0, "commit_text": null,
     "preedit": {
       "visible": true, "text": "飴", "cursor_chars": 1,
-      "spans": [{"text": "飴", "focused": true, "ghost": false, "no_underline": false}]
+      "spans": [{"text": "飴", "focused": false, "ghost": false, "no_underline": false}]
     },
     "lookup": {
       "visible": true, "page_size": 8, "cursor_pos": 1, "cursor_visible": true,

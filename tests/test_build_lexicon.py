@@ -246,6 +246,30 @@ class TestBuildLexicon(unittest.TestCase):
             # Mirrors Rust TankanjiIndex::extend_variants_tsv (reads immutable pre-itaiji base readings)
             self.assertNotIn("てすと", readings["乙"])
 
+    def test_pass2_skips_proper_nouns_and_already_composable_compounds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            csv_path = tmp / "mini_sudachi.csv"
+            csv_path.write_text(
+                "\n".join([
+                    _sudachi_row("高", 3000, "名詞", "普通名詞", "タカ"),
+                    _sudachi_row("高", 6000, "名詞", "普通名詞", "タ"),
+                    _sudachi_row("央", 4000, "名詞", "普通名詞", "オ"),
+                    # Proper noun `高央/たかお` AND composable common compound must NEVER fabricate `央 -> かお`
+                    _sudachi_row("高央", 5000, "名詞", "固有名詞", "タカオ"),
+                    _sudachi_row("高央", 5000, "名詞", "普通名詞", "タカオ"),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            single_kanji, _multi, _vocab, _stats = bl.extract_kanji_and_vocab(
+                csv_path, extra_tsvs=[], joyo_tsv=None
+            )
+            self.assertNotIn(
+                "かお",
+                single_kanji.get("央", {}),
+                "Pass 2 must not fabricate bogus `央 -> かお` from `高央/たかお`",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,8 @@ pub use reading_cursor::{AlignmentReport, CursorState, ReadingAligner};
 pub use rewriters::{run_rewriters, RewriterConfig, RewriterPlugin};
 pub use route_fsm::{ConversionRoute, ConversionRouteFsm, MixedSegment};
 pub use segmenter::{segment_surface, split_reading_chunks};
-pub use symbols::{default_symbol_table, lookup_symbols, symbol_candidates, SymbolTable};
+pub use symbols::{
+    default_symbol_table, lookup_symbols, SymbolCategory, SymbolEntry, SymbolTable,
+};
 pub use tankanji::TankanjiIndex;
 pub use typo::{expand_typo_variants, EditKind};

@@ -3503,3 +3503,180 @@ fn manual_private_revokes_a_deferred_edit_even_before_the_next_key() {
     drop(b);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn progressive_lookup_unfolds_from_5_to_8_and_handles_digits_and_clicks() {
+    use crate::config::{UserConfig, UserConfigHandle, UserDictEntry};
+    let mut bridge = make_bridge(false);
+    let mut cfg = UserConfig::default();
+    for i in 1..=12 {
+        cfg.user_dictionary.push(UserDictEntry {
+            reading: "かお".to_string(),
+            surface: format!("候補{i}"),
+            group: String::new(),
+        });
+    }
+    bridge = IbusBridge::new_with_user_config(bridge.session, UserConfigHandle::in_memory(cfg));
+    bridge.focus_in("p1");
+
+    // Composing preedit has focused == false (underline-only, thin solid)
+    let typed = type_ascii(&mut bridge, "p1", "kao");
+    assert_eq!(typed.preedit.text, "かお");
+    assert_eq!(typed.preedit.spans.len(), 1);
+    assert!(!typed.preedit.spans[0].focused);
+
+    // 1st Space: Hidden
+    let s1 = bridge.process_key_event("p1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert!(!s1.lookup.visible);
+    assert_eq!(s1.lookup.page_size, 0);
+    assert_eq!(s1.lookup.candidate_id, None);
+
+    // 2nd Space: Compact (page_size = 5, cursor_pos = 1)
+    let s2 = bridge.process_key_event("p1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert!(s2.lookup.visible);
+    assert_eq!(s2.lookup.page_size, 5);
+    assert_eq!(s2.lookup.cursor_pos, 1);
+
+    // Pressing digit '6' in 5-row Compact mode is swallowed (handled=true, keeps preedit & popup)
+    let d6 = bridge.process_key_event("p1", b'6' as u32, 0, 0).unwrap();
+    assert!(d6.handled);
+    assert_eq!(d6.commit_text, None);
+    assert!(d6.preedit.visible);
+    assert!(d6.lookup.visible);
+    assert_eq!(d6.lookup.page_size, 5);
+    assert_eq!(d6.lookup.cursor_pos, 1);
+
+    // Step to cursor_pos 4 -> stays Compact; next step (cursor_pos 5) -> unfolds in-place to Expanded (8)
+    for expected in 2..=4 {
+        let step = bridge.process_key_event("p1", IBUS_KEY_SPACE, 0, 0).unwrap();
+        assert_eq!(step.lookup.page_size, 5);
+        assert_eq!(step.lookup.cursor_pos, expected);
+    }
+    let s6 = bridge.process_key_event("p1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert_eq!(s6.lookup.page_size, 8);
+    assert_eq!(s6.lookup.cursor_pos, 5);
+
+    // Stepping back up to index 2 stays Expanded (monotonic within same list)
+    for _ in 0..3 {
+        let up = bridge.process_key_event("p1", IBUS_KEY_UP, 0, 0).unwrap();
+        assert_eq!(up.lookup.page_size, 8);
+    }
+
+    // Now digit '6' (0-based row 5) commits candidate index 5
+    let expected_cand = s6.lookup.candidates[5].clone();
+    let commit6 = bridge.process_key_event("p1", b'6' as u32, 0, 0).unwrap();
+    assert!(commit6.handled);
+    assert_eq!(commit6.commit_text.as_deref(), Some(expected_cand.as_str()));
+
+    // PageDown from Compact unfolds directly to index 5 (no skipped rows), next PageDown -> index 8
+    type_ascii(&mut bridge, "p1", "kao");
+    bridge.process_key_event("p1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    let c = bridge.process_key_event("p1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert_eq!(c.lookup.page_size, 5);
+    let pd1 = bridge
+        .process_key_event("p1", IBUS_KEY_PAGE_DOWN, 0, 0)
+        .unwrap();
+    assert_eq!(pd1.lookup.page_size, 8);
+    assert_eq!(pd1.lookup.cursor_pos, 5);
+    let pd2 = bridge
+        .process_key_event("p1", IBUS_KEY_PAGE_DOWN, 0, 0)
+        .unwrap();
+    assert_eq!(pd2.lookup.page_size, 8);
+    assert_eq!(pd2.lookup.cursor_pos, 8);
+
+    // Clicking row 1 on Page 2 (page_size 8) commits candidate index 9
+    let expected_p2 = pd2.lookup.candidates[9].clone();
+    let clicked = bridge
+        .candidate_clicked("p1", 1, pd2.lookup.candidate_id)
+        .unwrap();
+    assert!(clicked.handled);
+    assert_eq!(clicked.commit_text.as_deref(), Some(expected_p2.as_str()));
+}
+
+#[test]
+fn category_tabs_switch_via_arrows_tab_and_click_and_commit_exact_candidate() {
+    use crate::config::{UserConfig, UserConfigHandle, UserDictEntry};
+    let mut cfg = UserConfig::default();
+    for surface in ["顔", "薫", "😀", "😃"] {
+        cfg.user_dictionary.push(UserDictEntry {
+            reading: "かお".to_string(),
+            surface: surface.to_string(),
+            group: String::new(),
+        });
+    }
+    let base = make_bridge(false);
+    let mut bridge = IbusBridge::new_with_user_config(base.session, UserConfigHandle::in_memory(cfg));
+    bridge.focus_in("t1");
+
+    type_ascii(&mut bridge, "t1", "kao");
+    // 1st Space: Hidden -> tabs omitted, Left/Right stays no-op
+    let s1 = bridge.process_key_event("t1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert!(!s1.lookup.visible);
+    assert!(s1.lookup.tabs.is_empty());
+
+    // 2nd Space: Compact -> 標準 | 単漢字 | 記号 exposed
+    let s2 = bridge.process_key_event("t1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert!(s2.lookup.visible);
+    assert_eq!(s2.lookup.tabs, vec!["標準", "単漢字", "記号"]);
+    assert_eq!(s2.lookup.active_tab, 0);
+
+    // Right arrow on single-segment lookup switches to 単漢字 (index 1)
+    let r1 = bridge.process_key_event("t1", IBUS_KEY_RIGHT, 0, 0).unwrap();
+    assert_eq!(r1.lookup.active_tab, 1);
+    assert_eq!(r1.lookup.cursor_pos, 0);
+    assert!(r1.lookup.candidates.contains(&"顔".to_string()));
+    assert!(r1.lookup.candidates.contains(&"薫".to_string()));
+    assert!(!r1.lookup.candidates.contains(&"😀".to_string()));
+
+    // Tab switches to 記号 (index 2) and updates preedit live to the first emoji
+    let t1 = bridge.process_key_event("t1", IBUS_KEY_TAB, 0, 0).unwrap();
+    assert_eq!(t1.lookup.active_tab, 2);
+    assert_eq!(t1.lookup.cursor_pos, 0);
+    assert_eq!(t1.lookup.candidates, vec!["😀", "😃"]);
+    assert_eq!(t1.preedit.text, "😀");
+
+    // Stale candidate_id on tab click is rejected
+    let stale = bridge.select_tab("t1", 0, s2.lookup.candidate_id);
+    assert!(!stale.handled);
+
+    // Valid tab click switches back to 標準, then click 記号 and commit row 1 ("😃")
+    let back = bridge.select_tab("t1", 0, t1.lookup.candidate_id);
+    assert!(back.handled);
+    assert_eq!(back.lookup.active_tab, 0);
+
+    let sym = bridge.select_tab("t1", 2, back.lookup.candidate_id);
+    assert!(sym.handled);
+    assert_eq!(sym.lookup.active_tab, 2);
+    let committed = bridge
+        .candidate_clicked("t1", 1, sym.lookup.candidate_id)
+        .unwrap();
+    assert!(committed.handled);
+    assert_eq!(committed.commit_text.as_deref(), Some("😃"));
+
+    // Digit key '2' on a filtered tab (記号) commits the exact 2nd emoji ("😃"),
+    // and Tab from Hidden falls back to opening the Standard lookup.
+    type_ascii(&mut bridge, "t1", "kao");
+    let hidden = bridge.process_key_event("t1", IBUS_KEY_SPACE, 0, 0).unwrap();
+    assert!(!hidden.lookup.visible);
+    let tab_from_hidden = bridge.process_key_event("t1", IBUS_KEY_TAB, 0, 0).unwrap();
+    assert!(tab_from_hidden.lookup.visible);
+    assert_eq!(tab_from_hidden.lookup.active_tab, 0);
+    assert_eq!(tab_from_hidden.lookup.cursor_pos, 1);
+
+    // Wire-level JSONL `tab_selected` switches to 記号 (index 2), then digit '2' commits "😃".
+    let cid = tab_from_hidden.lookup.candidate_id.unwrap();
+    let wire_resp = handle_stdio_command_json(
+        &mut bridge,
+        &format!(
+            r#"{{"type":"tab_selected","context_id":"t1","tab_index":2,"candidate_id":{cid}}}"#
+        ),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(wire_resp["handled"], true);
+    assert_eq!(wire_resp["lookup"]["active_tab"], 2);
+    assert_eq!(wire_resp["lookup"]["candidates"][1], "😃");
+    let digit2 = bridge.process_key_event("t1", b'2' as u32, 0, 0).unwrap();
+    assert!(digit2.handled);
+    assert_eq!(digit2.commit_text.as_deref(), Some("😃"));
+}

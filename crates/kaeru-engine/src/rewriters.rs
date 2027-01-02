@@ -8,6 +8,7 @@
 //!   - `unix_epoch`    (default OFF): Unix Epoch ↔ ISO8601 / JST bidirectional conversion (developer opt-in)
 //!   - `uuid`          (default OFF): RFC 9562 UUID v7 / v4 generation (developer opt-in)
 //!   - `base_convert`  (default OFF): Hex (`0xff`) / Binary (`0b1010`) / Decimal conversion (developer opt-in)
+use crate::candidate_pool::CandidateLayer;
 use crate::decoder::CandidateItem;
 use crate::typo::{normalize_hiragana, EditKind};
 use serde::{Deserialize, Serialize};
@@ -219,19 +220,6 @@ impl RewriterPlugin for NumberFormatPlugin {
             push(kanji_digits);
         }
         out
-    }
-}
-
-pub struct SymbolPlugin;
-impl RewriterPlugin for SymbolPlugin {
-    fn id(&self) -> &'static str {
-        "symbols"
-    }
-    fn is_enabled(&self, cfg: &RewriterConfig) -> bool {
-        cfg.symbols
-    }
-    fn rewrite(&self, norm_reading: &str) -> Vec<CandidateItem> {
-        crate::symbols::symbol_candidates(norm_reading, -4.0)
     }
 }
 
@@ -759,38 +747,80 @@ pub fn japanese_counter_candidates(norm_reading: &str) -> Vec<String> {
     out
 }
 
-/// Runs enabled plugins in deterministic order and deduplicates by surface text.
-pub fn run_rewriters(reading: &str, cfg: &RewriterConfig) -> Vec<CandidateItem> {
+fn is_pure_kana(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヶ' | 'ー'))
+}
+
+/// Runs enabled plugins in deterministic order, assigning each rewrite its target `CandidateLayer`
+/// and deduplicating by surface text.
+pub fn run_rewriters(
+    reading: &str,
+    cfg: &RewriterConfig,
+) -> Vec<(CandidateLayer, CandidateItem)> {
     let norm = normalize_hiragana(reading);
     if norm.is_empty() {
         return Vec::new();
     }
-    let plugins: [&dyn RewriterPlugin; 7] = [
+    let non_symbol_plugins: [&dyn RewriterPlugin; 6] = [
         &CalcPlugin,
         &DateWeekdayPlugin,
         &UnixEpochPlugin,
         &UuidPlugin,
         &BaseConvertPlugin,
         &NumberFormatPlugin,
-        &SymbolPlugin,
     ];
-    let mut out: Vec<CandidateItem> = Vec::new();
-    for plugin in plugins {
+    let mut out: Vec<(CandidateLayer, CandidateItem)> = Vec::new();
+    for plugin in non_symbol_plugins {
         if !plugin.is_enabled(cfg) {
             continue;
         }
         for item in plugin.rewrite(&norm) {
-            if !item.text.is_empty() && !out.iter().any(|c| c.text == item.text) {
-                out.push(item);
+            if !item.text.is_empty() && !out.iter().any(|(_, c)| c.text == item.text) {
+                let layer = if matches!(item.source.as_str(), "delegate_calc" | "delegate_number") {
+                    CandidateLayer::ExplicitDelegate
+                } else {
+                    CandidateLayer::ContextualAltsAndRewrites
+                };
+                out.push((layer, item));
             }
+        }
+    }
+    if cfg.symbols {
+        let pure_kana = is_pure_kana(&norm);
+        for (i, entry) in crate::symbols::lookup_symbols(&norm).iter().enumerate() {
+            if entry.text.is_empty() || out.iter().any(|(_, c)| c.text == entry.text) {
+                continue;
+            }
+            let layer = if !pure_kana {
+                CandidateLayer::ContextualAltsAndRewrites
+            } else if entry.category.is_emoji_or_kaomoji() {
+                CandidateLayer::EmojiAndKaomoji
+            } else {
+                CandidateLayer::Symbols
+            };
+            out.push((
+                layer,
+                CandidateItem {
+                    text: entry.text.clone(),
+                    source: "symbol".into(),
+                    score: -4.0 - (i as f32) * 0.05,
+                    edit_kind: EditKind::Exact,
+                    reading_verified: true,
+                },
+            ));
         }
     }
     out
 }
 
-/// Convenience wrapper using default `RewriterConfig`.
+/// Convenience wrapper using default `RewriterConfig` (strips layer tags for unit checks).
 pub fn special_rewrite_candidates(reading: &str) -> Vec<CandidateItem> {
     run_rewriters(reading, &RewriterConfig::default())
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
 }
 
 fn jst_ymdhms_from_epoch(epoch_secs: i64) -> (i32, u32, u32, u32, u32, u32) {

@@ -1,6 +1,6 @@
 [package]
 name = "kaeru-engine-ffi"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 license = "BSD-3-Clause"
 description = "Panic-safe C-ABI bridge for Kaeru IME Pure Rust v2 engine (iOS Keyboard Extension, macOS Swift, Android JNI)"

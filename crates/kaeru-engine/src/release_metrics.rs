@@ -80,10 +80,7 @@ pub(crate) fn record_chunks(chunks: &[Vec<CandidateItem>]) {
     update(|inference| {
         inference.neural_chunk |= chunks.iter().any(|chunk| {
             chunk.first().is_some_and(|c| {
-                matches!(
-                    c.source.as_str(),
-                    "neural_beam" | "neural_fast" | "cursor_beam"
-                )
+                matches!(c.source.as_str(), "neural_beam" | "neural_fast")
             })
         });
     });
@@ -133,10 +130,9 @@ fn measure_into(
         .any(|candidate| match candidate.source.as_str() {
             "neural_beam"
             | "neural_fast"
-            | "cursor_beam"
             | "kaeru_neural_typo"
             | "neural_lattice" => true,
-            "neural_chunked" | "cursor_beam_chunked" => inference.neural_chunk,
+            "neural_chunked" => inference.neural_chunk,
             _ => false,
         });
     // Keep typed text, candidates, context and error strings out of release logs.
@@ -182,7 +178,6 @@ mod tests {
                 .collect(),
             mode: DecoderMode::NeuralBeam,
             elapsed_us: 0,
-            hallucination_blocked: 0,
             confidence: 0.,
             trace: Default::default(),
         }

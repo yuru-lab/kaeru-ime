@@ -284,4 +284,19 @@ mod tests {
             ["しんかんせ", "新幹線"]
         );
     }
+
+    #[test]
+    fn excluding_non_anchor_literals_lets_prefix_completions_rank_cleanly() {
+        let popup = Popup::new(vec!["顔".into()], "かお");
+        let ranked = popup.rank(
+            vec!["顔文字".into(), "顔合わせ".into()],
+            &[0.5, 0.4],
+            &[],
+            &[],
+            4,
+        );
+        assert_eq!(ranked[0], "顔");
+        assert!(ranked.contains(&"顔文字".to_string()));
+        assert!(ranked.contains(&"顔合わせ".to_string()));
+    }
 }

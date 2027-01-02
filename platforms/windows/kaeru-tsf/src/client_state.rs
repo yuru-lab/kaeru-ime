@@ -57,6 +57,10 @@ pub struct LookupView {
     #[serde(default)]
     pub annotations: Vec<String>,
     #[serde(default)]
+    pub tabs: Vec<String>,
+    #[serde(default)]
+    pub active_tab: usize,
+    #[serde(default)]
     pub phase: String,
     #[serde(default)]
     pub detail: String,
@@ -616,6 +620,88 @@ pub fn is_ack_response(line: &str) -> bool {
         .ok()
         .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
         .is_some_and(|t| t == "surrounding_ok")
+}
+
+// Pure OS-agnostic popup UI helpers shared between `popup.rs` (Windows) and Linux unit tests.
+
+/// Parses a Windows DWM `AccentColor` registry DWORD (`0xAABBGGRR`) into `(r, g, b)`.
+/// Returns `None` if the color is fully transparent (`alpha == 0`).
+pub fn parse_dwm_accent_colorref(dword: u32) -> Option<(u8, u8, u8)> {
+    let alpha = (dword >> 24) & 0xFF;
+    if alpha == 0 {
+        return None;
+    }
+    let r = (dword & 0xFF) as u8;
+    let g = ((dword >> 8) & 0xFF) as u8;
+    let b = ((dword >> 16) & 0xFF) as u8;
+    Some((r, g, b))
+}
+
+/// Returns `true` when an accent fill color is bright enough that dark charcoal text yields
+/// higher contrast than white text (WCAG perceived luminance threshold).
+pub fn accent_uses_dark_text(r: u8, g: u8, b: u8) -> bool {
+    // Rec. 709 integer luminance scaled by 1000: threshold ~165/255 (~0.65)
+    let lum = 213u32 * u32::from(r) + 715u32 * u32::from(g) + 72u32 * u32::from(b);
+    lum >= 165_000
+}
+
+/// Footer is shown ONLY when the candidate list spans more than one page.
+pub fn popup_has_footer(total_candidates: usize, page_size: usize) -> bool {
+    let ps = page_size.max(1);
+    total_candidates > ps
+}
+
+/// Subtle inset row divider is drawn below `row` ONLY when another row follows AND neither
+/// `row` nor `row + 1` is selected or hovered (matching macOS Sequoia candidate window).
+pub fn popup_draw_row_divider(
+    row: usize,
+    visible_count: usize,
+    selected_row: Option<usize>,
+    hovered_row: Option<usize>,
+) -> bool {
+    if row + 1 >= visible_count {
+        return false;
+    }
+    let touched = |idx: usize| selected_row == Some(idx) || hovered_row == Some(idx);
+    !touched(row) && !touched(row + 1)
+}
+
+/// Category tab bar is shown ONLY for non-chip popups with more than one tab.
+pub fn popup_has_tabs(lookup: &LookupView) -> bool {
+    !lookup.compact_chip && lookup.tabs.len() > 1
+}
+
+/// Partitions a horizontal tab strip `[left, right]` evenly into `count` segment ranges.
+pub fn popup_tab_segment_bounds(left: i32, right: i32, count: usize) -> Vec<(i32, i32)> {
+    if count == 0 || right <= left {
+        return Vec::new();
+    }
+    let total_w = right - left;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let seg_l = left + (total_w * i as i32) / count as i32;
+        let seg_r = if i + 1 == count {
+            right
+        } else {
+            left + (total_w * (i + 1) as i32) / count as i32
+        };
+        out.push((seg_l, seg_r));
+    }
+    out
+}
+
+/// Returns the 0-based tab index hit by `(x, y)` inside `[top, bottom)` and `segments`.
+pub fn popup_hit_tab(
+    x: i32,
+    y: i32,
+    top: i32,
+    bottom: i32,
+    segments: &[(i32, i32)],
+) -> Option<usize> {
+    if y < top || y >= bottom {
+        return None;
+    }
+    segments.iter().position(|&(l, r)| x >= l && x < r)
 }
 
 #[cfg(test)]

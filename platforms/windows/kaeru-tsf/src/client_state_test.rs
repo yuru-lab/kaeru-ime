@@ -705,6 +705,33 @@ fn commit_requires_existing_composition_prevents_async_server_duplicate_without_
 }
 
 #[test]
+fn popup_ui_helpers_match_macos_layout_and_contrast_rules() {
+    // DWM AccentColor is 0xAABBGGRR
+    assert_eq!(parse_dwm_accent_colorref(0x00FF_7A00), None); // alpha == 0
+    assert_eq!(parse_dwm_accent_colorref(0xFFFF_7A00), Some((0x00, 0x7A, 0xFF))); // macOS blue
+    assert!(!accent_uses_dark_text(0, 122, 255)); // blue -> white text
+    assert!(!accent_uses_dark_text(10, 132, 255)); // dark-mode blue -> white text
+    assert!(accent_uses_dark_text(255, 214, 10)); // bright yellow -> dark text
+    assert!(accent_uses_dark_text(180, 235, 200)); // pale mint -> dark text
+
+    // Footer omitted on 1-page popups, shown when > 1 page
+    assert!(!popup_has_footer(0, 5));
+    assert!(!popup_has_footer(5, 5));
+    assert!(popup_has_footer(6, 5));
+    assert!(!popup_has_footer(8, 8));
+    assert!(popup_has_footer(9, 8));
+
+    // Inset row dividers skipped around selected and hovered rows and after last row
+    assert!(popup_draw_row_divider(0, 5, Some(2), None));
+    assert!(!popup_draw_row_divider(1, 5, Some(2), None)); // above selected
+    assert!(!popup_draw_row_divider(2, 5, Some(2), None)); // below selected
+    assert!(popup_draw_row_divider(3, 5, Some(2), None));
+    assert!(!popup_draw_row_divider(4, 5, Some(2), None)); // last row
+    assert!(!popup_draw_row_divider(0, 5, None, Some(1))); // above hovered
+    assert!(!popup_draw_row_divider(1, 5, None, Some(1))); // below hovered
+}
+
+#[test]
 fn direct_typing_stays_native_while_tab_can_accept_consecutive_predictions() {
     for can_io in [false, true] {
         for key in [ImeKey::Char('a'), ImeKey::Char('Z'), ImeKey::DigitSelect(0, '1'),
@@ -946,4 +973,24 @@ fn enter_recovery_requires_the_same_authorization_for_preedit_permission_and_key
     assert!(!permission.can_recover_preedit(1, None));
     reply.privacy_generation = 2;
     assert!(!permission.can_recover_preedit(1, Some(&reply)));
+}
+
+#[test]
+fn popup_tab_helpers_partition_and_hit_test_segments_cleanly() {
+    let mut lk = LookupView::default();
+    assert!(!popup_has_tabs(&lk));
+    lk.tabs = vec!["標準".into()];
+    assert!(!popup_has_tabs(&lk));
+    lk.tabs = vec!["標準".into(), "単漢字".into(), "記号".into()];
+    assert!(popup_has_tabs(&lk));
+    lk.compact_chip = true;
+    assert!(!popup_has_tabs(&lk));
+
+    let segs = popup_tab_segment_bounds(10, 190, 3);
+    assert_eq!(segs, vec![(10, 70), (70, 130), (130, 190)]);
+    assert_eq!(popup_hit_tab(15, 100, 90, 114, &segs), Some(0));
+    assert_eq!(popup_hit_tab(70, 100, 90, 114, &segs), Some(1));
+    assert_eq!(popup_hit_tab(189, 113, 90, 114, &segs), Some(2));
+    assert_eq!(popup_hit_tab(189, 114, 90, 114, &segs), None);
+    assert_eq!(popup_hit_tab(9, 100, 90, 114, &segs), None);
 }

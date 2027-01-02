@@ -708,7 +708,9 @@ pub enum InputCommand {
     ConvertingCursorStep(isize),
     /// `Converting`: move candidate menu page by `page_delta`.
     ConvertingPageStep(isize),
-    /// `Converting`: focus adjacent bunsetsu segment (`Left` / `Right`).
+    /// `Converting`: switch candidate category tab by `delta` (`Tab` / `Shift+Tab`), falling back to cursor step when no extra tabs exist or lookup is hidden.
+    ConvertingTabStep(isize),
+    /// `Converting`: focus adjacent bunsetsu segment (`Left` / `Right`), or switch category tabs on single-segment lookup.
     ConvertingSegmentFocus(isize),
     /// `Converting`: resize focused bunsetsu boundary (`Shift+Left` / `Shift+Right`).
     ConvertingSegmentResize(isize),
@@ -932,8 +934,9 @@ impl InputKeyFsm {
                 ImeKey::Escape | ImeKey::Backspace => InputCommand::ConvertingCancelToComposing,
                 ImeKey::Delete if mods.ctrl || mods.shift => InputCommand::ConvertingDeleteHistory,
                 ImeKey::Space | ImeKey::Down => InputCommand::ConvertingCursorStep(1),
-                ImeKey::Tab => InputCommand::ConvertingCursorStep(if mods.shift { -1 } else { 1 }),
-                ImeKey::BackTab | ImeKey::Up => InputCommand::ConvertingCursorStep(-1),
+                ImeKey::Tab => InputCommand::ConvertingTabStep(if mods.shift { -1 } else { 1 }),
+                ImeKey::BackTab => InputCommand::ConvertingTabStep(-1),
+                ImeKey::Up => InputCommand::ConvertingCursorStep(-1),
                 ImeKey::FnKana(tf) => InputCommand::ConvertingTransform(tf),
                 ImeKey::PageDown => InputCommand::ConvertingPageStep(1),
                 ImeKey::PageUp => InputCommand::ConvertingPageStep(-1),

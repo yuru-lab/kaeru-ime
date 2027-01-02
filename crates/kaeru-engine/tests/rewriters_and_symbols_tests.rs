@@ -2,7 +2,9 @@ use kaeru_engine::rewriters::{
     natural_calc_candidates, natural_date_candidates, run_rewriters, special_rewrite_candidates,
     weekday_sun0, RewriterConfig,
 };
-use kaeru_engine::{default_symbol_table, lookup_symbols, romaji::roman_to_kana};
+use kaeru_engine::{
+    default_symbol_table, lookup_symbols, romaji::roman_to_kana, CandidateLayer, SymbolCategory,
+};
 
 #[test]
 fn default_symbols_tsv_loads_cleanly_and_supports_runtime_extension() {
@@ -24,9 +26,27 @@ fn default_symbols_tsv_loads_cleanly_and_supports_runtime_extension() {
 
     let table =
         kaeru_engine::SymbolTable::from_tsv("まる\t○ ●\tshape\tマル えん\nえん\t● ◎\tshape\n");
-    assert_eq!(table.lookup("えん"), ["○", "●", "◎"]);
-    assert_eq!(table.lookup("まる"), ["○", "●"]);
+    let en_texts: Vec<&str> = table.lookup("えん").iter().map(|e| e.text.as_str()).collect();
+    let maru_texts: Vec<&str> = table.lookup("まる").iter().map(|e| e.text.as_str()).collect();
+    assert_eq!(en_texts, ["○", "●", "◎"]);
+    assert_eq!(maru_texts, ["○", "●"]);
     assert!(table.lookup("shape").is_empty());
+
+    // Face emojis are retained on かお and categorized cleanly as Emoji
+    let kao_syms = lookup_symbols("かお");
+    assert_eq!(kao_syms.len(), 18, "all 18 face emojis retained on かお");
+    assert!(kao_syms.iter().all(|e| e.category == SymbolCategory::Emoji));
+    let kao_rewrites = run_rewriters("かお", &RewriterConfig::default());
+    assert!(kao_rewrites
+        .iter()
+        .all(|(layer, _)| *layer == CandidateLayer::EmojiAndKaomoji));
+    let maru_rewrites = run_rewriters("まる", &RewriterConfig::default());
+    assert!(maru_rewrites
+        .iter()
+        .any(|(l, c)| *l == CandidateLayer::Symbols && c.text == "○"));
+    assert!(maru_rewrites
+        .iter()
+        .any(|(l, c)| *l == CandidateLayer::EmojiAndKaomoji && c.text == "⭕"));
 }
 
 fn assert_symbol(reading: &str, expected: &str) {
@@ -372,7 +392,9 @@ fn rewriter_plugins_respect_individual_on_off_toggles() {
     assert!(run_rewriters("えぽっく", &def).is_empty());
     assert!(run_rewriters("ゆーゆーあいでぃー", &def).is_empty());
     assert!(run_rewriters("0xff", &def).is_empty());
-    assert!(!run_rewriters("1700000000", &def).iter().any(|c| c.source == "delegate_epoch"));
+    assert!(!run_rewriters("1700000000", &def)
+        .iter()
+        .any(|(_, c)| c.source == "delegate_epoch"));
 
     // Turning OFF `symbols` disables ONLY symbols while keeping `calc` & `date_weekday` ON!
     let no_sym = RewriterConfig {
@@ -384,8 +406,8 @@ fn rewriter_plugins_respect_individual_on_off_toggles() {
     assert!(run_rewriters("えもじ", &no_sym).is_empty());
     assert!(run_rewriters("ありがとう", &no_sym).is_empty());
     let digits = run_rewriters("１", &no_sym);
-    assert!(digits.iter().any(|c| c.text == "1"));
-    assert!(digits.iter().all(|c| c.text != "①"));
+    assert!(digits.iter().any(|(_, c)| c.text == "1"));
+    assert!(digits.iter().all(|(_, c)| c.text != "①"));
     let disabled = run_rewriters("・・・", &no_sym);
     assert!(
         disabled.is_empty(),
@@ -409,54 +431,54 @@ fn rewriter_plugins_respect_individual_on_off_toggles() {
         ..def
     };
     let ep_fwd = run_rewriters("えぽっく", &dev);
-    assert!(ep_fwd.iter().any(|c| c.text.contains("+09:00")), "got {ep_fwd:?}");
+    assert!(ep_fwd.iter().any(|(_, c)| c.text.contains("+09:00")), "got {ep_fwd:?}");
 
     // 1700000000 UTC = 2023-11-14 22:13:20 UTC = 2023-11-15 07:13:20 JST (Wednesday = 水)
     let ep_rev = run_rewriters("1700000000", &dev);
     assert!(
-        ep_rev.iter().any(|c| c.text == "2023-11-15 07:13:20 JST"),
+        ep_rev.iter().any(|(_, c)| c.text == "2023-11-15 07:13:20 JST"),
         "got {ep_rev:?}"
     );
     assert!(
-        ep_rev.iter().any(|c| c.text == "2023年11月15日(水) 07:13:20"),
+        ep_rev.iter().any(|(_, c)| c.text == "2023年11月15日(水) 07:13:20"),
         "got {ep_rev:?}"
     );
 
     let uuids = run_rewriters("ゆーゆーあいでぃー", &dev);
     assert_eq!(uuids.len(), 2);
-    assert_eq!(uuids[0].text.len(), 36);
-    assert_eq!(uuids[0].text.chars().nth(14), Some('7')); // UUID v7
-    assert_eq!(uuids[1].text.chars().nth(14), Some('4')); // UUID v4
+    assert_eq!(uuids[0].1.text.len(), 36);
+    assert_eq!(uuids[0].1.text.chars().nth(14), Some('7')); // UUID v7
+    assert_eq!(uuids[1].1.text.chars().nth(14), Some('4')); // UUID v4
 
     let hex = run_rewriters("0xff", &dev);
-    assert!(hex.iter().any(|c| c.text == "255"), "got {hex:?}");
-    assert!(hex.iter().any(|c| c.text == "0b11111111"), "got {hex:?}");
+    assert!(hex.iter().any(|(_, c)| c.text == "255"), "got {hex:?}");
+    assert!(hex.iter().any(|(_, c)| c.text == "0b11111111"), "got {hex:?}");
 
     let bin = run_rewriters("0b101010", &dev);
-    assert!(bin.iter().any(|c| c.text == "42"), "got {bin:?}");
-    assert!(bin.iter().any(|c| c.text == "0x2A"), "got {bin:?}");
+    assert!(bin.iter().any(|(_, c)| c.text == "42"), "got {bin:?}");
+    assert!(bin.iter().any(|(_, c)| c.text == "0x2A"), "got {bin:?}");
 }
 
 #[test]
 fn japanese_counter_rewriter_covers_common_counters_without_false_positives() {
     let def = RewriterConfig::default();
 
-    let nikai: Vec<String> = run_rewriters("にかい", &def).into_iter().map(|c| c.text).collect();
+    let nikai: Vec<String> = run_rewriters("にかい", &def).into_iter().map(|(_, c)| c.text).collect();
     assert_eq!(nikai, vec!["2回", "２回", "二回", "2階", "２階", "二階"]);
 
-    let ikkai: Vec<String> = run_rewriters("いっかい", &def).into_iter().map(|c| c.text).collect();
+    let ikkai: Vec<String> = run_rewriters("いっかい", &def).into_iter().map(|(_, c)| c.text).collect();
     assert!(ikkai.contains(&"1回".to_string()) && ikkai.contains(&"一回".to_string()) && ikkai.contains(&"1階".to_string()), "got {ikkai:?}");
 
-    let yonkai: Vec<String> = run_rewriters("よんかい", &def).into_iter().map(|c| c.text).collect();
+    let yonkai: Vec<String> = run_rewriters("よんかい", &def).into_iter().map(|(_, c)| c.text).collect();
     assert!(yonkai.contains(&"4回".to_string()) && yonkai.contains(&"四回".to_string()) && yonkai.contains(&"4階".to_string()), "got {yonkai:?}");
 
-    let nikaime: Vec<String> = run_rewriters("にかいめ", &def).into_iter().map(|c| c.text).collect();
+    let nikaime: Vec<String> = run_rewriters("にかいめ", &def).into_iter().map(|(_, c)| c.text).collect();
     assert!(nikaime.contains(&"2回目".to_string()) && nikaime.contains(&"２回目".to_string()) && nikaime.contains(&"二回目".to_string()), "got {nikaime:?}");
 
-    let futari: Vec<String> = run_rewriters("ふたり", &def).into_iter().map(|c| c.text).collect();
+    let futari: Vec<String> = run_rewriters("ふたり", &def).into_iter().map(|(_, c)| c.text).collect();
     assert_eq!(futari, vec!["2人", "２人", "二人"]);
 
-    let sanbon: Vec<String> = run_rewriters("さんぼん", &def).into_iter().map(|c| c.text).collect();
+    let sanbon: Vec<String> = run_rewriters("さんぼん", &def).into_iter().map(|(_, c)| c.text).collect();
     assert_eq!(sanbon, vec!["3本", "３本", "三本"]);
 
     // Non-counter homophones (`しかい` = 司会/視界, `くかい` = 句会, `きかい` = 機械) must NOT misfire!
@@ -472,8 +494,10 @@ fn only_explicit_digits_prioritize_the_primary_counter_form() {
         let candidates = run_rewriters(reading, &cfg);
         let preferred: Vec<_> = candidates
             .iter()
-            .filter(|c| c.source == "delegate_number")
-            .map(|c| c.text.as_str())
+            .filter(|(layer, c)| {
+                *layer == CandidateLayer::ExplicitDelegate && c.source == "delegate_number"
+            })
+            .map(|(_, c)| c.text.as_str())
             .collect();
         assert_eq!(
             preferred,
@@ -501,7 +525,7 @@ fn only_explicit_digits_prioritize_the_primary_counter_form() {
     let forms = |reading: &str| {
         run_rewriters(reading, &cfg)
             .into_iter()
-            .map(|c| c.text)
+            .map(|(_, c)| c.text)
             .collect::<Vec<_>>()
     };
     assert_eq!(forms("５じ"), ["5時", "５時", "五時"]);
@@ -511,9 +535,10 @@ fn only_explicit_digits_prioritize_the_primary_counter_form() {
     );
     assert_eq!(forms("2ばい"), ["2倍", "２倍", "二倍"]);
     let kana = run_rewriters("ごじ", &cfg);
-    assert!(kana.iter().any(|c| c.text == "5時"));
+    assert!(kana.iter().any(|(_, c)| c.text == "5時"));
     assert!(
-        kana.iter().all(|c| c.source == "rewriter"),
+        kana.iter()
+            .all(|(layer, c)| *layer == CandidateLayer::ContextualAltsAndRewrites && c.source == "rewriter"),
         "check kana priority: {kana:?}"
     );
     for reading in [

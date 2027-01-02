@@ -2,18 +2,83 @@
 //!
 //! Zero hardcoded symbol lists in Rust logic: loads default mappings from `data/symbols.tsv`
 //! (embedded at compile time) and supports runtime extension/override from external TSV files.
-use crate::decoder::CandidateItem;
-use crate::typo::{normalize_hiragana, EditKind};
+use crate::typo::normalize_hiragana;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
 const DEFAULT_SYMBOLS_TSV: &str = include_str!("../../../data/symbols.tsv");
 
-/// Runtime-extensible symbol lookup table (`reading -> ordered unique symbols`).
+/// Symbol category parsed from column 3 of `data/symbols.tsv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SymbolCategory {
+    Emoji,
+    Kaomoji,
+    Punct,
+    Arrow,
+    Bracket,
+    Math,
+    Shape,
+    Greek,
+    Box,
+    General,
+    Unit,
+    Numeral,
+    Misc,
+}
+
+impl SymbolCategory {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).unwrap_or("") {
+            "emoji" => Self::Emoji,
+            "kaomoji" => Self::Kaomoji,
+            "punct" => Self::Punct,
+            "arrow" => Self::Arrow,
+            "bracket" => Self::Bracket,
+            "math" => Self::Math,
+            "shape" => Self::Shape,
+            "greek" => Self::Greek,
+            "box" => Self::Box,
+            "general" => Self::General,
+            "unit" => Self::Unit,
+            "numeral" => Self::Numeral,
+            _ => Self::Misc,
+        }
+    }
+
+    #[inline]
+    pub const fn is_emoji_or_kaomoji(self) -> bool {
+        matches!(self, Self::Emoji | Self::Kaomoji)
+    }
+}
+
+/// A single symbol/emoji entry with its parsed category.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolEntry {
+    pub text: String,
+    pub category: SymbolCategory,
+}
+
+impl PartialEq<str> for SymbolEntry {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for SymbolEntry {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+fn canonical_symbol_key(sym: &str) -> String {
+    sym.chars().filter(|&c| c != '\u{FE0F}').collect()
+}
+
+/// Runtime-extensible symbol lookup table (`reading -> ordered unique categorized symbols`).
 #[derive(Clone, Debug, Default)]
 pub struct SymbolTable {
-    by_reading: HashMap<String, Vec<String>>,
+    by_reading: HashMap<String, Vec<SymbolEntry>>,
 }
 
 impl SymbolTable {
@@ -25,7 +90,7 @@ impl SymbolTable {
         table
     }
 
-    /// Extends or appends symbols from TSV text (deduplicated, preserving order).
+    /// Extends or appends symbols from TSV text (VS16-canonicalized & deduplicated, preserving order).
     pub fn extend_from_tsv(&mut self, raw: &str) {
         for line in raw.trim_start_matches('\u{feff}').lines() {
             let trimmed = line.trim();
@@ -35,17 +100,31 @@ impl SymbolTable {
             let mut cols = trimmed.split('\t');
             let Some(rd_raw) = cols.next() else { continue };
             let Some(syms_raw) = cols.next() else { continue };
-            let _category = cols.next();
+            let category = SymbolCategory::parse(cols.next());
             let aliases = cols.next().unwrap_or_default().split_whitespace();
             for reading in std::iter::once(rd_raw).chain(aliases) {
                 let rd = normalize_hiragana(reading);
                 if rd.is_empty() {
                     continue;
                 }
-                let entry = self.by_reading.entry(rd).or_default();
+                let entry_list = self.by_reading.entry(rd).or_default();
                 for sym in syms_raw.split_whitespace() {
-                    if !entry.iter().any(|x| x == sym) {
-                        entry.push(sym.to_string());
+                    let key = canonical_symbol_key(sym);
+                    if let Some(existing) = entry_list
+                        .iter_mut()
+                        .find(|x| canonical_symbol_key(&x.text) == key)
+                    {
+                        if sym.contains('\u{FE0F}') && !existing.text.contains('\u{FE0F}') {
+                            existing.text = sym.to_string();
+                        }
+                        if category == SymbolCategory::Emoji {
+                            existing.category = SymbolCategory::Emoji;
+                        }
+                    } else {
+                        entry_list.push(SymbolEntry {
+                            text: sym.to_string(),
+                            category,
+                        });
                     }
                 }
             }
@@ -60,28 +139,13 @@ impl SymbolTable {
         Ok(())
     }
 
-    /// Returns all symbols registered for a reading (O(1) lookup).
-    pub fn lookup(&self, reading: &str) -> &[String] {
+    /// Returns all categorized symbols registered for a reading (O(1) lookup).
+    pub fn lookup(&self, reading: &str) -> &[SymbolEntry] {
         let norm = normalize_hiragana(reading);
         self.by_reading
             .get(&norm)
             .map(Vec::as_slice)
             .unwrap_or(&[])
-    }
-
-    /// Returns matching symbols as `CandidateItem`s for symbol rewriting.
-    pub fn candidates(&self, reading: &str, base_score: f32) -> Vec<CandidateItem> {
-        self.lookup(reading)
-            .iter()
-            .enumerate()
-            .map(|(i, sym)| CandidateItem {
-                text: sym.clone(),
-                source: "symbol".into(),
-                score: base_score - (i as f32) * 0.05,
-                edit_kind: EditKind::Exact,
-                reading_verified: true,
-            })
-            .collect()
     }
 
     pub fn reading_count(&self) -> usize {
@@ -96,13 +160,8 @@ pub fn default_symbol_table() -> &'static SymbolTable {
 }
 
 /// Convenience O(1) lookup against the default `data/symbols.tsv` table.
-pub fn lookup_symbols(reading: &str) -> &'static [String] {
+pub fn lookup_symbols(reading: &str) -> &'static [SymbolEntry] {
     default_symbol_table().lookup(reading)
-}
-
-/// Convenience `CandidateItem` builder against the default `data/symbols.tsv` table.
-pub fn symbol_candidates(reading: &str, base_score: f32) -> Vec<CandidateItem> {
-    default_symbol_table().candidates(reading, base_score)
 }
 
 #[test]
@@ -122,7 +181,7 @@ fn basic_symbols_have_standalone_candidates_under_kana_readings() {
         .by_reading
         .iter()
         .filter(|(reading, _)| reading.chars().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー')))
-        .flat_map(|(_, symbols)| symbols.iter().filter_map(|s| s.parse::<char>().ok()))
+        .flat_map(|(_, symbols)| symbols.iter().filter_map(|s| s.text.parse::<char>().ok()))
         .collect();
     let missing: String = expected
         .chars()
@@ -133,4 +192,13 @@ fn basic_symbols_have_standalone_candidates_under_kana_readings() {
         missing.is_empty(),
         "expected kana readings for every basic symbol, missing {missing}. Add names in data/symbols.tsv"
     );
+}
+
+#[test]
+fn vs16_dedup_upgrades_form_and_category_to_emoji() {
+    let tbl = SymbolTable::from_tsv("はれ\t☀\tmisc\nはれ\t☀️\temoji\n");
+    let entries = tbl.lookup("はれ");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "☀️");
+    assert_eq!(entries[0].category, SymbolCategory::Emoji);
 }
